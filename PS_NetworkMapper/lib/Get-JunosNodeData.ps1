@@ -20,6 +20,7 @@ param (
 
 $WorkerScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD }
 . (Join-Path $WorkerScriptDir "SshHelpers.ps1")
+. (Join-Path $WorkerScriptDir "JunosParsers.ps1")
 
 # Everything below runs inside a try/finally so the plaintext askpass files are always removed.
 $AskPass = $null
@@ -148,12 +149,19 @@ function Invoke-InteractiveBatch {
         $Process.StandardInput.WriteLine("show interfaces terse")
         $Process.StandardInput.WriteLine("show interfaces descriptions")
         $Process.StandardInput.WriteLine("show spanning-tree interface")
+        # Section 4.3. One stanza per spanning-tree scope: root ID, root port, and the topology-change
+        # count and age that answer "why is this broken NOW". The only net-new command in the batch;
+        # "spanning-tree bridge" and "spanning-tree interface" are distinct prefixes, so no collision.
+        $Process.StandardInput.WriteLine("show spanning-tree bridge")
         $Process.StandardInput.WriteLine("show poe interface")
-        $Process.StandardInput.WriteLine("show dot1x interface")
+        # Three upgrades in place, not additions: each is a more detailed form of the command it
+        # replaces, so the section key and the batch length are unchanged and the prefix collision
+        # section 4.3 documents never arises.
+        $Process.StandardInput.WriteLine("show dot1x interface detail")
         $Process.StandardInput.WriteLine("show lldp neighbors detail")
-        $Process.StandardInput.WriteLine("show vlans")
+        $Process.StandardInput.WriteLine("show vlans extensive")
         $Process.StandardInput.WriteLine("show ethernet-switching table")
-        $Process.StandardInput.WriteLine("show arp no-resolve")
+        $Process.StandardInput.WriteLine("show arp no-resolve expiration-time")
         # ORDERING: after ARP, then smallest/most-critical first, so a timeout costs the least.
         $Process.StandardInput.WriteLine("show system uptime")
         $Process.StandardInput.WriteLine("show chassis alarms")
@@ -201,14 +209,58 @@ $NodeData = @{
     MedNeighbors = @()
     # Full "show configuration | display set" text; redacted from RawDumps since it holds secrets.
     Configuration = "Unknown"
+    # "show vlans" in full: name, tag, routing instance and member interfaces. The per-client VLAN_Tag
+    # join only ever needed name->tag, but reachability work needs to know which ports carry a VLAN.
+    Vlans = @()
     # Tells "empty because unreachable" apart from "empty because this is an isolated leaf switch".
     ScanStatus = "Ok"; ScanError = $null
+    # R15. Section keys whose output actually arrived. A truncated CLI session reports no error - it
+    # just stops, so the later sections are simply absent, and this list is what tells "no LLDP
+    # neighbours here" apart from "never got as far as asking". Read it through asArray(): an empty
+    # array serializes as null and a single entry as a bare string, per this project's convention.
+    # R9. The default route in full. Gateway below stays the next-hop address for existing consumers;
+    # this is what tells "no default route" apart from "a default route we failed to read".
+    DefaultRoute = @{}
+    # R8. FPC -> PIC -> Xcvr inventory. A PIC with no Xcvr row underneath is the only reliable way to
+    # say nothing is plugged into a fibre cage.
+    ChassisInventory = @()
+    # R3. Every row of the switching table, not the MAC-keyed collapse Clients needs. Duplicate-MAC
+    # and sticky-MAC detection and transit sightings all need the rows Clients throws away.
+    MacTable = @()
+    # R1. Every logical unit on the device, flat, with its parent. Interfaces[] is keyed by physical
+    # port (R14), and the L3 addresses a gateway-candidate rule needs sit on irb/vme/me/lo0 units whose
+    # parents get no Interfaces row at all - so this is node-level, and each physical row carries the
+    # subset belonging to it as a filtered view of the same parse.
+    LogicalUnits = @()
+    SectionsCaptured = @()
+    # R15's other two states: every section key whose command was echoed back (attempted), and the ones
+    # the CLI refused, with the message. Attempted-but-not-captured is "it printed nothing"; captured
+    # with an error here is "the command was refused"; absent from both is truncation.
+    SectionsAttempted = @()
+    SectionErrors = @{}
+    # Section 4.3. Per-scope spanning-tree bridge state: root ID, root port, topology-change count and
+    # the age of the last change. Scope strings match Interfaces[].StpDetail's keys so the two join.
+    StpBridge = @()
+    # R12. When THIS device was read. One ScanTimestamp covers a crawl that can span many minutes,
+    # which is too coarse to compare counters or last-seen times between devices. $null on a device
+    # that never answered - a placeholder has no capture to timestamp.
+    CaptureTimestamp = $null
+    # P1. Uptime as SECONDS, which Uptime above is not - that field holds the raw "System booted:"
+    # stamp, whose abbreviated timezone the codebase already declares unresolvable. Both of these are
+    # switch-relative, so the switch-vs-collector offset cancels when they are compared.
+    # FpcUptimes carries one row per virtual-chassis member, because a non-master member reboots its
+    # own ports' counters without moving the master's stamp; UptimeSeconds is the master's row.
+    UptimeSeconds = $null
+    FpcUptimes = @()
 }
 
 try {
     if ($HumanReadable) { Write-Host "`nGathering node data for $TargetIP..." -ForegroundColor Cyan }
 
     $Result = Invoke-InteractiveBatch
+    # Set before the output is even inspected: a session that timed out still produced its partial
+    # data at this moment, and an age is exactly what makes partial data usable.
+    $NodeData.CaptureTimestamp = (Get-Date).ToUniversalTime().ToString("o")
 
     $RawOutput = $Result.Output
     # Normalize to bare LF so no regex below has to tolerate a mix.
@@ -250,13 +302,7 @@ try {
         # This early return skips the hashtable-to-array conversion, so force @() or JSON emits "{}".
         $NodeData.Interfaces = @()
         # Matched against $Result.Error, not $ErrSummary - the latter now has $DiagTag prefixed.
-        $NodeData.ScanStatus = if ($Result.Error -match "(?i)permission denied|authentication failed|too many authentication failures") {
-            "AuthFailed"
-        } elseif ($Result.Error -match "(?i)connection refused|no route to host|network is unreachable|operation timed out|connection timed out|could not resolve hostname|host is down|no address associated") {
-            "Unreachable"
-        } else {
-            "Error"
-        }
+        $NodeData.ScanStatus = Get-JunosScanFailureClass -Stderr $Result.Error
         $NodeData.ScanError = $ErrSummary
         return @{ Node = $NodeData; Logs = $Logs }
     }
@@ -273,6 +319,7 @@ try {
         elseif ($Sec -match '^(?i)interfaces descriptions\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["INTERFACES_DESC"] = $Matches.content }
         elseif ($Sec -match '^(?i)interfaces extensive\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["INTERFACES_EXT"] = $Matches.content }
         elseif ($Sec -match '^(?i)spanning-tree interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["STP"] = $Matches.content }
+        elseif ($Sec -match '^(?i)spanning-tree bridge\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["STP_BRIDGE"] = $Matches.content }
         elseif ($Sec -match '^(?i)poe interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["POE"] = $Matches.content }
         elseif ($Sec -match '^(?i)dot1x interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["DOT1X"] = $Matches.content }
         elseif ($Sec -match '^(?i)lldp neighbors detail\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["LLDP"] = $Matches.content }
@@ -286,6 +333,13 @@ try {
         # a timeout mid-config and stops a login banner's prompt-shaped text from false-matching.
         elseif ($Sec -match '^(?i)configuration\s*\|\s*display\s+set\b[^\r\n]*[\r\n]+(?<content>(?s).*?)(?:[\r\n]+(?:{[^}]+}[\r\n]+)?\S+@\S+[>#](?s).*)?\z') { $DataDict["CONFIG"] = $Matches.content }
     }
+
+    $NodeData.SectionsCaptured = @(Get-JunosCapturedSections -DataDict $DataDict)
+    # R15, extended. A key is ATTEMPTED once its echoed command line was seen, whatever it printed - so
+    # a command that answered with nothing at all (a feature-absent chassis on some releases) is no
+    # longer indistinguishable from a session that was cut off before reaching it.
+    $NodeData.SectionsAttempted = @($DataDict.Keys | Sort-Object | ForEach-Object { [string]$_ })
+    $NodeData.SectionErrors = Get-JunosSectionErrors -DataDict $DataDict
 
     # A virtual chassis emits one "fpcN:" block per member, so a bare -match takes fpc0's, which is not
     # necessarily the master. The prompt's {master:N} marker names the RE that answered - otherwise a
@@ -306,29 +360,21 @@ try {
     # Config backup is stored verbatim; redacted from RawDumps - see Save-RawDump.
     if (-not [string]::IsNullOrWhiteSpace($DataDict["CONFIG"])) { $NodeData.Configuration = $DataDict["CONFIG"].Trim() }
     
+    # R11. The member rows in full, including the Status column that says whether a configured member
+    # is actually present, and the wrapped Neighbor List rows. The previous inline loop matched
+    # "^<digits>" after trimming, which a continuation row also satisfies - it was saved only by the
+    # serial check rejecting them, so a second VCP link was silently unrepresentable.
     $ParsedStack = $false
-    if ($DataDict["VIRTUAL_CHASSIS"] -match "Member ID") {
-        foreach ($Line in ($DataDict["VIRTUAL_CHASSIS"] -split "`n")) {
-            $Line = $Line.Trim()
-            if ($Line -match "^(?<id>\d+)\s+") {
-                # Captured before the -match calls below overwrite $Matches.
-                $fpcId = $Matches.id
-
-                $role = "Unknown"
-                if ($Line -match "(Master|Backup|Linecard)") { $role = $Matches[1] }
-
-                $serial = "Unknown"
-                if ($Line -match "\b([A-Z0-9]{10,})\b") { $serial = $Matches[1] }
-
-                $model = "Unknown"
-                if ($Line -match "(?i)\b(ex\d{4}[^\s]*|qfx\d{4}[^\s]*|srx\d{4}[^\s]*)\b") { $model = $Matches[1] }
-
-                if ($serial -ne "Unknown") {
-                    $NodeData.StackMembers += [PSCustomObject]@{ FPC = $fpcId; Model = $model; Serial = $serial; Role = $role }
-                    $ParsedStack = $true
-                }
+    $VcMembers = @(ConvertFrom-JunosVirtualChassis -Text $DataDict["VIRTUAL_CHASSIS"])
+    if ($VcMembers.Count -gt 0) {
+        $NodeData.StackMembers = $VcMembers | ForEach-Object {
+            [PSCustomObject]@{
+                FPC = $_.FPC; Model = $_.Model; Serial = $_.Serial; Role = $_.Role
+                Status = $_.Status; MasterPriority = $_.MasterPriority; IsMaster = $_.IsMaster
+                NeighborList = @($_.NeighborList)
             }
         }
+        $ParsedStack = $true
     } 
     
     if (-not $ParsedStack) {
@@ -337,13 +383,39 @@ try {
             $ChassisSerial = $Matches.serial
             $ChassisModel = $Matches.model.Trim()
             if ($ChassisModel -match "(?i)^virtual\s+chassis$") { $ChassisModel = "Unknown" }
-            $NodeData.StackMembers += [PSCustomObject]@{ FPC = "0"; Model = $ChassisModel; Serial = $ChassisSerial; Role = "Standalone" }
+            $NodeData.StackMembers += [PSCustomObject]@{
+                FPC = "0"; Model = $ChassisModel; Serial = $ChassisSerial; Role = "Standalone"
+                # Same shape as the VC path: a standalone box is present by definition, is its own
+                # master, and has no VC neighbours.
+                Status = "Prsnt"; MasterPriority = $null; IsMaster = $true; NeighborList = @()
+            }
         }
     }
 
-    if ($DataDict["ROUTE"] -match "to\s+(?<gw>\b(?:\d{1,3}\.){3}\d{1,3}\b)\s+via") { $NodeData.Gateway = $Matches.gw }
+    $NodeData.DefaultRoute = ConvertFrom-JunosDefaultRoute -Text $DataDict["ROUTE"]
+    if ($NodeData.DefaultRoute.NextHop) {
+        $NodeData.Gateway = $NodeData.DefaultRoute.NextHop
+    } elseif ($NodeData.DefaultRoute.State -eq 'Unparsed') {
+        # Distinct from "Unknown": the switch answered and we could not read it, which is a parser
+        # bug to chase rather than a device with no default route.
+        $NodeData.Gateway = "Unparsed"
+    }
+
+    $NodeData.ChassisInventory = @(ConvertFrom-JunosChassisHardware -Text $DataDict["CHASSIS_HARDWARE"])
 
     if ($UptimeScope -match "(?i)System booted:\s*(?<boot>[^\(\r\n]+)") { $NodeData.Uptime = $Matches.boot.Trim() }
+
+    # P1. Every member's uptime, from the unscoped output - the master scoping above is what this row
+    # set exists to see past. The master's own row is picked by the prompt's {master:N} marker, and on a
+    # standalone box there is one row and it is FPC 0.
+    $NodeData.FpcUptimes = @(ConvertFrom-JunosSystemUptime -Text $DataDict["UPTIME"])
+    $MasterUptimeRow = if ($null -ne $MasterFpcId) {
+        $NodeData.FpcUptimes | Where-Object { $_.FPC -eq $MasterFpcId } | Select-Object -First 1
+    } elseif ($NodeData.FpcUptimes.Count -eq 1) {
+        $NodeData.FpcUptimes[0]
+    } else { $null }
+    if ($MasterUptimeRow) { $NodeData.UptimeSeconds = $MasterUptimeRow.UptimeSeconds }
+
     if ($UptimeScope -match "(?i)Last configured:\s*(?<cfg>[^\(\r\n]+?)\s*\([^\)]*\)\s*by\s+(?<user>\S+)") {
         $NodeData.LastConfigured = $Matches.cfg.Trim()
         $NodeData.LastConfiguredBy = $Matches.user.Trim()
@@ -377,7 +449,56 @@ try {
             # Strip the trailing ".N" logical unit so "ge-0/0/1.100" collapses onto "ge-0/0/1".
             $p = $Matches.port -replace "\.\d+$",""
             if (-not $NodeData.Interfaces.ContainsKey($p)) {
-                $NodeData.Interfaces[$p] = @{ Port = $p; Admin = $Matches.admin; Link = $Matches.link; Desc = "Unknown"; STP = "Unknown"; PoE = "Unknown"; LastFlappedSeconds = $null }
+                # R14. A row's identity is the PHYSICAL port: the key has any ".unit" suffix stripped,
+                # and window.normalizePort joins (utils.js:199,273 / drawer.js:667) depend on that.
+                # Unit-level data belongs in LogicalUnits[] (R1), never in a re-keyed Interfaces.
+                $NodeData.Interfaces[$p] = @{
+                    Port = $p; Admin = $Matches.admin; Link = $Matches.link; Desc = "Unknown"
+                    STP = "Unknown"; PoE = "Unknown"; LastFlappedSeconds = $null
+                    # C5. Why LastFlappedSeconds is $null: "Never" (the port has not flapped since
+                    # boot, which is the healthy state) reads identically to a duration this parser
+                    # could not decode, and the two call for opposite actions.
+                    LastFlappedState = $null
+                    # Filled from "show interfaces extensive"; $null where that section was absent or
+                    # the platform does not report the field, which is distinct from a zero counter.
+                    Mtu = $null; SpeedConfigured = $null; SpeedNegotiated = $null
+                    Duplex = $null; DuplexNegotiated = $null; AutoNegotiation = $null
+                    NegotiationStatus = $null; MediaType = $null; MacAddress = $null
+                    LinkLevelType = $null; CarrierTransitions = $null
+                    InputBytes = $null; OutputBytes = $null; InputBps = $null; OutputBps = $null
+                    InputErrors = @{}; OutputErrors = @{}
+                    ActiveAlarms = $null; ActiveDefects = $null
+                    # Per-VLAN spanning tree, keyed by the scope string the switch reported (VSTP
+                    # "VLAN 110", RSTP "instance 0", MSTP "MSTI 1"). The STP field above stays the
+                    # worst-case collapse of these.
+                    StpDetail = @{}
+                    # LACP: "aeN" on a member link, the member list on the aeN interface itself.
+                    Bundle = $null; BundleMembers = @()
+                    # VLANs this port is a member of, from "show vlans".
+                    Vlans = @()
+                    # R10, all from "show interfaces extensive". The four *Error fields print on every
+                    # port's Link-level line; RemoteFault is read from that line specifically, since
+                    # the autonegotiation stanzas below it repeat the label with other meanings.
+                    StatisticsLastCleared = $null; InputPackets = $null; OutputPackets = $null
+                    RemoteFault = $null; InterfaceFlags = $null; DeviceFlags = $null
+                    BpduError = $null; LoopDetectPduError = $null
+                    EthernetSwitchingError = $null; MacRewriteError = $null
+                    # R4. Fixed-width statistics tables the error-counter parser cannot reach; this is
+                    # where CRC/Align errors, Jabber, Fragment frames and Code violations live.
+                    MacStatistics = @{}; PcsStatistics = @{}; FecStatistics = @{}
+                    # R6. Every dot1x row on this port, including Initialize rows that carry no MAC -
+                    # a configured port with nothing authenticated is the state worth alerting on, and
+                    # the MAC-keyed parse could not represent it.
+                    Dot1x = @()
+                    # R7. The PoE row in full. PoE above stays the collapsed display string; without
+                    # AdminStatus, "administratively disabled" and "nothing drawing power" both read OFF.
+                    PoeAdminStatus = $null; PoeOperStatus = $null; PoePairMode = $null
+                    PoeMaxPower = $null; PoePriority = $null; PoePowerConsumption = $null; PoeClass = $null
+                    # R1. This port's own logical units - family "aenet" names the bundle a member link
+                    # belongs to independently of the LACP parse above. Node-level LogicalUnits holds
+                    # every unit on the device, including those whose parent has no row here.
+                    LogicalUnits = @()
+                }
             }
         }
     }
@@ -390,8 +511,13 @@ try {
         }
     }
 
-    # Only the relative "(... ago)" part is parsed: the absolute timestamp's abbreviated timezone isn't
-    # reliably resolvable and the switch clock may differ. An unrecognized format leaves it unset.
+    $NodeData.LogicalUnits = @(ConvertFrom-JunosInterfacesTerse -Text $DataDict["INTERFACES_TERSE"])
+    foreach ($LogicalUnit in $NodeData.LogicalUnits) {
+        if ($NodeData.Interfaces.ContainsKey($LogicalUnit.Parent)) {
+            $NodeData.Interfaces[$LogicalUnit.Parent].LogicalUnits += $LogicalUnit
+        }
+    }
+
     $ExtBlocks = $DataDict["INTERFACES_EXT"] -split "(?=Physical interface:)"
     foreach ($Block in $ExtBlocks) {
         if ($Block -notmatch "^Physical interface:\s*(?<port>(?:ge|xe|et|ae|mge)[^\s,]+)") { continue }
@@ -400,49 +526,71 @@ try {
             Write-LogMsg "INTERFACES_EXT: port '$p' not found in terse output, skipping flap data"
             continue
         }
-        if ($Block -match "(?im)^\s*Last flapped\s*:\s*Never") {
-            $NodeData.Interfaces[$p].LastFlappedSeconds = $null
-            continue
+        $Flap = ConvertFrom-JunosLastFlapped -Block $Block
+        $NodeData.Interfaces[$p].LastFlappedSeconds = $Flap.Seconds
+        $NodeData.Interfaces[$p].LastFlappedState = $Flap.State
+    }
+
+    # Everything else the extensive output carries. A second pass rather than a branch in the loop
+    # above: this one is keyed by the parser's own port dictionary, not by walking the blocks.
+    $ExtDetail = ConvertFrom-JunosInterfaceExtensive -Text $DataDict["INTERFACES_EXT"]
+    foreach ($ExtPort in $ExtDetail.Keys) {
+        if (-not $NodeData.Interfaces.ContainsKey($ExtPort)) { continue }
+        $Iface = $NodeData.Interfaces[$ExtPort]
+        $Detail = $ExtDetail[$ExtPort]
+        # Every name here must exist in the interface initializer above, or the merge silently
+        # invents a key that no placeholder and no fixture carries. Run-Tests.ps1 asserts that.
+        foreach ($Field in @('Mtu','SpeedConfigured','SpeedNegotiated','Duplex','DuplexNegotiated',
+                             'AutoNegotiation','NegotiationStatus','MediaType','MacAddress',
+                             'LinkLevelType','CarrierTransitions','InputBytes','OutputBytes',
+                             'InputBps','OutputBps','InputErrors','OutputErrors',
+                             'ActiveAlarms','ActiveDefects',
+                             'StatisticsLastCleared','InputPackets','OutputPackets','RemoteFault',
+                             'InterfaceFlags','DeviceFlags','BpduError','LoopDetectPduError',
+                             'EthernetSwitchingError','MacRewriteError',
+                             'MacStatistics','PcsStatistics','FecStatistics')) {
+            $Iface[$Field] = $Detail[$Field]
         }
-        # Anchored to a line-start "Last flapped" label - Junos emits Description before it.
-        if ($Block -match "(?im)^\s*Last flapped\s*:[^\(]*\(\s*(?:(?<w>\d+)w)?\s*(?:(?<d>\d+)d)?\s*(?:(?<h>\d+):(?<m>\d+)(?::(?<s>\d+))?)?\s*ago\s*\)") {
-            $TotalSeconds = 0
-            if ($Matches.w) { $TotalSeconds += [int]$Matches.w * 604800 }
-            if ($Matches.d) { $TotalSeconds += [int]$Matches.d * 86400 }
-            if ($Matches.h) { $TotalSeconds += [int]$Matches.h * 3600 }
-            if ($Matches.m) { $TotalSeconds += [int]$Matches.m * 60 }
-            if ($Matches.s) { $TotalSeconds += [int]$Matches.s }
-            $NodeData.Interfaces[$p].LastFlappedSeconds = $TotalSeconds
-        } elseif ($Block -match "(?im)^\s*Last flapped\s*:[^\(]*\(\s*(?<secs>\d+)\s*secs?\s*ago\s*\)") {
-            $NodeData.Interfaces[$p].LastFlappedSeconds = [int]$Matches.secs
+        # "show interfaces descriptions" omits a port whose link is down on some releases; extensive
+        # still carries its description. Only fills a gap - a value already read there stands.
+        if ($Iface.Desc -eq "Unknown" -and -not [string]::IsNullOrWhiteSpace($Detail.Description)) {
+            $Iface.Desc = $Detail.Description
         }
     }
 
     # LACP bundle membership (physical port -> "aeN"). LLDP runs on the member links, so without this
     # map the uplink exclusion misses "aeN" and trunk MACs leak into Clients.
-    $AeMemberOf = @{}
-    foreach ($Line in ($DataDict["INTERFACES_TERSE"] -split "`n")) {
-        $Line = $Line.Trim()
-        if ($Line -match "^(?<phys>(?:ge|xe|et|mge)\S+)\.\d+\s+(?:up|down)\s+(?:up|down)\s+aenet\s+-->\s+(?<ae>ae\d+)\.") {
-            $AeMemberOf[$Matches.phys] = $Matches.ae
-        }
+    $AeMemberOf = ConvertFrom-JunosAeMembership -Text $DataDict["INTERFACES_TERSE"]
+    foreach ($MemberPort in $AeMemberOf.Keys) {
+        $Bundle = $AeMemberOf[$MemberPort]
+        if ($NodeData.Interfaces.ContainsKey($MemberPort)) { $NodeData.Interfaces[$MemberPort].Bundle = $Bundle }
+        if ($NodeData.Interfaces.ContainsKey($Bundle)) { $NodeData.Interfaces[$Bundle].BundleMembers += $MemberPort }
     }
+
+    # Per-scope bridge state, alongside the per-port state below and keyed the same way.
+    $NodeData.StpBridge = @(ConvertFrom-JunosStpBridge -Text $DataDict["STP_BRIDGE"])
 
     # "show spanning-tree interface" repeats a port per VLAN, and a trunk can be BLK in some. The field
     # stays one state string, so repeats collapse by precedence rather than last-VLAN-wins.
     $StpStatePrecedence = @{ BLK = 5; LST = 4; LRN = 3; FWD = 2; DIS = 1 }
-    foreach ($Line in ($DataDict["STP"] -split "`n")) {
-        $Line = $Line.Trim()
-        if ($Line -match "^(?<port>(?:ge|xe|et|ae|mge)[^\s]+)\s+.*?(?<state>FWD|BLK|DIS|LRN|LST)") {
-            # Strip any trailing ".N" (not just ".0") to land on the collapsed physical-port key.
-            $p = $Matches.port -replace "\.\d+$",""
-            $NewState = $Matches.state
-            if ($NodeData.Interfaces.ContainsKey($p)) {
-                $CurrentRank = 0
-                $CurrentState = $NodeData.Interfaces[$p].STP
-                if ($StpStatePrecedence.ContainsKey($CurrentState)) { $CurrentRank = $StpStatePrecedence[$CurrentState] }
-                if ($StpStatePrecedence[$NewState] -gt $CurrentRank) { $NodeData.Interfaces[$p].STP = $NewState }
+    $StpByPort = ConvertFrom-JunosStpInterface -Text $DataDict["STP"]
+    foreach ($StpPort in $StpByPort.Keys) {
+        if (-not $NodeData.Interfaces.ContainsKey($StpPort)) { continue }
+        $Iface = $NodeData.Interfaces[$StpPort]
+        foreach ($Record in $StpByPort[$StpPort]) {
+            # Last scope wins on a repeat, matching the switch's own ordering. A port cannot appear
+            # twice under one scope.
+            $Iface.StpDetail[$Record.Scope] = [PSCustomObject]@{
+                State            = $Record.State
+                Role             = $Record.Role
+                Cost             = $Record.Cost
+                PortId           = $Record.PortId
+                DesignatedPortId = $Record.DesignatedPortId
+                DesignatedBridge = $Record.DesignatedBridge
             }
+            $CurrentRank = 0
+            if ($StpStatePrecedence.ContainsKey($Iface.STP)) { $CurrentRank = $StpStatePrecedence[$Iface.STP] }
+            if ($StpStatePrecedence[$Record.State] -gt $CurrentRank) { $Iface.STP = $Record.State }
         }
     }
 
@@ -454,11 +602,36 @@ try {
             if ($NodeData.Interfaces.ContainsKey($p)) { $NodeData.Interfaces[$p].PoE = "$($Matches.oper) ($($Matches.power))" }
         }
     }
+    # R7. The full row alongside the display string above, which stays as-is for existing consumers.
+    $PoeDetail = ConvertFrom-JunosPoeInterface -Text $DataDict["POE"]
+    foreach ($PoePort in $PoeDetail.Keys) {
+        if (-not $NodeData.Interfaces.ContainsKey($PoePort)) { continue }
+        $Row = $PoeDetail[$PoePort]
+        $Iface = $NodeData.Interfaces[$PoePort]
+        $Iface.PoeAdminStatus = $Row.AdminStatus; $Iface.PoeOperStatus = $Row.OperStatus
+        $Iface.PoePairMode = $Row.PairMode; $Iface.PoeMaxPower = $Row.MaxPower
+        $Iface.PoePriority = $Row.Priority; $Iface.PoePowerConsumption = $Row.PowerConsumption
+        $Iface.PoeClass = $Row.Class
+    }
 
+    # R6. Per-port view, keyed by interface. The MAC-keyed dict below stays for the client join, but
+    # it structurally cannot hold a row without a MAC, and every Initialize row is one.
+    $Dot1xByPort = ConvertFrom-JunosDot1xInterface -Text $DataDict["DOT1X"]
+    foreach ($D1xPort in $Dot1xByPort.Keys) {
+        if ($NodeData.Interfaces.ContainsKey($D1xPort)) { $NodeData.Interfaces[$D1xPort].Dot1x = @($Dot1xByPort[$D1xPort]) }
+    }
+
+    # The MAC-keyed view the client join needs, taken from the SAME rows as the per-port view above
+    # rather than from a second regex over the raw text. The detail form (section 4.3) is stanzas, not
+    # a table, so a second table-shaped regex would have silently emptied every client's dot1x state.
     $Dot1xDict = @{}
-    foreach ($Line in ($DataDict["DOT1X"] -split "`n")) {
-        if ($Line -match "(?<interface>\S+)\s+(?:Authenticator)?\s+(?<state>Authenticated|Initialize|Connecting|Held|Auto)\s+(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})(?:\s+(?<user>[^\s\r\n]+))?") {
-            $Dot1xDict[$Matches.mac.ToLower()] = @{ State = $Matches.state; User = if ($Matches.user) { $Matches.user } else { "Unknown" } }
+    foreach ($D1xPort in $Dot1xByPort.Keys) {
+        foreach ($Entry in $Dot1xByPort[$D1xPort]) {
+            if (-not $Entry.MacAddress) { continue }
+            $Dot1xDict[$Entry.MacAddress] = @{
+                State = if ($Entry.State) { $Entry.State } else { "Unknown" }
+                User  = if ($Entry.User) { $Entry.User } else { "Unknown" }
+            }
         }
     }
 
@@ -470,7 +643,23 @@ try {
         # The capability list is on separate "Supported:"/"Enabled :" lines, so match "Enabled  :".
         $IsSwitchOrRouter = ($Block -match "(?i)Enabled\s*:\s*[^\r\n]*(?:Bridge|Router)")
 
-        $Neigh = @{ LocalPort = "Unknown"; RemotePort = "Unknown"; Hostname = "Unknown"; MacAddress = "Unknown"; ManagementIP = "Unknown"; Description = "Unknown" }
+        $Timing = ConvertFrom-JunosLldpTiming -Block $Block
+        $Med = ConvertFrom-JunosLldpMedInventory -Block $Block
+        $Neigh = @{
+            LocalPort = "Unknown"; RemotePort = "Unknown"; Hostname = "Unknown"
+            MacAddress = "Unknown"; ManagementIP = "Unknown"; Description = "Unknown"
+            # R2. The 802.3 TLVs, raw: the far end's autonegotiation, MTU and PoE state, readable
+            # without scanning the peer - which is the only way to get it for an unreachable one.
+            OrgInfo = @(ConvertFrom-JunosLldpOrgInfo -Block $Block)
+            # R2b. Age is seconds since this neighbour was last heard from, the nearest thing to a
+            # per-port last-seen in the scan.
+            AgeoutCount = $Timing.AgeoutCount; TimeToLive = $Timing.TimeToLive
+            TimeMark = $Timing.TimeMark; AgeSeconds = $Timing.AgeSeconds
+            # R13. LLDP-MED inventory. The only statement of what a phone or access point actually is.
+            Manufacturer = $Med.Manufacturer; ModelName = $Med.ModelName; SerialNumber = $Med.SerialNumber
+            HardwareRevision = $Med.HardwareRevision; SoftwareRevision = $Med.SoftwareRevision
+            FirmwareRevision = $Med.FirmwareRevision
+        }
         if ($Block -match "(?i)Local Interface\s*:\s*(?<port>[^\r\n]+)") { $Neigh.LocalPort = $Matches.port.Trim() }
         # Anchored: the block opens with "Local Port ID : <ifIndex>", which an unanchored match takes.
         if ($Block -match "(?im)^Port ID\s*:\s*(?<rport>[^\r\n]+)") { $Neigh.RemotePort = $Matches.rport.Trim() }
@@ -483,60 +672,69 @@ try {
         if ($Block -match "(?i)(?:Management Address|Address)\s*:\s*(?<ip>\b(?:\d{1,3}\.){3}\d{1,3}\b)") { $Neigh.ManagementIP = $Matches.ip.Trim() }
         if ($Block -match "(?i)System Description\s*:\s*(?<desc>[^\r\n]+)") { $Neigh.Description = $Matches.desc.Trim() }
 
+        $HasManagementIp = $Neigh.ManagementIP -ne "Unknown" -and $Neigh.ManagementIP -ne $TargetIP -and $Neigh.ManagementIP -ne "0.0.0.0"
+        # R5. $false on a neighbour recorded from its Bridge/Router capability alone, with no management
+        # address to scan. Consumers that resolve a neighbour to a device must skip these.
+        $Neigh.Reachable = $HasManagementIp
+
         if ($IsMedEndpoint) {
             # Phones/APs rarely advertise a management address, so gate only on LocalPort.
             if ($Neigh.LocalPort -ne "Unknown") {
                 $NodeData.MedNeighbors += [PSCustomObject]$Neigh
             }
         } else {
-            $HasManagementIp = $Neigh.ManagementIP -ne "Unknown" -and $Neigh.ManagementIP -ne $TargetIP -and $Neigh.ManagementIP -ne "0.0.0.0"
             if ($Neigh.LocalPort -ne "Unknown" -and ($IsSwitchOrRouter -or $HasManagementIp)) {
                 $LocalPhysPort = $Neigh.LocalPort -replace "\.\d+$",""
                 [void]$LldpSwitchPorts.Add($LocalPhysPort)
                 if ($AeMemberOf.ContainsKey($LocalPhysPort)) { [void]$LldpSwitchPorts.Add($AeMemberOf[$LocalPhysPort]) }
             }
-            if ($HasManagementIp) {
+            # R5. Gated on a positive Bridge/Router capability, never on the absence of an address: the
+            # address-less blocks in a real capture are workstations and phones, and admitting those
+            # would invent a phantom unreachable switch on every access port.
+            if ($HasManagementIp -or ($IsSwitchOrRouter -and $Neigh.LocalPort -ne "Unknown")) {
                 $NodeData.Neighbors += [PSCustomObject]$Neigh
             }
         }
     }
 
-    # "show vlans" is "VLAN name  Tag  Interfaces", but gains a leading "Routing instance" column under
-    # e.g. default-switch - detect the layout from the header, or VLAN_Tag is "Unknown" for every
-    # client. $VlanDict is keyed "<instance>|<name>" there; $VlanNameTagIndex is a name-only fallback
-    # for the MAC-table join, nulled the moment two instances disagree.
+    # ONE parse of the VLANS section, whichever command produced it. "show vlans" prints a table and
+    # "show vlans extensive" prints one stanza per VLAN (section 4.3), so the name->tag index the whole
+    # Clients[].VLAN_Tag join depends on can no longer be read off the table's columns - it is built
+    # from the parsed objects instead, which also means the join and Vlans[] cannot disagree about a tag.
+    # $VlanDict is keyed "<instance>|<name>" where an instance is printed; $VlanNameTagIndex is the
+    # name-only fallback, nulled the moment two instances disagree about one name.
+    $NodeData.Vlans = @(ConvertFrom-JunosVlanTable -Text $DataDict["VLANS"])
     $VlanDict = @{}
     $VlanNameTagIndex = @{}
-    $HasRoutingInstanceColumn = $DataDict["VLANS"] -match "(?im)^\s*Routing instance\s"
-    $LastSeenInstance = $null
-    foreach ($Line in ($DataDict["VLANS"] -split "`n")) {
-        if ($HasRoutingInstanceColumn) {
-            $InstForRow = $null
-            $NameForRow = $null
-            $TagForRow = $null
-            if ($Line -match "^(?<inst>\S+)\s+(?<name>\S+)\s+(?<tag>\d+)") {
-                $InstForRow = $Matches.inst
-                $NameForRow = $Matches.name
-                $TagForRow = $Matches.tag
-                $LastSeenInstance = $InstForRow
-            } elseif ($LastSeenInstance -and $Line -match "^(?<name>\S+)\s+(?<tag>\d+)") {
-                # Carry the last instance forward across a continuation row; gated on a prior 3-token row.
-                $InstForRow = $LastSeenInstance
-                $NameForRow = $Matches.name
-                $TagForRow = $Matches.tag
-            }
-            if ($null -ne $InstForRow) {
-                $VlanDict["$InstForRow|$NameForRow"] = $TagForRow
-                if ($VlanNameTagIndex.ContainsKey($NameForRow)) {
-                    if ($null -ne $VlanNameTagIndex[$NameForRow] -and $VlanNameTagIndex[$NameForRow] -ne $TagForRow) {
-                        $VlanNameTagIndex[$NameForRow] = $null
-                    }
-                } else {
-                    $VlanNameTagIndex[$NameForRow] = $TagForRow
-                }
+    foreach ($Vlan in $NodeData.Vlans) {
+        # C4. Already an int from the parser; a VLAN with no 802.1Q tag has $null and is not a join key.
+        if ($null -eq $Vlan.Tag -or [string]::IsNullOrWhiteSpace([string]$Vlan.Name)) { continue }
+        $Tag = [int]$Vlan.Tag
+        if ([string]::IsNullOrWhiteSpace([string]$Vlan.RoutingInstance)) {
+            $VlanDict[$Vlan.Name] = $Tag
+        } else {
+            $VlanDict["$($Vlan.RoutingInstance)|$($Vlan.Name)"] = $Tag
+        }
+        if ($VlanNameTagIndex.ContainsKey($Vlan.Name)) {
+            if ($null -ne $VlanNameTagIndex[$Vlan.Name] -and $VlanNameTagIndex[$Vlan.Name] -ne $Tag) {
+                $VlanNameTagIndex[$Vlan.Name] = $null
             }
         } else {
-            if ($Line -match "^(?<name>\S+)\s+(?<tag>\d+)") { $VlanDict[$Matches.name] = $Matches.tag }
+            $VlanNameTagIndex[$Vlan.Name] = $Tag
+        }
+    }
+
+    # Membership onto the per-port view, from the same parse the tag index above came from.
+    foreach ($Vlan in $NodeData.Vlans) {
+        foreach ($Member in $Vlan.Interfaces) {
+            if (-not $NodeData.Interfaces.ContainsKey($Member.Port)) { continue }
+            $NodeData.Interfaces[$Member.Port].Vlans += [PSCustomObject]@{
+                Name = $Vlan.Name; Tag = $Vlan.Tag; Unit = $Member.Unit; Active = $Member.Active
+                # Only "show vlans extensive" prints these (section 4.3). $null is unmeasured: an
+                # untagged member of a tagged VLAN on a trunk is that trunk's native VLAN, and a
+                # missing field must not be read as "tagged" or the comparison inverts.
+                Tagged = $Member.Tagged; Mode = $Member.Mode
+            }
         }
     }
 
@@ -558,7 +756,9 @@ try {
         # Two-letter flags (SE, NM) must be tried first, or the line fails and the client is dropped.
         if ($Line -match "(?<vlan>\S+)\s+(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\s+(?<flag>SE|NM|[SDLPCNO])\s+.+?(?<interface>(?:ge|xe|et|ae|mge|vcp|bme|reth|me|vme)[a-zA-Z0-9\-\/\.]+)") {
             $VlanName = $Matches.vlan
-            $VlanTag = "Unknown"
+            # C4. $null, not "Unknown": Vlans[].Tag uses $null for a VLAN with no 802.1Q tag, and a
+            # consumer joining the two had to know which of the pair it was holding.
+            $VlanTag = $null
             if ($CurrentMacInstance -and $VlanDict.ContainsKey("$CurrentMacInstance|$VlanName")) {
                 $VlanTag = $VlanDict["$CurrentMacInstance|$VlanName"]
             } elseif ($VlanNameTagIndex.ContainsKey($VlanName) -and $null -ne $VlanNameTagIndex[$VlanName]) {
@@ -586,13 +786,37 @@ try {
         }
     }
 
+    # R3. The untouched row set, parsed separately from the loop above rather than by widening it:
+    # that loop's job is to pick ONE port per MAC for Clients, and mixing "keep everything" into it
+    # is how the two requirements would start fighting.
+    $NodeData.MacTable = @(ConvertFrom-JunosMacTable -Text $DataDict["MAC_TABLE"])
+
     # Also exported raw, so the orchestrator can build a network-wide MAC->IP map.
     $ArpDict = @{}
     foreach ($Line in ($DataDict["ARP_TABLE"] -split "`n")) {
-        if ($Line -match "(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\s+(?<ip>\b(?:\d{1,3}\.){3}\d{1,3}\b)") {
+        # The Interface column names the L3 interface the entry was learned on ("irb.188"), optionally
+        # followed by the physical port in brackets - the only per-IP statement of which VLAN an
+        # address lives on that the scan collects.
+        # The Flags capture is anchored to the documented vocabulary rather than to "one token", because
+        # "show arp no-resolve expiration-time" appends a seconds-to-expiry column after it (section
+        # 4.3) and a greedy flags capture would swallow the number - or, worse, report a TTE as a flag.
+        # Flags can be several words ("permanent published"), and a non-expiring entry prints no TTE.
+        $ArpFlagWords = 'none|permanent|published|gateway|remote'
+        if ($Line -match "(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\s+(?<ip>\b(?:\d{1,3}\.){3}\d{1,3}\b)(?:\s+(?<iface>\S+)(?:\s+\[(?<phys>[^\]]+)\])?(?:\s+(?<flags>(?i:$ArpFlagWords)(?:\s+(?i:$ArpFlagWords))*))?(?:\s+(?<tte>\d+))?)?") {
             $macLower = $Matches.mac.ToLower()
             $ArpDict[$macLower] = $Matches.ip
-            $NodeData.ArpEntries += [PSCustomObject]@{ MAC = $macLower; IP = $Matches.ip }
+            $NodeData.ArpEntries += [PSCustomObject]@{
+                MAC       = $macLower
+                IP        = $Matches.ip
+                Interface = if ($Matches.iface) { $Matches.iface } else { $null }
+                # On EVPN and logical-system platforms the bracket holds a routing-instance token
+                # ("irb.500 [.local..9]") rather than a port, so it is only read when it looks like one.
+                Port      = if ($Matches.phys -and $Matches.phys -match "^$Script:JunosPhysPortPattern") { ConvertTo-JunosPhysicalPort -Port $Matches.phys } else { $null }
+                Flags     = if ($Matches.flags) { $Matches.flags } else { $null }
+                # Seconds until this entry expires. $null means unmeasured - either the brief form ran
+                # or the entry does not expire at all; it never means "expiring now".
+                Tte       = if ($Matches.tte) { [int]$Matches.tte } else { $null }
+            }
         }
     }
 

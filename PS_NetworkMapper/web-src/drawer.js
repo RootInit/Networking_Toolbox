@@ -349,8 +349,10 @@ window.mergeRescannedDevice = function(freshDevice, targetSnapshot) {
         topology[index] = freshDevice;
     }
 
-    // dashboard.js memoises fleet totals per snapshot, so invalidate where the topology changes.
+    // dashboard.js memoises fleet totals per snapshot and diagnostics.js the whole rule evaluation, so
+    // invalidate both where the topology changes.
     if (window.invalidateFleetTotalsCache) window.invalidateFleetTotalsCache(targetSnapshot);
+    if (window.invalidateDiagnosticsCache) window.invalidateDiagnosticsCache(targetSnapshot);
 
     correlateClientIps(topology);
 
@@ -477,7 +479,7 @@ window.renderSummary = function() {
     // Surfaced prominently so the mostly-empty fields below can't pass as a fully-scanned device.
     var scanStatusHtml = (d.ScanStatus && d.ScanStatus !== "Ok")
         ? `<div style="grid-column:1/-1; background:var(--danger-bg); color:var(--danger-text); border:1px solid var(--danger-border); padding:8px 12px; border-radius:4px; font-size:0.85rem; margin-bottom:4px;">
-             <b>Scan ${esc(d.ScanStatus)}</b>${d.ScanError ? ` &mdash; ${esc(d.ScanError)}` : ''} - the data below may be incomplete or stale.
+             <b>Scan ${esc(d.ScanStatus)}</b>${window.scanStatusMeaning(d.ScanStatus) ? ` &mdash; ${esc(window.scanStatusMeaning(d.ScanStatus))}` : ''}${d.ScanError ? `<br><span style="font-family:monospace; font-size:0.78rem;">${esc(d.ScanError)}</span>` : ''}<br>The data below may be incomplete or stale.
            </div>`
         : '';
 
@@ -534,7 +536,7 @@ window.renderNeighbors = function() {
         neighborRows.forEach(n => {
             html += `<tr>
                 <td><b>${esc(n.LocalPort) || "?"}</b></td>
-                <td>${esc(n.Hostname) || "Unknown"}<br><span style="font-family:monospace; color:var(--text-muted); font-size:0.75rem;">${esc(n.ManagementIP) || "Unknown"}</span></td>
+                <td>${esc(n.Hostname) || "Unknown"}<br><span style="font-family:monospace; color:var(--text-muted); font-size:0.75rem;">${n.Reachable === false ? "no management address" : (esc(n.ManagementIP) || "Unknown")}</span></td>
                 <td>${esc(n.RemotePort) || "?"}</td>
                 <td style="font-style:italic; color:var(--text-muted);">${esc(n.Description)}</td>
             </tr>`;
@@ -736,12 +738,22 @@ window.renderInterfaces = function() {
             var stpBadge = String(intf.STP) === "FWD" ? "green" : (String(intf.STP) === "BLK" ? "red" : "gray");
             var poeTxt = (!intf.PoE || intf.PoE === "Unknown") ? "-" : intf.PoE;
             var inactiveFor = window.inactiveForText(intf);
+            // "Inactive for" above is the age of the LAST FLAPPED stamp, which is a link-transition
+            // timestamp and answers a different question: at boot every connected port transitions once
+            // and then never again. This is the counter-derived answer, with its own bound.
+            var lastUsed = window.portLastUsed
+                ? window.portLastUsed(currentSelectedNodeData.DeviceIP, intf.Port) : null;
+            var lastUsedCell = lastUsed
+                ? `<span title="${esc(lastUsed.evidence.map(e => e.source + ': ' + e.detail).concat(lastUsed.caveats).join('\n'))}">`
+                  + window.lastUsedText(lastUsed) + `</span>`
+                : '-';
             var neighbor = neighborsByPort.get(window.normalizePort(intf.Port));
             var portClients = clientsByPort.get(window.normalizePort(intf.Port)) || [];
             html += `<tr class="intf-detail"><td colspan="4"><div class="intf-detail-grid">
                 <div><label>STP</label><span class="badge ${stpBadge}">${esc(intf.STP) || "?"}</span></div>
                 <div><label>PoE</label>${esc(poeTxt)}</div>
                 <div><label>Inactive for</label>${esc(inactiveFor)}</div>
+                <div><label>Last used</label>${lastUsedCell}</div>
                 <div><label>Port mode</label>${esc(ctx.modeByPort.get(window.normalizePort(intf.Port)) || (neighbor ? 'trunk (LLDP)' : 'unknown'))}</div>
                 ${neighbor ? `<div><label>LLDP neighbour</label>${esc(neighbor.Hostname || 'Unknown')} <span class="intf-remote">${esc(neighbor.ManagementIP || '')} ${esc(neighbor.RemotePort || '')}</span></div>` : ''}
                 <div class="intf-detail-wide"><label>Description</label>${desc ? esc(desc) : '<span class="intf-type-detail">none configured</span>'}</div>
@@ -793,7 +805,7 @@ function renderClientSubRow(c, daisyChains, accessPointPorts) {
         <span class="csr-identity">${esc(c.IP)}</span>
         <span class="csr-mac">${esc(String(c.MAC).toUpperCase())}</span>
         ${vendorStr}
-        <span class="badge" style="background:var(--primary);">VLAN ${esc(c.VLAN_Tag)}</span>
+        <span class="badge" style="background:var(--primary);">VLAN ${esc(window.formatVlanTag(c.VLAN_Tag))}</span>
         ${typeStr}
         <span><b>${dotUserStr}</b>${dotStateStr}</span>
         ${descStr}
@@ -1132,7 +1144,7 @@ ${table(['Local Port', 'Neighbor', 'Remote Port', 'Description'], neighbors.map(
 ${table(['Port', 'Admin', 'Link', 'STP', 'PoE', 'Description', 'Inactive For'], interfaces.map(i => row([esc(i.Port), esc(i.Admin), esc(i.Link), esc(i.STP), esc(i.PoE), esc(i.Desc), esc(window.inactiveForText(i))])), 'No interface data')}
 
 <h2>Clients</h2>
-${table(['IP', 'MAC', 'Port', 'VLAN', 'Dot1x User', 'Dot1x State'], clients.map(c => row([esc(c.IP), esc(c.MAC), esc(c.Port), esc(c.VLAN_Tag), esc(c.Dot1x_User), esc(c.Dot1x_State)])), 'No clients')}
+${table(['IP', 'MAC', 'Port', 'VLAN', 'Dot1x User', 'Dot1x State'], clients.map(c => row([esc(c.IP), esc(c.MAC), esc(c.Port), esc(window.formatVlanTag(c.VLAN_Tag)), esc(c.Dot1x_User), esc(c.Dot1x_State)])), 'No clients')}
 
 </body></html>`;
 
@@ -1175,7 +1187,7 @@ window.exportClientsCsv = function() {
     var rows = [['IP', 'MAC', 'Vendor', 'Category', 'Port', 'VLAN_Tag', 'Type', 'PortDesc', 'Dot1x_User', 'Dot1x_State']];
     clients.forEach(c => {
         var vendorInfo = window.lookupVendor(c.MAC);
-        rows.push([c.IP, c.MAC, vendorInfo.vendor || '', vendorInfo.category, c.Port, c.VLAN_Tag, c.Type, c.PortDesc, c.Dot1x_User, c.Dot1x_State]);
+        rows.push([c.IP, c.MAC, vendorInfo.vendor || '', vendorInfo.category, c.Port, window.formatVlanTag(c.VLAN_Tag), c.Type, c.PortDesc, c.Dot1x_User, c.Dot1x_State]);
     });
 
     downloadCsv(`${currentSelectedNodeData.DeviceIP}_clients.csv`, rows);

@@ -12,6 +12,10 @@ window.refreshAnalysisDashboard = function() {
     window.renderTopologyDiff();
     window.renderIpSpaceUtilization();
     window.renderReliabilityHeatmap();
+    // Gated on being the visible tab, unlike the renders above it: evaluating every rule over the fleet
+    // builds the port graph and every fleet-level join, which is the most expensive thing in the app.
+    var diagnostics = document.getElementById('analysis-tab-diagnostics');
+    if (diagnostics && diagnostics.classList.contains('active')) window.renderDiagnostics();
 };
 
 window.switchAnalysisTab = function(tabId) {
@@ -26,6 +30,7 @@ window.switchAnalysisTab = function(tabId) {
     if (tabId === 'analysis-tab-topodiff') window.renderTopologyDiff();
     if (tabId === 'analysis-tab-ipspace') window.renderIpSpaceUtilization();
     if (tabId === 'analysis-tab-reliability') window.renderReliabilityHeatmap();
+    if (tabId === 'analysis-tab-diagnostics') window.renderDiagnostics();
 };
 
 // One severity vocabulary ('ok' | 'warn' | 'crit') for every bar, band and badge here.
@@ -517,9 +522,9 @@ function hasCentralizedAuth(configText) {
 
 // Grouped by username+class; `centralized` is per-device and deliberately not part of the key.
 function groupLocalAccounts(rows) {
-    var groups = new Map(); // "username class" -> {username, cls, entries: [{device, centralized}]}
+    var groups = new Map(); // "username\u0000class" (NUL separator: legal in neither field) -> {username, cls, entries: [{device, centralized}]}
     rows.forEach(r => {
-        var key = r.username + ' ' + r.cls;
+        var key = r.username + '\u0000' + r.cls;
         if (!groups.has(key)) groups.set(key, { username: r.username, cls: r.cls, entries: [] });
         groups.get(key).entries.push({ device: r.device, centralized: r.centralized });
     });
@@ -886,7 +891,7 @@ window.drillDownStat = function(kind) {
         devices.filter(d => d.ScanStatus && d.ScanStatus !== "Ok").forEach(d => {
             rows.push({
                 line1Html: `${esc(d.Hostname || d.DeviceIP)} <span style="color:#999; font-weight:normal;">(${esc(d.DeviceIP)})</span>`,
-                line2Html: `<b style="color:#c0392b;">${esc(d.ScanStatus)}</b>${d.ScanError ? ` — ${esc(d.ScanError)}` : ''}`,
+                line2Html: `<b style="color:#c0392b;">${esc(d.ScanStatus)}</b>${window.scanStatusMeaning(d.ScanStatus) ? ` — ${esc(window.scanStatusMeaning(d.ScanStatus))}` : ''}${d.ScanError ? ` — ${esc(d.ScanError)}` : ''}`,
                 onClick: () => window.goToSearchResult(String(d.DeviceIP), null, activeSnapshotIndex),
             });
         });

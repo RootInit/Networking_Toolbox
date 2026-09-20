@@ -7,6 +7,7 @@ PS_NetworkMapper/Configuration.json
 PS_NetworkMapper/Network_Maps/NetworkMap_*.json
 PS_NetworkMapper/Network_Maps/NetworkMap_*.json.enc
 PS_NetworkMapper/**/Configuration.fixture.json
+PS_NetworkMapper/Network_Maps/FaultManifest_*.json
 
 PS_NetworkMapper/Mapper_Debug.log
 PS_NetworkMapper/RawDumps/
@@ -41,3 +42,6 @@ PS_NetworkMapper/**/RawDumps/
 
 # Protect-MapperFile.ps1's derived decrypt output - plaintext credentials.
 PS_NetworkMapper/**/*.decrypted.json
+
+# Test-run ledger: per-host run records, not source. Run-AllTests.ps1 appends to it.
+PS_NetworkMapper/test-results/

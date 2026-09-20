@@ -12,6 +12,8 @@
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = $PSScriptRoot
 $LibDir = Join-Path $ProjectRoot 'lib'
+# Pure parsers, safe to dot-source at any point; sections 7 and 12 both exercise them.
+. (Join-Path $LibDir 'JunosParsers.ps1')
 
 $script:Total = 0
 $script:Passed = 0
@@ -326,6 +328,23 @@ Test-Case "the wrong password is rejected" {
     Unprotect-TopologyPayload -Envelope $CryptoEnvelope -Password "wrong password"
 } -ExpectThrowMatch 'Incorrect password, or the file is corrupted'
 
+# A fleet-sized snapshot is tens of MB. Hashing over ($IvBytes + $CipherBytes) boxed every byte
+# into an Object[] - about 32 bytes of allocation per ciphertext byte - and a real 350-device crawl
+# died with "Array dimensions exceeded supported range" before it could write anything. The two
+# assertions below cover the two halves: the block form still produces a verifiable MAC at size,
+# and the concatenation cannot come back.
+Test-Case "a multi-megabyte payload round-trips (exercises the blockwise HMAC at size)" {
+    $BigPlain = New-Object string ([char]'x'), (8 * 1mb)
+    $BigEnvelope = Protect-TopologyPayload -PlainJson $BigPlain -EncKey $CryptoKeys.EncKey -MacKey $CryptoKeys.MacKey -Salt $CryptoSalt -Iterations $CryptoIter
+    (Unprotect-TopologyPayload -Envelope $BigEnvelope -Password $CryptoPassword) -eq $BigPlain
+}
+$TopologyCryptoSrc = Get-Content -LiteralPath (Join-Path $LibDir 'TopologyCrypto.ps1') -Raw
+Test-Case "neither MAC is computed over a PowerShell byte-array concatenation" {
+    # Guards the shape, not the timing: + on byte[] yields an Object[], which is the whole defect.
+    ([byte[]](1, 2) + [byte[]](3, 4)) -is [object[]] -and
+        $TopologyCryptoSrc -notmatch '(?m)ComputeHash\([^)]*\+'
+}
+
 # The HMAC is checked BEFORE decrypting, so all three must fail with the same clean error.
 function New-TamperedEnvelope {
     param($Source, [string]$Field)
@@ -366,9 +385,14 @@ Test-Case "an envelope of the wrong format is rejected" {
 } -ExpectThrowMatch 'Not a recognized encrypted file'
 
 # Fixed cross-runtime vector, decrypted here AND by web-src/test/topology-crypto.test.mjs.
-$InteropEnvelope = '{"format":"PSNetworkMapper-EncryptedTopology","version":1,"kdf":"PBKDF2-SHA256","iterations":1000,"cipher":"AES-256-CBC","macAlgorithm":"HMAC-SHA256","salt":"AQIDBAUGBwgJCgsMDQ4PEA==","iv":"b+iBnE7OTNxUHdbMJLgqNA==","mac":"ZPIp4GkNDGJeBU0QZ1VLLci2HQGC482oBvInAG1G5tw=","ciphertext":"k1v8NbYk+p0Qm04nui5MVixuNLLTPAxZyxnlc0vwyvgCnckpR+qhdOu9xhXCE2L2sDIZVf75RyOZ3oE2RdLWeJtbJjgk7Ub+lA/5hzA+HJPzSFNulBOHlKPCTVbyGEknwmUyA+7tu8l4JHNBkwk6cw=="}' | ConvertFrom-Json
+# Built from code points, not written literally: 5.1 decodes a BOM-less .ps1 as ANSI, so a
+# non-ASCII literal would arrive mojibake there and decrypt fine only under pwsh 7.
+# U+00E4 U+00F6 U+00FC, then U+1F600 as its surrogate pair.
+$InteropPassword ="Correct Horse Battery Staple" +
+    [char]0x00E4 + [char]0x00F6 + [char]0x00FC + [char]0xD83D + [char]0xDE00
+$InteropEnvelope ='{"format":"PSNetworkMapper-EncryptedTopology","version":1,"kdf":"PBKDF2-SHA256","iterations":1000,"cipher":"AES-256-CBC","macAlgorithm":"HMAC-SHA256","salt":"AQIDBAUGBwgJCgsMDQ4PEA==","iv":"b+iBnE7OTNxUHdbMJLgqNA==","mac":"ZPIp4GkNDGJeBU0QZ1VLLci2HQGC482oBvInAG1G5tw=","ciphertext":"k1v8NbYk+p0Qm04nui5MVixuNLLTPAxZyxnlc0vwyvgCnckpR+qhdOu9xhXCE2L2sDIZVf75RyOZ3oE2RdLWeJtbJjgk7Ub+lA/5hzA+HJPzSFNulBOHlKPCTVbyGEknwmUyA+7tu8l4JHNBkwk6cw=="}' | ConvertFrom-Json
 Test-Case "decrypts the fixed interop vector shared with the JS implementation" {
-    (Unprotect-TopologyPayload -Envelope $InteropEnvelope -Password "Correct Horse Battery Stapleäöü😀") -eq '{"Topology":[{"DeviceIP":"10.55.1.1","Hostname":"swutch-e"}],"ScanTimestamp":"2026-01-01T00:00:00Z"}'
+    (Unprotect-TopologyPayload -Envelope $InteropEnvelope -Password $InteropPassword) -eq '{"Topology":[{"DeviceIP":"10.55.1.1","Hostname":"swutch-e"}],"ScanTimestamp":"2026-01-01T00:00:00Z"}'
 }
 
 # Both regexes below shipped matching nothing (PoE) or the wrong field (LLDP), and neither failed
@@ -435,13 +459,11 @@ if (-not $PoeMatch.Success) {
 # --- multi-VLAN spanning-tree collapse ---
 # "show spanning-tree interface" repeats a port per VLAN, and the loop used to overwrite .STP on
 # every repeat. Repeats are now collapsed by precedence, BLK highest.
-$StpLineMatch = [regex]::Match($JunosNodeDataSrc, '\$Line\s+-match\s+"((?:[^"\\]|\\.)*\(\?<state>FWD(?:[^"\\]|\\.)*)"')
 $StpPrecMatch = [regex]::Match($JunosNodeDataSrc, '\$StpStatePrecedence\s*=\s*(@\{[^}]*\})')
-if (-not ($StpLineMatch.Success -and $StpPrecMatch.Success)) {
-    Write-Host "[FAIL] Could not locate the spanning-tree line regex or precedence table in Get-JunosNodeData.ps1" -ForegroundColor Red
+if (-not $StpPrecMatch.Success) {
+    Write-Host "[FAIL] Could not locate the spanning-tree precedence table in Get-JunosNodeData.ps1" -ForegroundColor Red
     $script:Total++
 } else {
-    $StpPattern = $StpLineMatch.Groups[1].Value
     $StpPrecedence = Invoke-Expression $StpPrecMatch.Groups[1].Value
     # Real layout: the same three ports per STP instance, two blocking only in instance 100.
     $StpText = @"
@@ -465,16 +487,14 @@ ge-0/2/0     128:513    128:513   32768.0019e2b0c380         20000  FWD    DESG
 ae0          128:600    128:600   32768.0019e2b0c380         20000  FWD    DESG
 ge-0/0/5     128:518    128:518   32768.0019e2b0c380         20000  FWD    DESG
 "@
-    # Mirrors the shipped collapse using the shipped pattern and the shipped precedence table.
+    # Mirrors the shipped collapse using the shipped parser and the shipped precedence table.
+    $StpParsed = ConvertFrom-JunosStpInterface -Text $StpText
     $StpCollapsed = @{}
-    foreach ($Line in ($StpText -split "`n")) {
-        $Line = $Line.Trim()
-        if ($Line -match $StpPattern) {
-            $StpPort = $Matches.port -replace "\.\d+$",""
-            $StpNew = $Matches.state
+    foreach ($StpPort in $StpParsed.Keys) {
+        foreach ($StpRecord in $StpParsed[$StpPort]) {
             $StpRank = 0
             if ($StpCollapsed.ContainsKey($StpPort) -and $StpPrecedence.ContainsKey($StpCollapsed[$StpPort])) { $StpRank = $StpPrecedence[$StpCollapsed[$StpPort]] }
-            if ($StpPrecedence[$StpNew] -gt $StpRank) { $StpCollapsed[$StpPort] = $StpNew }
+            if ($StpPrecedence[$StpRecord.State] -gt $StpRank) { $StpCollapsed[$StpPort] = $StpRecord.State }
         }
     }
     Test-Case "STP: a port blocking in one VLAN and forwarding in later ones reports BLK, not the last VLAN's FWD" {
@@ -852,6 +872,17 @@ Test-Case "Start-NetworkMapper.ps1 declares no -AllowedScopes parameter" {
 Test-Case "Start-NetworkMapper.ps1 refuses to crawl with no scope configured" {
     $StartScriptSrc -match '\$AllowedScopes\.Count -eq 0'
 }
+# A 32-bit host dies of address space, not RAM, hours into a crawl. Verified against the real
+# SysWOW64 shell on the 5.1 VM; here we can only assert the guard exists and precedes the work.
+Test-Case "the launcher refuses a 32-bit host before it starts crawling or serving" {
+    $StartScriptSrc -match 'Is64BitProcess' -and
+        ($StartScriptSrc -split 'Is64BitProcess', 2)[0] -notmatch 'Invoke-FleetCrawl|Start-MapperWebServer'
+}
+# The crawl's return value is the whole topology as live objects; Start-MapperWebServer then blocks
+# until Ctrl+C, so capturing it would pin ~1.5 GB for the entire server session.
+Test-Case "the CLI does not retain the crawl's topology across the web server's lifetime" {
+    $StartScriptSrc -match '(?m)^\$null = Invoke-FleetCrawl'
+}
 # The symptom the operator actually saw.
 $PollResponse = New-MockResponse
 Invoke-ScanNetworkStatusAction -Response $PollResponse
@@ -973,8 +1004,11 @@ if (-not $RealInitMatch.Success -or -not $PlaceholderMatch.Success) {
     Test-Case "placeholder node carries every key Get-JunosNodeData's real node initializer does" {
         ($RealKeys -join ',') -eq ($PlaceholderKeys -join ',')
     }
-    Test-Case "placeholder node initializes Interfaces as a hashtable, not an array (no 'Interfaces = @()' in FleetCrawl.ps1)" {
-        $FleetCrawlSrc -notmatch 'Interfaces\s*=\s*@\(\)'
+    # C3. This asserted the opposite until C1-C6: @{} serializes as {}, window.asArray turns that into
+    # a one-element array holding an empty object, and four consumers call it on device.Interfaces.
+    Test-Case "placeholder node initializes Interfaces as an array, like the node a real scan returns" {
+        $PlaceholderMatch.Groups[1].Value -match 'Interfaces\s*=\s*@\(\)' -and
+            $PlaceholderMatch.Groups[1].Value -notmatch 'Interfaces\s*=\s*@\{\}'
     }
 }
 
@@ -987,7 +1021,7 @@ try {
 param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
 $Base = @{
     DeviceIP = $TargetIP; Hostname = "sw-$TargetIP"; JunosVersion = "x"; Gateway = "x";
-    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @{};
+    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @();
     Uptime = "x"; LastConfigured = "x"; LastConfiguredBy = "x"; Alarms = @();
     MasterCpuUtilization = "x"; MasterMemoryUtilization = "x"; MedNeighbors = @();
     Configuration = "x"; ScanStatus = "Ok"; ScanError = $null
@@ -1015,9 +1049,17 @@ return @{ Node = $Base; Logs = @() }
     Test-Case "jobs killed in flight by the circuit breaker get a ScanStatus='Aborted' node" {
         @($CrawlResult.Topology | Where-Object { $_.ScanStatus -eq 'Aborted' }).Count -eq 2
     }
-    Test-Case "an Aborted placeholder's Interfaces is a hashtable (serializes as {}, not [])" {
+    Test-Case "an Aborted placeholder's Interfaces is an array, not a hashtable" {
         $AbortedNode = @($CrawlResult.Topology | Where-Object { $_.ScanStatus -eq 'Aborted' })[0]
-        $AbortedNode.Interfaces -is [hashtable]
+        $AbortedNode.Interfaces -isnot [hashtable] -and @($AbortedNode.Interfaces).Count -eq 0
+    }
+    # The shape that actually reaches the browser is the serialized one, and an empty array is the
+    # case PowerShell's JSON writer is least reliable about.
+    Test-Case "an Aborted placeholder's Interfaces survives a JSON round-trip as an empty array" {
+        $AbortedNode = @($CrawlResult.Topology | Where-Object { $_.ScanStatus -eq 'Aborted' })[0]
+        $Json = @{ Topology = @($AbortedNode) } | ConvertTo-Json -Depth 100 -Compress
+        $Json -match '"Interfaces":\[\]' -and
+            $null -ne ($Json | ConvertFrom-Json).Topology[0].PSObject.Properties['Interfaces']
     }
     Test-Case "the aborted devices reach the on-disk snapshot, not just the in-memory result" {
         $SnapFile = Get-ChildItem -LiteralPath $CrawlDir -Filter 'NetworkMap_*.json' | Select-Object -First 1
@@ -1049,7 +1091,7 @@ New-Item -ItemType File -Path (Join-Path $AttemptDir "$TargetIP`_$Attempt") -For
 
 $Base = @{
     DeviceIP = $TargetIP; Hostname = "sw-$TargetIP"; JunosVersion = "x"; Gateway = "x";
-    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @{};
+    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @();
     Uptime = "x"; LastConfigured = "x"; LastConfiguredBy = "x"; Alarms = @();
     MasterCpuUtilization = "x"; MasterMemoryUtilization = "x"; MedNeighbors = @();
     Configuration = "x"; ScanStatus = "Ok"; ScanError = $null
@@ -1059,7 +1101,8 @@ switch -Regex ($TargetIP) {
     # Transient: fails once, then succeeds - the case the retry exists for.
     '10\.1\.0\.2$' { if ($Attempt -eq 1) { $Base.ScanStatus = "Error"; $Base.ScanError = "empty payload" } }
     # Permanently down: burns both attempts and settles as a failure node.
-    '10\.1\.0\.3$' { $Base.ScanStatus = "Unreachable"; $Base.ScanError = "connection timed out" }
+    # C1: a connect timeout is "Timeout" now, not the four-way-conflated "Unreachable".
+    '10\.1\.0\.3$' { $Base.ScanStatus = "Timeout"; $Base.ScanError = "connection timed out" }
     # Must be tried exactly once, no matter what.
     '10\.1\.0\.4$' { $Base.ScanStatus = "AuthFailed"; $Base.ScanError = "bad creds" }
 }
@@ -1094,7 +1137,7 @@ return @{ Node = $Base; Logs = @() }
     }
     Test-Case "a device that fails every attempt still lands exactly one node in the topology" {
         $Nodes = @(Get-RetryNodes '10.1.0.3')
-        $Nodes.Count -eq 1 -and $Nodes[0].ScanStatus -eq 'Unreachable'
+        $Nodes.Count -eq 1 -and $Nodes[0].ScanStatus -eq 'Timeout'
     }
     Test-Case "retrying does not duplicate or drop devices - one node per visited IP" {
         $RetryResult.Topology.Count -eq $RetryResult.VisitedCount
@@ -1116,7 +1159,7 @@ try {
 param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
 $Base = @{
     DeviceIP = $TargetIP; Hostname = "sw-$TargetIP"; JunosVersion = "x"; Gateway = "x";
-    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @{};
+    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @();
     Uptime = "x"; LastConfigured = "x"; LastConfiguredBy = "x"; Alarms = @();
     MasterCpuUtilization = "x"; MasterMemoryUtilization = "x"; MedNeighbors = @();
     Configuration = "x"; ScanStatus = "Ok"; ScanError = $null
@@ -1222,6 +1265,1410 @@ try {
     }
 } finally {
     Remove-Item -LiteralPath $WhatIfDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "`n--- 12. JunosParsers.ps1 (vlans / spanning-tree / extensive / LACP) ---" -ForegroundColor Cyan
+
+# Every sample below is synthetic, shaped after the documented Junos output. Real capture text from a
+# production fleet is never checked in - see .gitignore.
+
+$VlansRiSample = @"
+Routing instance        VLAN name             Tag          Interfaces
+default-switch          DATA_VLAN             110
+                                                           ge-0/0/1.0*
+                                                           ge-0/0/2.0
+                                                           ae0.0*
+                        VOICE_VLAN            120
+                                                           ge-0/0/1.0*
+                        EMPTY_VLAN            130
+                                                           None
+"@
+
+$VlansRi = @(ConvertFrom-JunosVlanTable -Text $VlansRiSample)
+
+# "show vlans brief" on ELS puts the members space-separated on the VLAN row instead.
+$VlansInlineSample = @"
+Routing instance        VLAN name             Tag          Interfaces
+default-switch          default               1
+default-switch          mimi                  2752         ae0.0 ae1.0 ae2.0
+default-switch          v300                  300
+"@
+$VlansInline = @(ConvertFrom-JunosVlanTable -Text $VlansInlineSample)
+Test-Case "show vlans: members listed on the VLAN row itself are picked up" {
+    $VlansInline.Count -eq 3 -and
+        ($VlansInline[1].Interfaces | ForEach-Object { $_.Port }) -join ',' -eq 'ae0,ae1,ae2' -and
+        $VlansInline[2].Interfaces.Count -eq 0
+}
+
+Test-Case "show vlans: every VLAN row is returned" { $VlansRi.Count -eq 3 }
+Test-Case "show vlans: the routing instance carries onto continuation rows" {
+    ($VlansRi | Where-Object { $_.RoutingInstance -eq 'default-switch' }).Count -eq 3
+}
+Test-Case "show vlans: the tag is parsed as a number" { $VlansRi[0].Tag -eq 110 }
+Test-Case "show vlans: indented continuation lines become interface membership" {
+    ($VlansRi[0].Interfaces | ForEach-Object { $_.Port }) -join ',' -eq 'ge-0/0/1,ge-0/0/2,ae0'
+}
+Test-Case "show vlans: the trailing asterisk marks an active member" {
+    $VlansRi[0].Interfaces[0].Active -and -not $VlansRi[0].Interfaces[1].Active
+}
+Test-Case "show vlans: the logical unit is retained alongside the physical port" {
+    $VlansRi[0].Interfaces[0].Unit -eq 'ge-0/0/1.0'
+}
+Test-Case "show vlans: a port in two VLANs appears under both" {
+    $VlansRi[1].Interfaces.Count -eq 1 -and $VlansRi[1].Interfaces[0].Port -eq 'ge-0/0/1'
+}
+# "None" is a literal Junos prints for a VLAN with no members; it is not an interface name.
+Test-Case "show vlans: a VLAN with no members gets an empty interface list" {
+    @($VlansRi[2].Interfaces).Count -eq 0
+}
+
+# Non-ELS EX layout per Juniper's "show vlans (EX Series)" reference: three columns, the tag printed
+# as "None" when unset, and members comma-separated across as many wrapped lines as they need.
+$VlansPlainSample = @"
+Name           Tag     Interfaces
+default        None
+               ge-0/0/34.0, ge-0/0/33.0, ge-0/0/32.0, ge-0/0/31.0,
+               ge-0/0/30.0*, ge-0/0/29.0
+LOBBY          None
+               ge-0/0/8.0*
+LAB            200
+               ge-0/0/6.0
+"@
+$VlansPlain = @(ConvertFrom-JunosVlanTable -Text $VlansPlainSample)
+Test-Case "show vlans: the two-column layout without routing instances still parses" {
+    $VlansPlain.Count -eq 3 -and $VlansPlain[2].Name -eq 'LAB' -and $VlansPlain[2].Tag -eq 200
+}
+Test-Case "show vlans: a tag printed as None becomes a null tag, not zero" {
+    $null -eq $VlansPlain[0].Tag
+}
+Test-Case "show vlans: comma-separated members wrapped over several lines are all kept" {
+    $VlansPlain[0].Interfaces.Count -eq 6 -and $VlansPlain[0].Interfaces[5].Port -eq 'ge-0/0/29'
+}
+Test-Case "show vlans: the active marker survives inside a comma-separated run" {
+    $VlansPlain[0].Interfaces[4].Active -and -not $VlansPlain[0].Interfaces[5].Active
+}
+# Case-insensitively "LOBBY" matches the lo interface prefix, so its row was read as a member list
+# and the VLAN vanished. Same trap for names starting GE, ET, EM, ME, VLAN, IRB.
+Test-Case "show vlans: a VLAN whose name shares an interface prefix is not eaten as a member list" {
+    $VlansPlain[1].Name -eq 'LOBBY' -and $VlansPlain[1].Interfaces[0].Port -eq 'ge-0/0/8'
+}
+
+$StpSample = @"
+Spanning tree interface parameters for VLAN 110
+
+Interface                  Port ID    Designated         Designated         Port    State  Role
+                                      port ID            bridge ID          Cost
+ge-0/0/1                  128:501    128:501            110.aabbcc001122    20000   FWD    DESG
+ae0                       128:601    128:620            110.aabbcc003344    10000   BLK    ALT
+
+Spanning tree interface parameters for VLAN 120
+
+Interface                  Port ID    Designated         Designated         Port    State  Role
+                                      port ID            bridge ID          Cost
+ae0                       128:601    128:601            120.aabbcc003344    10000   FWD    ROOT
+"@
+$StpByPort = ConvertFrom-JunosStpInterface -Text $StpSample
+
+Test-Case "show spanning-tree: a port appearing under two VLANs keeps both records" {
+    @($StpByPort['ae0']).Count -eq 2
+}
+Test-Case "show spanning-tree: the scope string is kept verbatim, not reduced to a VLAN id" {
+    ($StpByPort['ae0'] | ForEach-Object { $_.Scope }) -join '|' -eq 'VLAN 110|VLAN 120'
+}
+Test-Case "show spanning-tree: role, cost and designated bridge survive" {
+    $R = $StpByPort['ae0'][0]
+    $R.Role -eq 'ALT' -and $R.Cost -eq 10000 -and $R.DesignatedBridge -eq '110.aabbcc003344'
+}
+Test-Case "show spanning-tree: the column header line is not read as a port" {
+    -not $StpByPort.ContainsKey('Interface')
+}
+
+# RSTP heads its block "for instance 0" and MSTP "for MSTI N"; keying on a VLAN number would drop both.
+$StpRstpSample = @"
+Spanning tree interface parameters for instance 0
+
+Interface                  Port ID    Designated         Designated         Port    State  Role
+                                      port ID            bridge ID          Cost
+ge-0/0/9                  128:509    128:509            32768.aabbcc005566  20000   FWD    DESG
+"@
+Test-Case "show spanning-tree: an RSTP instance header is accepted as a scope" {
+    (ConvertFrom-JunosStpInterface -Text $StpRstpSample)['ge-0/0/9'][0].Scope -eq 'instance 0'
+}
+
+$AeSample = @"
+Interface               Admin Link Proto    Local                 Remote
+ge-0/0/1.0              up    up   aenet    --> ae0.0
+ge-0/1/1.0              up    up   aenet    --> ae0.0
+ge-0/0/4.0              up    up   eth-switch
+ae0.0                   up    up   eth-switch
+"@
+$AeMap = ConvertFrom-JunosAeMembership -Text $AeSample
+Test-Case "show interfaces terse: both member links map to their bundle" {
+    $AeMap['ge-0/0/1'] -eq 'ae0' -and $AeMap['ge-0/1/1'] -eq 'ae0'
+}
+Test-Case "show interfaces terse: a non-member port is absent from the bundle map" {
+    -not $AeMap.ContainsKey('ge-0/0/4')
+}
+
+$ExtSample = @"
+Physical interface: ge-0/0/1, Enabled, Physical link is Up
+  Interface index: 675, SNMP ifIndex: 513, Generation: 168
+  Description: WORKSTATION_PORT
+  Link-level type: Ethernet, MTU: 1514, LAN-PHY mode, Link-mode: Half-duplex, Speed: Auto, BPDU Error: None, Loopback: Disabled, Source filtering: Disabled, Flow control: Disabled, Auto-negotiation: Enabled, Remote fault: Online, Media type: Copper, Auto-MDIX: Enabled
+  Current address: aa:bb:cc:00:11:22, Hardware address: aa:bb:cc:00:11:22
+  Last flapped   : 2026-01-02 03:04:05 UTC (1w2d 03:04 ago)
+  Traffic statistics:
+   Input  bytes  :             12345678                40352 bps
+   Output bytes  :             87654321                52576 bps
+   IPv6 transit statistics:
+   Input  bytes  :                    0
+   Output bytes  :                    0
+  Input errors:
+    Errors: 1, Drops: 2, Framing errors: 3, Runts: 0, Policed discards: 0, L3 incompletes: 4, L2 channel errors: 0, L2 mismatch timeouts: 0, FIFO errors: 0, Resource errors: 0
+  Output errors:
+    Carrier transitions: 7, Errors: 0, Drops: 14635, Collisions: 5, Aged packets: 0, FIFO errors: 0, HS link CRC errors: 0, MTU errors: 0, Resource errors: 0
+  Egress queues: 12 supported, 8 in use
+  Queue counters:       Queued packets  Transmitted packets      Dropped packets
+    0                         31813303             31798668                14635
+    3                          2141336              2141336                    0
+  Autonegotiation information:
+    Negotiation status: Complete
+    Link partner:
+        Link mode: Full-duplex, Flow control: None, Remote fault: OK, Link partner Speed: 1000 Mbps
+    Local resolution:
+        Flow control: None, Remote fault: Link OK, Local link Speed: 100 Mbps, Link mode: Half-duplex
+  Active alarms  : None
+  Active defects : None
+
+Physical interface: et-0/1/0, Enabled, Physical link is Up
+  Type: 105, Link-level type: Virtual-Chassis-Interface, MTU: 1514, Clocking: Unspecified, Speed: 40000mbps
+  Link type      : Full-Duplex
+  Hardware address: aa:bb:cc:00:33:44
+  Input errors:
+    Errors: 0, Drops: 0, Framing errors: 0, Runts: 0, Giants: 9, Policed discards: 0, Resource errors: 0
+  Output errors:
+    Carrier transitions: 1, Errors: 0, Drops: 0, Aged packets: 0, Resource errors: 0
+  Active alarms  : None
+  Active defects : None
+"@
+$Ext = ConvertFrom-JunosInterfaceExtensive -Text $ExtSample
+
+Test-Case "show interfaces extensive: both blocks are keyed by physical port" {
+    $Ext.Count -eq 2 -and $Ext.ContainsKey('ge-0/0/1') -and $Ext.ContainsKey('et-0/1/0')
+}
+Test-Case "show interfaces extensive: MTU, media type and MAC are retained" {
+    $I = $Ext['ge-0/0/1']
+    $I.Mtu -eq 1514 -and $I.MediaType -eq 'Copper' -and $I.MacAddress -eq 'aa:bb:cc:00:11:22'
+}
+# The whole point of keeping both: a half-duplex local end against a full-duplex partner is the
+# classic one-sided-autoneg fault, and neither field alone shows it.
+Test-Case "show interfaces extensive: configured and negotiated speed are kept apart" {
+    $I = $Ext['ge-0/0/1']
+    $I.SpeedConfigured -eq 'Auto' -and $I.SpeedNegotiated -eq '1000 Mbps'
+}
+Test-Case "show interfaces extensive: local duplex comes from Link-mode, the partner's from its own stanza" {
+    $I = $Ext['ge-0/0/1']
+    $I.Duplex -eq 'Half-duplex' -and $I.DuplexNegotiated -eq 'Full-duplex'
+}
+Test-Case "show interfaces extensive: auto-negotiation state is retained" {
+    $Ext['ge-0/0/1'].AutoNegotiation -eq 'Enabled' -and $Ext['ge-0/0/1'].NegotiationStatus -eq 'Complete'
+}
+# The IPv6 transit block repeats the same four labels with zeroes directly below.
+Test-Case "show interfaces extensive: traffic counters come from the physical block, not IPv6 transit" {
+    $I = $Ext['ge-0/0/1']
+    $I.InputBytes -eq 12345678 -and $I.OutputBytes -eq 87654321 -and $I.InputBps -eq 40352
+}
+Test-Case "show interfaces extensive: error counters are keyed by label" {
+    $I = $Ext['ge-0/0/1']
+    $I.InputErrors['Framing errors'] -eq 3 -and $I.InputErrors['L3 incompletes'] -eq 4 -and $I.OutputErrors['Drops'] -eq 14635
+}
+Test-Case "show interfaces extensive: carrier transitions are promoted out of the output-error block" {
+    $Ext['ge-0/0/1'].CarrierTransitions -eq 7
+}
+# The sections below the error stanza (queue counters, LACP and MACsec tables) are indented at least
+# as deeply, so consuming every indented line invented counters out of their column headings.
+Test-Case "show interfaces extensive: the error stanza stops before the queue-counter table" {
+    $I = $Ext['ge-0/0/1']
+    $I.OutputErrors.Count -eq 9 -and -not $I.OutputErrors.ContainsKey('Egress queues') -and
+        -not $I.OutputErrors.ContainsKey('Queue counters')
+}
+# Blocks whose own field line has no Speed must not borrow "Link partner Speed" from the autoneg stanza.
+Test-Case "show interfaces extensive: the configured speed is never taken from the link partner" {
+    $Ext['ge-0/0/1'].SpeedConfigured -ne '1000 Mbps'
+}
+# A VCP block has Giants where an access port has Collisions: parsing by position would swap them.
+Test-Case "show interfaces extensive: a VCP block's differing error fields land under their own names" {
+    $I = $Ext['et-0/1/0']
+    $I.InputErrors['Giants'] -eq 9 -and -not $I.OutputErrors.ContainsKey('Collisions')
+}
+Test-Case "show interfaces extensive: a VCP block takes duplex from its separate Link type line" {
+    $Ext['et-0/1/0'].Duplex -eq 'Full-Duplex' -and $Ext['et-0/1/0'].SpeedConfigured -eq '40000mbps'
+}
+Test-Case "show interfaces extensive: a block with no autonegotiation stanza leaves those fields null" {
+    $null -eq $Ext['et-0/1/0'].SpeedNegotiated -and $null -eq $Ext['et-0/1/0'].DuplexNegotiated
+}
+Test-Case "show interfaces extensive: admin and link state come off the header line" {
+    $Ext['ge-0/0/1'].AdminStatus -eq 'Enabled' -and $Ext['ge-0/0/1'].LinkStatus -eq 'Up'
+}
+
+Test-Case "the parsers return empty rather than throwing on absent output" {
+    @(ConvertFrom-JunosVlanTable -Text $null).Count -eq 0 -and
+    (ConvertFrom-JunosStpInterface -Text '').Count -eq 0 -and
+    (ConvertFrom-JunosInterfaceExtensive -Text $null).Count -eq 0 -and
+    (ConvertFrom-JunosAeMembership -Text '').Count -eq 0
+}
+
+# The ARP Interface column is the only per-IP statement of which L3 interface an address lives on.
+$ArpRegexMatch = [regex]::Match($JunosNodeDataSrc, '\$Line\s+-match\s+"((?:[^"\\]|\\.)*iface(?:[^"\\]|\\.)*)"')
+if (-not $ArpRegexMatch.Success) {
+    Write-Host "[FAIL] Could not locate the ARP table regex in Get-JunosNodeData.ps1" -ForegroundColor Red
+    $script:Total++
+} else {
+    $ArpPattern = $ArpRegexMatch.Groups[1].Value -replace '`', ''
+    Test-Case "ARP: the L3 interface and bracketed physical port are both captured" {
+        $M = [regex]::Match('aa:bb:cc:00:11:22 10.20.30.40    irb.188 [ge-0/2/0.0]     none', $ArpPattern)
+        $M.Success -and $M.Groups['iface'].Value -eq 'irb.188' -and $M.Groups['phys'].Value -eq 'ge-0/2/0.0'
+    }
+    Test-Case "ARP: an entry with no bracketed port still parses" {
+        $M = [regex]::Match('aa:bb:cc:00:11:33 10.20.30.41    bme0.0                   permanent', $ArpPattern)
+        $M.Success -and $M.Groups['iface'].Value -eq 'bme0.0' -and -not $M.Groups['phys'].Success
+    }
+}
+
+Write-Host "`n--- 14. Statistics tables and Link-level fields (R4, R10) ---" -ForegroundColor Cyan
+
+# Synthetic, matching the real column layout: "MAC statistics:" carries a colon and two columns,
+# "PCS statistics" and "Ethernet FEC statistics" carry neither. The three tables sit directly
+# against one another, which is what the row-shape termination has to survive.
+$StatsBlock = @"
+Physical interface: ge-0/0/9, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: Auto, BPDU Error: Detected, Loop Detect PDU Error: None, Ethernet-Switching Error: None, MAC-REWRITE Error: None, Auto-negotiation: Enabled, Remote fault: Online, Media type: Copper
+  Device flags   : Present Running
+  Interface flags: SNMP-Traps Internal: 0x4000
+  Statistics last cleared: 2026-01-02 03:04:05 UTC (1w2d 03:04 ago)
+  Traffic statistics:
+   Input  bytes  :             12345678                 1000 bps
+   Output bytes  :             87654321                 2000 bps
+   Input  packets:                 4321                    5 pps
+   Output packets:                 8765                    9 pps
+  PCS statistics                      Seconds
+    Bit errors                             7
+    Errored blocks                         9
+  Ethernet FEC statistics              Errors
+    FEC Corrected Errors                   11
+    FEC Uncorrected Errors                 13
+  MAC statistics:                      Receive         Transmit
+    Total octets                   99999999999      88888888888
+    CRC/Align errors                        51                0
+    Oversized frames                         3
+    Code violations                          4
+  PRBS Mode : Disabled
+  Autonegotiation information:
+    Negotiation status: Complete
+    Link partner:
+        Link mode: Full-duplex, Remote fault: OK, Link partner Speed: 1000 Mbps
+    Local resolution:
+        Flow control: None, Remote fault: Link OK, Local link Speed: 1000 Mbps
+"@
+
+$Stats = ConvertFrom-JunosInterfaceExtensive -Text $StatsBlock
+$StatsPort = $Stats['ge-0/0/9']
+
+Test-Case "R4: MAC statistics parses both columns, keyed by the header's own names" {
+    $StatsPort.MacStatistics['CRC/Align errors']['Receive'] -eq 51 -and
+        $StatsPort.MacStatistics['CRC/Align errors']['Transmit'] -eq 0
+}
+Test-Case "R4: a receive-only row has no Transmit key rather than an invented zero" {
+    $Row = $StatsPort.MacStatistics['Oversized frames']
+    $Row['Receive'] -eq 3 -and -not $Row.Contains('Transmit')
+}
+Test-Case "R4: the MAC table stops at the first non-counter line and does not absorb what follows" {
+    # "PRBS Mode : Disabled" follows the table; absorbing it would invent a counter from a setting.
+    $StatsPort.MacStatistics.Count -eq 4 -and -not $StatsPort.MacStatistics.Contains('PRBS Mode')
+}
+Test-Case "R4: adjacent tables do not bleed into each other" {
+    # PCS is immediately followed by the FEC header, which must terminate it rather than be read
+    # as a row - these three tables are printed back to back with no blank line between them.
+    $StatsPort.PcsStatistics.Count -eq 2 -and $StatsPort.PcsStatistics['Bit errors']['Seconds'] -eq 7 -and
+        $StatsPort.FecStatistics.Count -eq 2 -and $StatsPort.FecStatistics['FEC Corrected Errors']['Errors'] -eq 11
+}
+Test-Case "R4: a block with no statistics tables yields empty tables, not null" {
+    $Bare = ConvertFrom-JunosInterfaceExtensive -Text "Physical interface: ge-0/0/1, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 1514"
+    $B = $Bare['ge-0/0/1']
+    $null -ne $B.MacStatistics -and $B.MacStatistics.Count -eq 0 -and $B.FecStatistics.Count -eq 0
+}
+Test-Case "R10: Remote fault comes from the Link-level line, not the autonegotiation stanzas" {
+    # The same label appears three times per block with three meanings: "Online" on the field line,
+    # "OK" under Link partner, "Link OK" under Local resolution. Only the first is this port's.
+    $StatsPort.RemoteFault -eq 'Online'
+}
+Test-Case "R10: the four Link-level error fields are captured separately" {
+    $StatsPort.BpduError -eq 'Detected' -and $StatsPort.LoopDetectPduError -eq 'None' -and
+        $StatsPort.EthernetSwitchingError -eq 'None' -and $StatsPort.MacRewriteError -eq 'None'
+}
+Test-Case "R10: flag lines keep a value that itself contains a colon" {
+    $StatsPort.InterfaceFlags -eq 'SNMP-Traps Internal: 0x4000' -and $StatsPort.DeviceFlags -eq 'Present Running'
+}
+Test-Case "R10: statistics-last-cleared is kept verbatim, including the common 'Never'" {
+    $Never = (ConvertFrom-JunosInterfaceExtensive -Text ($StatsBlock -replace 'Statistics last cleared: [^\r\n]+', 'Statistics last cleared: Never'))['ge-0/0/9']
+    $StatsPort.StatisticsLastCleared -eq '2026-01-02 03:04:05 UTC (1w2d 03:04 ago)' -and $Never.StatisticsLastCleared -eq 'Never'
+}
+Test-Case "R10: packet counters are read from the physical stanza" {
+    $StatsPort.InputPackets -eq 4321 -and $StatsPort.OutputPackets -eq 8765
+}
+# The merge list and the initializer are maintained by hand in two places; a name in one and not the
+# other silently creates a key no placeholder and no fixture carries.
+Test-Case "every field the extensive merge copies exists in the interface initializer" {
+    $InitMatch = [regex]::Match($JunosNodeDataSrc, '(?s)\$NodeData\.Interfaces\[\$p\] = @\{(.*?)\n\s{16}\}')
+    $MergeMatch = [regex]::Match($JunosNodeDataSrc, "(?s)foreach \(\`$Field in @\((.*?)\)\) \{")
+    if (-not $InitMatch.Success -or -not $MergeMatch.Success) { return $false }
+    $InitKeys = @([regex]::Matches($InitMatch.Groups[1].Value, '(?m)(?:^|;)\s*([A-Za-z][A-Za-z0-9]*)\s*=') | ForEach-Object { $_.Groups[1].Value })
+    $MergeKeys = @([regex]::Matches($MergeMatch.Groups[1].Value, "'([A-Za-z][A-Za-z0-9]*)'") | ForEach-Object { $_.Groups[1].Value })
+    $MergeKeys.Count -gt 15 -and @($MergeKeys | Where-Object { $InitKeys -notcontains $_ }).Count -eq 0
+}
+
+Write-Host "`n--- 15. MAC table, dot1x and PoE retention (R3, R6, R7) ---" -ForegroundColor Cyan
+
+# Column layout from the real output: the GBP Tag column is empty, which is why the parser anchors on
+# the MAC address rather than counting fields. Age is "-" when the switch does not age the entry.
+$MacTableText = @"
+MAC flags (S - static MAC, D - dynamic MAC, L - locally learned, P - Persistent static, C - Control MAC
+           SE - statistics enabled, NM - non configured MAC, R - remote PE MAC, O - ovsdb MAC)
+Ethernet switching table : 5 entries, 5 learned
+Routing instance : default-switch
+    Vlan                MAC                 MAC         Age   GBP     Logical                NH        RTR
+    name                address             flags             Tag     interface              Index     ID
+    VOICE               aa:bb:cc:00:00:01   D             -            ge-0/0/1.0             0         0
+    VOICE               aa:bb:cc:00:00:02   S             -            ge-0/0/2.0             0         0
+    DATA                aa:bb:cc:00:00:03   SE          300            ge-0/0/3.0             0         0
+    DATA                aa:bb:cc:00:00:01   D             -            ge-0/0/9.0             0         0
+    DATA                aa:bb:cc:00:00:04   NM            -            ae0.0                  0         0
+"@
+
+$MacRows = @(ConvertFrom-JunosMacTable -Text $MacTableText)
+
+Test-Case "R3: every row is retained, including a MAC that appears twice" {
+    # The Clients view keeps one row per MAC; this is the view that can see a loop or a stale entry.
+    $MacRows.Count -eq 5 -and @($MacRows | Where-Object { $_.MacAddress -eq 'aa:bb:cc:00:00:01' }).Count -eq 2
+}
+Test-Case "R3: the raw flag character survives instead of collapsing to Dynamic/Static" {
+    ((($MacRows | ForEach-Object { $_.Flags }) | Sort-Object -Unique) -join ',') -eq 'D,NM,S,SE'
+}
+Test-Case "R3: an unaged entry is null rather than zero, and a real age is kept" {
+    $Unaged = @($MacRows | Where-Object { $_.MacAddress -eq 'aa:bb:cc:00:00:02' })[0]
+    $Aged = @($MacRows | Where-Object { $_.MacAddress -eq 'aa:bb:cc:00:00:03' })[0]
+    $null -eq $Unaged.Age -and $Aged.Age -eq '300'
+}
+Test-Case "R3: the logical unit is kept and the physical port derived alongside it" {
+    $Row = @($MacRows | Where-Object { $_.MacAddress -eq 'aa:bb:cc:00:00:04' })[0]
+    $Row.Interface -eq 'ae0.0' -and $Row.PhysicalPort -eq 'ae0' -and $Row.RoutingInstance -eq 'default-switch'
+}
+Test-Case "R3: header and flag-legend lines are not mistaken for rows" {
+    # The legend mentions "static MAC" and the header has "MAC address"; neither is an entry.
+    -not @($MacRows | Where-Object { $_.VlanName -match '(?i)flags|name' }).Count
+}
+Test-Case "R3: an empty table yields an empty array once wrapped by the caller" {
+    $E = @(ConvertFrom-JunosMacTable -Text '')
+    $null -ne $E -and $E -is [array] -and $E.Count -eq 0
+}
+Test-Case "the worker wraps both array-returning parsers at the call site" {
+    $JunosNodeDataSrc -match '@\(Get-JunosCapturedSections' -and $JunosNodeDataSrc -match '@\(ConvertFrom-JunosMacTable'
+}
+
+# Real layout: a second MAC on the same port leaves the Role column blank, and an Initialize row has
+# neither MAC nor user - which is exactly why the MAC-keyed parse dropped 25 rows in the capture.
+$Dot1xText = @"
+802.1X Information:
+Interface     Role           State           MAC address          User
+ge-0/0/1.0    Authenticator  Authenticated   aa:bb:cc:00:00:01    host/WS-ONE.example.test
+ge-0/0/1.0                   Authenticated   aa:bb:cc:00:00:02    aabbcc000002
+ge-0/0/2.0    Authenticator  Initialize
+ge-0/0/3.0    Authenticator  Held            aa:bb:cc:00:00:03
+"@
+
+$D1x = ConvertFrom-JunosDot1xInterface -Text $Dot1xText
+
+Test-Case "R6: an Initialize row with no MAC is retained" {
+    # The whole point of R6: a port where dot1x is configured and nothing authenticated.
+    @($D1x['ge-0/0/2']).Count -eq 1 -and @($D1x['ge-0/0/2'])[0].State -eq 'Initialize' -and
+        $null -eq @($D1x['ge-0/0/2'])[0].MacAddress
+}
+Test-Case "R6: two MACs on one port both survive, and the blank Role is null not a guess" {
+    $Rows = @($D1x['ge-0/0/1'])
+    $Rows.Count -eq 2 -and $Rows[0].Role -eq 'Authenticator' -and $null -eq $Rows[1].Role -and
+        $Rows[1].MacAddress -eq 'aa:bb:cc:00:00:02'
+}
+Test-Case "R6: keyed by physical port, with the unit dropped from the key but kept in the row" {
+    $D1x.ContainsKey('ge-0/0/3') -and @($D1x['ge-0/0/3'])[0].Interface -eq 'ge-0/0/3.0'
+}
+Test-Case "R6: a row with a MAC but no user leaves User null rather than empty-string" {
+    $null -eq @($D1x['ge-0/0/3'])[0].User -and @($D1x['ge-0/0/3'])[0].State -eq 'Held'
+}
+Test-Case "R6: the header row is not parsed as an interface" {
+    -not $D1x.ContainsKey('Interface')
+}
+
+$PoeText = @"
+Interface    Admin       Oper    Pair/Mode  Max        Priority       Power          Class
+             status      status  status     power                     consumption
+ ge-0/0/1    Enabled      ON     4P/AT      7.0W       Low            3.2W            1
+ ge-0/0/2    Disabled    OFF     2P/AT      15.4W      High           0.0W           not-applicable
+ ge-0/0/3    Enabled     OFF
+"@
+
+$Poe = ConvertFrom-JunosPoeInterface -Text $PoeText
+
+Test-Case "R7: admin status is distinguished from oper status" {
+    # Without this, "administratively disabled" and "nothing drawing power" both read OFF.
+    $Poe['ge-0/0/1'].AdminStatus -eq 'Enabled' -and $Poe['ge-0/0/1'].OperStatus -eq 'ON' -and
+        $Poe['ge-0/0/2'].AdminStatus -eq 'Disabled' -and $Poe['ge-0/0/2'].OperStatus -eq 'OFF'
+}
+Test-Case "R7: pair/mode, max power, priority, consumption and class are all kept" {
+    $R = $Poe['ge-0/0/2']
+    $R.PairMode -eq '2P/AT' -and $R.MaxPower -eq '15.4W' -and $R.Priority -eq 'High' -and
+        $R.PowerConsumption -eq '0.0W' -and $R.Class -eq 'not-applicable'
+}
+Test-Case "R7: a short row still yields admin and oper rather than being skipped" {
+    # The column count between Oper and Class varies by release; these two never move.
+    $Poe['ge-0/0/3'].AdminStatus -eq 'Enabled' -and $Poe['ge-0/0/3'].OperStatus -eq 'OFF' -and
+        $null -eq $Poe['ge-0/0/3'].MaxPower
+}
+Test-Case "R7: the two-line column header is not parsed as a port" {
+    -not $Poe.ContainsKey('Interface') -and $Poe.Count -eq 3
+}
+
+Write-Host "`n--- 16. Route, virtual chassis and chassis inventory (R9, R11, R8) ---" -ForegroundColor Cyan
+
+# Documentation addresses only (RFC 5737 / RFC 1918); no fixture in this repo carries a real one.
+$RouteText = @"
+inet.0: 42 destinations, 43 routes (42 active, 0 holddown, 0 hidden)
+Limit/Threshold: 10000/10000 destinations
++ = Active Route, - = Last Active, * = Both
+
+0.0.0.0/0          *[Static/5] 1w2d 03:04:05
+                    >  to 192.0.2.1 via irb.188
+"@
+
+$Route = ConvertFrom-JunosDefaultRoute -Text $RouteText
+Test-Case "R9: the egress interface, protocol, preference and table all survive" {
+    $Route.EgressInterface -eq 'irb.188' -and $Route.Protocol -eq 'Static' -and
+        $Route.Preference -eq 5 -and $Route.Table -eq 'inet.0' -and $Route.Destination -eq '0.0.0.0/0'
+}
+Test-Case "R9: a section that was never captured reads NoSection" {
+    (ConvertFrom-JunosDefaultRoute -Text '').State -eq 'NoSection'
+}
+Test-Case "R9: a captured section in an unrecognized shape reads Unparsed, not NoSection" {
+    # The distinction Gateway = "Unknown" used to swallow: no default route versus a parser miss.
+    (ConvertFrom-JunosDefaultRoute -Text "inet.0: 1 destinations`nsomething we do not understand").State -eq 'Unparsed'
+}
+Test-Case "R9: the worker reports Unparsed rather than leaving Gateway at Unknown" {
+    $JunosNodeDataSrc -match "Gateway = ""Unparsed"""
+}
+
+# The Neighbor List wraps: a member with two VCP links puts the second on its own line carrying only
+# the trailing two columns. After trimming that row also starts with a digit, which is exactly why
+# the previous inline parse could not tell it from a member row.
+$VcText = @"
+Preprovisioned Virtual Chassis
+Virtual Chassis ID: 1b23.4567.8d90
+                                                Mstr           Mixed Route Neighbor List
+Member ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface
+0 (FPC 0)  Prsnt    AA0000000001 ex3400-48p     129   Backup       N  VC   1  vcp-255/1/0
+                                                                           1  vcp-255/1/1
+1 (FPC 1)  NotPrsnt BB0000000002 ex3400-24p     129   Master*      N  VC   0  vcp-255/1/0
+"@
+
+$Vc = @(ConvertFrom-JunosVirtualChassis -Text $VcText)
+Test-Case "R11: a member that dropped out is visible through the Status column" {
+    $Vc.Count -eq 2 -and $Vc[0].Status -eq 'Prsnt' -and $Vc[1].Status -eq 'NotPrsnt'
+}
+Test-Case "R11: a wrapped Neighbor List row attaches to its member, not a new one" {
+    @($Vc[0].NeighborList).Count -eq 2 -and @($Vc[1].NeighborList).Count -eq 1 -and
+        @($Vc[0].NeighborList)[1].Interface -eq 'vcp-255/1/1'
+}
+Test-Case "R11: the master marker is read off the role and stripped from it" {
+    $Vc[1].IsMaster -and $Vc[1].Role -eq 'Master' -and -not $Vc[0].IsMaster -and $Vc[0].Role -eq 'Backup'
+}
+Test-Case "R11: no members parsed from text that has no member table" {
+    @(ConvertFrom-JunosVirtualChassis -Text "Virtual Chassis Mode: Disabled").Count -eq 0
+}
+
+# Fixed-width: Version is "REV 19" (two words) and Description is free text, so the parser reads the
+# header's column offsets rather than splitting on whitespace.
+$HwText = @"
+Hardware inventory:
+Item             Version  Part number  Serial number     Description
+Chassis                                AA0000000001      Virtual Chassis
+Routing Engine 0          BUILTIN      BUILTIN           RE-EX3400-48P
+FPC 0            REV 19   650-059857   BB0000000002      EX3400-48P-TAA
+  CPU                     BUILTIN      BUILTIN           FPC CPU
+  PIC 1          REV 19   650-059857   BB0000000002      2x40G QSFP
+    Xcvr 0       REV 01   740-044512   CC0000000003      QSFP+-40G-CU50CM
+  PIC 2          REV 19   650-059857   BB0000000002      4x10G SFP/SFP+
+"@
+
+$Hw = @(ConvertFrom-JunosChassisHardware -Text $HwText)
+Test-Case "R8: a two-word Version is not mistaken for a Part number" {
+    $Fpc = @($Hw | Where-Object { $_.Item -eq 'FPC 0' })[0]
+    $Fpc.Version -eq 'REV 19' -and $Fpc.PartNumber -eq '650-059857' -and $Fpc.Description -eq 'EX3400-48P-TAA'
+}
+Test-Case "R8: a multi-word Description survives intact" {
+    @($Hw | Where-Object { $_.Item -eq 'PIC 2' })[0].Description -eq '4x10G SFP/SFP+'
+}
+Test-Case "R8: indentation gives the FPC / PIC / Xcvr hierarchy" {
+    @($Hw | Where-Object { $_.Item -eq 'FPC 0' })[0].Level -eq 0 -and
+        @($Hw | Where-Object { $_.Item -eq 'PIC 1' })[0].Level -eq 1 -and
+        @($Hw | Where-Object { $_.Item -eq 'Xcvr 0' })[0].Level -eq 2
+}
+Test-Case "R8: a PIC with no Xcvr beneath it is distinguishable from one with an optic" {
+    # The empty-cage signal: PIC 1 has an Xcvr, PIC 2 has none, and nothing else in the scan says so.
+    $Idx1 = [array]::IndexOf(@($Hw | ForEach-Object { $_.Item }), 'PIC 1')
+    $Idx2 = [array]::IndexOf(@($Hw | ForEach-Object { $_.Item }), 'PIC 2')
+    $Hw[$Idx1 + 1].Item -eq 'Xcvr 0' -and ($Idx2 -eq $Hw.Count - 1)
+}
+Test-Case "R8: an empty column reads null rather than an empty string" {
+    @($Hw | Where-Object { $_.Item -eq 'Chassis' })[0].Version -eq $null
+}
+Test-Case "R8: text with no inventory header yields nothing rather than guessing" {
+    @(ConvertFrom-JunosChassisHardware -Text "some other command output").Count -eq 0
+}
+
+Write-Host "`n--- 13. Get-JunosCapturedSections (R15) ---" -ForegroundColor Cyan
+
+# The truncation signal for section 2.4's integrity gate: a cut-off session reports no error, it just
+# stops, so which sections arrived is the only thing that separates "nothing to report" from
+# "never asked".
+Test-Case "captured sections are the section keys, sorted" {
+    $R = @(Get-JunosCapturedSections -DataDict ([ordered]@{ VLANS = 'x'; VERSION = 'y'; POE = 'z' }))
+    ($R -join ',') -eq 'POE,VERSION,VLANS'
+}
+Test-Case "a section whose body is blank does not count as captured" {
+    # An echoed command with no output is exactly the shape a cut-off session leaves behind.
+    $R = @(Get-JunosCapturedSections -DataDict @{ VERSION = 'ok'; LLDP = ''; STP = "  `n `t "; POE = $null })
+    ($R -join ',') -eq 'VERSION'
+}
+Test-Case "an empty dictionary yields an empty array once wrapped by the caller" {
+    # The ARRAY CONTRACT: the parser returns plain and the caller wraps in @(), which is what turns
+    # "nothing" into an empty array and a lone value into a one-element one.
+    $R = @(Get-JunosCapturedSections -DataDict @{})
+    $null -ne $R -and $R -is [array] -and $R.Count -eq 0
+}
+Test-Case "a single captured section stays an array rather than unwrapping to a string" {
+    $R = @(Get-JunosCapturedSections -DataDict @{ VERSION = 'only one' })
+    $R -is [array] -and $R.Count -eq 1 -and $R[0] -eq 'VERSION'
+}
+Test-Case "a null dictionary is tolerated rather than a binding failure" {
+    (Get-JunosCapturedSections -DataDict $null).Count -eq 0
+}
+# The worker must record the sections it actually keyed, or the gate reads a stale list.
+Test-Case "the worker populates SectionsCaptured from the same dictionary it parses" {
+    $JunosNodeDataSrc -match '\$NodeData\.SectionsCaptured\s*=\s*@\(Get-JunosCapturedSections\s+-DataDict\s+\$DataDict\)'
+}
+# R12: a crawl spans minutes, so a single ScanTimestamp cannot date any individual device.
+Test-Case "the worker timestamps the capture as soon as the batch returns, before inspecting output" {
+    $Idx = $JunosNodeDataSrc.IndexOf('$NodeData.CaptureTimestamp = (Get-Date)')
+    $Idx -gt 0 -and $Idx -lt $JunosNodeDataSrc.IndexOf('if ([string]::IsNullOrWhiteSpace($RawOutput))')
+}
+
+Write-Host "`n--- 13. Script-file encoding ---" -ForegroundColor Cyan
+
+# 5.1 decodes a BOM-less .ps1 as the system ANSI code page, pwsh 7 as UTF-8, and both parse
+# without complaint - so a non-ASCII literal in a BOM-less file silently means different things
+# on the two runtimes. node_modules is excluded: npm's shims aren't ours to keep clean.
+$OffendingScripts = @()
+foreach ($File in Get-ChildItem -LiteralPath $ProjectRoot -Filter '*.ps1' -Recurse -File |
+                  Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' }) {
+    $Bytes = [System.IO.File]::ReadAllBytes($File.FullName)
+    $HasBom = $Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF
+    if ($HasBom) { continue }
+    $NonAscii = @($Bytes | Where-Object { $_ -gt 0x7F })
+    if ($NonAscii.Count -gt 0) {
+        $OffendingScripts += "$($File.FullName.Substring($ProjectRoot.Length + 1)) ($($NonAscii.Count) bytes)"
+    }
+}
+Test-Case "every .ps1 is pure ASCII or carries a UTF-8 BOM" {
+    if ($OffendingScripts.Count -gt 0) {
+        Write-Host "       offenders: $($OffendingScripts -join '; ')" -ForegroundColor Yellow
+    }
+    $OffendingScripts.Count -eq 0
+}
+
+Write-Host "`n--- 17. LLDP retention and logical units (R1, R2, R2b, R5, R13) ---" -ForegroundColor Cyan
+
+# Shapes taken from real "show lldp neighbors detail" output; every value here is fictional. Two blocks:
+# a switch that advertises Bridge and a management address, and an unmanaged bridge that advertises
+# Bridge capability and no address at all - the only thing R5 is allowed to admit.
+$LldpDetailText = @"
+LLDP Neighbor Information:
+Local Interface    : ge-0/0/47.0
+Parent Interface   : ae0.0
+Local Port ID      : 518
+Ageout Count       : 1
+Neighbour Interface : xe-0/1/0
+Chassis type       : Mac address
+Chassis ID         : aa:bb:cc:00:11:22
+Port type          : Locally assigned
+Port ID            : 601
+Port description   : xe-0/1/0
+System name        : dist-a.example.invalid
+System Description : Juniper Networks, Inc. ex4300-48t , version 20.4R3-S9.2
+System capabilities
+        Supported : Bridge Router
+        Enabled   : Bridge Router
+Management Address
+        Address : 198.51.100.7
+Organization Info
+        OUI      : 00-12-0f (IEEE 802.3)
+        Subtype  : MAC/PHY Configuration/Status (1)
+        Info     : Autonegotiation enabled, 1000BaseTFD
+        Index    : 1
+Organization Info
+        OUI      : 00-12-0f (IEEE 802.3)
+        Subtype  : Maximum Frame Size (4)
+        Info     : 9216
+        Index    : 2
+Index: 7 Time to live: 120 Time mark: Tue Sep  1 09:15:04 2026 Age: 11 secs
+
+Local Interface    : ge-0/0/12.0
+Parent Interface   : -
+Local Port ID      : 511
+Ageout Count       : 0
+Chassis type       : Mac address
+Chassis ID         : aa:bb:cc:00:33:44
+Port type          : Locally assigned
+Port ID            : 1
+System capabilities
+        Supported : Bridge
+        Enabled   : Bridge
+Organization Info
+        OUI      : 00-12-0f (IEEE 802.3)
+        Subtype  : MAC/PHY Configuration/Status (1)
+        Info     : Autonegotiation disabled, 100BaseTXFD
+        Index    : 1
+Index: 8 Time to live: 120 Time mark: Tue Sep  1 09:15:06 2026 Age: 4 secs
+
+Local Interface    : ge-0/0/5.0
+Parent Interface   : -
+Local Port ID      : 504
+Ageout Count       : 0
+Chassis type       : Mac address
+Chassis ID         : aa:bb:cc:00:55:66
+Port type          : Mac address
+Port ID            : aa:bb:cc:00:55:66
+System name        : CT4100aabbcc005566
+System Description : Contoso CT-4100 IP Telephone
+System capabilities
+        Supported : Bridge Telephone
+        Enabled   : Bridge Telephone
+Media endpoint class: Class III Device
+Organization Info
+        OUI      : 00-12-bb (TIA)
+        Subtype  : MED Hardware revision (5)
+        Info     : STANZA-VALUE
+        Index    : 4
+MED Hardware revision : CT4100-A1
+MED Software revision : 6.8.5
+MED Manufacturer name : Contoso Telecom
+MED Model name        : CT-4100
+MED Serial number     : CTX000000001
+Index: 9 Time to live: 120 Time mark: Tue Sep  1 09:15:08 2026 Age: 2 secs
+"@
+
+$LldpBlocks = @(($LldpDetailText -split "(?i)(?=Local Interface\s*:)") | Where-Object { $_ -match "Local Interface" })
+
+Test-Case "the synthetic LLDP text splits into the three blocks the parsers are handed" {
+    $LldpBlocks.Count -eq 3
+}
+
+# R2. One block carries several Organization Info stanzas and each repeats the same three labels, so a
+# whole-block match would read only the first. The 802.3 TLVs are the far end's autoneg/MTU/PoE state.
+$UplinkOrg = @(ConvertFrom-JunosLldpOrgInfo -Block $LldpBlocks[0])
+Test-Case "R2: both Organization Info stanzas are read, not just the first" {
+    $UplinkOrg.Count -eq 2 -and
+        $UplinkOrg[0].Subtype -eq 'MAC/PHY Configuration/Status (1)' -and
+        $UplinkOrg[1].Subtype -eq 'Maximum Frame Size (4)'
+}
+Test-Case "R2: each stanza keeps its own OUI and Info, in stanza order" {
+    $UplinkOrg[0].Info -eq 'Autonegotiation enabled, 1000BaseTFD' -and
+        $UplinkOrg[1].Info -eq '9216' -and
+        @($UplinkOrg | Where-Object { $_.OUI -eq '00-12-0f (IEEE 802.3)' }).Count -eq 2
+}
+Test-Case "R2: an unmanaged bridge's autonegotiation state is readable without scanning it" {
+    $Org = @(ConvertFrom-JunosLldpOrgInfo -Block $LldpBlocks[1])
+    $Org.Count -eq 1 -and $Org[0].Info -match 'Autonegotiation disabled'
+}
+Test-Case "R2: a block with no Organization Info yields no stanzas rather than one empty one" {
+    @(ConvertFrom-JunosLldpOrgInfo -Block "Local Interface : ge-0/0/1.0`nChassis ID : aa:bb:cc:00:00:01").Count -eq 0
+}
+
+# R2b. Ageout Count sits in the block header; Time to live, Time mark and Age share one line, and the
+# mark is a free-form date that runs up to "Age:".
+$UplinkTiming = ConvertFrom-JunosLldpTiming -Block $LldpBlocks[0]
+Test-Case "R2b: Ageout Count, TTL and Age are read as numbers" {
+    $UplinkTiming.AgeoutCount -eq 1 -and $UplinkTiming.TimeToLive -eq 120 -and $UplinkTiming.AgeSeconds -eq 11
+}
+Test-Case "R2b: Time mark keeps the whole date and stops before Age" {
+    $UplinkTiming.TimeMark -eq 'Tue Sep  1 09:15:04 2026'
+}
+Test-Case "R2b: an Ageout Count of zero is zero, not unset" {
+    $T = ConvertFrom-JunosLldpTiming -Block $LldpBlocks[1]
+    $T.AgeoutCount -eq 0 -and $null -ne $T.AgeoutCount
+}
+Test-Case "R2b: a block with no timing line leaves all four fields null" {
+    $T = ConvertFrom-JunosLldpTiming -Block "Local Interface : ge-0/0/1.0"
+    $null -eq $T.AgeoutCount -and $null -eq $T.TimeToLive -and $null -eq $T.TimeMark -and $null -eq $T.AgeSeconds
+}
+
+# R13. Every MED inventory field carries a "MED " prefix, which is why a pattern anchored on
+# "Model name" finds nothing at all.
+$PhoneMed = ConvertFrom-JunosLldpMedInventory -Block $LldpBlocks[2]
+Test-Case "R13: the MED-prefixed inventory fields are read" {
+    $PhoneMed.Manufacturer -eq 'Contoso Telecom' -and $PhoneMed.ModelName -eq 'CT-4100' -and
+        $PhoneMed.SerialNumber -eq 'CTX000000001'
+}
+Test-Case "R13: hardware and software revisions are distinguished, and an absent one stays null" {
+    $PhoneMed.HardwareRevision -eq 'CT4100-A1' -and $PhoneMed.SoftwareRevision -eq '6.8.5' -and
+        $null -eq $PhoneMed.FirmwareRevision
+}
+Test-Case "R13: a switch neighbour reports no MED inventory at all" {
+    $M = ConvertFrom-JunosLldpMedInventory -Block $LldpBlocks[0]
+    $null -eq $M.Manufacturer -and $null -eq $M.ModelName -and $null -eq $M.SerialNumber
+}
+# An "Organization Info" stanza can name a MED subtype and carry the value in Info; reading that as the
+# inventory would pick up whichever stanza happened to come first.
+Test-Case "R13: the inventory comes from the MED lines, not from an Organization Info subtype" {
+    # The stanza names the same subtype and carries a different value, so reading the stanza instead
+    # of the MED line is visible here rather than hidden by the two agreeing.
+    $PhoneMed.HardwareRevision -eq 'CT4100-A1'
+}
+
+# R5. Gated on a positive Bridge/Router capability, never on the absence of an address.
+Test-Case "R5: the worker admits an address-less neighbour only on a Bridge/Router capability" {
+    $JunosNodeDataSrc -match '\(\$HasManagementIp -or \(\$IsSwitchOrRouter -and \$Neigh\.LocalPort -ne "Unknown"\)\)'
+}
+Test-Case "R5: Reachable is set from whether there is a management address, for every neighbour" {
+    $JunosNodeDataSrc -match '\$Neigh\.Reachable = \$HasManagementIp'
+}
+# The crawler walks Neighbors[] to decide what to scan next. "Unknown" is the initializer default and
+# is not empty, so IsNullOrEmpty alone would hand it to the scope test as a hostname.
+Test-Case "R5: the crawl enqueue loop skips both an Unknown address and an unreachable neighbour" {
+    $FleetCrawlSrc -match '\[string\]::IsNullOrEmpty\(\$NIP\) -or \$NIP -eq "Unknown"' -and
+        $FleetCrawlSrc -match '\$Neigh\.Reachable -eq \$false.*continue'
+}
+Test-Case "R5: a placeholder node carries LogicalUnits, so the shape matches a scanned one" {
+    $FleetCrawlSrc -match 'LogicalUnits = @\(\)'
+}
+
+# R1. Logical units, parsed by the header's column offsets. The Local column is optional independently
+# of Proto, and a unit continues onto further lines for a second family or a second address.
+$TerseText = @"
+Interface               Admin Link Proto    Local                 Remote
+ge-0/0/0                up    up
+ge-0/0/0.0              up    up   eth-switch
+ge-0/0/47               up    up
+ge-0/0/47.0             up    up   aenet    --> ae0.0
+ae0                     up    up
+ae0.0                   up    up   eth-switch
+irb                     up    up
+irb.110                 up    up   inet     192.0.2.1/24
+                                   inet6    2001:db8::1/64
+irb.120                 up    up   inet     198.51.100.1/24
+                                            198.51.100.2/24
+me0                     up    down
+me0.0                   up    down inet     203.0.113.9/24
+vcp-255/1/0             up    up
+vcp-255/1/0.32768       up    up
+"@
+
+$Units = @(ConvertFrom-JunosInterfacesTerse -Text $TerseText)
+
+Test-Case "R1: unit-less parent rows are not emitted, and every unit row is" {
+    # 7 unit rows in the text, plus one continuation family and one continuation address.
+    $Units.Count -eq 9 -and @($Units | Where-Object { $null -eq $_.Unit }).Count -eq 0
+}
+Test-Case "R1: the parent and unit are split off the interface name" {
+    $Irb = @($Units | Where-Object { $_.Parent -eq 'irb' -and $_.Unit -eq 110 })
+    $Irb.Count -eq 2 -and $Irb[0].Family -eq 'inet' -and $Irb[0].LocalAddress -eq '192.0.2.1/24'
+}
+# "eth-switch" is one character wider than the header's Proto column, so a fixed-width read truncates
+# it and every switch-port unit's family becomes a different string.
+Test-Case "R1: a family wider than its header column is not truncated" {
+    @($Units | Where-Object { $_.Family -eq 'eth-switch' }).Count -eq 2
+}
+Test-Case "R1: a continuation line carries the previous unit's parent and a new family" {
+    $V6 = @($Units | Where-Object { $_.Family -eq 'inet6' })
+    $V6.Count -eq 1 -and $V6[0].Parent -eq 'irb' -and $V6[0].Unit -eq 110 -and $V6[0].LocalAddress -eq '2001:db8::1/64'
+}
+Test-Case "R1: a second address on one family keeps that family, not a null one" {
+    $Second = @($Units | Where-Object { $_.LocalAddress -eq '198.51.100.2/24' })
+    $Second.Count -eq 1 -and $Second[0].Family -eq 'inet' -and $Second[0].Unit -eq 120
+}
+Test-Case "R1: a bundle member's aggregate is the address, without the arrow" {
+    $Member = @($Units | Where-Object { $_.Parent -eq 'ge-0/0/47' })
+    $Member.Count -eq 1 -and $Member[0].Family -eq 'aenet' -and $Member[0].LocalAddress -eq 'ae0.0'
+}
+Test-Case "R1: a unit with neither family nor address is still emitted" {
+    $Vcp = @($Units | Where-Object { $_.Parent -eq 'vcp-255/1/0' })
+    $Vcp.Count -eq 1 -and $null -eq $Vcp[0].Family -and $null -eq $Vcp[0].LocalAddress
+}
+Test-Case "R1: a unit's Admin and Link come from its own row" {
+    $Me = @($Units | Where-Object { $_.Parent -eq 'me0' })
+    $Me.Count -eq 1 -and $Me[0].Admin -eq 'up' -and $Me[0].Link -eq 'down'
+}
+Test-Case "R1: text with no header yields nothing rather than guessing at columns" {
+    @(ConvertFrom-JunosInterfacesTerse -Text "ge-0/0/0.0 up up eth-switch").Count -eq 0
+}
+# Interfaces[] identity is the physical port (R14), so the node-level array is what holds a unit whose
+# parent - irb, vme, me0 - never gets a row there at all.
+Test-Case "R1: the worker keeps a node-level array and mirrors each unit onto its parent's row" {
+    $JunosNodeDataSrc -match '\$NodeData\.LogicalUnits = @\(ConvertFrom-JunosInterfacesTerse' -and
+        $JunosNodeDataSrc -match '\$NodeData\.Interfaces\[\$LogicalUnit\.Parent\]\.LogicalUnits \+= \$LogicalUnit'
+}
+
+Write-Host "`n--- 18. Phase 2 correctness (C1, C2, C4, C5) ---" -ForegroundColor Cyan
+
+# C1. "Unreachable" conflated four different facts about where the fault is. Each string below is a
+# real ssh stderr shape; the addresses are RFC 5737.
+$FailureCases = @(
+    @{ Class = "Refused";    Stderr = "ssh: connect to host 198.51.100.7 port 22: Connection refused" }
+    @{ Class = "NoRoute";    Stderr = "ssh: connect to host 198.51.100.7 port 22: No route to host" }
+    @{ Class = "NoRoute";    Stderr = "ssh: connect to host 198.51.100.7 port 22: Network is unreachable" }
+    @{ Class = "NoRoute";    Stderr = "ssh: connect to host 198.51.100.7 port 22: Host is down" }
+    @{ Class = "Timeout";    Stderr = "ssh: connect to host 198.51.100.7 port 22: Connection timed out" }
+    @{ Class = "Timeout";    Stderr = "ssh: connect to host 198.51.100.7 port 22: Operation timed out" }
+    @{ Class = "DnsFailed";  Stderr = "ssh: Could not resolve hostname sw-nowhere: Name or service not known" }
+    @{ Class = "DnsFailed";  Stderr = "ssh: Could not resolve hostname sw-nowhere: no address associated with name" }
+    @{ Class = "AuthFailed"; Stderr = "svc-mapper@198.51.100.7: Permission denied (publickey,password)." }
+    @{ Class = "AuthFailed"; Stderr = "Received disconnect from 198.51.100.7 port 22:2: Too many authentication failures" }
+    @{ Class = "Error";      Stderr = "Host key verification failed." }
+    @{ Class = "Error";      Stderr = "" }
+)
+foreach ($Case in $FailureCases) {
+    $Label = if ($Case.Stderr) { $Case.Stderr.Substring(0, [Math]::Min(58, $Case.Stderr.Length)) } else { "(empty stderr)" }
+    Test-Case "C1: '$Label' classifies as $($Case.Class)" {
+        (Get-JunosScanFailureClass -Stderr $Case.Stderr) -eq $Case.Class
+    }
+}
+# A hard failure's stderr often carries more than one line, and the order of the checks is what decides
+# which fact wins. A rejected credential is the most specific thing ssh can tell us.
+Test-Case "C1: authentication wins over a later line that also mentions a closed connection" {
+    $Multi = "svc-mapper@198.51.100.7: Permission denied (publickey,password).`nConnection closed by 198.51.100.7 port 22"
+    (Get-JunosScanFailureClass -Stderr $Multi) -eq "AuthFailed"
+}
+Test-Case "C1: a refused connection is not reported as a timeout when both words appear" {
+    $Multi = "ssh: connect to host 198.51.100.7 port 22: Connection refused`nssh: connect to host 198.51.100.8 port 22: Connection timed out"
+    (Get-JunosScanFailureClass -Stderr $Multi) -eq "Refused"
+}
+Test-Case "C1: the worker classifies through the shared function rather than its own regex chain" {
+    $JunosNodeDataSrc -match '\$NodeData\.ScanStatus = Get-JunosScanFailureClass -Stderr \$Result\.Error' -and
+        $JunosNodeDataSrc -notmatch 'ScanStatus = if \(\$Result\.Error -match'
+}
+# Classification only: Unreachable retried, so all four of its successors retry. Changing that would be
+# a behaviour change hiding inside a rename.
+Test-Case "C1: every status the split produces is still retryable, as Unreachable was" {
+    if ($FleetCrawlSrc -notmatch '\$RetryableStatuses\s*=\s*@\(([^\)]*)\)') { return $false }
+    $Listed = $Matches[1]
+    @("Refused", "NoRoute", "Timeout", "DnsFailed") | ForEach-Object { $Listed -match "`"$_`"" } |
+        Where-Object { -not $_ } | Measure-Object | ForEach-Object { $_.Count -eq 0 }
+}
+
+# C2. The fleet ARP map. Addresses are RFC 1918/5737; MACs are in the documentation range.
+$ArpDeviceA = @{
+    DeviceIP = "198.51.100.1"
+    ArpEntries = @(
+        [PSCustomObject]@{ MAC = "00:00:5e:00:53:01"; IP = "10.10.0.5"; Interface = "irb.10"; Flags = $null }
+        # The switch's own VC control-plane address, not an endpoint's.
+        [PSCustomObject]@{ MAC = "00:00:5e:00:53:99"; IP = "10.0.0.4";  Interface = "bme0.0"; Flags = "permanent" }
+    )
+    Clients = @()
+}
+$ArpDeviceB = @{
+    DeviceIP = "198.51.100.2"
+    ArpEntries = @(
+        [PSCustomObject]@{ MAC = "00:00:5e:00:53:01"; IP = "10.9.0.5";  Interface = "irb.20"; Flags = $null }
+        [PSCustomObject]@{ MAC = "00:00:5e:00:53:02"; IP = "10.10.0.6"; Interface = "irb.20"; Flags = $null }
+    )
+    Clients = @()
+}
+
+# The whole defect: the topology list is in job-COMPLETION order, so this is the only test shape that
+# can see it. One ordering alone passes either way.
+Test-Case "C2: the same fleet resolves a MAC to the same address whichever order the jobs finished in" {
+    $Forward = Get-FleetArpMap -Topology @($ArpDeviceA, $ArpDeviceB)
+    $Reverse = Get-FleetArpMap -Topology @($ArpDeviceB, $ArpDeviceA)
+    $Forward.MacToIp["00:00:5e:00:53:01"] -eq $Reverse.MacToIp["00:00:5e:00:53:01"]
+}
+Test-Case "C2: an ambiguous MAC resolves to the lowest ADDRESS, not the lowest string" {
+    # "10.9.0.5" sorts after "10.10.0.5" as text, so a string sort silently picks the other one.
+    (Get-FleetArpMap -Topology @($ArpDeviceA, $ArpDeviceB)).MacToIp["00:00:5e:00:53:01"] -eq "10.9.0.5"
+}
+Test-Case "C2: an ambiguous MAC is reported rather than resolved silently" {
+    $Map = Get-FleetArpMap -Topology @($ArpDeviceA, $ArpDeviceB)
+    $Map.Ambiguous.Count -eq 1 -and $Map.Ambiguous[0] -match '00:00:5e:00:53:01' -and
+        $Map.Ambiguous[0] -match '10\.9\.0\.5' -and $Map.Ambiguous[0] -match '10\.10\.0\.5'
+}
+Test-Case "C2: a MAC held by exactly one device is not reported as ambiguous" {
+    $Map = Get-FleetArpMap -Topology @($ArpDeviceA, $ArpDeviceB)
+    $Map.MacToIp["00:00:5e:00:53:02"] -eq "10.10.0.6" -and $Map.Ambiguous.Count -eq 1
+}
+# Three of the four ARP entries in a real capture are exactly these, so they were most of the map.
+Test-Case "C2: a permanent entry on a bme interface is the switch's own address and is excluded" {
+    -not (Get-FleetArpMap -Topology @($ArpDeviceA)).MacToIp.ContainsKey("00:00:5e:00:53:99")
+}
+Test-Case "C2: a NON-permanent bme entry is kept - the filter is the pair, not the interface" {
+    $Dev = @{ DeviceIP = "198.51.100.3"; Clients = @(); ArpEntries = @(
+        [PSCustomObject]@{ MAC = "00:00:5e:00:53:03"; IP = "10.11.0.7"; Interface = "bme0.0"; Flags = "none" }) }
+    (Get-FleetArpMap -Topology @($Dev)).MacToIp["00:00:5e:00:53:03"] -eq "10.11.0.7"
+}
+Test-Case "C2: an entry missing either half is skipped rather than mapping to nothing" {
+    $Dev = @{ DeviceIP = "198.51.100.4"; Clients = @(); ArpEntries = @(
+        [PSCustomObject]@{ MAC = "00:00:5e:00:53:04"; IP = $null; Interface = "irb.10"; Flags = $null }
+        [PSCustomObject]@{ MAC = $null; IP = "10.12.0.8"; Interface = "irb.10"; Flags = $null }) }
+    (Get-FleetArpMap -Topology @($Dev)).MacToIp.Count -eq 0
+}
+
+# C4. Clients[].VLAN_Tag was a string or "Unknown"; Vlans[].Tag was an int or $null. A consumer
+# joining the two had to know which of the pair it was holding.
+$C4VlanText = @"
+Routing instance        VLAN name             Tag          Interfaces
+default-switch          VLAN_VOICE            100
+                                                           ge-0/0/1.0*
+default-switch          VLAN_NATIVE           None
+                                                           ge-0/0/2.0*
+"@
+$C4Vlans = @(ConvertFrom-JunosVlanTable -Text $C4VlanText)
+Test-Case "C4: a tagged VLAN's Tag is an int, and an untagged one's is `$null" {
+    $Voice = @($C4Vlans | Where-Object { $_.Name -eq 'VLAN_VOICE' })[0]
+    $Native = @($C4Vlans | Where-Object { $_.Name -eq 'VLAN_NATIVE' })[0]
+    $Voice.Tag -is [int] -and $Voice.Tag -eq 100 -and $null -eq $Native.Tag
+}
+Test-Case "C4: the client join defaults to `$null, the same absent-tag value Vlans[].Tag uses" {
+    $JunosNodeDataSrc -match '(?m)^\s*\$VlanTag = \$null\s*$' -and
+        $JunosNodeDataSrc -notmatch '\$VlanTag = "Unknown"'
+}
+Test-Case "C4: the name-to-tag dictionaries the join reads hold ints, not the regex's strings" {
+    # Since section 4.3 replaced "show vlans" with "show vlans extensive" there is no table to read the
+    # index off, so it is built from the parsed Vlans[] - whose Tag the case above pins to [int].
+    $JunosNodeDataSrc -match '(?m)^\s*\$Tag = \[int\]\$Vlan\.Tag\s*$' -and
+        $JunosNodeDataSrc -match '\$VlanDict\[\$Vlan\.Name\] = \$Tag' -and
+        $JunosNodeDataSrc -match '\$VlanDict\["\$\(\$Vlan\.RoutingInstance\)\|\$\(\$Vlan\.Name\)"\] = \$Tag'
+}
+
+# C5. $null seconds meant both "Never" - the healthy state - and "this parser could not read it".
+$FlapCases = @(
+    @{ Label = "years, weeks, days and a clock"; Text = "Last flapped   : 2024-06-01 10:00:00 UTC (2y 3w 4d 05:06:07 ago)"; State = "Parsed"; Seconds = 65250367 }
+    @{ Label = "weeks, days and a clock";        Text = "Last flapped   : 2026-09-01 10:00:00 UTC (1w 2d 03:04:05 ago)";   State = "Parsed"; Seconds = 788645 }
+    @{ Label = "a clock alone";                  Text = "Last flapped   : 2026-09-13 10:00:00 UTC (00:05:00 ago)";         State = "Parsed"; Seconds = 300 }
+    @{ Label = "bare seconds";                   Text = "Last flapped   : 2026-09-13 10:00:00 UTC (42 secs ago)";          State = "Parsed"; Seconds = 42 }
+    @{ Label = "Never";                          Text = "Last flapped   : Never";                                         State = "Never";  Seconds = $null }
+    @{ Label = "an unreadable duration";         Text = "Last flapped   : 2026-09-13 10:00:00 UTC (some time ago)";        State = "Unparsed"; Seconds = $null }
+    @{ Label = "no Last flapped line at all";    Text = "Physical interface: ge-0/0/1, Enabled, Physical link is Up";      State = $null;    Seconds = $null }
+)
+foreach ($Case in $FlapCases) {
+    Test-Case "C5: $($Case.Label) reads as state '$($Case.State)'" {
+        $Flap = ConvertFrom-JunosLastFlapped -Block $Case.Text
+        $Flap.State -eq $Case.State -and $Flap.Seconds -eq $Case.Seconds
+    }
+}
+# The y unit precedes w, so before C5 the longest-running ports in a fleet were exactly the ones
+# reported as unreadable.
+Test-Case "C5: a year is 31536000 seconds and is not silently dropped from the total" {
+    $WithYear = ConvertFrom-JunosLastFlapped -Block "Last flapped : 2025-09-13 10:00:00 UTC (1y 00:00:00 ago)"
+    $WithYear.Seconds -eq 31536000 -and $WithYear.State -eq 'Parsed'
+}
+Test-Case "C5: Never and unreadable are distinguishable, which is the whole point of the field" {
+    (ConvertFrom-JunosLastFlapped -Block "Last flapped : Never").State -ne
+        (ConvertFrom-JunosLastFlapped -Block "Last flapped : 2026-01-01 (??? ago)").State
+}
+Test-Case "C5: the worker reads both halves through the shared parser" {
+    $JunosNodeDataSrc -match '\$Flap = ConvertFrom-JunosLastFlapped -Block \$Block' -and
+        $JunosNodeDataSrc -match '\$NodeData\.Interfaces\[\$p\]\.LastFlappedState = \$Flap\.State'
+}
+
+Write-Host "`n--- 19. Phase 3 command upgrades (section 4.3) ---" -ForegroundColor Cyan
+
+# Every sample below is shaped after Juniper's PUBLISHED sample output, with the source beside it. No
+# device this project has seen has run these commands - section 4.3 says so, and these cases are what a
+# real capture gets diffed against when one becomes available.
+
+# https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/show-vlans-bridging-qfx-series.html
+$VlansElsExtensive = @"
+Routing instance: default-switch
+VLAN Name: DATA_VLAN
+State: Active
+Tag: 110
+Internal index: 16, Generation Index: 21, Origin: Static
+MAC aging time: 300 seconds
+Interfaces: ge-0/0/0.0*,tagged,trunk
+           ge-0/0/5.0*,untagged,access
+Number of interfaces: Tagged 1 , Untagged 1
+Total MAC count: 4
+
+Routing instance: default-switch
+VLAN Name: NATIVE_VLAN
+State: Active
+Tag: 999
+Interfaces: ge-0/0/0.0*,untagged,trunk
+Number of interfaces: Tagged 0 , Untagged 1
+Total MAC count: 0
+"@
+$VlansEls = @(ConvertFrom-JunosVlanTable -Text $VlansElsExtensive)
+Test-Case "show vlans extensive (ELS): stanzas yield the same VLAN objects the table form does" {
+    $VlansEls.Count -eq 2 -and
+        $VlansEls[0].Name -eq 'DATA_VLAN' -and $VlansEls[0].Tag -eq 110 -and $VlansEls[0].Tag -is [int] -and
+        $VlansEls[0].RoutingInstance -eq 'default-switch' -and $VlansEls[0].Interfaces.Count -eq 2
+}
+Test-Case "show vlans extensive: the member's tagging and port mode are kept - G5's native VLAN" {
+    $Trunk = @($VlansEls[0].Interfaces | Where-Object { $_.Port -eq 'ge-0/0/0' })[0]
+    $Access = @($VlansEls[0].Interfaces | Where-Object { $_.Port -eq 'ge-0/0/5' })[0]
+    # An UNTAGGED member of a TAGGED VLAN on a trunk port is that trunk's native VLAN, and this is the
+    # only output the scan collects that says so.
+    $Native = @($VlansEls[1].Interfaces)[0]
+    $Trunk.Tagged -eq $true -and $Trunk.Mode -eq 'trunk' -and $Trunk.Active -eq $true -and
+        $Access.Tagged -eq $false -and $Access.Mode -eq 'access' -and
+        $Native.Tagged -eq $false -and $Native.Mode -eq 'trunk' -and $VlansEls[1].Tag -eq 999
+}
+Test-Case "show vlans (table form) leaves Tagged and Mode `$null - unmeasured, not untagged" {
+    $Member = @($VlansRi[0].Interfaces)[0]
+    $null -eq $Member.Tagged -and $null -eq $Member.Mode
+}
+
+# https://www.juniper.net/documentation/en_US/junos12.3/topics/reference/command-summary/show-vlans-bridging-ex-series.html
+$VlansPreElsExtensive = @"
+VLAN: COM1, Created at: Tue May 11 18:16:05 2010
+802.1Q Tag: 100, Internal index: 3, Admin State: Enabled, Origin: Static
+Protocol: Port Mode, Mac aging time: 300 seconds
+Number of interfaces: Tagged 2 (Active = 2), Untagged  1 (Active = 1)
+      ge-0/0/20.0*, tagged, trunk
+      ge-0/0/22.0*, tagged, trunk, pvlan-trunk
+      ge-0/0/7.0, untagged, access
+
+VLAN: legacy, Created at: Tue May 11 18:16:05 2010
+Internal index: 5, Admin State: Enabled, Origin: Static
+Number of interfaces: Tagged 0 (Active = 0), Untagged  0 (Active = 0)
+"@
+$VlansPreEls = @(ConvertFrom-JunosVlanTable -Text $VlansPreElsExtensive)
+Test-Case "show vlans extensive (pre-ELS): the other stanza layout parses too" {
+    $VlansPreEls.Count -eq 2 -and $VlansPreEls[0].Name -eq 'COM1' -and $VlansPreEls[0].Tag -eq 100 -and
+        $VlansPreEls[0].Interfaces.Count -eq 3 -and
+        @($VlansPreEls[0].Interfaces | Where-Object { $_.Port -eq 'ge-0/0/7' })[0].Tagged -eq $false -and
+        # A down member prints no "*", and a VLAN with no 802.1Q tag prints no tag line at all.
+        @($VlansPreEls[0].Interfaces | Where-Object { $_.Port -eq 'ge-0/0/7' })[0].Active -eq $false -and
+        $null -eq $VlansPreEls[1].Tag -and $VlansPreEls[1].Interfaces.Count -eq 0
+}
+Test-Case "an unrecognised VLANS layout yields no VLANs rather than throwing" {
+    @(ConvertFrom-JunosVlanTable -Text "error: syntax error, expecting <command>").Count -eq 0
+}
+
+# The join the whole Clients[].VLAN_Tag path depends on is now built from these objects, since the
+# extensive form has no table to read columns off.
+Test-Case "the name-to-tag index survives the upgrade: every tagged VLAN is in it, as an int" {
+    $Index = @{}
+    foreach ($V in $VlansEls) { if ($null -ne $V.Tag) { $Index[$V.Name] = [int]$V.Tag } }
+    $Index['DATA_VLAN'] -eq 110 -and $Index['NATIVE_VLAN'] -eq 999 -and $Index.Count -eq 2
+}
+
+# https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/show-dot1x-interface-802-1x-security.html
+$Dot1xDetailSample = @"
+ge-0/0/16.0
+  Role: Authenticator
+  Administrative state: Auto
+  Supplicant mode: Multiple
+  Guest VLAN member: guest-vlan
+  Number of connected supplicants: 2
+    Supplicant: user1, 00:00:00:00:13:23
+      Operational state: Authenticated
+      Authentication method: Radius
+      Authenticated VLAN: v200
+      Session Reauth interval: 60 seconds
+    Supplicant: 00:30:48:8c:66:bd, 00:30:48:8c:66:bd
+      Operational state: Held
+      Authentication method: Mac Radius
+      Authenticated VLAN: <not configured>
+ge-0/0/17.0
+  Role: Authenticator
+  Guest VLAN member: <not configured>
+  Number of connected supplicants: 0
+"@
+$Dot1xDetail = ConvertFrom-JunosDot1xInterface -Text $Dot1xDetailSample
+Test-Case "show dot1x interface detail: one row per supplicant, keyed by physical port" {
+    $Dot1xDetail.Keys.Count -eq 2 -and @($Dot1xDetail['ge-0/0/16']).Count -eq 2 -and
+        @($Dot1xDetail['ge-0/0/16'])[0].State -eq 'Authenticated' -and
+        @($Dot1xDetail['ge-0/0/16'])[0].MacAddress -eq '00:00:00:00:13:23' -and
+        @($Dot1xDetail['ge-0/0/16'])[0].User -eq 'user1' -and
+        @($Dot1xDetail['ge-0/0/16'])[1].State -eq 'Held'
+}
+Test-Case "show dot1x interface detail: the fallback-VLAN fields the upgrade is for" {
+    # Authenticated AND on the wrong network is a state the brief table cannot express.
+    @($Dot1xDetail['ge-0/0/16'])[0].AuthenticatedVlan -eq 'v200' -and
+        @($Dot1xDetail['ge-0/0/16'])[0].GuestVlan -eq 'guest-vlan' -and
+        # "<not configured>" is the switch saying there is none, which is not a VLAN named that.
+        $null -eq @($Dot1xDetail['ge-0/0/16'])[1].AuthenticatedVlan -and
+        $null -eq @($Dot1xDetail['ge-0/0/17'])[0].GuestVlan
+}
+Test-Case "a dot1x port with no supplicant still yields a row - R6's whole point" {
+    @($Dot1xDetail['ge-0/0/17']).Count -eq 1 -and
+        $null -eq @($Dot1xDetail['ge-0/0/17'])[0].State -and
+        @($Dot1xDetail['ge-0/0/17'])[0].Role -eq 'Authenticator'
+}
+Test-Case "under MAC RADIUS the username IS the MAC, and is not recorded as a username" {
+    $null -eq @($Dot1xDetail['ge-0/0/16'])[1].User -and
+        @($Dot1xDetail['ge-0/0/16'])[1].MacAddress -eq '00:30:48:8c:66:bd'
+}
+Test-Case "the brief dot1x table still parses, with the detail-only fields `$null" {
+    $Brief = ConvertFrom-JunosDot1xInterface -Text "  ge-0/0/1.0     Authenticator     Authenticated    00:11:22:33:44:55  CORP\\jdoe"
+    @($Brief['ge-0/0/1']).Count -eq 1 -and @($Brief['ge-0/0/1'])[0].State -eq 'Authenticated' -and
+        $null -eq @($Brief['ge-0/0/1'])[0].AuthenticatedVlan
+}
+Test-Case "the MAC-keyed dot1x dictionary is built from the parsed rows, not a second table regex" {
+    # A second regex over the raw text would have silently emptied every client's dot1x state the
+    # moment the command became "detail", which prints stanzas rather than a table.
+    $JunosNodeDataSrc -match '(?m)^\s*foreach \(\$D1xPort in \$Dot1xByPort\.Keys\) \{\s*$' -and
+        $JunosNodeDataSrc -match '\$Dot1xDict\[\$Entry\.MacAddress\] = @\{'
+}
+
+# https://www.juniper.net/documentation/en_US/junos/topics/reference/command-summary/show-spanning-tree-bridge-spanning-trees-ex-series.html
+# https://netlabs.gitbook.io/juniper/6-stp-rstp-vstp-mstp/vstp
+$StpBridgeSample = @"
+STP bridge parameters
+  Context ID                          : 0
+  Enabled protocol                    : RSTP
+  Root ID                             : 32768.00:13:c3:9e:c8:80
+  Root cost                           : 20000
+  Root port                           : ge-0/0/0
+  Hello time                          : 2 seconds
+  Number of topology changes          : 3
+  Time since last topology change     : 1191 seconds
+  Local parameters
+    Bridge ID                         : 32768.00:19:e2:50:9e:80
+    Extended system ID                : 0
+
+STP bridge parameters for VLAN 100
+  Root ID                             : 100.02:05:86:71:d7:02
+  Number of topology changes          : 1
+  Time since last topology change     : 40 seconds
+  Local parameters
+    Bridge ID                         : 100.02:05:86:71:d7:02
+
+STP bridge parameters for MSTI 1
+  Root ID                             : 32769.00:13:c3:9e:c8:80
+  Number of topology changes          : 0
+"@
+$StpBridge = @(ConvertFrom-JunosStpBridge -Text $StpBridgeSample)
+Test-Case "show spanning-tree bridge: one record per scope, in the scope strings the port view uses" {
+    # The ONLY reason to collect this is to join it to per-port state, and a join on two spellings of
+    # one instance is not a join: "show spanning-tree interface" heads the single RSTP instance
+    # "instance 0", so a bare "STP bridge parameters" heading has to normalise to the same string.
+    $StpBridge.Count -eq 3 -and
+        $StpBridge[0].Scope -eq 'instance 0' -and $StpBridge[1].Scope -eq 'VLAN 100' -and
+        $StpBridge[2].Scope -eq 'MSTI 1'
+}
+Test-Case "show spanning-tree bridge: G4's two fields, plus root and local bridge identity" {
+    $StpBridge[0].TopologyChangeCount -eq 3 -and $StpBridge[0].TimeSinceLastChangeSeconds -eq 1191 -and
+        $StpBridge[0].RootId -eq '32768.00:13:c3:9e:c8:80' -and $StpBridge[0].RootCost -eq 20000 -and
+        $StpBridge[0].RootPort -eq 'ge-0/0/0' -and $StpBridge[0].EnabledProtocol -eq 'RSTP' -and
+        # Local parameters, so "this switch IS the root" stops being an inference from role columns.
+        $StpBridge[0].BridgeId -eq '32768.00:19:e2:50:9e:80'
+}
+Test-Case "show spanning-tree bridge: a scope that prints fewer fields leaves them `$null, not zero" {
+    $null -eq $StpBridge[2].TimeSinceLastChangeSeconds -and $StpBridge[2].TopologyChangeCount -eq 0 -and
+        $null -eq $StpBridge[2].RootPort -and @(ConvertFrom-JunosStpBridge -Text $null).Count -eq 0
+}
+Test-Case "the spanning-tree bridge section has its own key and cannot collide with the port view" {
+    # The section splitter is a prefix chain, so the two spanning-tree commands must land on different
+    # keys: "spanning-tree bridge" and "spanning-tree interface" share no prefix, and each is matched
+    # by its own branch. The parse is wired to the new key, not to the old one.
+    $JunosNodeDataSrc -match '(?m)spanning-tree bridge\\b.*\$DataDict\["STP_BRIDGE"\] = \$Matches\.content' -and
+        $JunosNodeDataSrc -match '(?m)spanning-tree interface\\b.*\$DataDict\["STP"\] = \$Matches\.content' -and
+        $JunosNodeDataSrc -match '\$NodeData\.StpBridge = @\(ConvertFrom-JunosStpBridge -Text \$DataDict\["STP_BRIDGE"\]\)'
+}
+
+# R15's second open question, answered without knowing what any given chassis prints: a section whose
+# command was REFUSED is not the same as one that never ran.
+$SectionDict = @{
+    POE   = "error: PoE is not supported on this platform"
+    STP   = "Spanning tree interface parameters for instance 0`n  Interface  Port ID"
+    VLANS = "    ^`nsyntax error."
+    LLDP  = ""
+}
+$SectionErrors = Get-JunosSectionErrors -DataDict $SectionDict
+Test-Case "a refused command is recorded as an error, not as a captured section's contents" {
+    $SectionErrors.Count -eq 2 -and $SectionErrors['POE'] -match '^error: PoE' -and
+        $SectionErrors['VLANS'] -match '^syntax error' -and -not $SectionErrors.ContainsKey('STP')
+}
+Test-Case "the word error inside real output is not a refused command" {
+    $Errors = Get-JunosSectionErrors -DataDict @{ INTERFACES_EXT = "  Input errors:`n    Errors: 0, Drops: 0" }
+    $Errors.Count -eq 0
+}
+Test-Case "a class-restricted command's refusal is an error even with no error: prefix" {
+    # "permission denied" is the message a command the login class does not carry answers with, and it
+    # is the one refusal that names itself without the prefix (py-junos-eznc's rpc-error fixture,
+    # tests/unit/rpc-reply/get-permission-denied.xml).
+    $Errors = Get-JunosSectionErrors -DataDict @{ CONFIG = "permission denied`n" }
+    $Errors.Count -eq 1 -and $Errors['CONFIG'] -eq 'permission denied'
+}
+Test-Case "Get-JunosSectionErrors tolerates a null dictionary the way the captured-sections reader does" {
+    (Get-JunosSectionErrors -DataDict $null).Count -eq 0
+}
+Test-Case "the worker records which sections were ATTEMPTED, so silence and truncation differ" {
+    # A command that printed NOTHING is captured=no, attempted=yes; one the session never reached is
+    # attempted=no. Section 3.5 could not tell those apart, and on a non-PoE chassis that read as
+    # "the capture stopped early" on every port.
+    $JunosNodeDataSrc -match '\$NodeData\.SectionsAttempted = @\(\$DataDict\.Keys' -and
+        $JunosNodeDataSrc -match '\$NodeData\.SectionErrors = Get-JunosSectionErrors'
+}
+
+# The ARP upgrade: one added column, and the flags capture that sits in front of it.
+Test-Case "show arp no-resolve expiration-time: TTE is captured and flags do not swallow it" {
+    $ArpFlagWords = 'none|permanent|published|gateway|remote'
+    $Pattern = "(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\s+(?<ip>\b(?:\d{1,3}\.){3}\d{1,3}\b)(?:\s+(?<iface>\S+)(?:\s+\[(?<phys>[^\]]+)\])?(?:\s+(?<flags>(?i:$ArpFlagWords)(?:\s+(?i:$ArpFlagWords))*))?(?:\s+(?<tte>\d+))?)?"
+    $Rows = @(
+        @{ Line = "00:90:69:96:00:01 10.10.45.5      fe-0/0/1.0    none 1157"; Flags = 'none'; Tte = '1157' }
+        # Flags are several words on a published static entry, and the number still lands in TTE.
+        @{ Line = "00:00:00:00:00:01 203.0.113.1     fe-0/0/0.0    permanent published"; Flags = 'permanent published'; Tte = '' }
+        # The bracketed physical port the worker already read has to survive the new column.
+        @{ Line = "aa:bb:cc:dd:ee:ff 10.30.9.20      irb.188 [ge-0/0/7.0]  none  300"; Flags = 'none'; Tte = '300' }
+    )
+    $Ok = $true
+    foreach ($Row in $Rows) {
+        if ($Row.Line -notmatch $Pattern) { $Ok = $false; continue }
+        if ($Matches.flags -ne $Row.Flags) { $Ok = $false }
+        if ([string]$Matches.tte -ne $Row.Tte) { $Ok = $false }
+    }
+    $Ok
+}
+Test-Case "an ARP bracket holding a routing instance is not reported as a physical port" {
+    # "irb.500 [.local..9]" - EVPN and logical-system platforms put an instance token where the
+    # other platforms put a port. The bracket capture is old; the gate on it is not.
+    $Line = "aa:bb:cc:dd:ee:01 198.51.100.7    irb.500 [.local..9]  none 1157"
+    $ArpFlagWords = 'none|permanent|published|gateway|remote'
+    $Pattern = "(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\s+(?<ip>\b(?:\d{1,3}\.){3}\d{1,3}\b)(?:\s+(?<iface>\S+)(?:\s+\[(?<phys>[^\]]+)\])?(?:\s+(?<flags>(?i:$ArpFlagWords)(?:\s+(?i:$ArpFlagWords))*))?(?:\s+(?<tte>\d+))?)?"
+    $Ok = ($Line -match $Pattern) -and $Matches.phys -eq '.local..9'
+    # The gate itself: the instance token must fail the physical-port test that a real port passes.
+    $Ok = $Ok -and ('.local..9' -notmatch "^$Script:JunosPhysPortPattern") -and
+        ('ge-0/0/7.0' -match "^$Script:JunosPhysPortPattern")
+    $Ok -and ($JunosNodeDataSrc -match '\$Matches\.phys -match "\^\$Script:JunosPhysPortPattern"')
+}
+Test-Case "the worker's own ARP regex is the one just proven, and keeps the TTE" {
+    $JunosNodeDataSrc -match "\`$ArpFlagWords = 'none\|permanent\|published\|gateway\|remote'" -and
+        $JunosNodeDataSrc -match 'Tte\s+= if \(\$Matches\.tte\) \{ \[int\]\$Matches\.tte \}'
+}
+
+Test-Case "the batch runs the upgraded commands, in place, and adds only the bridge view" {
+    # Section 4.3's resolution to the prefix collision: replace, never add alongside - the section keys
+    # and the batch length are what must not change.
+    $JunosNodeDataSrc -match 'WriteLine\("show vlans extensive"\)' -and
+        $JunosNodeDataSrc -notmatch 'WriteLine\("show vlans"\)' -and
+        $JunosNodeDataSrc -match 'WriteLine\("show dot1x interface detail"\)' -and
+        $JunosNodeDataSrc -notmatch 'WriteLine\("show dot1x interface"\)' -and
+        $JunosNodeDataSrc -match 'WriteLine\("show arp no-resolve expiration-time"\)' -and
+        $JunosNodeDataSrc -notmatch 'WriteLine\("show arp no-resolve"\)' -and
+        $JunosNodeDataSrc -match 'WriteLine\("show spanning-tree bridge"\)'
+}
+
+Write-Host "`n--- 20. Per-FPC uptime in seconds (port-last-used P1) ---" -ForegroundColor Cyan
+
+# port-last-used-spec.md section 9.1. The relative "(... ago)" form is the only one read: the absolute
+# stamp's abbreviated timezone is unresolvable, and both sides of every comparison stay switch-relative
+# so the switch-vs-collector offset cancels.
+
+Test-Case "the relative duration reads weeks, days, hours and minutes as one total" {
+    (ConvertFrom-JunosRelativeDuration -Text 'System booted: 2026-08-27 05:41:12 PDT (2w4d 06:18 ago)') -eq
+        (2 * 604800 + 4 * 86400 + 6 * 3600 + 18 * 60)
+}
+Test-Case "the y unit is read, so a device up over a year is not silently unreadable (P9)" {
+    (ConvertFrom-JunosRelativeDuration -Text '(1y2w3d 04:05:06 ago)') -eq
+        (31536000 + 2 * 604800 + 3 * 86400 + 4 * 3600 + 5 * 60 + 6)
+}
+Test-Case "the seconds-only form is read" {
+    (ConvertFrom-JunosRelativeDuration -Text '(45 secs ago)') -eq 45
+}
+Test-Case "an empty parenthesis group is unreadable, not zero seconds" {
+    # Every unit is optional, so "( ago)" matches them all and sums to a number that reads as "this
+    # second" - which against a later snapshot is a reboot that did not happen.
+    $null -eq (ConvertFrom-JunosRelativeDuration -Text '( ago)')
+}
+Test-Case "text carrying no relative form at all yields null" {
+    ($null -eq (ConvertFrom-JunosRelativeDuration -Text 'System booted: 2026-08-27 05:41:12 PDT')) -and
+        ($null -eq (ConvertFrom-JunosRelativeDuration -Text ''))
+}
+Test-Case "ConvertFrom-JunosLastFlapped still separates Never from unreadable, on the shared helper" {
+    $Never = ConvertFrom-JunosLastFlapped -Block "  Last flapped   : Never`n"
+    $Junk  = ConvertFrom-JunosLastFlapped -Block "  Last flapped   : 2026-01-01 (who knows)`n"
+    $Good  = ConvertFrom-JunosLastFlapped -Block "  Last flapped   : 2026-08-27 05:41:12 PDT (3d 01:00 ago)`n"
+    $None  = ConvertFrom-JunosLastFlapped -Block "  Description: nothing here`n"
+    $Never.State -eq 'Never' -and $null -eq $Never.Seconds -and
+        $Junk.State -eq 'Unparsed' -and $null -eq $Junk.Seconds -and
+        $Good.State -eq 'Parsed' -and $Good.Seconds -eq (3 * 86400 + 3600) -and
+        $null -eq $None.State
+}
+
+$UptimeVc = @"
+fpc0:
+--------------------------------------------------------------------------
+Current time: 2026-09-15 12:00:00 UTC
+Time Source:  LOCAL CLOCK
+System booted: 2026-08-27 05:41:12 UTC (2w4d 06:18 ago)
+Protocols started: 2026-08-27 05:46:30 UTC (2w4d 06:13 ago)
+Last configured: 2026-09-01 10:00:00 UTC (1w6d 02:00 ago) by admin
+12:00PM  up 18 days,  6:18, 1 user, load averages: 0.10, 0.12, 0.09
+
+fpc1:
+--------------------------------------------------------------------------
+Current time: 2026-09-15 12:00:04 UTC
+System booted: 2026-09-14 09:00:00 UTC (1d 03:00 ago)
+12:00PM  up 1 day,  3:00, 0 users, load averages: 0.05, 0.07, 0.02
+"@
+
+$VcUptimes = @(ConvertFrom-JunosSystemUptime -Text $UptimeVc)
+Test-Case "show system uptime yields one row per virtual-chassis member" {
+    $VcUptimes.Count -eq 2 -and $VcUptimes[0].FPC -eq '0' -and $VcUptimes[1].FPC -eq '1'
+}
+Test-Case "a member that rebooted on its own carries its own uptime, not the master's" {
+    # Section 4.3's first failure: the master's stamp does not move when a linecard reboots, so a
+    # device-level uptime reports no reset while that member's ports' counters have all restarted.
+    $VcUptimes[0].UptimeSeconds -eq (2 * 604800 + 4 * 86400 + 6 * 3600 + 18 * 60) -and
+        $VcUptimes[1].UptimeSeconds -eq (86400 + 3 * 3600)
+}
+Test-Case "the absolute stamp is kept raw beside the seconds, and never parsed into them" {
+    $VcUptimes[0].SystemBooted -eq '2026-08-27 05:41:12 UTC'
+}
+Test-Case "a standalone box reports as FPC 0, which is what its port names say" {
+    $Standalone = @(ConvertFrom-JunosSystemUptime -Text @"
+Current time: 2026-09-15 12:00:00 UTC
+System booted: 2026-09-08 12:00:00 UTC (7d 00:00 ago)
+"@)
+    $Standalone.Count -eq 1 -and $Standalone[0].FPC -eq '0' -and $Standalone[0].UptimeSeconds -eq (7 * 86400)
+}
+Test-Case "a member block with no System booted line is reported with a null uptime, not dropped" {
+    # An absent row and a row whose uptime could not be read call for different answers: the first is
+    # a member that is not there, the second is a segment boundary of unknown type.
+    $Partial = @(ConvertFrom-JunosSystemUptime -Text @"
+fpc0:
+--------------------------------------------------------------------------
+System booted: 2026-09-08 12:00:00 UTC (7d 00:00 ago)
+
+fpc1:
+--------------------------------------------------------------------------
+Current time: 2026-09-15 12:00:00 UTC
+"@)
+    $Partial.Count -eq 2 -and $Partial[1].FPC -eq '1' -and $null -eq $Partial[1].UptimeSeconds
+}
+Test-Case "no uptime output at all yields no rows" {
+    (@(ConvertFrom-JunosSystemUptime -Text '')).Count -eq 0
+}
+
+Test-Case "the worker records UptimeSeconds and FpcUptimes, and picks the master's row" {
+    $JunosNodeDataSrc -match '\$NodeData\.FpcUptimes = @\(ConvertFrom-JunosSystemUptime -Text \$DataDict\["UPTIME"\]\)' -and
+        # From the UNSCOPED output: the master scoping a few lines above is exactly what this exists to
+        # see past, and reading $UptimeScope here would give every member the master's boot time.
+        $JunosNodeDataSrc -notmatch '\$NodeData\.FpcUptimes = @\(ConvertFrom-JunosSystemUptime -Text \$UptimeScope\)' -and
+        $JunosNodeDataSrc -match '\$NodeData\.UptimeSeconds = \$MasterUptimeRow\.UptimeSeconds'
+}
+Test-Case "a placeholder node's uptime is null, never zero" {
+    # Zero would read as "booted this second", which is a reset against every later snapshot.
+    $FleetCrawlSrc = Get-Content (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
+    $FleetCrawlSrc -match 'UptimeSeconds = \$null; FpcUptimes = @\(\)'
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan
