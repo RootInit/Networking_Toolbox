@@ -205,6 +205,15 @@ function notesHtml(tokens) {
     return diagList(tokens).map(noteHtml).join(' &middot; ');
 }
 
+// computePath's path-level notes are the union of every hop's own notes plus a few that belong to the
+// path as a whole, so rendering them verbatim under the table restates each hop row's Confidence cell.
+// Only the path-level remainder is worth a paragraph; a hop-level note with no hop on screen still is.
+function pathOnlyNotes(notes, hops) {
+    var onHops = new Set();
+    (hops || []).forEach(function (hop) { diagList(hop.notes).forEach(function (note) { onHops.add(note); }); });
+    return diagList(notes).filter(function (note) { return !onHops.has(note); });
+}
+
 // Memoised per snapshot object: a fleet-scale evaluation builds the port graph and every fleet-level
 // join, and the tab re-renders on every activation.
 var diagnosticsCache = new WeakMap();
@@ -1244,6 +1253,7 @@ window.runPathQuery = function() {
     }
 
     result.paths.forEach(function (candidate, index) {
+        var ownNotes = pathOnlyNotes(candidate.notes, candidate.hops);
         html += '<h4 class="diag-subhead">Path ' + (index + 1) + ' &middot; ' + esc(candidate.confidence)
             + (candidate.macCoherent === false ? ' &middot; capture spread exceeds MAC aging' : '')
             + (candidate.macEvidence ? ' &middot; MAC evidence ' + candidate.macEvidence.confirmed + ' confirmed, '
@@ -1253,7 +1263,7 @@ window.runPathQuery = function() {
                     + '<th>MAC</th></tr></thead><tbody>'
                     + candidate.hops.map(hopRow).join('') + '</tbody></table>' + MAC_LEGEND
                 : '<p class="diag-note">Both ends are the same device; there is no hop.</p>')
-            + (candidate.notes.length ? '<p class="diag-note">' + notesHtml(candidate.notes) + '</p>' : '');
+            + (ownNotes.length ? '<p class="diag-note">' + notesHtml(ownNotes) + '</p>' : '');
     });
 
     if (result.reasons.length) {

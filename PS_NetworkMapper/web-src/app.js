@@ -442,6 +442,11 @@ document.addEventListener('DOMContentLoaded', async function() {
     // the gate closed for the Settings/Map paths if an encrypted config needs a password.
     if (typeof window.ensureConfigLoaded === 'function') {
         await window.ensureConfigLoaded({ noPrompt: true }).catch(function () {});
+        // The settings inputs are the only copy of the layout and clustering values that getLayoutSettings
+        // and getClusterThreshold read, and applyDarkMode runs from here too - so without this the first
+        // diagram lays out on the HTML defaults and a configured dark mode waits for the Settings tab.
+        // No-op for the graph at this point: it re-lays out only when `network` already exists.
+        if (typeof window.populateSettingsInputs === 'function') window.populateSettingsInputs();
     }
     // resumeScanIfInProgress must be awaited first: autoloadLastScan would otherwise race a running
     // scan and paint a stale snapshot plus a false "Success!" over the live poll.

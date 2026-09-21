@@ -188,7 +188,8 @@ function loadMore() {
         pick(/function humaniseNote\(token\)[\s\S]*?\n\}/),
         pick(/function comparabilityGap\(other, devicesByIp, finding\)[\s\S]*?\n\}/),
         pick(/function findingDelta\(current, previous\)[\s\S]*?\n\}/),
-        'return { reclaimRollup, reclaimCsvRows, RECLAIM_CSV_HEADER, humaniseNote, findingDelta, comparabilityGap };',
+        pick(/function pathOnlyNotes\(notes, hops\)[\s\S]*?\n\}/),
+        'return { reclaimRollup, reclaimCsvRows, RECLAIM_CSV_HEADER, humaniseNote, findingDelta, comparabilityGap, pathOnlyNotes };',
     ].join('\n');
     return new Function(body)();
 }
@@ -455,4 +456,28 @@ test('the exposed helpers answer the three device readings from one memoised eva
     delete win.Rules;
     assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10'), []);
     assert.equal(win.diagnosticsCounts({ topology: [] }), null);
+});
+
+// computePath's path-level notes are the union of its hops' notes, so rendering them verbatim under the
+// hop table restates every Confidence cell. Only what the hops do not already say belongs there.
+test('path notes drop what a hop row already shows, and keep what is path-level', () => {
+    const { pathOnlyNotes } = loadMore();
+    const hops = [
+        { notes: ['stp-scope-not-per-vlan'] },
+        { notes: ['stp-scope-not-per-vlan', 'one-sided-lldp:lldp-only'] },
+    ];
+    const notes = ['stp-scope-not-per-vlan', 'one-sided-lldp:lldp-only', 'capture-spread-exceeds-mac-aging',
+        'mac-evidence-contradicts-path'];
+
+    assert.deepEqual(pathOnlyNotes(notes, hops),
+        ['capture-spread-exceeds-mac-aging', 'mac-evidence-contradicts-path']);
+});
+
+test('a hop-level note with no hop on screen is still reported', () => {
+    const { pathOnlyNotes } = loadMore();
+    // The same-device path has no hops at all, so nothing can restate its notes.
+    assert.deepEqual(pathOnlyNotes(['same-device'], []), ['same-device']);
+    assert.deepEqual(pathOnlyNotes(['stp-scope-not-per-vlan'], undefined), ['stp-scope-not-per-vlan']);
+    assert.deepEqual(pathOnlyNotes(undefined, [{ notes: ['x'] }]), []);
+    assert.deepEqual(pathOnlyNotes(['x'], [{ notes: null }]), ['x']);
 });

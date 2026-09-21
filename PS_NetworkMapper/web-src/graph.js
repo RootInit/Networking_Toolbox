@@ -426,6 +426,18 @@ window.refreshNodeVisual = function(ip) {
     };
     allNodeMeta.set(switchIp, meta);
 
+    // A rescan replaces this device's data and invalidates the evaluation, so the mark set predates the
+    // findings it stands for - the rescanned device is the one node whose mark can now be wrong. Its own
+    // membership is re-read here when the new evaluation is already warm; when it is not, the deferred
+    // repaint that computeDiagnosticErrorIps schedules covers the whole fleet anyway.
+    var rescannedSnapshot = (typeof loadedSnapshots !== 'undefined' && loadedSnapshots[activeSnapshotIndex]) || null;
+    if (typeof window.deviceFindings === 'function'
+        && (!rescannedSnapshot || !window.diagnosticsReady || window.diagnosticsReady(rescannedSnapshot))) {
+        var stillErrored = (window.deviceFindings(device) || []).some(function (f) { return f && f.severity === 'error'; });
+        if (stillErrored) diagnosticErrorIps.add(switchIp);
+        else diagnosticErrorIps.delete(switchIp);
+    }
+
     if (nodesDataset && nodesDataset.get(switchIp)) {
         // Always scanned:true, so this also promotes a gray unscanned placeholder.
         nodesDataset.update(applyDiagnosticMark({

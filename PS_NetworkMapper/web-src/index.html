@@ -398,7 +398,10 @@
         .tab:hover, .analysis-tab:hover { background: var(--hover-neutral-bg); }
         .tab.active, .analysis-tab.active { color: var(--accent); border-bottom: 3px solid var(--accent); background: var(--panel-bg); }
 
-        .tab-content { display: none; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0; background: var(--panel-bg); }
+        /* overflow-x too: the Interfaces table is wider than a narrow side panel, and body is
+           overflow:clip, so anything past the panel edge - the right half of a port's detail grid
+           included - was unreachable rather than merely off-screen. */
+        .tab-content { display: none; flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0; background: var(--panel-bg); }
         .tab-content.active { display: block; }
         
         table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
