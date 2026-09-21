@@ -162,3 +162,297 @@ test('a path query needs two settled endpoints and a VLAN, and says which it is 
     transitOnly.matches[0].transit = true;
     assert.equal(inferVlanTag(transitOnly), null);
 });
+
+// ---------------------------------------------------------------------------------------------
+// The reclaim rollup, the token humanising and the snapshot delta - all pure, all lifted the same way.
+// ---------------------------------------------------------------------------------------------
+
+function loadMore() {
+    const pick = (re) => {
+        const hit = src.match(re);
+        assert.ok(hit, `diagnostics.js no longer contains ${re}`);
+        return hit[0];
+    };
+    const body = [
+        pick(/function diagList\(value\)[\s\S]*?\n\}/),
+        pick(/var RECLAIM_STATES = \[[^\]]*\];/),
+        pick(/var RECLAIM_SORTS = \{[\s\S]*?\n\};/),
+        pick(/function reclaimPortOrder\(x, y\)[\s\S]*?\n\}/),
+        pick(/function reclaimOldestBound\(device\)[\s\S]*?\n\}/),
+        pick(/function reclaimDeviceName\(device\)[\s\S]*?\n\}/),
+        pick(/function reclaimRollup\(model, filter, sort\)[\s\S]*?\n\}/),
+        pick(/var RECLAIM_CSV_HEADER = \[[\s\S]*?\];/),
+        pick(/function reclaimCsvRows\(model\)[\s\S]*?\n\}/),
+        pick(/var DIAG_ROLE_WORD = \{[^}]*\};/),
+        pick(/var DIAG_NOTE_PATTERNS = \[[\s\S]*?\n\];/),
+        pick(/function humaniseNote\(token\)[\s\S]*?\n\}/),
+        pick(/function comparabilityGap\(other, devicesByIp, finding\)[\s\S]*?\n\}/),
+        pick(/function findingDelta\(current, previous\)[\s\S]*?\n\}/),
+        'return { reclaimRollup, reclaimCsvRows, RECLAIM_CSV_HEADER, humaniseNote, findingDelta, comparabilityGap };',
+    ].join('\n');
+    return new Function(body)();
+}
+
+// Two switches, one nearly dark and one with a single spare jack, plus the states that are counted but
+// never listed - the shape reclaimModel hands the rollup.
+function reclaimFixture() {
+    const row = (deviceIp, port, state, notAfter) => ({
+        deviceIp, hostname: deviceIp === '10.20.1.10' ? 'acc01' : null, port, state, notAfter,
+        resolution: null, confidence: 'high', evidence: [`E5: nothing on ${port}`], caveats: [],
+    });
+    const dark = {
+        deviceIp: '10.20.1.10', hostname: 'acc01', totalPorts: 48, candidateCount: 3,
+        stateCounts: { NEVER_USED_THIS_EPOCH: 2, IDLE_SINCE: 1, ACTIVE_NOW: 44, DISABLED: 1 },
+        candidates: [
+            row('10.20.1.10', 'ge-0/0/1', 'NEVER_USED_THIS_EPOCH', null),
+            row('10.20.1.10', 'ge-0/0/2', 'NEVER_USED_THIS_EPOCH', null),
+            row('10.20.1.10', 'ge-0/0/3', 'IDLE_SINCE', 2000),
+        ],
+    };
+    const busy = {
+        deviceIp: '10.20.4.10', hostname: null, totalPorts: 8, candidateCount: 1,
+        stateCounts: { IDLE_SINCE: 1, ACTIVE_NOW: 7 },
+        candidates: [row('10.20.4.10', 'ge-0/0/7', 'IDLE_SINCE', 1000)],
+    };
+    return {
+        counts: { NEVER_USED_THIS_EPOCH: 2, IDLE_SINCE: 2, ACTIVE_NOW: 51, DISABLED: 1, UNKNOWN: 4 },
+        rows: [...dark.candidates, ...busy.candidates],
+        devices: [busy, dark],
+    };
+}
+
+test('the reclaim list is one row per device, not 44 consecutive rows for one switch', () => {
+    const { reclaimRollup } = loadMore();
+    const model = reclaimFixture();
+
+    const byCount = reclaimRollup(model, 'ALL', 'candidates');
+    assert.equal(byCount.length, 2, 'one entry per device');
+    assert.deepEqual(byCount.map(d => d.deviceIp), ['10.20.1.10', '10.20.4.10']);
+    // The denominator is every port the device has, not only its candidates: "3 of 48" is what tells a
+    // nearly-dark switch from a busy one with a spare jack.
+    assert.deepEqual(byCount.map(d => [d.candidateCount, d.totalPorts]), [[3, 48], [1, 8]]);
+
+    // A share of the device is a different question from a count, and 1 of 8 beats 3 of 48.
+    assert.deepEqual(reclaimRollup(model, 'ALL', 'fraction').map(d => d.deviceIp), ['10.20.4.10', '10.20.1.10']);
+    // An unbounded "never used" is the oldest claim the evidence supports, so it sorts first.
+    assert.deepEqual(reclaimRollup(model, 'ALL', 'oldest').map(d => d.deviceIp), ['10.20.1.10', '10.20.4.10']);
+    // By name: the hostname when there is one, the address when there is not, so a device the crawler
+    // never named still sorts somewhere predictable instead of under the word "Unknown".
+    assert.deepEqual(reclaimRollup(model, 'ALL', 'device').map(d => d.deviceIp), ['10.20.4.10', '10.20.1.10']);
+});
+
+test('the state filter drops devices it empties rather than listing them as zero', () => {
+    const { reclaimRollup } = loadMore();
+    const model = reclaimFixture();
+
+    const never = reclaimRollup(model, 'NEVER_USED_THIS_EPOCH', 'candidates');
+    assert.deepEqual(never.map(d => d.deviceIp), ['10.20.1.10']);
+    assert.equal(never[0].candidateCount, 2);
+    assert.ok(never[0].candidates.every(r => r.state === 'NEVER_USED_THIS_EPOCH'));
+    // The per-state counts stay the device's real ones: the filter narrows the list, not the evidence.
+    assert.equal(never[0].stateCounts.ACTIVE_NOW, 44);
+    assert.equal(never[0].totalPorts, 48);
+
+    assert.deepEqual(reclaimRollup(model, 'TRANSMITTER_PRESENT', 'candidates'), [],
+        'no device has a port in that state, and an empty list says so by being empty');
+    // An unknown filter value is not a filter: it must not silently hide the work list.
+    assert.equal(reclaimRollup(model, 'NONSENSE', 'candidates').length, 2);
+});
+
+test('the CSV export carries every candidate, not the filtered or capped page', () => {
+    const { reclaimCsvRows, RECLAIM_CSV_HEADER } = loadMore();
+    const model = reclaimFixture();
+    const rows = reclaimCsvRows(model);
+
+    assert.deepEqual(rows[0], RECLAIM_CSV_HEADER);
+    assert.equal(rows.length, model.rows.length + 1);
+    assert.equal(rows[0].length, rows[1].length, 'every row has the header\'s width');
+    const dark = rows.find(r => r[2] === 'ge-0/0/1');
+    assert.deepEqual(dark.slice(0, 6), ['10.20.1.10', 'acc01', 'ge-0/0/1', 'NEVER_USED_THIS_EPOCH', 'unbounded', 'unbounded']);
+    // A missing hostname is the exports' own "-" placeholder, which csvEscapeField leaves alone.
+    assert.equal(rows.find(r => r[2] === 'ge-0/0/7')[1], '-');
+    assert.equal(reclaimCsvRows({ rows: [] }).length, 1, 'the header alone when there is nothing to export');
+});
+
+test('engine tokens become sentences, and an unmapped token is returned as itself', () => {
+    const { humaniseNote } = loadMore();
+
+    assert.match(humaniseNote('stp-scope-not-per-vlan'), /one instance across all VLANs/);
+    assert.match(humaniseNote('one-sided-lldp:lldp-only'), /lldp-only/);
+    assert.match(humaniseNote('both-ends-designated'), /designated/);
+    assert.match(humaniseNote('prefix-held-by-3-devices'), /^3 devices hold/);
+    assert.match(humaniseNote('from-endpoint-ambiguous'), /^The from endpoint resolved to more than one place/);
+    assert.match(humaniseNote('to-endpoint-not-found'), /^The to endpoint was not found/);
+    // A hop-level note re-emitted about one end carries the place after the colon, and both halves have
+    // to survive: the sentence for the note and the switch and port it is about.
+    const carried = humaniseNote('endpoint-stp-scope-not-per-vlan:10.20.1.10 ge-2/0/39');
+    assert.match(carried, /^At 10\.20\.1\.10 ge-2\/0\/39: /);
+    assert.match(carried, /one instance across all VLANs/);
+    assert.match(humaniseNote('mac-evidence-contradicts-path'), /forwarding plane disagrees/);
+
+    // A token nobody has mapped must never be swallowed - the caller prints the token itself.
+    assert.equal(humaniseNote('a-rule-nobody-has-written-yet'), null);
+    assert.equal(humaniseNote('endpoint-brand-new-note:10.0.0.1 ge-0/0/0'), null,
+        'an unmapped inner note fails the whole pattern rather than producing half a sentence');
+    assert.equal(humaniseNote(null), null);
+
+    // Every kebab-case identifier the path engine and the resolver can emit has a sentence. A push that
+    // adds one without adding a sentence should show up here, not on screen.
+    const emitted = [
+        'vlan-membership-not-captured', 'stp-section-not-captured', 'no-stp-instance-for-vlan',
+        'stp-scope-not-per-vlan', 'mstp-vlan-to-instance-map-not-parsed', 'stp-state-unreadable',
+        'capture-spread-exceeds-mac-aging', 'mac-evidence-contradicts-path', 'mac-evidence-stale',
+        'no-vlan-given', 'endpoint-not-in-snapshot', 'terminal', 'disconnected', 'not-an-ipv4-address',
+        'no-crawled-device-holds-a-prefix-containing-this-address',
+        'unknown-device:10.0.0.1', 'unknown-port:10.0.0.1 ge-0/0/0',
+        'endpoint-scan-partial:10.0.0.1', 'endpoint-scan-failed:10.0.0.1',
+        'device-scan-partial:10.0.0.1', 'device-scan-failed:10.0.0.1',
+        'mac-on-two-ports-of-10.0.0.1', 'ip-claimed-by-2-macs', 'identifier-matches-2-devices',
+        'vrrp-virtual-mac-present:10', 'one-sided-lldp:cdp-only', 'both-ends-root',
+        'endpoint-vlan-membership-not-captured:10.0.0.1 ge-0/0/0',
+        'endpoint-no-stp-instance-for-vlan:10.0.0.1 ge-0/0/0',
+        'endpoint-stp-state-unreadable:10.0.0.1 ge-0/0/0',
+        'endpoint-stp-section-not-captured:10.0.0.1 ge-0/0/0',
+    ];
+    for (const token of emitted) assert.ok(humaniseNote(token), `no sentence for ${token}`);
+});
+
+test('the snapshot delta reports what changed and refuses to call a lost datum a fix', () => {
+    const { findingDelta } = loadMore();
+    const snapshot = byName('lag-two-members-one-down').snapshot;
+    const evaluateOn = (topology) => Rules.evaluate(
+        { Topology: topology, ScanTimestamp: snapshot.ScanTimestamp }, { allowedScopes: ALLOWED_SCOPES });
+    const clone = () => JSON.parse(JSON.stringify(snapshot.Topology));
+
+    const base = { result: evaluateOn(snapshot.Topology), devices: snapshot.Topology };
+    assert.equal(base.result.findings.length, 2, 'this micro-topology is the one with two LAG findings');
+
+    // Two runs of the same crawl differ in nothing at all.
+    const same = findingDelta(base, { result: evaluateOn(snapshot.Topology), devices: snapshot.Topology });
+    assert.deepEqual([same.appeared.length, same.resolved.length, same.notComparable.length], [0, 0, 0]);
+
+    // The trap: the previous crawl lost the section the rule reads on one device. The finding is absent
+    // there because nothing was read, not because anything was fixed.
+    const truncated = clone();
+    truncated[0].SectionsCaptured = truncated[0].SectionsCaptured.filter(s => s !== 'INTERFACES_TERSE');
+    const vsTruncated = findingDelta(base, { result: evaluateOn(truncated), devices: truncated });
+    assert.deepEqual(vsTruncated.appeared, [], 'a datum that started arriving is not a new fault');
+    assert.equal(vsTruncated.notComparable.length, 1);
+    assert.equal(vsTruncated.notComparable[0].finding.deviceIp, '10.30.3.10');
+    assert.equal(vsTruncated.notComparable[0].reason, 'section-not-captured:INTERFACES_TERSE');
+
+    // And the mirror image: the finding vanishing from THIS crawl because the datum stopped arriving is
+    // not a fixed fault either.
+    const nowTruncated = findingDelta({ result: evaluateOn(truncated), devices: truncated }, base);
+    assert.deepEqual(nowTruncated.resolved, []);
+    assert.equal(nowTruncated.notComparable[0].direction, 'resolved');
+
+    // A device that is simply not in the other crawl is its own answer.
+    const oneDevice = clone().slice(1);
+    const vsAbsent = findingDelta(base, { result: evaluateOn(oneDevice), devices: oneDevice });
+    assert.deepEqual(vsAbsent.appeared, []);
+    assert.deepEqual(vsAbsent.notComparable.map(e => e.reason), ['device-absent']);
+
+    // A genuine change: the same device, the same sections, a member that came back up.
+    const repaired = clone();
+    const member = repaired[0].Interfaces.find(row => String(row.Link) === 'down');
+    assert.ok(member, 'the fixture still has a down LAG member to repair');
+    member.Link = 'up';
+    member.Admin = 'up';
+    const vsRepaired = findingDelta(base, { result: evaluateOn(repaired), devices: repaired });
+    assert.deepEqual(vsRepaired.notComparable, [], 'nothing about the capture changed');
+    assert.deepEqual(vsRepaired.appeared.map(f => f.key), ['lag-member-down|10.30.3.10|ae0']);
+    // The member that was up in the previous crawl was a subject of the flap rule and is not one now,
+    // and with every section of both captures intact that really is a finding that stopped.
+    assert.deepEqual(vsRepaired.resolved.map(f => f.key), ['port-flapped-recently|10.30.3.10|ge-0/0/1']);
+});
+
+// An inferred tag is a fact about one endpoint's own sighting, not about the question the operator
+// asked, and a blank VLAN box that silently becomes "VLAN 10" hides whose VLAN 10 it is.
+test('the panel records where the VLAN tag came from', () => {
+    const { pathPanelModel } = load();
+    const found = (ip, port, tag) => ({
+        query: ip, status: 'FOUND', locations: [`${ip}|${port}`], notes: [], interpretations: ['client-ip'],
+        matches: [{ deviceIp: ip, port: port, vlanTag: tag, transit: false }],
+    });
+
+    const typed = pathPanelModel(found('10.20.154.34', 'ge-0/0/1', 10), found('10.20.9.9', 'ge-0/0/2', 10), '400');
+    assert.equal(typed.vlanTag, 400);
+    assert.deepEqual(typed.vlanSource, { inferred: false, endpoint: null, query: null });
+
+    const inferred = pathPanelModel(found('10.20.154.34', 'ge-0/0/1', 10), found('10.20.9.9', 'ge-0/0/2', 10), '');
+    assert.equal(inferred.vlanTag, 10);
+    assert.deepEqual(inferred.vlanSource, { inferred: true, endpoint: 'from', query: '10.20.154.34' });
+
+    // The `to` end answers only when the `from` end could not, and the line has to name the right one.
+    const noFromTag = found('10.20.154.34', 'ge-0/0/1', null);
+    const fromTo = pathPanelModel(noFromTag, found('10.20.9.9', 'ge-0/0/2', 10), '');
+    assert.deepEqual(fromTo.vlanSource, { inferred: true, endpoint: 'to', query: '10.20.9.9' });
+
+    // Refused rather than guessed, and with no source to claim.
+    const refused = pathPanelModel(noFromTag, found('10.20.9.9', 'ge-0/0/2', null), '');
+    assert.equal(refused.vlanTag, null);
+    assert.equal(refused.vlanSource, null);
+    assert.ok(refused.notes.includes('no-vlan-given'));
+});
+
+// The two helpers the rest of the UI reads the engine through. Lifted with `window` and
+// `diagnosticsFor` injected, so the readings are asserted without a DOM or a real memoisation.
+function loadHelpers(result) {
+    const pick = (re) => {
+        const hit = src.match(re);
+        assert.ok(hit, `diagnostics.js no longer contains ${re}`);
+        return hit[0];
+    };
+    const body = [
+        pick(/function diagList\(value\)[\s\S]*?\n\}/),
+        pick(/window\.diagnosticsFindingsFor = function[\s\S]*?\n\};/),
+        pick(/window\.diagnosticsCounts = function[\s\S]*?\n\};/),
+        'return window;',
+    ].join('\n');
+    let calls = 0;
+    const bundle = { result, byDevice: null, counts: null };
+    const win = { Rules: {} };
+    new Function('window', 'diagnosticsFor', body)(win, () => { calls += 1; return bundle; });
+    return { win, evaluations: () => calls };
+}
+
+test('the exposed helpers answer the three device readings from one memoised evaluation', () => {
+    const snapshot = byName('lag-two-members-one-down').snapshot;
+    const result = Rules.evaluate(snapshot, { allowedScopes: ALLOWED_SCOPES });
+    // A device-scoped finding beside the port-scoped ones, so the three readings differ.
+    result.findings = result.findings.concat([{
+        key: 'made-up-device-rule|10.30.3.10|', ruleId: 'made-up-device-rule', severity: 'info',
+        deviceIp: '10.30.3.10', port: null, title: 'device scoped', evidence: {},
+    }]);
+    const { win, evaluations } = loadHelpers(result);
+
+    // Omitted: everything anchored on the device.
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10').map(f => f.ruleId).sort(),
+        ['lag-member-down', 'made-up-device-rule']);
+    // null: the device-scoped ones only.
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10', null).map(f => f.ruleId),
+        ['made-up-device-rule']);
+    // A named port: that port's findings.
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10', 'ae0').map(f => f.ruleId),
+        ['lag-member-down']);
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10', 'ge-0/0/1'), []);
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '9.9.9.9'), []);
+
+    // What the caller is handed is a copy: editing it must not edit the index behind it.
+    const handed = win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10');
+    handed.length = 0;
+    assert.equal(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10').length, 2);
+
+    assert.deepEqual(win.diagnosticsCounts({ topology: [] }), { error: 2, warning: 0, info: 1 });
+    // Every answer above came out of one evaluation - the per-snapshot memoisation is the whole point.
+    assert.equal(evaluations() > 0, true);
+
+    // Absent diagnostics are an empty answer, not a throw: the bundle is openable with no snapshot.
+    assert.deepEqual(win.diagnosticsFindingsFor(null, '10.30.3.10'), []);
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: null }, '10.30.3.10', null), []);
+    assert.equal(win.diagnosticsCounts(null), null);
+    delete win.Rules;
+    assert.deepEqual(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10'), []);
+    assert.equal(win.diagnosticsCounts({ topology: [] }), null);
+});

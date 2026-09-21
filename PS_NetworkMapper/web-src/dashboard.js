@@ -33,6 +33,51 @@ window.switchAnalysisTab = function(tabId) {
     if (tabId === 'analysis-tab-diagnostics') window.renderDiagnostics();
 };
 
+// A finding in the device drawer links back to the rule that fired it. Best-effort by design: the
+// Diagnostics tab's markup belongs to the rules screen, so a rule that is not on it (another
+// snapshot, a scope change) opens the tab and stops rather than failing.
+window.showDiagnosticsRule = function(ruleId) {
+    if (typeof window.switchCenterView === 'function') window.switchCenterView('analysis');
+    window.switchAnalysisTab('analysis-tab-diagnostics');
+    if (!ruleId) return;
+    // The findings table paints after its own turn of the event loop, so on the tab's first
+    // activation the rule to open does not exist yet. Polled rather than hooked, because the paint
+    // belongs to the rules screen and offers nothing to hook.
+    var attempts = 0;
+    (function openWhenPainted() {
+        var host = document.getElementById('diagnostics-findings');
+        var match = null;
+        if (host) {
+            host.querySelectorAll('details.diag-rule').forEach(function (el) {
+                var code = el.querySelector('code');
+                if (!match && code && code.textContent === String(ruleId)) match = el;
+            });
+        }
+        if (match) {
+            match.open = true;
+            match.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return;
+        }
+        if (++attempts < 20) setTimeout(openWhenPainted, 100);
+    })();
+};
+
+// Rule findings on the landing tab. Absent helper, no snapshot, or an unavailable evaluation renders
+// NO cards rather than zeroes: "the rules did not run" and "the rules found nothing" are different
+// answers, and the second is the one an operator would act on.
+function diagnosticsCountsSafe(snapshot) {
+    if (!snapshot || typeof window.diagnosticsCounts !== 'function') return null;
+    try { return window.diagnosticsCounts(snapshot) || null; } catch (e) { return null; }
+}
+
+function findingCards(counts) {
+    if (!counts) return [];
+    return [
+        { value: counts.error || 0, label: 'Rule Errors', tier: counts.error ? 'critical' : '' },
+        { value: counts.warning || 0, label: 'Rule Warnings', tier: counts.warning ? 'warn' : '' },
+    ];
+}
+
 // One severity vocabulary ('ok' | 'warn' | 'crit') for every bar, band and badge here.
 function severityTier(value, warn, critical) {
     return value >= critical ? 'crit' : (value >= warn ? 'warn' : 'ok');
@@ -259,6 +304,12 @@ window.renderFleetDashboard = function() {
         ${card({ value: daisyChainCount, label: 'Daisy-Chained Ports', onclick: "window.drillDownStat('daisychains')", spark: spark('daisy') })}
         ${card({ value: configChanges.length, label: 'Config Changed', tier: configChanges.length > 0 ? 'warn' : '', onclick: "window.drillDownStat('configchanged')" })}
         ${card({ value: newInThisSnapshot === null ? 'N/A' : newInThisSnapshot, label: 'New This Snapshot', title: newInThisSnapshot === null ? 'Unable to determine (no scan timestamp on this snapshot)' : '' })}
+        ${findingCards(diagnosticsCountsSafe(activeSnapshot)).map(entry => card({
+            value: entry.value, label: entry.label, tier: entry.tier,
+            // No sparkline: the series would evaluate every rule against every loaded snapshot.
+            onclick: "window.switchAnalysisTab('analysis-tab-diagnostics')",
+            title: 'Rule findings on this snapshot - open the Diagnostics tab',
+        })).join('')}
     </div>`;
     if (series.length < 2) html += '<p class="fleet-hint">Load a folder of snapshots to see how these counts move over time.</p>';
 

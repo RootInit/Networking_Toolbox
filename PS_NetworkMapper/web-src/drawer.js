@@ -694,12 +694,122 @@ window.buildInterfaceView = function(device) {
     return { rows: rows, typeOf: typeOf, ctx: ctx, vlanFilter: vlanFilter, hideDown: hideDown };
 };
 
+// formatAge phrases an elapsed time as an age - "784 days ago" - and every reader of the value below
+// labels it "Inactive for", where that reads "Inactive for 784 days ago". The column wants the bare
+// interval, so the age's phrasing is stripped here rather than in formatAge, which other callers
+// (the capture-age badge) want as an age.
+window.durationWords = function(ms) {
+    var age = window.formatAge(ms);
+    return age === 'just now' ? 'less than a minute' : String(age).replace(/ ago$/, '');
+};
+
 // A down port with no LastFlappedSeconds (an older snapshot, or "Never") is Unknown rather than 0.
 window.inactiveForText = function(intf) {
     if (String(intf.Link).toLowerCase() === "up") return "-";
     var secs = intf.LastFlappedSeconds;
-    return (secs === null || secs === undefined) ? "Unknown" : window.formatAge(secs * 1000);
+    return (secs === null || secs === undefined) ? "Unknown" : window.durationWords(secs * 1000);
 };
+
+// ---- Rule findings on a port (the engine lives in diagnostics.js, section 3) ----
+
+var FINDING_TIER = { error: 'crit', warning: 'warn', info: 'ok' };
+var FINDING_TIER_RANK = { crit: 3, warn: 2, ok: 1 };
+
+// Every finding on one device, the single place the rest of the UI asks. Nothing here evaluates
+// rules: diagnosticsFindingsFor answers out of an evaluation memoised per snapshot, and its index is
+// keyed by port - a device-scoped finding is only reachable with a null port and a port's findings
+// only under that port's own name, so both are asked for and merged on the finding's own key. An
+// absent helper, an unloaded snapshot, or a throw from a partly-initialised engine all degrade to
+// "no findings": the interfaces table and the diagram must still draw.
+window.deviceFindings = function(device) {
+    if (!device || typeof window.diagnosticsFindingsFor !== 'function') return [];
+    if (typeof loadedSnapshots === 'undefined' || !loadedSnapshots) return [];
+    var snapshot = loadedSnapshots[activeSnapshotIndex];
+    if (!snapshot) return [];
+    var ip = String(device.DeviceIP);
+    var out = [], seen = new Set();
+    function ask(port) {
+        var list;
+        try { list = window.diagnosticsFindingsFor(snapshot, ip, port); } catch (e) { return; }
+        (list || []).forEach(function (finding) {
+            if (!finding) return;
+            var key = finding.key || (finding.ruleId + '|' + finding.deviceIp + '|' + finding.port);
+            if (seen.has(key)) return;
+            seen.add(key);
+            out.push(finding);
+        });
+    }
+    ask(null);
+    window.asArray(device.Interfaces).forEach(function (intf) { if (intf && intf.Port) ask(String(intf.Port)); });
+    return out;
+};
+
+// Bare port -> findings. A rule anchor can carry a logical unit; the table's rows never do.
+function groupFindingsByPort(findings) {
+    var byPort = new Map();
+    (findings || []).forEach(function (finding) {
+        if (!finding || finding.port === null || finding.port === undefined) return;
+        var key = window.normalizePort(finding.port);
+        if (!byPort.has(key)) byPort.set(key, []);
+        byPort.get(key).push(finding);
+    });
+    return byPort;
+}
+
+// The collapsed row has space for one badge, so it speaks for the worst finding on the port; the
+// detail strip below lists every one of them.
+function worstFindingTier(findings) {
+    var worst = null;
+    (findings || []).forEach(function (finding) {
+        var tier = finding && FINDING_TIER[finding.severity];
+        if (tier && (!worst || FINDING_TIER_RANK[tier] > FINDING_TIER_RANK[worst])) worst = tier;
+    });
+    return worst;
+}
+
+// Deliberately not diagnostics.js's own evidenceText: that one is private to the rules screen.
+function findingEvidenceText(evidence) {
+    if (evidence === null || evidence === undefined) return '';
+    return Object.keys(evidence).map(function (key) {
+        var value = evidence[key];
+        if (value === null || value === undefined) return key + ': null';
+        // An array of records - dot1x supplicants, MAC-table rows - stringifies to [object Object],
+        // which is the one thing the evidence line must never say.
+        if (Array.isArray(value)) {
+            if (!value.length) return key + ': []';
+            return key + ': ' + value.map(function (entry) {
+                return entry && typeof entry === 'object' ? JSON.stringify(entry) : String(entry);
+            }).join(', ');
+        }
+        if (typeof value === 'object') return key + ': ' + JSON.stringify(value);
+        return key + ': ' + value;
+    }).join('  ·  ');
+}
+
+function portFindingBadge(findings) {
+    var tier = worstFindingTier(findings);
+    if (!tier) return '';
+    var tip = findings.length + ' rule finding' + (findings.length === 1 ? '' : 's') + ' on this port: '
+        + findings.map(f => f.title).join('; ');
+    return `<span class="diag-badge diag-badge-port tier-${tier}" title="${esc(tip)}">${findings.length}</span>`;
+}
+
+function portFindingsDetail(findings) {
+    if (!findings || !findings.length) return '';
+    return `<div class="intf-detail-wide"><label>Findings</label><div class="diag-port-findings">`
+        + findings.map(finding => {
+            var tier = FINDING_TIER[finding.severity] || 'neutral';
+            // stopPropagation: the row this sits under toggles the port on click.
+            var handler = 'event.preventDefault(); event.stopPropagation(); window.showDiagnosticsRule('
+                + JSON.stringify(String(finding.ruleId)) + ');';
+            var evidence = findingEvidenceText(finding.evidence);
+            return `<div class="diag-port-finding tier-${tier}">`
+                + `<a href="#" class="diag-port-rule" onclick="${esc(handler)}" title="${esc(finding.ruleId + ' (' + finding.layer + ')')}">${esc(finding.title)}</a>`
+                + (evidence ? `<span class="diag-port-evidence">${esc(evidence)}</span>` : '')
+                + `</div>`;
+        }).join('')
+        + `</div></div>`;
+}
 
 // The selected row expands into a detail strip plus its client rows, one port at a time.
 window.renderInterfaces = function() {
@@ -712,6 +822,7 @@ window.renderInterfaces = function() {
     var view = window.buildInterfaceView(currentSelectedNodeData);
     var ctx = view.ctx, clientsByPort = ctx.clientsByPort, neighborsByPort = ctx.neighborsByPort;
     var vlanFilter = view.vlanFilter;
+    var findingsByPort = groupFindingsByPort(window.deviceFindings(currentSelectedNodeData));
 
     if (currentSelectedNodeData.Interfaces) {
         var rows = view.rows, typeOf = view.typeOf;
@@ -725,9 +836,10 @@ window.renderInterfaces = function() {
             var ine = encryptorPorts.get(window.normalizePort(intf.Port));
             var wap = accessPointPorts.get(window.normalizePort(intf.Port));
             var desc = (intf.Desc && intf.Desc !== 'Unknown') ? intf.Desc : '';
+            var portFindings = findingsByPort.get(window.normalizePort(intf.Port)) || [];
 
             html += `<tr class="intf-row${selected ? ' selected' : ''}" data-port="${esc(portName)}" tabindex="0" role="button" aria-pressed="${selected}" onclick="window.selectInterfacePort(this.dataset.port, {source:'table'})" onkeydown="window.activateOnKey(event, () => window.selectInterfacePort(this.dataset.port, {source:'table'}))">
-                <td><span class="intf-chev">&#9656;</span><b>${esc(intf.Port)}</b></td>
+                <td><span class="intf-chev">&#9656;</span><b>${esc(intf.Port)}</b>${portFindingBadge(portFindings)}</td>
                 <td class="intf-type"><span class="badge ${type.badge}">${type.label}</span>${type.detailHtml}${chain ? ' ' + window.renderDaisyChainBadge(chain) : ''}${ine ? ' ' + window.renderEncryptorBadge(ine) : ''}${wap ? ' ' + window.renderAccessPointBadge(wap) : ''}</td>
                 <td><span class="badge ${linkBadge}">${esc(intf.Admin)}/${esc(intf.Link)}</span></td>
                 <td class="intf-desc" title="${esc(desc)}">${esc(desc)}</td>
@@ -758,6 +870,7 @@ window.renderInterfaces = function() {
                 ${neighbor ? `<div><label>LLDP neighbour</label>${esc(neighbor.Hostname || 'Unknown')} <span class="intf-remote">${esc(neighbor.ManagementIP || '')} ${esc(neighbor.RemotePort || '')}</span></div>` : ''}
                 <div class="intf-detail-wide"><label>Description</label>${desc ? esc(desc) : '<span class="intf-type-detail">none configured</span>'}</div>
                 <div class="intf-detail-wide"><label>Clients</label>${portClients.length ? portClients.length + ' learned on this port' + (vlanFilter !== "ALL" ? ' (VLAN filter applied)' : '') : '<span class="intf-type-detail">none learned</span>'}</div>
+                ${portFindingsDetail(portFindings)}
             </div></td></tr>`;
             portClients.forEach(c => { html += renderClientSubRow(c, daisyChains, accessPointPorts); });
         });

@@ -23,6 +23,7 @@ function load({ hideDown = false, vlan = 'ALL', sortColumn = null, sortDir = 1 }
     pick(/function buildPortModes\(device\)[\s\S]*?\n\}/),
     pick(/function classifyInterface\([\s\S]*?\n\}/),
     pick(/window\.buildInterfaceView = function[\s\S]*?\n\};/),
+    pick(/window\.durationWords = function[\s\S]*?\n\};/),
     pick(/window\.inactiveForText = function[\s\S]*?\n\};/),
     `interfaceSortState.column = ${JSON.stringify(sortColumn)}; interfaceSortState.dir = ${sortDir};`,
     'return { buildInterfaceView: window.buildInterfaceView, inactiveForText: window.inactiveForText };',

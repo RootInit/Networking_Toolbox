@@ -436,6 +436,13 @@ window.autoloadLastScan = async function() {
 };
 
 document.addEventListener('DOMContentLoaded', async function() {
+    // Before anything renders: loadSettings() is synchronous and silently returns defaults until the
+    // config has arrived, so a dashboard built first would answer with no allowed scopes and the
+    // default thresholds. noPrompt keeps the preload silent - no dialog, no status note - and leaves
+    // the gate closed for the Settings/Map paths if an encrypted config needs a password.
+    if (typeof window.ensureConfigLoaded === 'function') {
+        await window.ensureConfigLoaded({ noPrompt: true }).catch(function () {});
+    }
     // resumeScanIfInProgress must be awaited first: autoloadLastScan would otherwise race a running
     // scan and paint a stale snapshot plus a false "Success!" over the live poll.
     var resumed = false;

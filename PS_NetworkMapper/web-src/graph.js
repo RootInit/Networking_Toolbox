@@ -12,6 +12,87 @@ var diagramSizedWhileHidden = false;
 // render of an instance fits - a cluster expand or setting change must keep the user's pan/zoom.
 var fitOnNextRender = false;
 
+// Devices carrying an error-severity rule finding, marked with a border and never with a fill: the
+// legend's fills already mean scanned / virtual chassis / unscanned / collapsed, and a second colour
+// scheme over them would make a node's state unreadable. Rebuilt per render rather than watched,
+// because the evaluation behind it is memoised per snapshot inside diagnostics.js.
+var DIAG_ERROR_BORDER = '#c0392b';
+var DIAG_ERROR_BORDER_WIDTH = 4;
+var diagnosticErrorIps = new Set();
+
+function baseNodeColor(meta) {
+    if (!meta || !meta.scanned) return { background: '#E8E8E8', border: '#B0B0B0' };
+    return meta.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' };
+}
+
+// The deferred callback repaints, which lands back here, so a snapshot whose evaluation never caches
+// would schedule an idle pass per repaint forever. One pass may be in flight at a time, and a
+// snapshot gets a bounded number of them - a rescan invalidates the cache and legitimately needs
+// another, an evaluation that never caches must not spin.
+var MARK_DEFER_ATTEMPTS = 3;
+var markDeferrals = new WeakMap();   // snapshot -> {pending: bool, attempts: n}
+
+// Through the drawer's adapter, which owns the "no engine, no snapshot" fallbacks and the merge of
+// the findings index's device- and port-scoped answers.
+function computeDiagnosticErrorIps() {
+    var found = new Set();
+    if (typeof window.deviceFindings !== 'function') return found;
+    // The diagram is the default view, so this runs at page load, where a cold fleet-scale evaluation
+    // is a second of dead page with nowhere to put a spinner. Draw unmarked and repaint from the idle
+    // pass instead; a warm snapshot answers here and now.
+    var snapshot = (typeof loadedSnapshots !== 'undefined' && loadedSnapshots[activeSnapshotIndex]) || null;
+    if (snapshot && window.diagnosticsReady && !window.diagnosticsReady(snapshot)) {
+        var state = markDeferrals.get(snapshot) || { pending: false, attempts: 0 };
+        if (!state.pending && state.attempts < MARK_DEFER_ATTEMPTS && window.whenDiagnosticsReady) {
+            state.pending = true;
+            state.attempts += 1;
+            markDeferrals.set(snapshot, state);
+            window.whenDiagnosticsReady(snapshot, function () {
+                state.pending = false;
+                window.refreshDiagnosticMarks();
+            });
+        }
+        return found;
+    }
+    if (snapshot) markDeferrals.delete(snapshot);   // evaluated: a later rescan starts fresh
+    (globalTopologyData || []).forEach(function (device) {
+        if (!device || !device.DeviceIP) return;
+        var findings = window.deviceFindings(device) || [];
+        if (findings.some(function (f) { return f && f.severity === 'error'; })) found.add(String(device.DeviceIP));
+    });
+    return found;
+}
+
+// Applied wherever a device node's colour is written - the initial render, the VLAN filter's
+// wholesale rewrite, a post-rescan refresh - so no repaint can quietly drop the mark.
+function applyDiagnosticMark(row) {
+    var marked = diagnosticErrorIps.has(String(row.id));
+    row.borderWidth = marked ? DIAG_ERROR_BORDER_WIDTH : 1;
+    // Both the tooltip and the border are rewritten rather than appended to, so a node that stops
+    // carrying an error loses the mark and keeps the expand hint on the next repaint.
+    var hint = expandedNodes.has(String(row.id)) ? 'Double-click to collapse' : null;
+    row.title = marked ? ((hint ? hint + '\n' : '') + 'Rule errors fired on this device') : hint;
+    if (marked) row.color = Object.assign({}, row.color, { border: DIAG_ERROR_BORDER });
+    return row;
+}
+
+// Re-reads the findings and repaints the borders without rebuilding the graph, so the user's pan,
+// zoom and expansion survive it.
+window.refreshDiagnosticMarks = function() {
+    diagnosticErrorIps = computeDiagnosticErrorIps();
+    if (!nodesDataset) return diagnosticErrorIps.size;
+    var updates = [];
+    nodesDataset.get().forEach(function (node) {
+        if (node.isCluster) return;
+        updates.push(applyDiagnosticMark({ id: node.id, color: baseNodeColor(allNodeMeta.get(node.id)) }));
+    });
+    nodesDataset.update(updates);
+    // The VLAN filter's own node styling is what was just overwritten, so hand the diagram back.
+    var vlanFilterEl = document.getElementById('vlanFilter');
+    if (vlanFilterEl && vlanFilterEl.value !== 'ALL') window.applyVlanFilter();
+    return diagnosticErrorIps.size;
+};
+
 // Read live from the DOM: the first render after page load can precede the input's change event.
 function getClusterThreshold() {
     var el = document.getElementById('clusterThreshold');
@@ -42,6 +123,7 @@ window.__debug = {
     get graphRoot() { return graphRoot; },
     get primaryTree() { return primaryTree; },
     get clusterThreshold() { return getClusterThreshold(); },
+    get diagnosticErrorIps() { return diagnosticErrorIps; },
 };
 
 // A failed vis.js load surfaces here rather than as a cryptic ReferenceError at first use.
@@ -169,6 +251,7 @@ async function doRenderVisibleGraph() {
         // buildSwitchMap ran during the await, so the graph state no longer matches `visible`.
         if (myGeneration !== renderGeneration) return;
 
+        diagnosticErrorIps = computeDiagnosticErrorIps();
         nodesDataset.clear(); edgesDataset.clear();
 
         // Added in one call each: vis redraws synchronously per dataset change and queues a repeat
@@ -179,15 +262,13 @@ async function doRenderVisibleGraph() {
             var pos = positions.get(id) || { x: 0, y: 0 };
             var meta = allNodeMeta.get(id);
             if (meta) {
-                nodeRows.push({
+                nodeRows.push(applyDiagnosticMark({
                     id: id, label: meta.label, shape: meta.shape, isStack: meta.isStack,
-                    color: meta.scanned
-                        ? (meta.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' })
-                        : { background: '#E8E8E8', border: '#B0B0B0' },
+                    color: baseNodeColor(meta),
                     font: { multi: true, bold: true, color: meta.scanned ? 'black' : '#666666' },
                     vlanCache: meta.vlanCache, x: pos.x, y: pos.y, physics: false,
                     title: expandedNodes.has(id) ? 'Double-click to collapse' : undefined,
-                });
+                }));
             } else {
                 var cluster = visible.clusters.get(id);
                 nodeRows.push({
@@ -294,11 +375,11 @@ window.applyVlanFilter = function() {
 
         if (!scannedIps.has(String(node.id))) {
             // Unscanned placeholders stay gray; the filter can only dim them further.
-            nodeUpdates.push({ id: node.id, color: { background: '#E8E8E8', border: '#B0B0B0' }, font: { color: matchesVlan ? '#666666' : '#dddddd' } });
+            nodeUpdates.push(applyDiagnosticMark({ id: node.id, color: { background: '#E8E8E8', border: '#B0B0B0' }, font: { color: matchesVlan ? '#666666' : '#dddddd' } }));
         } else if (matchesVlan) {
-            nodeUpdates.push({ id: node.id, color: node.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' }, font: { color: 'black' } });
+            nodeUpdates.push(applyDiagnosticMark({ id: node.id, color: node.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' }, font: { color: 'black' } }));
         } else {
-            nodeUpdates.push({ id: node.id, color: { background: '#f2f2f2', border: '#e6e6e6' }, font: { color: '#cccccc' } });
+            nodeUpdates.push(applyDiagnosticMark({ id: node.id, color: { background: '#f2f2f2', border: '#e6e6e6' }, font: { color: '#cccccc' } }));
         }
     });
     nodesDataset.update(nodeUpdates);
@@ -347,12 +428,12 @@ window.refreshNodeVisual = function(ip) {
 
     if (nodesDataset && nodesDataset.get(switchIp)) {
         // Always scanned:true, so this also promotes a gray unscanned placeholder.
-        nodesDataset.update({
+        nodesDataset.update(applyDiagnosticMark({
             id: switchIp, label: meta.label, shape: meta.shape, isStack: meta.isStack,
-            color: meta.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' },
+            color: baseNodeColor(meta),
             font: { multi: true, bold: true, color: 'black' },
             vlanCache: meta.vlanCache,
-        });
+        }));
     }
 };
 

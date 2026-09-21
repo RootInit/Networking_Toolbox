@@ -11,8 +11,9 @@
 //     device-to-device answer is clean up to the last switch even when the endpoint's own access port is
 //     not in the VLAN, which is the gap item 14 exists to close.
 //
-// Rendering is pure-function-first (groupFindings, missingHistogram, pathPanelModel) so the summaries
-// can be tested without a DOM; only the paint below touches the document.
+// Rendering is pure-function-first (groupFindings, missingHistogram, pathPanelModel, reclaimRollup,
+// findingDelta, humaniseNote) so the summaries can be tested without a DOM; only the paint below
+// touches the document.
 
 // Rule severities are `error` / `warning` / `info`; the dashboard's bars and badges speak
 // `crit` / `warn` / `ok`. `info` is new to the UI with the L2 rules (`neighbour-never-scanned`) and is
@@ -20,6 +21,14 @@
 var DIAG_TIER = { error: 'crit', warning: 'warn', info: 'ok' };
 var DIAG_SEVERITY_ORDER = ['error', 'warning', 'info'];
 var DIAG_SEVERITY_LABEL = { error: 'Error', warning: 'Warning', info: 'Info' };
+
+// Self-contained so the pure functions below lift cleanly into a DOM-free test; window.asArray is the
+// same normalisation and stays the one the DOM paths use.
+function diagList(value) {
+    if (Array.isArray(value)) return value.filter(function (item) { return item !== null && item !== undefined; });
+    if (value === null || value === undefined) return [];
+    return [value];
+}
 
 // Findings by severity, then by rule, each rule keeping its own findings. Order is fixed rather than
 // insertion-dependent so two renders of one snapshot cannot differ.
@@ -84,6 +93,116 @@ function missingHistogram(result) {
         });
     });
     return rows.sort(function (x, y) { return y.notEvaluated - x.notEvaluated || (x.ruleId < y.ruleId ? -1 : 1); });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Machine tokens into sentences
+// ---------------------------------------------------------------------------------------------
+
+// The engine's notes, reasons and resolution statuses are kebab-case identifiers: stable, greppable and
+// meaningless to a reader. Ordered patterns rather than a flat lookup, because most of them carry a
+// payload (`one-sided-lldp:ldp-only`, `prefix-held-by-3-devices`, `endpoint-<hop note>:<ip> <port>`).
+// An unmapped token falls through to itself - a token that is new must never be swallowed.
+// Juniper prints the STP role abbreviated, and the token carries whatever was printed.
+var DIAG_ROLE_WORD = {
+    designated: 'designated', desg: 'designated', root: 'root',
+    alternate: 'alternate', alt: 'alternate', backup: 'backup', bkup: 'backup',
+};
+
+var DIAG_NOTE_PATTERNS = [
+    [/^vlan-membership-not-captured$/, function () {
+        return 'VLAN membership was not captured on this link, so the hop was not filtered by VLAN.'; }],
+    [/^stp-section-not-captured$/, function () {
+        return 'The spanning-tree section was not captured on this link, so the hop was not filtered by STP state.'; }],
+    [/^no-stp-instance-for-vlan$/, function () {
+        return 'No spanning-tree instance covers this VLAN, so nothing pruned this hop.'; }],
+    [/^stp-scope-not-per-vlan$/, function () {
+        return 'Spanning tree runs one instance across all VLANs here (RSTP), so its state is not per-VLAN evidence.'; }],
+    [/^mstp-vlan-to-instance-map-not-parsed$/, function () {
+        return 'MSTP is in use and the VLAN-to-instance map is not parsed, so the instance cannot be attributed to this VLAN.'; }],
+    [/^stp-state-unreadable$/, function () {
+        return 'The spanning-tree state is neither forwarding nor blocking, so it could not be read.'; }],
+    [/^one-sided-lldp:(.+)$/, function (m) {
+        return 'Only one end of this link reported the neighbour (' + m[1] + ').'; }],
+    [/^both-ends-(.+)$/, function (m) {
+        return 'Both ends claim the ' + (DIAG_ROLE_WORD[m[1]] || m[1]) + ' role in this instance, which a converged instance cannot have.'; }],
+    [/^capture-spread-exceeds-mac-aging$/, function () {
+        return 'The devices on this path were captured further apart than the MAC aging time, so their tables were not read at comparable moments.'; }],
+    [/^mac-evidence-contradicts-path$/, function () {
+        return 'The forwarding plane disagrees with this path: an endpoint MAC is not learned on the port the path says it should be.'; }],
+    [/^mac-evidence-stale$/, function () {
+        return 'That contradiction may be a capture-time artefact - the two tables were read more than one aging interval apart.'; }],
+    [/^no-vlan-given$/, function () {
+        return 'No VLAN tag was given, and the sightings did not agree on exactly one to infer.'; }],
+    [/^unknown-device:(.+)$/, function (m) {
+        return m[1] + ' is not a device in this snapshot.'; }],
+    [/^unknown-port:(.+)$/, function (m) {
+        return 'No such port in this snapshot: ' + m[1] + '.'; }],
+    [/^endpoint-scan-partial:(.+)$/, function (m) {
+        return m[1] + ' was only partially scanned, so its own end of every hop is unreadable.'; }],
+    [/^endpoint-scan-failed:(.+)$/, function (m) {
+        return m[1] + ' could not be scanned, so its own end of every hop is unreadable.'; }],
+    [/^device-scan-partial:(.+)$/, function (m) {
+        return m[1] + ' was only partially scanned.'; }],
+    [/^device-scan-failed:(.+)$/, function (m) {
+        return m[1] + ' could not be scanned.'; }],
+    [/^endpoint-not-in-snapshot$/, function () {
+        return 'An endpoint is not a device in this snapshot.'; }],
+    [/^terminal$/, function () { return 'The topology ends before the far endpoint is reached.'; }],
+    [/^disconnected$/, function () {
+        return 'The two ends are in different pieces of the graph once this VLAN and STP have pruned it.'; }],
+    [/^mac-on-two-ports-of-(.+)$/, function (m) {
+        return 'This MAC is learned on more than one access port of ' + m[1] + '.'; }],
+    [/^ip-claimed-by-(\d+)-macs$/, function (m) {
+        return 'This address is claimed by ' + m[1] + ' MAC addresses.'; }],
+    [/^identifier-matches-(\d+)-devices$/, function (m) {
+        return 'This identifier matches ' + m[1] + ' devices.'; }],
+    [/^not-an-ipv4-address$/, function () { return 'That is not an IPv4 address, so no prefix could be searched.'; }],
+    [/^no-crawled-device-holds-a-prefix-containing-this-address$/, function () {
+        return 'No crawled device holds a configured prefix containing this address.'; }],
+    [/^prefix-held-by-(\d+)-devices$/, function (m) {
+        return m[1] + ' devices hold a configured prefix containing this address.'; }],
+    [/^vrrp-virtual-mac-present:(.+)$/, function (m) {
+        return 'A VRRP virtual MAC is in the tables (VRID ' + m[1] + '), so the L3 hop is one of several routers.'; }],
+    // pathPanelModel's own refusals, carrying the resolver status that produced them.
+    [/^(from|to)-endpoint-(.+)$/, function (m) {
+        var phrase = {
+            ambiguous: 'resolved to more than one place; name the switch and port to settle it',
+            'not-found': 'was not found anywhere in this snapshot',
+            'transit-only': 'was only seen in transit, with no access port to place it on',
+        }[m[2]];
+        return phrase ? 'The ' + m[1] + ' endpoint ' + phrase + '.' : null;
+    }],
+    // Last, because it is the general shape: a hop-level note re-emitted about one end of the path,
+    // with the switch and port it is about after the colon. Unmapped inside means unmapped outside.
+    [/^endpoint-(.+?):(.+)$/, function (m) {
+        var inner = humaniseNote(m[1]);
+        return inner === null ? null : 'At ' + m[2].replace('|', ' ') + ': ' + inner;
+    }],
+];
+
+// The sentence for a token, or null when nothing maps it.
+function humaniseNote(token) {
+    var text = String(token === null || token === undefined ? '' : token);
+    for (var i = 0; i < DIAG_NOTE_PATTERNS.length; i++) {
+        var match = DIAG_NOTE_PATTERNS[i][0].exec(text);
+        if (!match) continue;
+        var sentence = DIAG_NOTE_PATTERNS[i][1](match);
+        if (sentence !== null && sentence !== undefined) return sentence;
+    }
+    return null;
+}
+
+// Both facts on screen: the sentence for the reader and the token beside it, because the token is what
+// an operator greps for in the spec and in a bug report.
+function noteHtml(token) {
+    var sentence = humaniseNote(token);
+    if (sentence === null) return '<code class="diag-token">' + esc(token) + '</code>';
+    return '<span title="' + esc(token) + '">' + esc(sentence) + '</span> <code class="diag-token">' + esc(token) + '</code>';
+}
+
+function notesHtml(tokens) {
+    return diagList(tokens).map(noteHtml).join(' &middot; ');
 }
 
 // Memoised per snapshot object: a fleet-scale evaluation builds the port graph and every fleet-level
@@ -158,19 +277,35 @@ function reclaimModel(snapshot) {
     var rows = [];
     var byKey = new Map();
     built.byIp.forEach(function (key, ip) { byKey.set(key, ip); });
+    var hostnames = hostnameIndex(snapshot);
+    var devices = new Map();
     built.index.forEach(function (result, key) {
         counts[result.state] = (counts[result.state] || 0) + 1;
-        if (RECLAIM_STATES.indexOf(result.state) === -1) return;
         var deviceKey = key.slice(0, key.lastIndexOf('|'));
         var ip = byKey.get(deviceKey);
         if (!ip) return;      // a device in an earlier snapshot that is not in this one
-        rows.push({
-            deviceIp: ip, port: result.port, state: result.state,
+        if (!devices.has(ip)) {
+            devices.set(ip, {
+                deviceIp: ip, hostname: hostnames.get(ip) || null,
+                totalPorts: 0, candidateCount: 0, stateCounts: {}, candidates: [],
+            });
+        }
+        var device = devices.get(ip);
+        // Every port the device has in this window, not only the candidates: "44 of 48" is the sentence
+        // that tells a nearly-dark switch from a busy one with a few spare jacks.
+        device.totalPorts += 1;
+        device.stateCounts[result.state] = (device.stateCounts[result.state] || 0) + 1;
+        if (RECLAIM_STATES.indexOf(result.state) === -1) return;
+        var row = {
+            deviceIp: ip, hostname: device.hostname, port: result.port, state: result.state,
             notAfter: result.lastActive.notAfter, resolution: result.resolution,
             confidence: result.confidence,
             evidence: result.evidence.map(function (e) { return e.source + ': ' + e.detail; }),
             caveats: result.caveats,
-        });
+        };
+        rows.push(row);
+        device.candidates.push(row);
+        device.candidateCount += 1;
     });
     // Never-used first, then the oldest bound - which is the order an operator works down the list in.
     rows.sort(function (x, y) {
@@ -178,12 +313,91 @@ function reclaimModel(snapshot) {
         if (rank !== 0) return rank;
         return (x.notAfter === null ? -1 : x.notAfter) - (y.notAfter === null ? -1 : y.notAfter);
     });
-    return { counts: counts, rows: rows };
+    devices.forEach(function (device) { device.candidates.sort(reclaimPortOrder); });
+    return { counts: counts, rows: rows, devices: Array.from(devices.values()) };
 }
+
+function reclaimPortOrder(x, y) {
+    var rank = RECLAIM_STATES.indexOf(x.state) - RECLAIM_STATES.indexOf(y.state);
+    if (rank !== 0) return rank;
+    return x.port < y.port ? -1 : x.port > y.port ? 1 : 0;
+}
+
+var RECLAIM_SORTS = {
+    candidates: function (x, y) { return y.candidateCount - x.candidateCount || (x.deviceIp < y.deviceIp ? -1 : 1); },
+    fraction: function (x, y) {
+        return (y.candidateCount / y.totalPorts) - (x.candidateCount / x.totalPorts)
+            || y.candidateCount - x.candidateCount || (x.deviceIp < y.deviceIp ? -1 : 1);
+    },
+    oldest: function (x, y) { return reclaimOldestBound(x) - reclaimOldestBound(y) || (x.deviceIp < y.deviceIp ? -1 : 1); },
+    device: function (x, y) { return reclaimDeviceName(x) < reclaimDeviceName(y) ? -1 : 1; },
+};
+
+// An unbounded "never used" sorts before any dated bound: it is the oldest claim the evidence supports.
+function reclaimOldestBound(device) {
+    var oldest = Infinity;
+    device.candidates.forEach(function (row) {
+        var value = row.notAfter === null ? -Infinity : row.notAfter;
+        if (value < oldest) oldest = value;
+    });
+    return oldest;
+}
+
+function reclaimDeviceName(device) {
+    return String(device.hostname && device.hostname !== 'Unknown' ? device.hostname : device.deviceIp).toLowerCase();
+}
+
+// The list an operator actually works down: one row per device, filtered to one state when asked, and
+// ordered by whichever question is being answered. Devices with nothing left after the filter are gone
+// rather than shown as a zero - a filter that leaves 300 empty rows is not a filter.
+function reclaimRollup(model, filter, sort) {
+    var wanted = RECLAIM_STATES.indexOf(filter) === -1 ? null : filter;
+    var devices = (model.devices || []).map(function (device) {
+        var candidates = wanted === null ? device.candidates
+            : device.candidates.filter(function (row) { return row.state === wanted; });
+        return {
+            deviceIp: device.deviceIp, hostname: device.hostname, totalPorts: device.totalPorts,
+            stateCounts: device.stateCounts, candidates: candidates, candidateCount: candidates.length,
+        };
+    }).filter(function (device) { return device.candidateCount > 0; });
+    devices.sort(RECLAIM_SORTS[sort] || RECLAIM_SORTS.candidates);
+    return devices;
+}
+
+var RECLAIM_CSV_HEADER = ['Device IP', 'Hostname', 'Port', 'State', 'Bound (ISO)', 'Resolution (s)',
+    'Confidence', 'Evidence', 'Caveats'];
+
+// Every candidate, never the capped or filtered page: a work list that silently stops at the screen's
+// edge is the failure this export exists to fix.
+function reclaimCsvRows(model) {
+    return [RECLAIM_CSV_HEADER].concat((model.rows || []).map(function (row) {
+        return [
+            row.deviceIp,
+            row.hostname && row.hostname !== 'Unknown' ? row.hostname : '-',
+            row.port,
+            row.state,
+            row.notAfter === null ? 'unbounded' : new Date(row.notAfter).toISOString(),
+            row.resolution === null || row.resolution === undefined ? 'unbounded' : String(row.resolution),
+            row.confidence,
+            row.evidence.join(' | '),
+            row.caveats.join(' | '),
+        ];
+    }));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The evaluation, its identity, and what is new since the previous crawl
+// ---------------------------------------------------------------------------------------------
 
 function allowedScopesNow() {
     var settings = window.loadSettings ? window.loadSettings() : {};
     return window.asArray(settings.allowedScopes);
+}
+
+function diagnosticsCached(snapshot) {
+    if (!snapshot) return false;
+    var cached = diagnosticsCache.get(snapshot);
+    return !!(cached && cached.allowedScopes.join(',') === allowedScopesNow().join(','));
 }
 
 function diagnosticsFor(snapshot) {
@@ -196,12 +410,122 @@ function diagnosticsFor(snapshot) {
     var result = window.Rules.evaluate(
         { Topology: snapshot.topology, ScanTimestamp: snapshot.scanTimestamp },
         { records: false, allowedScopes: scopes.length ? scopes : null });
-    var bundle = { result: result, graph: result.graph, allowedScopes: scopes };
+    var bundle = { result: result, graph: result.graph, allowedScopes: scopes, byDevice: null, counts: null };
     diagnosticsCache.set(snapshot, bundle);
     return bundle;
 }
 
-function portLink(ip, port, text) {
+// The snapshot immediately before the one on screen, by capture time rather than by load order: the
+// list is ordered by whichever files the operator picked, and "previous" is a fact about the crawl.
+function previousSnapshotOf(snapshot) {
+    if (!snapshot) return null;
+    var until = Date.parse(snapshot.scanTimestamp);
+    if (!isFinite(until)) return null;
+    var best = null;
+    var bestTime = -Infinity;
+    loadedSnapshots.forEach(function (candidate) {
+        if (candidate === snapshot) return;
+        var time = Date.parse(candidate.scanTimestamp);
+        if (!isFinite(time) || time >= until) return;
+        if (time > bestTime) { bestTime = time; best = candidate; }
+    });
+    return best;
+}
+
+// Why a finding's absence from the other snapshot proves nothing. A rule that never evaluated a subject
+// there produces no finding, exactly as a rule that evaluated it and passed does (section 2.4) - and
+// reporting the first as a fixed fault is how a truncated capture becomes a clean bill of health.
+function comparabilityGap(other, devicesByIp, finding) {
+    var device = devicesByIp.get(String(finding.deviceIp));
+    if (!device) return 'device-absent';
+    if (String(device.ScanStatus) !== 'Ok') return 'scan-' + String(device.ScanStatus || 'unknown').toLowerCase();
+    var stats = (other.stats || {})[finding.ruleId];
+    if (!stats) return 'rule-not-run';
+    var sections = diagList(device.SectionsCaptured).map(String);
+    var missing = Object.keys(stats.missing || {});
+    for (var i = 0; i < missing.length; i++) {
+        // `far.section:` is the same datum read from the other end of an edge; this device's own capture
+        // is the only thing checkable here, so an edge rule's gap is reported coarsely rather than not.
+        var match = /^(?:far\.)?section:(.+)$/.exec(missing[i]);
+        if (match && sections.indexOf(match[1]) === -1) return 'section-not-captured:' + match[1];
+    }
+    return null;
+}
+
+// What is new since the previous crawl, and what stopped being reported. Identity is rules.js's own
+// finding key - ruleId, device and port - so an edge seen from both ends stays one finding.
+//
+// `current` and `previous` are each { result, devices }. Anything whose absence is explained by a gap
+// in the other capture lands in notComparable rather than in appeared or resolved.
+function findingDelta(current, previous) {
+    var index = function (devices) {
+        var byIp = new Map();
+        diagList(devices).forEach(function (device) { byIp.set(String(device.DeviceIP), device); });
+        return byIp;
+    };
+    var currentDevices = index(current.devices);
+    var previousDevices = index(previous.devices);
+    var currentFindings = diagList(current.result.findings);
+    var previousFindings = diagList(previous.result.findings);
+    var currentKeys = new Set(currentFindings.map(function (f) { return f.key; }));
+    var previousKeys = new Set(previousFindings.map(function (f) { return f.key; }));
+
+    var delta = { appeared: [], resolved: [], notComparable: [] };
+    currentFindings.forEach(function (finding) {
+        if (previousKeys.has(finding.key)) return;
+        var gap = comparabilityGap(previous.result, previousDevices, finding);
+        if (gap) delta.notComparable.push({ finding: finding, direction: 'appeared', reason: gap });
+        else delta.appeared.push(finding);
+    });
+    previousFindings.forEach(function (finding) {
+        if (currentKeys.has(finding.key)) return;
+        var gap = comparabilityGap(current.result, currentDevices, finding);
+        if (gap) delta.notComparable.push({ finding: finding, direction: 'resolved', reason: gap });
+        else delta.resolved.push(finding);
+    });
+    var order = function (x, y) { return x.key < y.key ? -1 : x.key > y.key ? 1 : 0; };
+    delta.appeared.sort(order);
+    delta.resolved.sort(order);
+    delta.notComparable.sort(function (x, y) { return order(x.finding, y.finding); });
+    return delta;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Identity: one presentation of a device, everywhere on this screen
+// ---------------------------------------------------------------------------------------------
+
+var hostnameCache = new WeakMap();
+// Set at the top of every paint so the renderers below can name a device the resolver handed them as a
+// bare address. One screen, one identity: a hop table that says `uw-cdh-acc01` beside an endpoint table
+// that says `10.20.1.10` makes the reader prove they are the same box.
+var currentHostnames = new Map();
+
+function hostnameIndex(snapshot) {
+    if (!snapshot) return new Map();
+    var cached = hostnameCache.get(snapshot);
+    if (cached) return cached;
+    var byIp = new Map();
+    (snapshot.topology || []).forEach(function (device) {
+        byIp.set(String(device.DeviceIP), device.Hostname === undefined ? null : device.Hostname);
+    });
+    hostnameCache.set(snapshot, byIp);
+    return byIp;
+}
+
+function hostnameFor(ip) {
+    var name = currentHostnames.get(String(ip));
+    return name === undefined ? null : name;
+}
+
+// "Unknown" is the crawler's placeholder for a hostname it never read, so it is an absent name and not
+// a name - printing it would replace a usable address with a word.
+function identityHtml(ip, hostname) {
+    var name = hostname === undefined ? hostnameFor(ip) : hostname;
+    if (!name || name === 'Unknown') return esc(String(ip));
+    return esc(String(name)) + ' <span class="diag-dim">(' + esc(String(ip)) + ')</span>';
+}
+
+function portLink(ip, port, innerHtml) {
     var focus = port ? ', {port: ' + JSON.stringify(String(port)) + '}' : '';
     var tab = port ? "'tab-interfaces'" : 'null';
     // The handler is JavaScript inside a double-quoted attribute, so it is escaped like any other value:
@@ -209,7 +533,19 @@ function portLink(ip, port, text) {
     // handler that only fails when someone clicks it.
     var handler = 'event.preventDefault(); window.goToSearchResult(' + JSON.stringify(String(ip))
         + ', ' + tab + ', activeSnapshotIndex' + focus + ');';
-    return '<a href="#" class="diag-link" onclick="' + esc(handler) + '">' + esc(text) + '</a>';
+    return '<a href="#" class="diag-link" onclick="' + esc(handler) + '">' + innerHtml + '</a>';
+}
+
+function deviceLink(ip, hostname) {
+    return portLink(ip, null, identityHtml(ip, hostname));
+}
+
+function devicePortLink(ip, port, hostname) {
+    return portLink(ip, port, identityHtml(ip, hostname) + ' <code>' + esc(String(port)) + '</code>');
+}
+
+function portOnlyLink(ip, port) {
+    return portLink(ip, port, '<code>' + esc(String(port)) + '</code>');
 }
 
 function evidenceText(evidence) {
@@ -224,20 +560,149 @@ function evidenceText(evidence) {
     return parts.join('  ·  ');
 }
 
+// ---------------------------------------------------------------------------------------------
+// What another panel can ask of this one
+// ---------------------------------------------------------------------------------------------
+
+// Findings for one device. Three readings, because "the device's findings" is two different questions:
+//
+//   port omitted -> every finding anchored on the device, port-scoped and device-scoped alike
+//   port null    -> the DEVICE-scoped ones only (rules.js's `scope: 'device'`, anchored with a null port)
+//   port named   -> the findings on that port
+window.diagnosticsFindingsFor = function (snapshot, deviceIp, port) {
+    if (!snapshot || !snapshot.topology || !window.Rules) return [];
+    var bundle = diagnosticsFor(snapshot);
+    if (!bundle) return [];
+    if (!bundle.byDevice) {
+        bundle.byDevice = new Map();
+        diagList(bundle.result.findings).forEach(function (finding) {
+            var key = String(finding.deviceIp);
+            if (!bundle.byDevice.has(key)) bundle.byDevice.set(key, []);
+            bundle.byDevice.get(key).push(finding);
+        });
+    }
+    var list = bundle.byDevice.get(String(deviceIp)) || [];
+    // A copy, so a caller sorting or splicing what it was handed cannot edit the memoised index.
+    if (arguments.length < 3 || port === undefined) return list.slice();
+    if (port === null) {
+        return list.filter(function (finding) { return finding.port === null || finding.port === undefined; });
+    }
+    return list.filter(function (finding) { return String(finding.port) === String(port); });
+};
+
+// Whether the helpers above can answer without running a fleet-scale evaluation first.
+window.diagnosticsReady = function (snapshot) {
+    return !!(snapshot && snapshot.topology && window.Rules && diagnosticsCached(snapshot));
+};
+
+// For a caller on the critical path - the diagram renders at page load, and a cold evaluation there is
+// a second of dead page with nowhere to put a spinner. Ask this first, draw without the findings when
+// it says no, and redraw in the callback once the evaluation has happened off the critical path.
+var diagnosticsWaiting = new WeakMap();
+
+window.whenDiagnosticsReady = function (snapshot, callback) {
+    if (!snapshot || !snapshot.topology || !window.Rules) return false;
+    if (diagnosticsCached(snapshot)) {
+        if (callback) callback(snapshot);
+        return true;
+    }
+    var waiting = diagnosticsWaiting.get(snapshot);
+    if (waiting) {
+        if (callback) waiting.push(callback);
+        return false;
+    }
+    waiting = callback ? [callback] : [];
+    diagnosticsWaiting.set(snapshot, waiting);
+    var idle = window.requestIdleCallback ? window.requestIdleCallback.bind(window)
+        : function (fn) { return setTimeout(fn, 1); };
+    idle(function () {
+        diagnosticsWaiting.delete(snapshot);
+        diagnosticsFor(snapshot);
+        waiting.forEach(function (fn) { fn(snapshot); });
+    });
+    return false;
+};
+
+window.diagnosticsCounts = function (snapshot) {
+    if (!snapshot || !snapshot.topology || !window.Rules) return null;
+    var bundle = diagnosticsFor(snapshot);
+    if (!bundle) return null;
+    if (!bundle.counts) {
+        var counts = { error: 0, warning: 0, info: 0 };
+        diagList(bundle.result.findings).forEach(function (finding) {
+            if (counts[finding.severity] === undefined) counts[finding.severity] = 0;
+            counts[finding.severity] += 1;
+        });
+        bundle.counts = counts;
+    }
+    // A copy, so a caller cannot edit the memoised evaluation by editing what it was handed.
+    return { error: bundle.counts.error, warning: bundle.counts.warning, info: bundle.counts.info };
+};
+
+// ---------------------------------------------------------------------------------------------
+// Paint
+// ---------------------------------------------------------------------------------------------
+
+// A cold fleet-scale evaluation is ~1 s at 350 devices, synchronous, and the tab re-renders on every
+// activation. The sequence number is what a deferred paint checks before it writes: a second activation
+// or a snapshot switch while the engine was running makes the first paint an answer to the old question.
+var diagRenderSeq = 0;
+// The rendered bands, so a <details> can fill its own rows on first open instead of 852 rows going into
+// the DOM eagerly inside boxes nobody opened.
+var diagRuleFindings = new Map();
+
 window.renderDiagnostics = function() {
     var host = document.getElementById('diagnostics-findings');
     var gaps = document.getElementById('diagnostics-gaps');
     var summary = document.getElementById('diagnostics-summary');
     if (!host || !gaps || !summary) return;
 
+    var seq = ++diagRenderSeq;
     var snapshot = activeSnapshot();
     if (!snapshot) {
         summary.innerHTML = '';
         host.innerHTML = '<p class="diag-empty">Load a snapshot to run the rules.</p>';
         gaps.innerHTML = '';
+        setHtml('diagnostics-delta', '');
+        setHtml('diagnostics-reclaim', '');
         return;
     }
 
+    var previous = previousSnapshotOf(snapshot);
+    if (diagnosticsCached(snapshot) && (!previous || diagnosticsCached(previous))) {
+        paintDiagnostics(snapshot, previous);
+        return;
+    }
+
+    var pending = (previous ? snapshot.topology.length + previous.topology.length : snapshot.topology.length);
+    summary.innerHTML = '<p class="diag-note diag-working">Evaluating ' + pending + ' device record'
+        + (pending === 1 ? '' : 's') + ' against every rule&hellip;</p>';
+    host.innerHTML = '';
+    gaps.innerHTML = '';
+    setHtml('diagnostics-delta', '');
+    setHtml('diagnostics-reclaim', '');
+    // rAF then a task: the frame gets the indicator onto the glass, the task runs after it is painted.
+    // A bare setTimeout(0) can be serviced before the browser has painted, which shows nothing at all.
+    requestAnimationFrame(function () {
+        setTimeout(function () {
+            if (seq !== diagRenderSeq || activeSnapshot() !== snapshot) return;
+            paintDiagnostics(snapshot, previous);
+        }, 0);
+    });
+};
+
+function setHtml(id, html) {
+    var el = document.getElementById(id);
+    if (el) el.innerHTML = html;
+}
+
+function paintDiagnostics(snapshot, previous) {
+    var host = document.getElementById('diagnostics-findings');
+    var gaps = document.getElementById('diagnostics-gaps');
+    var summary = document.getElementById('diagnostics-summary');
+    if (!host || !gaps || !summary) return;
+
+    currentHostnames = hostnameIndex(snapshot);
     var bundle = diagnosticsFor(snapshot);
     var result = bundle.result;
     var bands = groupFindings(result);
@@ -268,6 +733,7 @@ window.renderDiagnostics = function() {
         + (bundle.allowedScopes.length ? '' : ' No allowed scopes are configured, so every scope-dependent rule reports its subjects as unevaluated rather than as clean.')
         + '</p>';
 
+    diagRuleFindings = new Map();
     host.innerHTML = !bands.length
         ? '<p class="diag-empty">No rule fired on this snapshot.</p>'
         : bands.map(function (band) {
@@ -275,17 +741,15 @@ window.renderDiagnostics = function() {
                 + '<h4 class="diag-band-title tier-' + DIAG_TIER[band.severity] + '">'
                 + DIAG_SEVERITY_LABEL[band.severity] + ' &middot; ' + band.count + '</h4>'
                 + band.rules.map(function (entry) {
-                    return '<details class="diag-rule"><summary><span class="diag-badge tier-' + DIAG_TIER[band.severity] + '">'
+                    diagRuleFindings.set(entry.ruleId, entry.findings);
+                    // The rows are written by diagFillRule on first open: a fleet evaluation produces
+                    // hundreds of them and they all live inside boxes that start closed.
+                    return '<details class="diag-rule" data-rule="' + esc(entry.ruleId) + '"'
+                        + ' ontoggle="window.diagFillRule(this)"><summary><span class="diag-badge tier-' + DIAG_TIER[band.severity] + '">'
                         + entry.findings.length + '</span> <code>' + esc(entry.ruleId) + '</code> <span class="diag-layer">'
                         + esc(entry.layer) + '</span> ' + esc(entry.title) + '</summary>'
-                        + '<table class="diag-table"><thead><tr><th>Device</th><th>Port</th><th>Evidence</th></tr></thead><tbody>'
-                        + entry.findings.map(function (finding) {
-                            return '<tr><td>' + portLink(finding.deviceIp, null, finding.hostname && finding.hostname !== 'Unknown'
-                                ? finding.hostname + ' (' + finding.deviceIp + ')' : finding.deviceIp) + '</td>'
-                                + '<td>' + (finding.port ? portLink(finding.deviceIp, finding.port, finding.port) : '<span class="diag-dim">device</span>') + '</td>'
-                                + '<td class="diag-evidence">' + esc(evidenceText(finding.evidence)) + '</td></tr>';
-                        }).join('')
-                        + '</tbody></table></details>';
+                        + '<table class="diag-table"><thead><tr><th>Device</th><th>Port</th><th>Evidence</th></tr></thead>'
+                        + '<tbody></tbody></table></details>';
                 }).join('')
                 + '</div>';
         }).join('');
@@ -309,8 +773,96 @@ window.renderDiagnostics = function() {
             }).join('')
             + '</tbody></table>');
 
+    renderDelta(snapshot, previous);
     renderReclaim(snapshot);
+}
+
+function findingRowsHtml(findings) {
+    return findings.map(function (finding) {
+        return '<tr><td>' + deviceLink(finding.deviceIp, finding.hostname) + '</td>'
+            + '<td>' + (finding.port ? portOnlyLink(finding.deviceIp, finding.port) : '<span class="diag-dim">device</span>') + '</td>'
+            + '<td class="diag-evidence">' + esc(evidenceText(finding.evidence)) + '</td></tr>';
+    }).join('');
+}
+
+window.diagFillRule = function (details) {
+    if (!details || !details.open) return;      // ontoggle fires on close too
+    var body = details.querySelector('tbody');
+    if (!body || body.childElementCount) return;
+    body.innerHTML = findingRowsHtml(diagRuleFindings.get(details.getAttribute('data-rule')) || []);
 };
+
+// ---- Finding delta between crawls ----
+
+var DELTA_REASON_TEXT = {
+    'device-absent': 'the device is not in that snapshot',
+    'rule-not-run': 'the rule did not run on that snapshot',
+};
+
+function deltaReasonText(reason) {
+    if (DELTA_REASON_TEXT[reason]) return DELTA_REASON_TEXT[reason];
+    var section = /^section-not-captured:(.+)$/.exec(reason);
+    if (section) return 'the ' + section[1] + ' section did not arrive from that device, so the rule had nothing to read';
+    var scan = /^scan-(.+)$/.exec(reason);
+    if (scan) return 'that crawl reached the device with ScanStatus ' + scan[1];
+    return reason;
+}
+
+function deltaRowsHtml(findings) {
+    return findings.map(function (finding) {
+        return '<tr><td><code>' + esc(finding.ruleId) + '</code></td>'
+            + '<td>' + deviceLink(finding.deviceIp, finding.hostname) + '</td>'
+            + '<td>' + (finding.port ? portOnlyLink(finding.deviceIp, finding.port) : '<span class="diag-dim">device</span>') + '</td>'
+            + '<td class="diag-evidence">' + esc(finding.title) + '</td></tr>';
+    }).join('');
+}
+
+function deltaTable(title, tier, findings) {
+    return '<h5 class="diag-delta-head tier-' + tier + '">' + esc(title) + ' &middot; ' + findings.length + '</h5>'
+        + (!findings.length ? '<p class="diag-empty">None.</p>'
+            : '<table class="diag-table"><thead><tr><th>Rule</th><th>Device</th><th>Port</th><th>What</th></tr></thead><tbody>'
+                + deltaRowsHtml(findings) + '</tbody></table>');
+}
+
+function renderDelta(snapshot, previous) {
+    var host = document.getElementById('diagnostics-delta');
+    if (!host) return;
+    if (!previous) {
+        host.innerHTML = '<p class="diag-empty">'
+            + (loadedSnapshots.length > 1
+                ? 'No crawl older than this one is loaded, so there is nothing to compare it against.'
+                : 'Only one crawl is loaded, so there is nothing to compare it against.')
+            + ' Load the previous day\'s map to see what changed.</p>';
+        return;
+    }
+    var delta = findingDelta(
+        { result: diagnosticsFor(snapshot).result, devices: snapshot.topology },
+        { result: diagnosticsFor(previous).result, devices: previous.topology });
+
+    var when = function (s) {
+        var ms = Date.parse(s.scanTimestamp);
+        return isFinite(ms) ? new Date(ms).toLocaleString('en-US') : s.sourceFile;
+    };
+    host.innerHTML = '<p class="diag-note">Against the crawl of ' + esc(when(previous)) + ', compared by rule, device and port.</p>'
+        + deltaTable('New in this crawl', 'crit', delta.appeared)
+        + deltaTable('No longer reported', 'ok', delta.resolved)
+        + '<h5 class="diag-delta-head">Not comparable &middot; ' + delta.notComparable.length + '</h5>'
+        + (!delta.notComparable.length
+            ? '<p class="diag-empty">Every difference above is a real change in the fleet, not a change in what was captured.</p>'
+            : '<p class="diag-note">A finding the other crawl could not have produced either way. A rule that never evaluated a'
+                + ' subject is silent exactly as a rule that passed is, so these are reported here rather than as fixed or new.</p>'
+              + '<table class="diag-table"><thead><tr><th>Direction</th><th>Rule</th><th>Device</th><th>Port</th><th>Why not comparable</th></tr></thead><tbody>'
+              + delta.notComparable.map(function (entry) {
+                  return '<tr><td>' + (entry.direction === 'appeared' ? 'only in this crawl' : 'only in the previous crawl') + '</td>'
+                      + '<td><code>' + esc(entry.finding.ruleId) + '</code></td>'
+                      + '<td>' + deviceLink(entry.finding.deviceIp, entry.finding.hostname) + '</td>'
+                      + '<td>' + (entry.finding.port ? portOnlyLink(entry.finding.deviceIp, entry.finding.port) : '<span class="diag-dim">device</span>') + '</td>'
+                      + '<td class="diag-evidence">' + esc(deltaReasonText(entry.reason)) + '</td></tr>';
+              }).join('')
+              + '</tbody></table>');
+}
+
+// ---- Ports to reclaim ----
 
 var LAST_USED_LABEL = {
     NEVER_USED_THIS_EPOCH: 'Never used this epoch',
@@ -351,10 +903,71 @@ function resolutionText(seconds) {
     return Math.round(seconds / 86400) + ' d';
 }
 
+// Controls outlive the paint: renderDiagnostics runs again on every tab activation and a filter that
+// resets itself on the way back from the drawer is a filter nobody uses twice.
+var reclaimFilter = 'ALL';
+var reclaimSort = 'candidates';
+var reclaimOpen = new Set();
+var reclaimModelCache = null;
+
+window.diagReclaimFilter = function (value) {
+    reclaimFilter = value;
+    var snapshot = activeSnapshot();
+    if (snapshot) renderReclaim(snapshot);
+};
+
+window.diagReclaimSort = function (value) {
+    reclaimSort = value;
+    var snapshot = activeSnapshot();
+    if (snapshot) renderReclaim(snapshot);
+};
+
+// Rows on first open, for the same reason the findings do it: 1,419 candidates is 1,419 table rows
+// going into the DOM inside boxes that start closed.
+var reclaimRowsByDevice = new Map();
+
+window.diagReclaimToggle = function (details) {
+    var ip = details.getAttribute('data-device');
+    if (details.open) reclaimOpen.add(ip);
+    else reclaimOpen.delete(ip);
+    if (!details.open) return;
+    var body = details.querySelector('tbody');
+    if (!body || body.childElementCount) return;
+    body.innerHTML = (reclaimRowsByDevice.get(ip) || []).map(reclaimRowHtml).join('');
+};
+
+function reclaimRowHtml(row) {
+    return '<tr><td>' + portOnlyLink(row.deviceIp, row.port) + '</td>'
+        + '<td>' + window.lastUsedText({ state: row.state, lastActive: { notAfter: row.notAfter } }) + '</td>'
+        + '<td>' + esc(resolutionText(row.resolution)) + '</td>'
+        + '<td>' + esc(row.confidence) + '</td>'
+        + '<td class="diag-evidence">' + row.evidence.map(esc).join('<br>')
+        + (row.caveats.length ? '<br><span class="diag-dim">' + row.caveats.map(esc).join('; ') + '</span>' : '')
+        + '</td></tr>';
+}
+
+window.exportReclaimCsv = function () {
+    if (!reclaimModelCache) return;
+    if (typeof downloadCsv !== 'function') return;
+    // Every candidate, not the filtered or expanded page - see reclaimCsvRows.
+    downloadCsv('ports_to_reclaim.csv', reclaimCsvRows(reclaimModelCache));
+};
+
+function reclaimDeviceSummary(device) {
+    var parts = RECLAIM_STATES
+        .filter(function (state) { return device.stateCounts[state]; })
+        .map(function (state) {
+            return device.stateCounts[state] + ' ' + LAST_USED_LABEL[state].toLowerCase();
+        });
+    return parts.join(', ');
+}
+
 function renderReclaim(snapshot) {
     var host = document.getElementById('diagnostics-reclaim');
     if (!host) return;
+    currentHostnames = hostnameIndex(snapshot);
     var model = reclaimModel(snapshot);
+    reclaimModelCache = model;
     if (!model) { host.innerHTML = '<p class="diag-empty">Port last-used is unavailable.</p>'; return; }
 
     var counts = model.counts;
@@ -364,41 +977,72 @@ function renderReclaim(snapshot) {
             + '<div class="stat-label">' + LAST_USED_LABEL[state] + '</div></div>';
     }).join('');
 
-    // Capped, with the total stated: a fleet has thousands of dark ports and a table of all of them is
-    // not a work list. The count above is the real answer; this is where to start.
-    var CAP = 200;
-    var shown = model.rows.slice(0, CAP);
+    var option = function (value, label, selected) {
+        return '<option value="' + value + '"' + (selected === value ? ' selected' : '') + '>' + label + '</option>';
+    };
+    var controls = '<div class="diag-controls">'
+        + '<label>State: <select onchange="window.diagReclaimFilter(this.value)">'
+        + option('ALL', 'All candidates', reclaimFilter)
+        + RECLAIM_STATES.map(function (state) { return option(state, esc(LAST_USED_LABEL[state]), reclaimFilter); }).join('')
+        + '</select></label>'
+        + '<label>Sort by: <select onchange="window.diagReclaimSort(this.value)">'
+        + option('candidates', 'Most candidate ports', reclaimSort)
+        + option('fraction', 'Largest share of the device', reclaimSort)
+        + option('oldest', 'Oldest bound first', reclaimSort)
+        + option('device', 'Device name', reclaimSort)
+        + '</select></label>'
+        + '<button type="button" style="width:auto; margin:0; padding:5px 10px;"'
+        + ' onclick="window.exportReclaimCsv()">Export Reclaim CSV</button>'
+        + '</div>';
+
+    var devices = reclaimRollup(model, reclaimFilter, reclaimSort);
+    var listed = devices.reduce(function (sum, device) { return sum + device.candidateCount; }, 0);
+
     host.innerHTML = ''
         + '<div class="fleet-stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 14px;">'
         + summary + '</div>'
+        + controls
         + (!model.rows.length
             ? '<p class="diag-empty">Every port in this window is either carrying traffic or administratively down.</p>'
-            : '<p class="diag-note">' + model.rows.length + ' port(s) are candidates'
-                + (model.rows.length > CAP ? '; the first ' + CAP + ' are listed' : '') + '.</p>'
-              + '<table class="diag-table"><thead><tr><th>Device</th><th>Port</th><th>State</th>'
-              + '<th>Resolution</th><th>Confidence</th><th>Evidence</th></tr></thead><tbody>'
-              + shown.map(function (row) {
-                  return '<tr><td>' + portLink(row.deviceIp, row.port, row.deviceIp) + '</td>'
-                      + '<td><code>' + esc(row.port) + '</code></td>'
-                      + '<td>' + window.lastUsedText({ state: row.state, lastActive: { notAfter: row.notAfter } }) + '</td>'
-                      + '<td>' + esc(resolutionText(row.resolution)) + '</td>'
-                      + '<td>' + esc(row.confidence) + '</td>'
-                      + '<td class="diag-evidence">' + row.evidence.map(esc).join('<br>')
-                      + (row.caveats.length ? '<br><span class="diag-dim">' + row.caveats.map(esc).join('; ') + '</span>' : '')
-                      + '</td></tr>';
-              }).join('')
-              + '</tbody></table>');
+            : !devices.length
+                ? '<p class="diag-empty">No device has a port in that state.</p>'
+                : '<p class="diag-note">' + listed + ' candidate port(s) across ' + devices.length + ' device(s)'
+                    + (reclaimFilter === 'ALL' ? '' : ', filtered to ' + esc(LAST_USED_LABEL[reclaimFilter]))
+                    + '. The CSV export carries all ' + model.rows.length + ' candidates regardless of the filter.</p>'
+                  + devices.map(function (device) {
+                      reclaimRowsByDevice.set(device.deviceIp, device.candidates);
+                      var open = reclaimOpen.has(device.deviceIp);
+                      return '<details class="diag-rollup" data-device="' + esc(device.deviceIp) + '"'
+                          + ' ontoggle="window.diagReclaimToggle(this)"' + (open ? ' open' : '') + '>'
+                          + '<summary><span class="diag-badge tier-warn">' + device.candidateCount + '</span> '
+                          + identityHtml(device.deviceIp, device.hostname)
+                          // The count is what the filter left; the breakdown is always the device's own
+                          // full picture, so the lead-in has to say which is which.
+                          + ' <span class="diag-dim">&mdash; ' + device.candidateCount + ' of ' + device.totalPorts
+                          + (reclaimFilter === 'ALL' ? ' ports: ' : ' ports match; the device has ')
+                          + esc(reclaimDeviceSummary(device)) + '</span></summary>'
+                          + '<table class="diag-table"><thead><tr><th>Port</th><th>State</th>'
+                          + '<th>Resolution</th><th>Confidence</th><th>Evidence</th></tr></thead><tbody>'
+                          // A device the reader had already opened keeps its rows across the re-render.
+                          + (open ? device.candidates.map(reclaimRowHtml).join('') : '')
+                          + '</tbody></table></details>';
+                  }).join(''));
 }
 
 // ---- Path query (sections 6.1, 6.2, 6.4) ----
 
 function resolutionSummary(resolution, label) {
-    var where = resolution.locations.map(function (place) { return place.replace('|', ' '); });
+    // Through the same renderer as every other device on this screen: a resolver answer printed as a
+    // bare address one line above a hop table full of hostnames is the identity flip this screen had.
+    var where = resolution.locations.map(function (place) {
+        var parts = place.split('|');
+        return parts[1] ? devicePortLink(parts[0], parts[1]) : deviceLink(parts[0]);
+    });
     return '<div class="diag-resolution"><strong>' + esc(label) + ':</strong> ' + esc(resolution.query)
         + ' &rarr; <span class="diag-status">' + esc(resolution.status) + '</span>'
-        + (where.length ? ' <span class="diag-dim">' + esc(where.join(', ')) + '</span>' : '')
+        + (where.length ? ' ' + where.join(', ') : '')
         + (resolution.interpretations.length ? ' <span class="diag-dim">read as ' + esc(resolution.interpretations.join('/')) + '</span>' : '')
-        + (resolution.notes.length ? '<div class="diag-notes">' + esc(resolution.notes.join(' · ')) + '</div>' : '')
+        + (resolution.notes.length ? '<div class="diag-notes">' + notesHtml(resolution.notes) + '</div>' : '')
         + '</div>';
 }
 
@@ -418,8 +1062,11 @@ function inferVlanTag(resolution) {
 
 // The one place the resolver's answer becomes path arguments, kept out of the paint so it can be
 // tested: which (device, port) each end resolved to, or why neither can be used.
+//
+// `vlanSource` records where the tag came from. An inferred tag is a fact about one endpoint's own
+// sighting, not about the question the operator asked, and the status line has to say so.
 function pathPanelModel(fromResolution, toResolution, requestedTag) {
-    var model = { ready: false, from: null, to: null, vlanTag: null, notes: [] };
+    var model = { ready: false, from: null, to: null, vlanTag: null, notes: [], vlanSource: null };
     [[fromResolution, 'from'], [toResolution, 'to']].forEach(function (pair) {
         var resolution = pair[0];
         if (resolution.status === 'FOUND') {
@@ -438,40 +1085,64 @@ function pathPanelModel(fromResolution, toResolution, requestedTag) {
         }
         model.notes.push(pair[1] + '-endpoint-' + resolution.status.toLowerCase().replace(/_/g, '-'));
     });
-    var tag = requestedTag === null || requestedTag === undefined || requestedTag === ''
-        ? (inferVlanTag(fromResolution) === null ? inferVlanTag(toResolution) : inferVlanTag(fromResolution))
-        : Number(requestedTag);
+    var typed = !(requestedTag === null || requestedTag === undefined || requestedTag === '');
+    var fromTag = inferVlanTag(fromResolution);
+    var inferredEnd = fromTag === null ? 'to' : 'from';
+    var inferred = fromTag === null ? inferVlanTag(toResolution) : fromTag;
+    var tag = typed ? Number(requestedTag) : inferred;
     if (tag === null || !isFinite(tag)) model.notes.push('no-vlan-given');
-    else model.vlanTag = tag;
+    else {
+        model.vlanTag = tag;
+        model.vlanSource = typed
+            ? { inferred: false, endpoint: null, query: null }
+            : {
+                inferred: true, endpoint: inferredEnd,
+                query: (inferredEnd === 'from' ? fromResolution : toResolution).query,
+            };
+    }
     model.ready = !!(model.from && model.to && model.vlanTag !== null);
     return model;
 }
 
-// G1 on screen. The symbol carries the state and the title the evidence, because a hop row already has
-// five columns and the common answers - confirmed and absent - need no explaining; a contradiction does.
-var MAC_EVIDENCE_MARK = { CONFIRMED: '&#10003;', CONTRADICTED: '&#10007;', ABSENT: '&ndash;', UNMEASURED: '?' };
+// G1 on screen. Every mark is labelled with the direction it belongs to, and CONTRADICTED is spelled
+// out rather than symbolised: it means the forwarding plane disagrees with the path above it, which is
+// the one answer on this table nobody may skim past.
+var MAC_EVIDENCE_TEXT = {
+    CONFIRMED: 'confirmed &#10003;',
+    CONTRADICTED: 'CONTRADICTED &#10007;',
+    ABSENT: 'not learned',
+    UNMEASURED: 'not measured',
+};
 
 function macEvidenceCell(hop) {
     return ['target', 'source'].map(function (direction) {
         var evidence = hop.macEvidence ? hop.macEvidence[direction] : null;
-        if (!evidence) return '<span class="diag-dim">?</span>';
-        var detail = direction + ' ' + (evidence.mac || 'no MAC') + ': ' + evidence.state.toLowerCase()
-            + (evidence.learnedOn.length ? ' on ' + evidence.learnedOn.join(', ') : '')
-            + (evidence.reason ? ' (' + evidence.reason + ')' : '');
-        var tier = evidence.state === 'CONTRADICTED' ? 'crit' : evidence.state === 'CONFIRMED' ? 'ok' : '';
-        return '<span class="' + (tier ? 'tier-' + tier : 'diag-dim') + '" title="' + esc(detail) + '">'
-            + MAC_EVIDENCE_MARK[evidence.state] + '</span>';
-    }).join(' ');
+        var state = evidence ? evidence.state : 'UNMEASURED';
+        var detail = !evidence ? 'no MAC evidence for the ' + direction + ' end'
+            : direction + ' ' + (evidence.mac || 'no MAC') + ': ' + evidence.state.toLowerCase()
+                + (evidence.learnedOn.length ? ' on ' + evidence.learnedOn.join(', ') : '')
+                + (evidence.reason ? ' (' + evidence.reason + ')' : '');
+        var tier = state === 'CONTRADICTED' ? 'tier-crit' : state === 'CONFIRMED' ? 'tier-ok' : 'diag-dim';
+        return '<div class="diag-mac-mark ' + tier + '" title="' + esc(detail) + '">'
+            + '<span class="diag-mac-dir">' + direction + '</span> ' + (MAC_EVIDENCE_TEXT[state] || esc(state)) + '</div>';
+    }).join('');
 }
 
+var MAC_LEGEND = '<p class="diag-note">The MAC column is forwarding-plane evidence, read in both directions:'
+    + ' <b>target</b> is whether the far endpoint\'s MAC is learned on the port facing the next hop, <b>source</b>'
+    + ' whether the near endpoint\'s is learned on the port facing back. <span class="tier-crit"'
+    + ' style="color: var(--tier); font-weight: bold;">CONTRADICTED</span> means the switch\'s own table'
+    + ' disagrees with this path; <i>not learned</i> means the MAC was absent, and <i>not measured</i> that'
+    + ' no table was read there.</p>';
+
 function hopRow(hop) {
-    var notes = hop.notes.length ? '<div class="diag-notes">' + esc(hop.notes.join(' · ')) + '</div>' : '';
+    var notes = hop.notes.length ? '<div class="diag-notes">' + notesHtml(hop.notes) + '</div>' : '';
     var scope = function (side) {
         var detail = hop.scope[side];
         return detail.key ? esc(detail.key + ' ' + (detail.state || '?') + '/' + (detail.role || '?')) : '<span class="diag-dim">' + esc(detail.kind) + '</span>';
     };
-    return '<tr><td>' + portLink(hop.from.ip, hop.from.port, (hop.from.hostname || hop.from.ip) + ' ' + hop.from.port) + '</td>'
-        + '<td>' + portLink(hop.to.ip, hop.to.port, (hop.to.hostname || hop.to.ip) + ' ' + hop.to.port) + '</td>'
+    return '<tr><td>' + devicePortLink(hop.from.ip, hop.from.port, hop.from.hostname) + '</td>'
+        + '<td>' + devicePortLink(hop.to.ip, hop.to.port, hop.to.hostname) + '</td>'
         + '<td>' + esc(hop.confidence) + notes + '</td>'
         + '<td>' + scope('from') + ' &rarr; ' + scope('to') + '</td>'
         + '<td>' + (hop.captureSpreadSeconds === null ? '<span class="diag-dim">unknown</span>' : hop.captureSpreadSeconds + ' s') + '</td>'
@@ -480,19 +1151,25 @@ function hopRow(hop) {
 
 function endpointRow(endpoint) {
     return '<tr><td>' + esc(endpoint.role) + '</td>'
-        + '<td>' + portLink(endpoint.ip, endpoint.port, endpoint.ip + ' ' + endpoint.port) + '</td>'
+        + '<td>' + devicePortLink(endpoint.ip, endpoint.port) + '</td>'
         + '<td>' + esc(endpoint.vlan) + '</td>'
         + '<td>' + (endpoint.scope.key ? esc(endpoint.scope.key + ' ' + (endpoint.scope.state || '?')) : '<span class="diag-dim">' + esc(endpoint.scope.kind) + '</span>') + '</td>'
         + '<td>' + esc(endpoint.confidence) + '</td></tr>';
 }
 
+// The English line below already states what `no-crawled-device-holds-a-prefix-containing-this-address`
+// says, and `prefix-held-by-N-devices` restates the AMBIGUOUS status beside it. A token printed next to
+// the same fact in words teaches the reader that the tokens are noise.
+var GATEWAY_NOTES_SAID_ELSEWHERE = /^(no-crawled-device-holds-a-prefix-containing-this-address|prefix-held-by-\d+-devices|vrrp-virtual-mac-present:)/;
+
 function gatewayHtml(report) {
     if (!report) return '';
     var rows = report.candidates.map(function (candidate) {
-        return '<tr><td>' + portLink(candidate.deviceIp, null, (candidate.hostname || candidate.deviceIp)) + '</td>'
+        return '<tr><td>' + deviceLink(candidate.deviceIp, candidate.hostname) + '</td>'
             + '<td>' + esc(candidate.unit) + '</td><td>' + esc(candidate.address) + '</td>'
             + '<td>' + esc(String(candidate.admin) + '/' + String(candidate.link)) + '</td></tr>';
     }).join('');
+    var notes = report.notes.filter(function (note) { return !GATEWAY_NOTES_SAID_ELSEWHERE.test(note); });
     return '<h4 class="diag-subhead">Gateway for ' + esc(report.ip) + ' &middot; ' + esc(report.status) + '</h4>'
         + (rows
             ? '<table class="diag-table"><thead><tr><th>Device</th><th>Unit</th><th>Address</th><th>Admin/Link</th></tr></thead><tbody>' + rows + '</tbody></table>'
@@ -502,14 +1179,27 @@ function gatewayHtml(report) {
                 return esc(entry.mac) + ' (VRID ' + entry.vrid + (entry.vlanName ? ', ' + esc(entry.vlanName) : '') + ')';
             }).join(', ') + ' - the L3 hop is one of several routers, and which one is master is not in the snapshot.</p>'
             : '')
-        + (report.notes.length ? '<p class="diag-note">' + esc(report.notes.join(' · ')) + '</p>' : '');
+        + (notes.length ? '<p class="diag-note">' + notesHtml(notes) + '</p>' : '');
 }
+
+// The route the last successful trace drew, so the button below can redraw it after the view switch.
+var lastDrawnRoute = null;
+
+window.diagShowPathOnDiagram = function () {
+    if (!lastDrawnRoute || !window.switchCenterView) return;
+    window.switchCenterView('diagram');
+    // Redrawn rather than assumed: the diagram may have been rebuilt (a cluster expanded, a snapshot
+    // switched) since the trace ran, and re-applying a highlight that is still there costs nothing.
+    if (window.highlightPathOnDiagram) window.highlightPathOnDiagram(lastDrawnRoute);
+};
 
 window.runPathQuery = function() {
     var out = document.getElementById('diag-path-result');
     if (!out) return;
     var snapshot = activeSnapshot();
     if (!snapshot) { out.innerHTML = '<p class="diag-empty">Load a snapshot first.</p>'; return; }
+    currentHostnames = hostnameIndex(snapshot);
+    lastDrawnRoute = null;
 
     var fromText = (document.getElementById('diagPathFrom').value || '').trim();
     var toText = (document.getElementById('diagPathTo').value || '').trim();
@@ -527,7 +1217,7 @@ window.runPathQuery = function() {
 
     var html = resolutionSummary(fromResolution, 'From') + resolutionSummary(toResolution, 'To');
     if (!model.ready) {
-        out.innerHTML = html + '<p class="diag-empty">No path computed: ' + esc(model.notes.join(', '))
+        out.innerHTML = html + '<p class="diag-empty">No path computed: ' + notesHtml(model.notes)
             + '. An ambiguous endpoint is an answer, not a failure - name the switch and port to settle it.</p>';
         return;
     }
@@ -540,8 +1230,11 @@ window.runPathQuery = function() {
         allowedScopes: bundle.allowedScopes.length ? bundle.allowedScopes : null,
     });
 
+    var vlanNote = model.vlanSource && model.vlanSource.inferred
+        ? ' <span class="diag-inferred">(inferred from ' + esc(model.vlanSource.query) + '’s own sighting, not given)</span>'
+        : '';
     html += '<div class="diag-path-status tier-' + (result.status === 'PATH' ? 'ok' : result.status === 'AMBIGUOUS' ? 'warn' : 'crit') + '">'
-        + esc(result.status) + ' in VLAN ' + model.vlanTag
+        + esc(result.status) + ' in VLAN ' + model.vlanTag + vlanNote
         + (result.status === 'AMBIGUOUS' ? ' - ' + result.paths.length + ' paths survive pruning; that is the finding, not a choice to make' : '')
         + (result.truncated ? ' (enumeration truncated)' : '') + '</div>';
 
@@ -557,25 +1250,24 @@ window.runPathQuery = function() {
                 + candidate.macEvidence.contradicted + ' contradicted' : '') + '</h4>'
             + (candidate.hops.length
                 ? '<table class="diag-table"><thead><tr><th>From</th><th>To</th><th>Confidence</th><th>Scope</th><th>Capture spread</th>'
-                    + '<th title="Forwarding-plane evidence: is the far endpoint\'s MAC learned on the port facing the next hop, and the near one on the port facing back?">MAC</th></tr></thead><tbody>'
-                    + candidate.hops.map(hopRow).join('') + '</tbody></table>'
+                    + '<th>MAC</th></tr></thead><tbody>'
+                    + candidate.hops.map(hopRow).join('') + '</tbody></table>' + MAC_LEGEND
                 : '<p class="diag-note">Both ends are the same device; there is no hop.</p>')
-            + (candidate.notes.length ? '<p class="diag-note">' + esc(candidate.notes.join(' · ')) + '</p>' : '');
+            + (candidate.notes.length ? '<p class="diag-note">' + notesHtml(candidate.notes) + '</p>' : '');
     });
 
     if (result.reasons.length) {
         html += '<h4 class="diag-subhead">Why not</h4><ul class="diag-reasons">'
             + result.reasons.map(function (reason) {
-                return '<li><code>' + esc(reason.kind) + '</code>' + (reason.failureMode ? ' <span class="diag-dim">' + esc(reason.failureMode) + '</span>' : '')
+                return '<li>' + noteHtml(reason.kind) + (reason.failureMode ? ' <span class="diag-dim">' + esc(reason.failureMode) + '</span>' : '')
                     + ' - ' + esc(reason.detail) + '</li>';
             }).join('') + '</ul>';
     }
     if (result.lastReachedHop) {
-        html += '<p class="diag-note">Furthest reached: ' + portLink(result.lastReachedHop.ip, null,
-            (result.lastReachedHop.hostname || result.lastReachedHop.ip))
+        html += '<p class="diag-note">Furthest reached: ' + deviceLink(result.lastReachedHop.ip, result.lastReachedHop.hostname)
             + (result.lastReachedHop.hopsFromTarget === null ? '' : ', ' + result.lastReachedHop.hopsFromTarget + ' physical hops from the target') + '.</p>';
     }
-    if (result.notes.length) html += '<p class="diag-note">' + esc(result.notes.join(' · ')) + '</p>';
+    if (result.notes.length) html += '<p class="diag-note">' + notesHtml(result.notes) + '</p>';
 
     // Section 6.4, reported beside the L2 answer rather than folded into it: the endpoint's gateway is
     // an L3 question and the path above is an L2 one.
@@ -588,8 +1280,10 @@ window.runPathQuery = function() {
     if (result.status === 'PATH' && result.paths[0] && result.paths[0].hops.length && window.highlightPathOnDiagram) {
         var route = [result.paths[0].hops[0].from.ip].concat(result.paths[0].hops.map(function (hop) { return hop.to.ip; }));
         var drawn = window.highlightPathOnDiagram(route);
+        lastDrawnRoute = route;
         out.innerHTML += '<p class="diag-note">' + (drawn === route.length - 1
             ? 'The path is drawn on the diagram.'
-            : drawn + ' of ' + (route.length - 1) + ' hops are drawn on the diagram; the rest are inside collapsed clusters.') + '</p>';
+            : drawn + ' of ' + (route.length - 1) + ' hops are drawn on the diagram; the rest are inside collapsed clusters.')
+            + ' <button type="button" class="diag-goto" onclick="window.diagShowPathOnDiagram()">Open the diagram</button></p>';
     }
 };

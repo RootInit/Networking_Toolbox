@@ -33,6 +33,14 @@ function fixture(leaves) {
 // `fitOnNextRender` is a module-level var it writes back to, seeded through a getter/setter.
 const BODY = src.match(/var fitOnNextRender = false;/)[0] + '\n' +
   'fitOnNextRender = state.fit;\n' +
+  // The diagnostic marking the node rows go through. The stub window has no diagnosticsFindingsFor,
+  // so the set stays empty and every node keeps its unmarked styling.
+  src.match(/var diagnosticErrorIps = new Set\(\);/)[0] + '\n' +
+  src.match(/function baseNodeColor\(meta\)[\s\S]*?\n\}/)[0] + '\n' +
+  src.match(/function computeDiagnosticErrorIps\(\)[\s\S]*?\n\}/)[0] + '\n' +
+  src.match(/var DIAG_ERROR_BORDER = '[^']*';/)[0] + '\n' +
+  src.match(/var DIAG_ERROR_BORDER_WIDTH = \d+;/)[0] + '\n' +
+  src.match(/function applyDiagnosticMark\(row\)[\s\S]*?\n\}/)[0] + '\n' +
   src.match(/async function doRenderVisibleGraph\(\)[\s\S]*?\n\}/)[0] +
   '\nreturn doRenderVisibleGraph().then(() => { state.fit = fitOnNextRender; });';
 

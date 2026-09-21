@@ -8,6 +8,7 @@ var loadedSettings = {};        // decrypted Configuration.json's settings (part
 var mapConfigLoaded = false;    // true once a GET /api/config attempt (success OR "no file yet") has completed
 // In-flight promise, so simultaneous callers share one fetch and one password prompt.
 var configLoadPromise = null;
+var silentLoadInFlight = false; // true while the in-flight load is the non-prompting startup preload
 // Only the first marker appearance auto-frames; otherwise every rescan resets the user's pan/zoom.
 var hasFitBoundsOnce = false;
 
@@ -19,7 +20,8 @@ window.switchCenterView = function(view) {
     document.getElementById('mynetwork').style.display = (view === 'diagram') ? 'block' : 'none';
     document.getElementById('mapview').style.display = (view === 'map') ? 'block' : 'none';
     document.getElementById('mapUnplacedPanel').style.display = (view === 'map') ? 'block' : 'none';
-    document.getElementById('analysisview').style.display = (view === 'analysis') ? 'block' : 'none';
+    // Cleared rather than set to 'block': the stylesheet makes it the flex column its tabs scroll in.
+    document.getElementById('analysisview').style.display = (view === 'analysis') ? '' : 'none';
     // Gates the diagram-only overlays (#legend-group, #diagram-nav) via CSS.
     document.getElementById('center-panel').classList.toggle('view-diagram', view === 'diagram');
     ['diagram', 'map', 'analysis'].forEach(function (v) {
@@ -81,12 +83,17 @@ window.initMapView = async function() {
 };
 
 // A 404 is a normal empty state; any other failure leaves mapConfigLoaded false. Must never throw.
-window.loadMapConfiguration = async function() {
+// `opts.noPrompt` is the startup preload: it must not raise a password dialog, and its failures are
+// not the user's doing, so they stay off the status note - a standalone file:// open has no server
+// and would otherwise boot showing "Click Map again to retry".
+window.loadMapConfiguration = async function(opts) {
+    var noPrompt = !!(opts && opts.noPrompt);
+    var note = noPrompt ? function () {} : window.showMapStatus;
     var resp;
     try {
         resp = await fetch('/api/config');
     } catch (fetchErr) {
-        window.showMapStatus('Could not reach the server to load saved locations (' + fetchErr.message + '). Click Map again to retry.');
+        note('Could not reach the server to load saved locations (' + fetchErr.message + '). Click Map again to retry.');
         mapConfigEntries = [];
         mapConfigLoaded = false;
         return;
@@ -96,11 +103,11 @@ window.loadMapConfiguration = async function() {
         loadedCredentials = null;
         loadedSettings = {};
         mapConfigLoaded = true;
-        window.showMapStatus('');
+        note('');
         return;
     }
     if (!resp.ok) {
-        window.showMapStatus('Failed to load Configuration.json.enc: HTTP ' + resp.status + '. Click Map again to retry.');
+        note('Failed to load Configuration.json.enc: HTTP ' + resp.status + '. Click Map again to retry.');
         mapConfigEntries = [];
         loadedCredentials = null;
         loadedSettings = {};
@@ -112,7 +119,7 @@ window.loadMapConfiguration = async function() {
     try {
         envelope = await resp.json();
     } catch (parseErr) {
-        window.showMapStatus('Configuration.json.enc is not valid JSON (' + parseErr.message + '). Click Map again to retry.');
+        note('Configuration.json.enc is not valid JSON (' + parseErr.message + '). Click Map again to retry.');
         mapConfigEntries = [];
         loadedCredentials = null;
         loadedSettings = {};
@@ -133,11 +140,19 @@ window.loadMapConfiguration = async function() {
             if (sessionPassword && !triedSessionPassword) {
                 password = sessionPassword;
                 triedSessionPassword = true;
+            } else if (noPrompt) {
+                // Give up rather than prompt; mapConfigLoaded stays false, so the next interactive
+                // caller retries with the dialog available.
+                mapConfigEntries = [];
+                loadedCredentials = null;
+                loadedSettings = {};
+                mapConfigLoaded = false;
+                return;
             } else {
                 try {
                     password = await window.promptForPassword(errorMsg);
                 } catch (cancelErr) {
-                    window.showMapStatus('Location config decryption cancelled - devices will show without saved locations. Click Map again to retry.');
+                    note('Location config decryption cancelled - devices will show without saved locations. Click Map again to retry.');
                     mapConfigEntries = [];
                     loadedCredentials = null;
                     loadedSettings = {};
@@ -150,7 +165,7 @@ window.loadMapConfiguration = async function() {
             } catch (decErr) {
                 // Only a wrong password is retryable; a bad envelope fails for every password.
                 if (!decErr.wrongPassword) {
-                    window.showMapStatus('Could not decrypt Configuration.json.enc: ' + decErr.message + ' Devices will show without saved locations.');
+                    note('Could not decrypt Configuration.json.enc: ' + decErr.message + ' Devices will show without saved locations.');
                     mapConfigEntries = [];
                     loadedCredentials = null;
                     loadedSettings = {};
@@ -168,7 +183,7 @@ window.loadMapConfiguration = async function() {
     loadedCredentials = parsedConfig.credentials || null;
     loadedSettings = parsedConfig.settings || {};
     mapConfigLoaded = true;
-    window.showMapStatus('');
+    note('');
 };
 
 window.getLoadedCredentials = function() {
@@ -187,14 +202,28 @@ window.setLoadedSettings = function(settings) {
     loadedSettings = settings;
 };
 
-// Session-wide gate. A caller about to WRITE must check the result: on failure the state is empty.
-window.ensureConfigLoaded = async function() {
+// Session-wide gate: one fetch per session, whoever asks first. A caller about to WRITE must check
+// the result: on failure the state is empty. `opts.noPrompt` is the startup preload - see
+// loadMapConfiguration - and leaves the gate closed rather than prompting.
+window.ensureConfigLoaded = async function(opts) {
+    var noPrompt = !!(opts && opts.noPrompt);
+    // A prompting caller must not inherit a silent load's give-up, so it waits that one out and
+    // then starts its own; the retry is not silent, so this cannot loop.
+    if (configLoadPromise && silentLoadInFlight && !noPrompt) await configLoadPromise;
     if (mapConfigLoaded) return true;
     if (!configLoadPromise) {
-        configLoadPromise = window.loadMapConfiguration().finally(function () { configLoadPromise = null; });
+        silentLoadInFlight = noPrompt;
+        configLoadPromise = window.loadMapConfiguration({ noPrompt: noPrompt }).finally(function () { configLoadPromise = null; });
     }
     await configLoadPromise;
-    if (mapConfigLoaded) window.renderMapMarkers(); // no-op if Map view was never opened
+    if (mapConfigLoaded) {
+        window.renderMapMarkers(); // no-op if Map view was never opened
+        // Anything rendered from the pre-config defaults now answers a different question. Only the
+        // visible view needs it: switchCenterView re-renders the dashboard on every activation.
+        if (activeCenterView === 'analysis' && typeof window.refreshAnalysisDashboard === 'function') {
+            window.refreshAnalysisDashboard();
+        }
+    }
     return mapConfigLoaded;
 };
 
