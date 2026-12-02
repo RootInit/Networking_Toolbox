@@ -577,16 +577,29 @@ function portOnlyLink(ip, port) {
     return portLink(ip, port, '<code>' + esc(String(port)) + '</code>');
 }
 
+// One evidence value as text. Nested, because evidence is: a rule may report a list of supplicants, a
+// pair of link ends or a table of counters, and String() on any of those is "[object Object]" - which is
+// what a dozen rules' evidence cells said. Objects read as "key value" pairs, lists are separated by ";".
+function evidenceValueText(value) {
+    if (value === null || value === undefined) return 'null';
+    if (Array.isArray(value)) return value.length ? value.map(evidenceValueText).join('; ') : '[]';
+    if (typeof value === 'object') {
+        var keys = Object.keys(value);
+        if (!keys.length) return '{}';
+        return keys.map(function (key) {
+            var inner = value[key];
+            var text = evidenceValueText(inner);
+            return key + ' ' + (inner !== null && typeof inner === 'object' && !Array.isArray(inner) ? '(' + text + ')' : text);
+        }).join(', ');
+    }
+    return String(value);
+}
+
 function evidenceText(evidence) {
     if (evidence === null || evidence === undefined) return '';
-    var parts = Object.keys(evidence).map(function (key) {
-        var value = evidence[key];
-        if (value === null || value === undefined) return key + ': null';
-        if (Array.isArray(value)) return key + ': ' + (value.length ? value.map(String).join(', ') : '[]');
-        if (typeof value === 'object') return key + ': ' + JSON.stringify(value);
-        return key + ': ' + value;
-    });
-    return parts.join('  ·  ');
+    return Object.keys(evidence).map(function (key) {
+        return key + ': ' + evidenceValueText(evidence[key]);
+    }).join('  ·  ');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1122,7 +1135,9 @@ function pathPanelModel(fromResolution, toResolution, requestedTag) {
     var inferredEnd = fromTag === null ? 'to' : 'from';
     var inferred = fromTag === null ? inferVlanTag(toResolution) : fromTag;
     var tag = typed ? Number(requestedTag) : inferred;
-    if (tag === null || !isFinite(tag)) model.notes.push('no-vlan-given');
+    // VLAN 0 is the priority-tag value, never a membership: a typed 0 is no VLAN given, and saying so
+    // here keeps the panel from heading its refusal "in VLAN 0".
+    if (tag === null || !isFinite(tag) || tag < 1) model.notes.push('no-vlan-given');
     else {
         model.vlanTag = tag;
         model.vlanSource = typed

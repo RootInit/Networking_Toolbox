@@ -24,7 +24,9 @@ function load() {
         pick(/function missingHistogram\(result\)[\s\S]*?\n\}/),
         pick(/function inferVlanTag\(resolution\)[\s\S]*?\n\}/),
         pick(/function pathPanelModel\(fromResolution, toResolution, requestedTag\)[\s\S]*?\n\}/),
-        'return { groupFindings, missingHistogram, sectionRefusals, inferVlanTag, pathPanelModel, DIAG_TIER, DIAG_SEVERITY_ORDER };',
+        pick(/function evidenceValueText\(value\)[\s\S]*?\n\}/),
+        pick(/function evidenceText\(evidence\)[\s\S]*?\n\}/),
+        'return { groupFindings, missingHistogram, sectionRefusals, inferVlanTag, pathPanelModel, evidenceText, DIAG_TIER, DIAG_SEVERITY_ORDER };',
     ].join('\n');
     return new Function(body)();
 }
@@ -480,4 +482,28 @@ test('a hop-level note with no hop on screen is still reported', () => {
     assert.deepEqual(pathOnlyNotes(['stp-scope-not-per-vlan'], undefined), ['stp-scope-not-per-vlan']);
     assert.deepEqual(pathOnlyNotes(undefined, [{ notes: ['x'] }]), []);
     assert.deepEqual(pathOnlyNotes(['x'], [{ notes: null }]), ['x']);
+});
+
+// Evidence is nested - a list of supplicants, a pair of link ends, a table of counters - and String() on
+// any of those printed "[object Object]" in a dozen rules' evidence cells.
+test('no rule\'s evidence renders as [object Object], however it is nested', () => {
+    const { evidenceText } = load();
+    assert.equal(evidenceText({ alarms: [{ Class: 'Major', Description: 'PEM 0 Not OK' }] }),
+        'alarms: Class Major, Description PEM 0 Not OK');
+    assert.equal(evidenceText({ near: { ip: '10.0.0.1', port: 'ge-0/0/1' }, count: 2, none: null, empty: [] }),
+        'near: ip 10.0.0.1, port ge-0/0/1  \u00b7  count: 2  \u00b7  none: null  \u00b7  empty: []');
+    assert.equal(evidenceText({ pcs: { 'Bit errors': { Seconds: 3 } } }), 'pcs: Bit errors (Seconds 3)');
+    assert.equal(evidenceText(null), '');
+    // And across everything the engine actually produces on a faulted fleet's worth of shapes.
+    for (const finding of evaluated().findings) {
+        assert.ok(!evidenceText(finding.evidence).includes('[object'), finding.ruleId);
+    }
+});
+
+test('a typed VLAN of 0 is no VLAN given, so the panel never heads a refusal "in VLAN 0"', () => {
+    const { pathPanelModel } = load();
+    const end = (ip) => ({ status: 'FOUND', query: ip, locations: [ip + '|ge-0/0/1'], matches: [] });
+    const model = pathPanelModel(end('10.0.0.1'), end('10.0.0.2'), '0');
+    assert.ok(model.notes.includes('no-vlan-given'));
+    assert.equal(model.ready, false);
 });
