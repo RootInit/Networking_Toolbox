@@ -693,3 +693,15 @@ test('G3: a VRRP virtual MAC is reported beside the candidates, with its VRID', 
     // Asked about another VLAN, the VIP in VLAN 10 is not evidence about it.
     assert.deepEqual(gatewayCandidates([device], '192.0.2.50', { vlanTag: 20 }).vrrp, []);
 });
+
+// Number(null) and Number('') are 0, and a member whose Tag is null is unmeasured: both used to meet at
+// "VLAN 0" and report a path across ports that named no VLAN at all.
+test('a null, empty or zero VLAN is "none given", never VLAN 0', () => {
+    const topology = byName('vlan-with-no-stp-instance');
+    const [a, b] = topology.snapshot.Topology.map(d => String(d.DeviceIP));
+    for (const vlanTag of [null, '', 0, '0']) {
+        const result = pathIn(topology.name, { from: a, to: b, vlanTag });
+        assert.equal(result.status, 'NO_PATH', JSON.stringify(vlanTag));
+        assert.deepEqual(result.reasons.map(r => r.kind), ['no-vlan-given'], JSON.stringify(vlanTag));
+    }
+});

@@ -748,6 +748,10 @@
                 <label>"Recently rebooted" cutoff (minutes)</label>
                 <div class="settings-pair"><input type="number" id="setting-recentRebootMin" min="0"></div>
             </div>
+            <div class="settings-row">
+                <label title="A port counts as in use, rather than merely having a transmitter attached, once its traffic between two crawls clears either value.">Port "in use" floor: mean frame (bytes) / packets per second</label>
+                <div class="settings-pair"><input type="number" id="setting-lastUsedFloorFrameBytes" min="0"><input type="number" id="setting-lastUsedFloorPps" min="0" step="0.1"></div>
+            </div>
 
             <div class="settings-subhead">Graph Layout</div>
             <label style="font-size: 0.85rem; font-weight: bold;">Max children before grouping</label>

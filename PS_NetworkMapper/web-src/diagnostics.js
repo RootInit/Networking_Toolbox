@@ -242,17 +242,37 @@ function lastUsedWindow(snapshot) {
 
 var lastUsedCache = new WeakMap();
 
+// Section 10.4 of the last-used spec: the rate floor is a default calibrated on one fleet, so it comes
+// from Settings and is shown wherever it decides something. Absent or unreadable values fall through to
+// the module's own defaults, because computeLastUsed ignores any override that is not a number.
+function lastUsedOptions() {
+    var settings = window.loadSettings ? window.loadSettings() : {};
+    return { floorMeanFrameBytes: settings.lastUsedFloorFrameBytes, floorPps: settings.lastUsedFloorPps };
+}
+
+function lastUsedFloorText() {
+    var defaults = (window.PortLastUsed && window.PortLastUsed.DEFAULTS) || {};
+    var opts = lastUsedOptions();
+    var pick = function (value, fallback) { return typeof value === 'number' && isFinite(value) ? value : fallback; };
+    return 'mean frame of ' + pick(opts.floorMeanFrameBytes, defaults.floorMeanFrameBytes) + ' B or '
+        + pick(opts.floorPps, defaults.floorPps) + ' packets per second';
+}
+
 // Keyed by `<deviceKey>|<port>`, the same key buildHistories produces, plus an address index so the
 // drawer can ask by the IP it already has.
 function lastUsedFor(snapshot) {
     if (!snapshot || !window.PortLastUsed) return null;
     var cached = lastUsedCache.get(snapshot);
-    if (cached && cached.size === lastUsedWindow(snapshot).length) return cached.index;
+    var options = lastUsedOptions();
+    // The floor is part of the answer, so a saved setting has to invalidate what was computed under the
+    // old one - otherwise the screen shows the new floor beside states decided by the previous.
+    var floorKey = options.floorMeanFrameBytes + '|' + options.floorPps;
+    if (cached && cached.size === lastUsedWindow(snapshot).length && cached.floorKey === floorKey) return cached.index;
 
     var windowed = lastUsedWindow(snapshot);
     var index = new Map();
     window.PortLastUsed.buildHistories(windowed).forEach(function (history) {
-        index.set(history.deviceKey + '|' + history.port, window.PortLastUsed.computeLastUsed(history));
+        index.set(history.deviceKey + '|' + history.port, window.PortLastUsed.computeLastUsed(history, options));
     });
     var byIp = new Map();
     (snapshot.topology || []).forEach(function (device) {
@@ -261,7 +281,7 @@ function lastUsedFor(snapshot) {
         if (key) byIp.set(String(device.DeviceIP), key);
     });
     var built = { index: index, byIp: byIp };
-    lastUsedCache.set(snapshot, { size: windowed.length, index: built });
+    lastUsedCache.set(snapshot, { size: windowed.length, floorKey: floorKey, index: built });
     return built;
 }
 
@@ -1010,6 +1030,9 @@ function renderReclaim(snapshot) {
     host.innerHTML = ''
         + '<div class="fleet-stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 14px;">'
         + summary + '</div>'
+        + '<p class="diag-note">Rate floor in effect: a port is <em>Active</em> once its traffic between two crawls'
+        + ' clears a ' + esc(lastUsedFloorText()) + '; below both it is <em>Transmitter present</em>.'
+        + ' Calibrated on one fleet - change it in Settings.</p>'
         + controls
         + (!model.rows.length
             ? '<p class="diag-empty">Every port in this window is either carrying traffic or administratively down.</p>'

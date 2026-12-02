@@ -56,6 +56,7 @@ const NUMERIC_IDS = {
   'setting-cpuWarnPct': 1, 'setting-cpuCriticalPct': 1, 'setting-memWarnPct': 1,
   'setting-memCriticalPct': 1, 'setting-crawlAgeFreshMin': 1, 'setting-crawlAgeStaleMin': 1,
   'setting-recentRebootMin': 1, clusterThreshold: 1, nodeSpacing: 1, leafSpacing: 1, minRadius: 1,
+  'setting-lastUsedFloorFrameBytes': 1, 'setting-lastUsedFloorPps': 1,
 };
 
 test('toggling dark mode applies the theme, syncs the checkbox and updates the first-paint cache', () => {

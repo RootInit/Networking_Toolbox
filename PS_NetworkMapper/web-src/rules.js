@@ -76,14 +76,20 @@ var FIELD_SECTION = {
     // Device-level.
     Neighbors: 'LLDP', MedNeighbors: 'LLDP', MacTable: 'MAC_TABLE', ArpEntries: 'ARP_TABLE',
     Uptime: 'UPTIME', Alarms: 'ALARMS', Configuration: 'CONFIG',
+    // R11. Status is only ever MEASURED by "show virtual-chassis": the worker's chassis-hardware fallback
+    // writes "Prsnt" on a box it could not ask, which is an assumption and must not pass as a reading.
+    StackMembers: 'VIRTUAL_CHASSIS',
     // Clients is the de-duplicated view of the MAC table, joined to ARP and dot1x: no table, no clients.
     Clients: 'MAC_TABLE', DefaultRoute: 'ROUTE', Gateway: 'ROUTE',
     // R1's units are parsed out of the terse listing, not the extensive block.
     LogicalUnits: 'INTERFACES_TERSE',
 };
 
+// Null entries are dropped, as the three sibling files' own asList does. All four are classic scripts
+// sharing one global scope in the browser and this one loads last, so its definition is the one the
+// others actually run with there - a difference no Node test can see, since each gets its own module.
 function asList(value) {
-    if (Array.isArray(value)) return value;
+    if (Array.isArray(value)) return value.filter(function (item) { return item !== null && item !== undefined; });
     if (value === null || value === undefined) return [];
     return [value];
 }
@@ -635,6 +641,97 @@ function offScopeClients(ctx) {
     }).map(function (client) { return { ip: client.IP, mac: client.MAC, vlanTag: client.VLAN_Tag }; });
 }
 
+// ---- The fields R7 and R10 retained and nothing read (Appendix A, audited 2026-09-16).
+
+// A statistics table the section delivered and the port does not print is hardware absence: PCS and FEC
+// exist on optics only. While the section is missing the port stays a subject, as `reports` has it.
+function reportsTable(ctx, field) {
+    if (!hasSection(ctx, FIELD_SECTION[field])) return true;
+    return Object.keys((ctx.row && ctx.row[field]) || {}).length > 0;
+}
+
+// "1000 Mbps", "1000mbps", "10Gbps", "10 Gbps". "Auto" and "Unspecified" are not rates, and neither is
+// a bare number: null, so the numeric comparator reports NOT_EVALUATED rather than guessing a unit.
+function speedMbps(text) {
+    var match = /^\s*(\d+(?:\.\d+)?)\s*([kmg])(?:b(?:ps|it\/s)?)?\s*$/i.exec(text === null || text === undefined ? '' : String(text));
+    if (!match) return null;
+    var scale = { k: 0.001, m: 1, g: 1000 }[match[2].toLowerCase()];
+    return parseFloat(match[1]) * scale;
+}
+
+// "15.4W", "3.2 W". The PoE table prints watts with the unit attached.
+function watts(text) {
+    var match = /(\d+(?:\.\d+)?)\s*W\b/i.exec(text === null || text === undefined ? '' : String(text));
+    return match ? parseFloat(match[1]) : null;
+}
+
+function flagTokens(text) {
+    return String(text === null || text === undefined ? '' : text).split(/[\s,]+/)
+        .filter(function (token) { return token && lower(token) !== 'none'; });
+}
+
+// A defect is the raw condition and an alarm is the defect once it has been held and reported, so the
+// two lines normally agree. What this returns is the remainder: defects the alarm line does not carry.
+function unalarmedDefects(ctx) {
+    var alarms = flagTokens(ctx.row.ActiveAlarms).map(lower);
+    return flagTokens(ctx.row.ActiveDefects).filter(function (token) { return alarms.indexOf(lower(token)) === -1; });
+}
+
+// Juniper documents two device flags for a looped port: Loop-Detected (the port heard its own frames)
+// and Loopback (a loopback is configured on it). Either one means frames are not reaching a far end.
+var LOOP_FLAGS = ['loop-detected', 'loopback'];
+function loopFlags(ctx) {
+    return flagTokens(ctx.row.DeviceFlags).filter(function (token) { return LOOP_FLAGS.indexOf(lower(token)) !== -1; });
+}
+
+// The largest value in a one-column statistics table, or null when no row carries a number.
+function worstStatistic(table, column) {
+    var worst = null;
+    Object.keys(table || {}).forEach(function (label) {
+        var value = (table[label] || {})[column];
+        if (typeof value === 'number' && isFinite(value) && (worst === null || value > worst)) worst = value;
+    });
+    return worst;
+}
+
+function poeOn(ctx) {
+    return !hasSection(ctx, 'POE') || lower(ctx.row.PoeOperStatus) === 'on';
+}
+
+// Both ends of an edge report the field, or one of them cannot say - in which case it stays a subject
+// and the guard names which end is blind.
+function bothEndsReport(ctx, field) {
+    if (!ctx.facts.contributes || !ctx.farFacts.contributes) return true;
+    var section = FIELD_SECTION[field];
+    var blind = section && (ctx.facts.sections.indexOf(section) === -1 || ctx.farFacts.sections.indexOf(section) === -1);
+    if (blind) return true;
+    var here = ctx.nearRow ? ctx.nearRow[field] : null;
+    var there = ctx.farRow ? ctx.farRow[field] : null;
+    return here !== null && here !== undefined && there !== null && there !== undefined;
+}
+
+function needBothEnds(ctx, field) {
+    return firstGap(
+        missingOn(ctx.facts.sections, ctx.nearRow, 'Interfaces[].', field),
+        missingOn(ctx.farFacts.sections, ctx.farRow, 'far.Interfaces[].', field, 'far.'));
+}
+
+function endsEvidence(ctx, field, name) {
+    var near = { ip: ctx.near.ip, port: ctx.near.port };
+    var far = { ip: ctx.far.ip, port: ctx.far.port };
+    near[name] = ctx.nearRow[field];
+    far[name] = ctx.farRow[field];
+    return { near: near, far: far, confirmation: ctx.edge.confirmation };
+}
+
+// ---- Chassis scope (R11). A stack member the switch lists and does not have.
+function stackMembers(ctx) { return asList(ctx.device.StackMembers); }
+
+function absentMembers(ctx) {
+    return stackMembers(ctx).filter(function (member) { return lower(member.Status) !== 'prsnt'; })
+        .map(function (member) { return { fpc: member.FPC, status: member.Status, role: member.Role, serial: member.Serial }; });
+}
+
 var RULES = [
     // --- Negotiation and duplex -------------------------------------------------------------------
     {
@@ -984,6 +1081,191 @@ var RULES = [
         when: function (ctx) { return fallbackVlanClients(ctx).length > 0; },
         datum: 'Interfaces[].Dot1x[].AuthenticatedVlan',
         evidence: function (ctx) { return { clients: fallbackVlanClients(ctx) }; },
+    },
+
+    // --- The retained-and-unread fields (Appendix A) ------------------------------------------------
+    {
+        // A defect that never became an alarm: held down by a hold-time, or masked by configuration.
+        // The alarm rule above cannot see it, and a defect both lines carry is that rule's finding, not
+        // a second one here.
+        id: 'defect-without-alarm', layer: 'L1', severity: 'warning', scope: 'port',
+        title: 'Port is up with an active defect that raised no alarm',
+        only: live,
+        guard: function (ctx) { return firstGap(needPort(ctx, 'ActiveDefects'), needPort(ctx, 'ActiveAlarms')); },
+        when: function (ctx) { return unalarmedDefects(ctx).length > 0; },
+        datum: 'Interfaces[].ActiveDefects',
+        evidence: function (ctx) { return { defects: ctx.row.ActiveDefects, alarms: ctx.row.ActiveAlarms }; },
+    },
+    {
+        id: 'loop-on-port', layer: 'L1', severity: 'error', scope: 'port',
+        title: 'Device flags report a loop or a loopback on the port',
+        guard: function (ctx) { return needPort(ctx, 'DeviceFlags'); },
+        when: function (ctx) { return loopFlags(ctx).length > 0; },
+        datum: 'Interfaces[].DeviceFlags',
+        evidence: function (ctx) { return { flags: loopFlags(ctx), deviceFlags: ctx.row.DeviceFlags }; },
+    },
+    {
+        // Physical link up, link layer down: the wire is fine and nothing crosses it. Hardware-Down is
+        // the ordinary down port and is a different token.
+        id: 'link-layer-down', layer: 'L1', severity: 'error', scope: 'port',
+        title: 'Physical link is up and the link layer is down',
+        only: live,
+        guard: function (ctx) { return needPort(ctx, 'InterfaceFlags'); },
+        field: 'InterfaceFlags', cmp: 'contains', value: 'Link-Layer-Down',
+    },
+    {
+        // The duplex mismatch one end can see on its own: this port's resolved mode against the mode
+        // its link partner signalled. `duplex-mismatch` needs both ends scanned; this needs neither the
+        // far end nor LLDP. Only where a partner stanza exists - optics and forced ports print none.
+        id: 'duplex-disagrees-with-link-partner', layer: 'L1', severity: 'error', scope: 'port',
+        title: 'Local duplex disagrees with the mode the link partner signalled',
+        only: function (ctx) { return live(ctx) && reports(ctx, 'Duplex') && reports(ctx, 'DuplexNegotiated'); },
+        guard: function (ctx) { return firstGap(needPort(ctx, 'Duplex'), needPort(ctx, 'DuplexNegotiated')); },
+        when: function (ctx) { return lower(ctx.row.Duplex) !== lower(ctx.row.DuplexNegotiated); },
+        datum: 'Interfaces[].DuplexNegotiated',
+        evidence: function (ctx) { return { local: ctx.row.Duplex, linkPartner: ctx.row.DuplexNegotiated }; },
+    },
+    {
+        // A wire between two switches whose partner signals 10 or 100 Mbps. On an access port that is a
+        // printer; between switches it is two working pairs out of four. Scoped to switch neighbours for
+        // that reason, and not compared with SpeedConfigured: "Auto" is not a rate, and a fixed rate the
+        // partner does not match is a link that never comes up, so that comparison has no live subject.
+        id: 'switch-link-below-gigabit', layer: 'L1', severity: 'warning', scope: 'port',
+        title: 'A link between switches negotiated below 1 Gbps',
+        only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx) && reports(ctx, 'SpeedNegotiated'); },
+        guard: function (ctx) { return firstGap(needDevice(ctx, 'Neighbors'), needPort(ctx, 'SpeedNegotiated')); },
+        read: function (ctx) { return speedMbps(ctx.row.SpeedNegotiated); },
+        datum: 'Interfaces[].SpeedNegotiated',
+        cmp: 'lt', value: 1000,
+        evidence: function (ctx) {
+            var neighbor = switchNeighbor(ctx);
+            return {
+                linkPartner: ctx.row.SpeedNegotiated, configured: ctx.row.SpeedConfigured,
+                farIp: neighbor.ManagementIP, farPort: neighbor.RemotePort,
+            };
+        },
+    },
+    {
+        // Up, transmitting, and nothing has ever come back. The switch floods out of every port in the
+        // VLAN whether or not anyone listens, so output alone proves nothing - which is exactly why its
+        // presence beside a zero input counter is the one-way-link signature. Informational: a powered
+        // NIC on a sleeping host looks the same. Counters since the last clear, not a delta (3.1).
+        id: 'transmits-but-never-received', layer: 'L1', severity: 'info', scope: 'port',
+        title: 'Port is up and transmitting and has received nothing',
+        only: live,
+        guard: function (ctx) { return firstGap(needPort(ctx, 'InputPackets'), needPort(ctx, 'OutputPackets')); },
+        when: function (ctx) {
+            var silent = COMPARATORS.lte(ctx.row.InputPackets, 0);
+            var sending = COMPARATORS.gt(ctx.row.OutputPackets, 0);
+            if (silent === null || sending === null) return null;
+            return silent && sending;
+        },
+        datum: 'Interfaces[].OutputPackets',
+        evidence: function (ctx) {
+            return {
+                inputPackets: ctx.row.InputPackets, outputPackets: ctx.row.OutputPackets,
+                outputBps: ctx.row.OutputBps, statisticsLastCleared: ctx.row.StatisticsLastCleared,
+            };
+        },
+        suppressors: ['recently-rebooted'],
+    },
+    {
+        // R4's other two tables. Seconds in which the PCS saw bit errors or errored blocks: the optic or
+        // the fibre, before any frame is formed.
+        id: 'pcs-errors-present', layer: 'L1', severity: 'error', scope: 'port',
+        title: 'PCS statistics report errored seconds',
+        only: function (ctx) { return reportsTable(ctx, 'PcsStatistics'); },
+        guard: function (ctx) { return needPort(ctx, 'PcsStatistics'); },
+        read: function (ctx) { return worstStatistic(ctx.row.PcsStatistics, 'Seconds'); },
+        datum: 'Interfaces[].PcsStatistics[].Seconds',
+        cmp: 'gt', value: 0,
+        evidence: function (ctx) { return { pcs: ctx.row.PcsStatistics, media: ctx.row.MediaType }; },
+        suppressors: ['link-not-up', 'recently-rebooted'],
+    },
+    {
+        // UNCORRECTED only. Corrected errors are forward error correction doing its job, and a rule
+        // reading them would flag every healthy 25G and 100G link in the estate - the Drops trap again.
+        id: 'fec-uncorrected-errors', layer: 'L1', severity: 'error', scope: 'port',
+        title: 'FEC reports errors it could not correct',
+        only: function (ctx) { return reportsTable(ctx, 'FecStatistics'); },
+        guard: function (ctx) { return needPortKey(ctx, 'FecStatistics', 'FEC Uncorrected Errors'); },
+        read: function (ctx) { return ctx.row.FecStatistics['FEC Uncorrected Errors'].Errors; },
+        datum: 'Interfaces[].FecStatistics[FEC Uncorrected Errors].Errors',
+        cmp: 'gt', value: 0,
+        suppressors: ['link-not-up', 'recently-rebooted'],
+    },
+    {
+        // R7's detail columns. A device drawing all the port will give it is the one a brown-out or a
+        // budget cut drops first. Class, priority and pair mode ride along as evidence: none of them
+        // is a condition on its own without the chassis power budget, which the crawl does not collect.
+        id: 'poe-draw-at-limit', layer: 'L1', severity: 'warning', scope: 'port',
+        title: 'A powered device is drawing the port\'s full PoE allocation',
+        only: function (ctx) { return poeCapable(ctx) && poeOn(ctx); },
+        guard: function (ctx) { return firstGap(needPort(ctx, 'PoePowerConsumption'), needPort(ctx, 'PoeMaxPower')); },
+        when: function (ctx) {
+            var limit = watts(ctx.row.PoeMaxPower);
+            var positive = COMPARATORS.gt(limit, 0);
+            var reached = COMPARATORS.gte(watts(ctx.row.PoePowerConsumption), limit);
+            if (positive === null || reached === null) return null;
+            return positive && reached;
+        },
+        datum: 'Interfaces[].PoePowerConsumption',
+        evidence: function (ctx) {
+            return {
+                consumption: ctx.row.PoePowerConsumption, maxPower: ctx.row.PoeMaxPower,
+                'class': ctx.row.PoeClass, priority: ctx.row.PoePriority, pairMode: ctx.row.PoePairMode,
+            };
+        },
+    },
+    {
+        // Copper at one end and fibre at the other is a media converter in the middle, and a converter
+        // does not propagate link loss: either side can fail with the other still reporting up.
+        // Informational - it is a design choice - and worth knowing before trusting "both ends up".
+        id: 'media-type-mismatch', layer: 'L1', severity: 'info', scope: 'edge',
+        title: 'The two ends of one link report different media',
+        only: function (ctx) { return bothEndsReport(ctx, 'MediaType'); },
+        guard: function (ctx) { return needBothEnds(ctx, 'MediaType'); },
+        when: function (ctx) { return lower(ctx.nearRow.MediaType) !== lower(ctx.farRow.MediaType); },
+        anchor: lowestEnd,
+        evidence: function (ctx) { return endsEvidence(ctx, 'MediaType', 'media'); },
+    },
+    {
+        id: 'link-level-type-mismatch', layer: 'L1', severity: 'info', scope: 'edge',
+        title: 'The two ends of one link run different link-level encapsulations',
+        only: function (ctx) { return bothEndsReport(ctx, 'LinkLevelType'); },
+        guard: function (ctx) { return needBothEnds(ctx, 'LinkLevelType'); },
+        when: function (ctx) { return lower(ctx.nearRow.LinkLevelType) !== lower(ctx.farRow.LinkLevelType); },
+        anchor: lowestEnd,
+        evidence: function (ctx) { return endsEvidence(ctx, 'LinkLevelType', 'linkLevelType'); },
+    },
+
+    // --- Chassis scope: the two device-level L1 rules Appendix A named as unblocked and unwritten ---
+    {
+        // Three views already display these; nothing evaluated them. The section guard is the point:
+        // an empty list is a healthy chassis only once "show chassis alarms" has answered.
+        id: 'chassis-alarm-active', layer: 'L1', severity: 'warning', scope: 'device',
+        title: 'The chassis is reporting an active alarm',
+        guard: function (ctx) { return needDevice(ctx, 'Alarms'); },
+        when: function (ctx) { return asList(ctx.device.Alarms).length > 0; },
+        datum: 'Device.Alarms',
+        evidence: function (ctx) { return { alarms: asList(ctx.device.Alarms) }; },
+    },
+    {
+        // R11. A member the virtual chassis lists and does not have: a stack running on fewer boxes
+        // than it was built with, and every port on the absent member gone with it.
+        id: 'stack-member-not-present', layer: 'L1', severity: 'error', scope: 'device',
+        title: 'A virtual-chassis member is listed and not present',
+        only: function (ctx) { return !hasSection(ctx, 'VIRTUAL_CHASSIS') || stackMembers(ctx).length > 0; },
+        guard: function (ctx) {
+            var gap = needDevice(ctx, 'StackMembers');
+            if (gap) return gap;
+            // A snapshot from before R11 carries members with no Status at all: unmeasured, not present.
+            var unmeasured = stackMembers(ctx).some(function (m) { return m.Status === null || m.Status === undefined; });
+            return unmeasured ? 'Device.StackMembers[].Status' : null;
+        },
+        when: function (ctx) { return absentMembers(ctx).length > 0; },
+        datum: 'Device.StackMembers[].Status',
+        evidence: function (ctx) { return { members: absentMembers(ctx) }; },
     },
 
     // -----------------------------------------------------------------------------------------------
@@ -1455,6 +1737,8 @@ var Rules = {
     vridOf: vridOf,
     VRRP_MAC_PREFIX: VRRP_MAC_PREFIX,
     advertisedFrameSize: advertisedFrameSize,
+    speedMbps: speedMbps,
+    watts: watts,
     orgInfo: orgInfo,
 };
 

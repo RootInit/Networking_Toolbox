@@ -31,6 +31,9 @@ var DEFAULT_SETTINGS = {
     crawlAgeFreshMin: 60, crawlAgeStaleMin: 1440,
     recentRebootMin: 60,
     clusterThreshold: 50, nodeSpacing: 350, leafSpacing: 250, minRadius: 250,
+    // port-last-used-spec.md section 10.4: the rate floor is calibrated on one fleet, so it is a setting
+    // and not a constant. Mirrors port-last-used.js's DEFAULTS.
+    lastUsedFloorFrameBytes: 128, lastUsedFloorPps: 0.5,
 };
 // Layout inputs are named by the bare key; threshold inputs carry a `setting-` prefix.
 var LAYOUT_SETTING_KEYS = ['clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius'];

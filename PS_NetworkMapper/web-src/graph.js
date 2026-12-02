@@ -153,6 +153,9 @@ window.extractVlans = function() {
     });
 
     var vlanSelect = document.getElementById('vlanFilter');
+    // A single-device rescan rebuilds this list while the diagram keeps its dimming, so the selection
+    // is carried across the rewrite rather than dropped back to ALL.
+    var previous = vlanSelect.value;
     vlanSelect.innerHTML = '<option value="ALL">Show All VLANs</option>';
 
     if (allVlans.size > 0) {
@@ -161,6 +164,7 @@ window.extractVlans = function() {
             vlanSelect.innerHTML += `<option value="${esc(tag)}">VLAN ${esc(tag)} - ${esc(allVlans.get(tag))}</option>`;
         });
     }
+    if (previous && Array.from(vlanSelect.options).some(o => o.value === previous)) vlanSelect.value = previous;
 };
 
 // Bumped by buildSwitchMap before it replaces the graph state. doRenderVisibleGraph re-checks after

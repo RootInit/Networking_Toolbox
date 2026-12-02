@@ -299,3 +299,19 @@ test('every client in the fixture resolves to a place, and none of them to two b
     }
     assert.ok(ambiguous.length > 0, 'the fixture is meant to contain the two-ports-one-switch case');
 });
+
+// "media", "meeting", "general" and "ethernet" all begin with an interface prefix. Read as port names,
+// they turned a two-word description search into a port lookup on a device named after the first word.
+test('a word that merely starts with an interface prefix is not a port name', () => {
+    const topology = structuredClone(byName('vlan-with-no-stp-instance').snapshot.Topology);
+    const row = topology[0].Interfaces.find(r => String(r.Link).toLowerCase() === 'up') || topology[0].Interfaces[0];
+    row.Desc = 'lobby media player';
+    const result = resolveEndpoint('lobby media', topology, { allowedScopes: ALLOWED_SCOPES });
+    assert.equal(result.status, 'FOUND');
+    assert.equal(result.matches[0].port, row.Port);
+    assert.equal(result.matches[0].via, 'description');
+    // And a real port name still reads as one.
+    const host = topology[0].Hostname;
+    const direct = resolveEndpoint(`${host} ${row.Port}`, topology, { allowedScopes: ALLOWED_SCOPES });
+    assert.equal(direct.matches[0].via, 'switch-port');
+});

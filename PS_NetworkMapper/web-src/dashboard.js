@@ -901,7 +901,7 @@ window.renderReliabilityHeatmap = function() {
             // Colour alone can't carry severity (WCAG 1.4.1) and a title is hover-only, so the count is
             // printed and aria-label carries it. The digit is gated on width: a clipped "12" reads as "1".
             var countText = (showDays && day.alarmCount > 0) ? day.alarmCount : '';
-            return `<div class="rel-cell heatmap-cell ${level(day.alarmCount)}${day.rebooted ? ' rebooted' : ''}" title="${esc(title)}" aria-label="${esc(title)}" tabindex="0" role="button" onclick="window.goToSearchResult(esc(JSON.stringify(r.ip)), 'tab-alarms')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">${countText}</div>`;
+            return `<div class="rel-cell heatmap-cell ${level(day.alarmCount)}${day.rebooted ? ' rebooted' : ''}" title="${esc(title)}" aria-label="${esc(title)}" tabindex="0" role="button" onclick="window.goToSearchResult(${esc(JSON.stringify(r.ip))}, 'tab-alarms')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">${countText}</div>`;
         }).join('') +
         `<div class="rel-row-total" title="alarm-days / reboots">${r.alarms}<span class="rel-sep">/</span>${r.reboots}</div>`).join('');
 
@@ -922,6 +922,9 @@ window.renderReliabilityHeatmap = function() {
 
 // Stat card click: jumps to the Search tab and renders that stat's underlying list.
 window.drillDownStat = function(kind) {
+    // Captured now, not read at click time: the list stays on screen across a snapshot switch, and a
+    // row built from one snapshot must not open its device in another.
+    var snapIdx = activeSnapshotIndex;
     window.switchSidebarTab('sidebar-tab-search');
     // revealDeviceInActiveView can't target the dashboard, so switch views before populating.
     if (activeCenterView === 'analysis') window.switchCenterView('diagram');
@@ -935,7 +938,7 @@ window.drillDownStat = function(kind) {
     if (kind === 'devices') {
         rows = devices.filter(d => d && d.DeviceIP).map(d => ({
             line1Html: `${esc(d.DeviceIP)}${d.Hostname ? ` (${esc(d.Hostname)})` : ''}`,
-            onClick: () => window.goToSearchResult(String(d.DeviceIP), null, activeSnapshotIndex),
+            onClick: () => window.goToSearchResult(String(d.DeviceIP), null, snapIdx),
         }));
         headerText = `All ${rows.length} Devices`;
     } else if (kind === 'unreachable') {
@@ -943,7 +946,7 @@ window.drillDownStat = function(kind) {
             rows.push({
                 line1Html: `${esc(d.Hostname || d.DeviceIP)} <span style="color:#999; font-weight:normal;">(${esc(d.DeviceIP)})</span>`,
                 line2Html: `<b style="color:#c0392b;">${esc(d.ScanStatus)}</b>${window.scanStatusMeaning(d.ScanStatus) ? ` — ${esc(window.scanStatusMeaning(d.ScanStatus))}` : ''}${d.ScanError ? ` — ${esc(d.ScanError)}` : ''}`,
-                onClick: () => window.goToSearchResult(String(d.DeviceIP), null, activeSnapshotIndex),
+                onClick: () => window.goToSearchResult(String(d.DeviceIP), null, snapIdx),
             });
         });
         headerText = `All ${rows.length} Unreachable / Failed Devices`;
@@ -952,7 +955,7 @@ window.drillDownStat = function(kind) {
             rows.push({
                 line1Html: `${esc(d.Hostname || d.DeviceIP)} <span style="color:#999; font-weight:normal;">/ ${esc(c.Port || '')}</span>`,
                 line2Html: `Client: <b>${esc(c.IP || c.MAC || 'Unknown')}</b>${c.MAC ? ` (${esc(c.MAC)})` : ''}`,
-                onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-interfaces', activeSnapshotIndex, { port: c.Port }),
+                onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-interfaces', snapIdx, { port: c.Port }),
             });
         }));
         headerText = `All ${rows.length} Clients`;
@@ -961,7 +964,7 @@ window.drillDownStat = function(kind) {
             rows.push({
                 line1Html: `${esc(d.Hostname || d.DeviceIP)}`,
                 line2Html: `<span class="badge ${String(a.Class).toLowerCase() === 'major' ? 'red' : 'accent'}">${esc(a.Class)}</span> ${esc(a.Description)}`,
-                onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-alarms', activeSnapshotIndex),
+                onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-alarms', snapIdx),
             });
         }));
         headerText = `All ${rows.length} Active Alarms`;
@@ -971,7 +974,7 @@ window.drillDownStat = function(kind) {
                 rows.push({
                     line1Html: `${esc(d.Hostname || d.DeviceIP)} <span style="color:#999; font-weight:normal;">/ ${esc(c.Port || '')}</span>`,
                     line2Html: `<b style="color:#c0392b;">${esc(c.Dot1x_State)}</b>${c.MAC ? ` — ${esc(c.MAC)}` : ''}`,
-                    onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-interfaces', activeSnapshotIndex, { port: c.Port }),
+                    onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-interfaces', snapIdx, { port: c.Port }),
                 });
             }
         }));
@@ -982,7 +985,7 @@ window.drillDownStat = function(kind) {
                 rows.push({
                     line1Html: `${esc(d.Hostname || d.DeviceIP)} <span style="color:#999; font-weight:normal;">/ ${esc(port)}</span>`,
                     line2Html: chain.confidence === 'confirmed' ? 'Phone + PC (confirmed)' : `${chain.clients.length} devices (${chain.confidence} daisy-chain)`,
-                    onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-interfaces', activeSnapshotIndex, { port: port }),
+                    onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-interfaces', snapIdx, { port: port }),
                 });
             });
         });
@@ -1012,7 +1015,7 @@ window.drillDownStat = function(kind) {
             rows.push({
                 line1Html: `${esc(d.Hostname || d.DeviceIP)}`,
                 line2Html: `No RADIUS/TACACS+ referenced in authentication-order`,
-                onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-config', activeSnapshotIndex),
+                onClick: () => window.goToSearchResult(String(d.DeviceIP), 'tab-config', snapIdx),
             });
         });
         headerText = `All ${rows.length} Devices Without Centralized Auth`;

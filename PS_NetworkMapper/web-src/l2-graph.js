@@ -243,7 +243,10 @@ function buildPortGraph(topology, options) {
             var bundle = index.bundleOf.get(localPort);
             var edgePort = bundle || localPort;
             var peerIp = String(neighbor.ManagementIP);
-            var addressless = !peerIp || peerIp === 'Unknown';
+            // The worker keeps 0.0.0.0 and the device's own address when a neighbour advertises them,
+            // and marks the entry unreachable. Neither names another switch: the first became a bogus
+            // "unscanned" terminal and the second an edge from the device to itself.
+            var addressless = !peerIp || peerIp === 'Unknown' || peerIp === '0.0.0.0' || peerIp === ip;
 
             if (addressless) {
                 // R5: a bridge that advertises Bridge capability with no management address. Two of

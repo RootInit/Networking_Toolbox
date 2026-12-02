@@ -376,7 +376,7 @@ const ARGS = ['--devices', '60', '--seed', '5', '--snapshots', '2'];
 const FLEET = { allowedScopes: ['10.'] };
 const clean = generate(ARGS);
 // One fault per injector plus a wrap, so every injector places at least once in every snapshot.
-const faulted = generate([...ARGS, '--faults', '51']);
+const faulted = generate([...ARGS, '--faults', '64']);
 
 test('the clean fleet holds no disagreement between two ends of one wire', () => {
     for (const snap of clean.snapshots) {
@@ -459,7 +459,9 @@ test('a truncated node in the fleet explains its silence by section, not by fiel
 const EXT_DEPENDENT = RULES.filter(rule => rule.layer === 'L1').map(rule => rule.id)
     .filter(id => ['poe-admin-disabled-with-endpoint', 'poe-denied', 'lag-member-down',
         'dot1x-held', 'dot1x-auth-failed', 'dot1x-unauthenticated-traffic',
-        'dot1x-fallback-vlan'].indexOf(id) === -1);
+        'dot1x-fallback-vlan', 'poe-draw-at-limit',
+        // Chassis scope: neither reads a port at all.
+        'chassis-alarm-active', 'stack-member-not-present'].indexOf(id) === -1);
 const NO_EXT_DEPENDENCE = RULES.map(rule => rule.id).filter(id => EXT_DEPENDENT.indexOf(id) === -1);
 
 test('no rule lets a truncated extensive section pass as "not a subject"', () => {
@@ -752,6 +754,152 @@ test('a supplicant authenticated into the guest VLAN is reported, and one in its
 // planted on one port that the engine reports on an unrelated one.
 
 const RULE_IDS = RULES.map(r => r.id);
+// ---------------------------------------------------------------------------------------------------
+// The fields R7 and R10 retained and nothing read (Appendix A).
+
+test('a defect the alarm line already carries is the alarm rule\'s finding, not a second one', () => {
+    const held = ruleOn([detailRow('ge-0/0/0', { ActiveDefects: 'LINK', ActiveAlarms: 'None' })], 'defect-without-alarm');
+    assert.equal(held.record.outcome, OUTCOME.FIRED);
+    const both = ruleOn([detailRow('ge-0/0/0', { ActiveDefects: 'LINK', ActiveAlarms: 'LINK' })], 'defect-without-alarm');
+    assert.equal(both.record.outcome, OUTCOME.PASSED);
+    // The down port prints LINK on both lines and is not a subject at all.
+    const down = ruleOn([detailRow('ge-0/0/0', { Link: 'down', ActiveDefects: 'LINK', ActiveAlarms: 'LINK' })], 'defect-without-alarm');
+    assert.equal(down.record, null);
+});
+
+test('the flag rules match a whole token, so Hardware-Down is not Link-Layer-Down and Running is not a loop', () => {
+    const flags = (extra, id) => ruleOn([detailRow('ge-0/0/0', extra)], id).record.outcome;
+    assert.equal(flags({ DeviceFlags: 'Present Running' }, 'loop-on-port'), OUTCOME.PASSED);
+    assert.equal(flags({ DeviceFlags: 'Present Running Loop-Detected' }, 'loop-on-port'), OUTCOME.FIRED);
+    assert.equal(flags({ DeviceFlags: 'Present Running Loopback' }, 'loop-on-port'), OUTCOME.FIRED);
+    assert.equal(flags({ InterfaceFlags: 'Hardware-Down SNMP-Traps Internal: 0x4000' }, 'link-layer-down'), OUTCOME.PASSED);
+    assert.equal(flags({ InterfaceFlags: 'Link-Layer-Down SNMP-Traps Internal: 0x4000' }, 'link-layer-down'), OUTCOME.FIRED);
+    assert.equal(flags({ DeviceFlags: null }, 'loop-on-port'), OUTCOME.NOT_EVALUATED);
+});
+
+test('a port with no link-partner stanza is not a subject of the partner duplex rule', () => {
+    const id = 'duplex-disagrees-with-link-partner';
+    assert.equal(ruleOn([detailRow('ge-0/0/0', { DuplexNegotiated: 'Half-duplex' })], id).record.outcome, OUTCOME.FIRED);
+    assert.equal(ruleOn([detailRow('ge-0/0/0')], id).record.outcome, OUTCOME.PASSED);
+    // An optical port prints neither field once the section has arrived...
+    assert.equal(ruleOn([detailRow('xe-0/1/0', { Duplex: null, DuplexNegotiated: null })], id).record, null);
+    // ...and before it has, the same nulls are truncation and the guard says so.
+    const blind = ruleOn([detailRow('xe-0/1/0', { Duplex: null, DuplexNegotiated: null })], id,
+        { SectionsCaptured: CAPTURE_SECTIONS.filter(s => s !== 'INTERFACES_EXT') });
+    assert.equal(blind.record.missing, 'section:INTERFACES_EXT');
+});
+
+test('a speed the parser cannot read is NOT_EVALUATED, and only a switch link is a subject', () => {
+    assert.equal(Rules.speedMbps('100 Mbps'), 100);
+    assert.equal(Rules.speedMbps('1000mbps'), 1000);
+    assert.equal(Rules.speedMbps('10Gbps'), 10000);
+    for (const text of ['Auto', 'Unspecified', '1000', '', null]) assert.equal(Rules.speedMbps(text), null, String(text));
+
+    const id = 'switch-link-below-gigabit';
+    const neighbor = { LocalPort: 'ge-0/0/0', ManagementIP: '10.30.9.11', RemotePort: 'ge-0/0/1', Reachable: true };
+    const on = (speed, extra = {}) => ruleOn([detailRow('ge-0/0/0', { SpeedNegotiated: speed })], id, { Neighbors: [neighbor], ...extra });
+    assert.equal(on('100 Mbps').record.outcome, OUTCOME.FIRED);
+    assert.equal(on('1000 Mbps').record.outcome, OUTCOME.PASSED);
+    assert.equal(on('fast').record.outcome, OUTCOME.NOT_EVALUATED);
+    // The same 100 Mbps on a port with no switch behind it is a printer.
+    assert.equal(on('100 Mbps', { Neighbors: [] }).record, null);
+});
+
+test('output with no input is reported; an unmeasured counter is neither a finding nor a pass', () => {
+    const id = 'transmits-but-never-received';
+    const on = (extra) => ruleOn([detailRow('ge-0/0/0', extra)], id).record.outcome;
+    assert.equal(on({ InputPackets: 0, OutputPackets: 8000 }), OUTCOME.FIRED);
+    assert.equal(on({ InputPackets: 3, OutputPackets: 8000 }), OUTCOME.PASSED);
+    assert.equal(on({ InputPackets: 0, OutputPackets: 0 }), OUTCOME.PASSED);
+    assert.equal(on({ InputPackets: null, OutputPackets: 8000 }), OUTCOME.NOT_EVALUATED);
+    assert.equal(on({ InputPackets: 0, OutputPackets: null }), OUTCOME.NOT_EVALUATED);
+});
+
+test('corrected FEC errors are not a finding, and a copper port is not a subject of either optical table', () => {
+    const optical = (fec, pcs) => detailRow('xe-0/1/0', { FecStatistics: fec, PcsStatistics: pcs });
+    const clean = { 'FEC Corrected Errors': { Errors: 918273 }, 'FEC Uncorrected Errors': { Errors: 0 } };
+    const quiet = { 'Bit errors': { Seconds: 0 }, 'Errored blocks': { Seconds: 0 } };
+    assert.equal(ruleOn([optical(clean, quiet)], 'fec-uncorrected-errors').record.outcome, OUTCOME.PASSED);
+    assert.equal(ruleOn([optical({ ...clean, 'FEC Uncorrected Errors': { Errors: 4 } }, quiet)],
+        'fec-uncorrected-errors').record.outcome, OUTCOME.FIRED);
+    // The table arrived without the row the rule reads: named, not passed.
+    assert.equal(ruleOn([optical({ 'FEC Corrected Errors': { Errors: 1 } }, quiet)], 'fec-uncorrected-errors').record.missing,
+        'Interfaces[].FecStatistics[FEC Uncorrected Errors]');
+    assert.equal(ruleOn([optical(clean, { ...quiet, 'Errored blocks': { Seconds: 12 } })],
+        'pcs-errors-present').record.outcome, OUTCOME.FIRED);
+    assert.equal(ruleOn([optical(clean, quiet)], 'pcs-errors-present').record.outcome, OUTCOME.PASSED);
+    for (const id of ['fec-uncorrected-errors', 'pcs-errors-present']) {
+        assert.equal(ruleOn([detailRow('ge-0/0/0')], id).record, null, id);
+        const blind = ruleOn([detailRow('ge-0/0/0')], id, { SectionsCaptured: CAPTURE_SECTIONS.filter(s => s !== 'INTERFACES_EXT') });
+        assert.equal(blind.record.missing, 'section:INTERFACES_EXT', id);
+    }
+});
+
+test('a device at its PoE allocation is reported, with the detail columns as evidence', () => {
+    const id = 'poe-draw-at-limit';
+    const poe = (extra) => detailRow('ge-0/0/0', {
+        PoE: 'ON (6.1W)', PoeAdminStatus: 'Enabled', PoeOperStatus: 'ON', PoePairMode: '2P/AT',
+        PoeMaxPower: '7.0W', PoePriority: 'Low', PoePowerConsumption: '6.1W', PoeClass: '2', ...extra,
+    });
+    assert.equal(ruleOn([poe()], id).record.outcome, OUTCOME.PASSED);
+    const full = ruleOn([poe({ PoePowerConsumption: '7.0W' })], id);
+    assert.equal(full.record.outcome, OUTCOME.FIRED);
+    assert.deepEqual(full.finding.evidence,
+        { consumption: '7.0W', maxPower: '7.0W', 'class': '2', priority: 'Low', pairMode: '2P/AT' });
+    assert.equal(ruleOn([poe({ PoeMaxPower: 'n/a' })], id).record.outcome, OUTCOME.NOT_EVALUATED);
+    // Nothing drawing power is not a subject, and neither is a port with no PoE hardware.
+    assert.equal(ruleOn([poe({ PoeOperStatus: 'OFF', PoePowerConsumption: '0.0W' })], id).record, null);
+    assert.equal(ruleOn([detailRow('ge-0/0/0')], id).record, null);
+});
+
+test('two ends reporting different media or encapsulation are one finding on the wire', () => {
+    const rowA = detailRow('ge-0/0/1');
+    const rowB = detailRow('ge-0/0/2');
+    const a = microNode('10.30.9.10', 'micro-a.example.net', { ports: [rowA] });
+    const b = microNode('10.30.9.11', 'micro-b.example.net', { ports: [rowB] });
+    link(a, 'ge-0/0/1', b, 'ge-0/0/2');
+    const run = (id) => evaluate(snapshot([a, b]), { rules: [id] });
+    for (const [id, field, value] of [['media-type-mismatch', 'MediaType', 'Fiber'],
+        ['link-level-type-mismatch', 'LinkLevelType', 'Flexible-Ethernet']]) {
+        assert.deepEqual(run(id).findings, [], id);
+        const before = rowB[field];
+        rowB[field] = value;
+        const finding = only(run(id).findings);
+        assert.equal(`${finding.deviceIp} ${finding.port}`, '10.30.9.10 ge-0/0/1', id);
+        // An end that does not print the field at all is not a subject, rather than a disagreement.
+        rowB[field] = null;
+        assert.deepEqual(run(id).records, [], id);
+        rowB[field] = before;
+    }
+});
+
+test('a chassis alarm is a finding only once the alarm command has answered', () => {
+    const id = 'chassis-alarm-active';
+    const alarm = { Time: '2026-06-01 03:14:07 UTC', Class: 'Major', Description: 'PEM 0 Not OK' };
+    assert.equal(ruleOn([detailRow('ge-0/0/0')], id, { Alarms: [] }).record.outcome, OUTCOME.PASSED);
+    const fired = ruleOn([detailRow('ge-0/0/0')], id, { Alarms: [alarm] });
+    assert.equal(fired.record.outcome, OUTCOME.FIRED);
+    assert.equal(fired.finding.port, null);
+    const blind = ruleOn([detailRow('ge-0/0/0')], id,
+        { Alarms: [], SectionsCaptured: CAPTURE_SECTIONS.filter(s => s !== 'ALARMS') });
+    assert.equal(blind.record.missing, 'section:ALARMS');
+});
+
+test('a listed stack member that is not present is a finding; a member with no status is unmeasured', () => {
+    const id = 'stack-member-not-present';
+    const member = (fpc, status) => ({ FPC: fpc, Model: 'ex4300-48p', Serial: 'PE' + fpc, Role: fpc === '0' ? 'Master' : 'Linecard',
+        Status: status, MasterPriority: 129, IsMaster: fpc === '0', NeighborList: [] });
+    const on = (members, extra = {}) => ruleOn([detailRow('ge-0/0/0')], id, { StackMembers: members, ...extra });
+    assert.equal(on([member('0', 'Prsnt'), member('1', 'Prsnt')]).record.outcome, OUTCOME.PASSED);
+    const absent = on([member('0', 'Prsnt'), member('1', 'NotPrsnt')]);
+    assert.equal(absent.record.outcome, OUTCOME.FIRED);
+    assert.deepEqual(absent.finding.evidence.members.map(m => m.fpc), ['1']);
+    // A snapshot from before R11 has no Status: that is not "present".
+    assert.equal(on([member('0', undefined)]).record.missing, 'Device.StackMembers[].Status');
+    assert.equal(on([member('0', 'Prsnt')], { SectionsCaptured: CAPTURE_SECTIONS.filter(s => s !== 'VIRTUAL_CHASSIS') }).record.missing,
+        'section:VIRTUAL_CHASSIS');
+});
+
 const located = (finding) => `${finding.ruleId} ${finding.deviceIp} ${finding.port}`;
 
 // Every rule has one now: `lag-member-down` was the last, and it got one when the fixture's base

@@ -28,7 +28,7 @@ function generate(args) {
 const ARGS = ['--devices', '60', '--seed', '5', '--snapshots', '2'];
 // More than the injector count, so every injector places once and the cycle wraps: a second instance
 // of a kind has to place as well.
-const faulted = generate([...ARGS, '--faults', '51']);
+const faulted = generate([...ARGS, '--faults', '64']);
 const clean = generate(ARGS);
 
 const byIp = (snapshot) => new Map(snapshot.Topology.map(d => [String(d.DeviceIP), d]));
@@ -64,7 +64,7 @@ test('a manifest is written per snapshot and names the map it describes', () => 
     assert.equal(faulted.manifests.length, faulted.names.length);
     for (const [i, m] of faulted.faults.entries()) {
         assert.equal(m.Map, faulted.names[i], 'the manifest and the map must pair by timestamp');
-        assert.equal(m.Requested, 51);
+        assert.equal(m.Requested, 64);
         assert.ok(m.Faults.length > 0, 'a 60-device fleet is large enough to place every kind');
     }
 });
@@ -119,6 +119,11 @@ test('every fault kind places, and each entry carries an oracle a rule can be ch
         // Section 5.3, and the last kind to exist: the fixture had no aggregate to break until its base
         // topology grew one.
         'lag-member-down',
+        // The retained-and-unread fields (Appendix A): one kind per rule written for them.
+        'chassis-alarm', 'link-level-type-mismatch', 'media-converter', 'stack-member-absent',
+        'switch-link-slow', 'l1-defect-without-alarm', 'l1-duplex-disagrees-with-link-partner',
+        'l1-fec-uncorrected-errors', 'l1-link-layer-down', 'l1-loop-on-port', 'l1-pcs-errors-present',
+        'l1-poe-draw-at-limit', 'l1-transmits-but-never-received',
     ].sort());
     const ids = entries.map(f => f.id);
     assert.equal(new Set(ids).size, ids.length, 'ids must be unique across snapshots');

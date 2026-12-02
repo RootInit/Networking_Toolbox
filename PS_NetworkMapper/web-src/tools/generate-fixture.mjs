@@ -369,6 +369,9 @@ const SECTION_SUPPLIES = {
     // the field's section is declared in one place. What separates the two states is SectionsCaptured,
     // which is why every guard reads that first.
     ALARMS: (node) => { node.Alarms = []; },
+    // Second in the batch and never lost to truncation, so this too is a declaration rather than a
+    // state the generator produces: the member table is what "show virtual-chassis" supplies.
+    VIRTUAL_CHASSIS: (node) => { node.StackMembers = []; },
     // The three the L2 and L3 rules read. None is in the tail a truncated capture loses today, so like
     // ALARMS they declare where a field comes from rather than describing a state the generator
     // currently produces.
@@ -603,10 +606,17 @@ function makeDevice({ deviceIp, bldg, seq, models, role, gateway }) {
     node.LastConfigured = iso(daysAgo(chance(0.2) ? rnd() * 0.5 : int(1, 700)));
     node.LastConfiguredBy = pick(CONFIG_USERS);
     if (chance(0.05)) {
-        node.Alarms = [pick([
-            'Minor  Fan tray 1 failure', 'Major  PEM 0 Not OK', 'Minor  Temperature Warm',
-            'Major  Backup RE Active', 'Minor  Host 0 Boot from backup root',
-        ])];
+        // The worker's shape - { Time, Class, Description } - not the line it was parsed from. These were
+        // bare strings, so the alarm drill-down read `.Class` off a string and rendered "undefined".
+        const [alarmClass, alarmText] = pick([
+            ['Minor', 'Fan tray 1 failure'], ['Major', 'PEM 0 Not OK'], ['Minor', 'Temperature Warm'],
+            ['Major', 'Backup RE Active'], ['Minor', 'Host 0 Boot from backup root'],
+        ]);
+        node.Alarms = [{
+            // Hashed, not drawn: one more rnd() here would move every byte generated after it.
+            Time: iso(daysAgo(1 + detailHash(`${node.DeviceIP}|alarm`) % 40)),
+            Class: alarmClass, Description: alarmText,
+        }];
     }
     buildInterfaces(node, node.StackMembers);
     node.bldg = bldg;
@@ -1445,6 +1455,9 @@ function trafficProfile(deviceIp, port) {
     return { pps: 1 + (r % 4000) / 10, frame: 300 + (r % 1100) };
 }
 
+// What a PSE allocates per 802.3af/at class, as the PoE table prints it.
+const POE_CLASS_WATTS = { 1: '4.0W', 2: '7.0W', 3: '15.4W', 4: '30.0W' };
+
 function applyPortDetail(fleet, snapshotIndex, scanTime) {
     for (const node of fleet) {
         const medPorts = new Set(node.MedNeighbors.map(m => String(m.LocalPort).replace(/\.\d+$/, '')));
@@ -1564,10 +1577,15 @@ function applyPortDetail(fleet, snapshotIndex, scanTime) {
                 row.PoeAdminStatus = 'Enabled';
                 row.PoeOperStatus = on ? 'ON' : 'OFF';
                 row.PoePairMode = '2P/AT';
-                row.PoeMaxPower = on ? '4.0W' : '15.4W';
                 row.PoePriority = medPorts.has(row.Port) ? 'High' : 'Low';
                 row.PoePowerConsumption = on ? row.PoE.replace(/^\D+\(|\)$/g, '') : '0.0W';
-                row.PoeClass = on ? String(1 + (h % 4)) : 'not-applicable';
+                // The class is the one whose 802.3 allocation covers the draw, and the allocation is the
+                // class's. These used to be a flat 4.0W against a class drawn from a hash, so most
+                // powered ports drew three times their own limit - a state no PSE permits.
+                const drawn = parseFloat(row.PoePowerConsumption);
+                const poeClass = !on ? null : drawn <= 3.84 ? 1 : drawn <= 6.49 ? 2 : drawn <= 12.95 ? 3 : 4;
+                row.PoeMaxPower = on ? POE_CLASS_WATTS[poeClass] : '15.4W';
+                row.PoeClass = on ? String(poeClass) : 'not-applicable';
             }
 
             // R6. One row per authenticated client, and an Initialize row for a configured port with
@@ -2272,6 +2290,68 @@ const L1_PORT_DEFECTS = [
     },
 ];
 
+// The fields R7 and R10 retained and no rule read (Appendix A). A table of its own so its injectors can
+// be appended to INJECTORS rather than spread into the middle of it - a given --faults N keeps meaning
+// what it meant. `free` on every one: these run after the port-last-used plants, and a counter rewritten
+// under a planted port takes its state with it.
+const L1_RETAINED_DEFECTS = [
+    {
+        // A defect inside its hold time: the defects line has it and the alarms line does not yet.
+        finding: 'defect-without-alarm', free: true,
+        where: (row) => row.ActiveAlarms === 'None',
+        apply: (row) => { row.ActiveDefects = 'LINK'; },
+    },
+    { finding: 'loop-on-port', free: true, apply: (row) => { row.DeviceFlags = 'Present Running Loop-Detected'; } },
+    {
+        finding: 'link-layer-down', free: true,
+        apply: (row) => { row.InterfaceFlags = 'Link-Layer-Down SNMP-Traps Internal: 0x4000'; },
+    },
+    {
+        // The partner's mode only: the local row stays Full-duplex, which is what makes it a mismatch
+        // one end can see rather than the half-duplex port the rule above already reports.
+        finding: 'duplex-disagrees-with-link-partner', free: true, needs: 'DuplexNegotiated',
+        where: (row) => row.Duplex === 'Full-duplex',
+        apply: (row) => { row.DuplexNegotiated = 'Half-duplex'; },
+    },
+    {
+        // Every receive counter, not InputPackets alone: the MAC statistics table counts the same frames.
+        finding: 'transmits-but-never-received', free: true,
+        where: (row) => row.OutputPackets > 0,
+        apply: (row) => {
+            row.InputPackets = 0; row.InputBytes = 0; row.InputBps = 0;
+            for (const stat of Object.values(row.MacStatistics || {})) if ('Receive' in stat) stat.Receive = 0;
+        },
+    },
+    {
+        finding: 'pcs-errors-present', free: true,
+        ports: (node) => node.Interfaces.filter(r => String(r.Link).toLowerCase() === 'up' && !r.Bundle
+            && !!(r.PcsStatistics || {})['Errored blocks']),
+        apply: (row, rng) => {
+            row.PcsStatistics['Errored blocks'].Seconds = fInt(rng, 1, 600);
+            row.PcsStatistics['Bit errors'].Seconds = fInt(rng, 0, 40);
+        },
+    },
+    {
+        // Corrected errors move with it, as they do on a real marginal optic; only the uncorrected
+        // count is the finding.
+        finding: 'fec-uncorrected-errors', free: true,
+        ports: (node) => node.Interfaces.filter(r => String(r.Link).toLowerCase() === 'up' && !r.Bundle
+            && !!(r.FecStatistics || {})['FEC Uncorrected Errors']),
+        apply: (row, rng) => {
+            row.FecStatistics['FEC Corrected Errors'].Errors = fInt(rng, 5000, 900000);
+            row.FecStatistics['FEC Uncorrected Errors'].Errors = fInt(rng, 1, 400);
+        },
+    },
+    {
+        finding: 'poe-draw-at-limit', free: true,
+        ports: (node) => node.Interfaces.filter(r => r.PoeOperStatus === 'ON' && String(r.Link).toLowerCase() === 'up'),
+        apply: (row) => {
+            row.PoePowerConsumption = row.PoeMaxPower;
+            row.PoE = `ON (${row.PoeMaxPower})`;
+        },
+    },
+];
+
 // A live port with the extensive section behind it, no LLDP neighbour and no MED endpoint: the defect
 // lands somewhere only one rule at one location can see it.
 const plainPorts = (node) => {
@@ -2284,6 +2364,7 @@ function injectPortDefect(defect) {
     const portsOf = (node) => {
         if (!node.SectionsCaptured.includes('INTERFACES_EXT')) return [];
         let rows = defect.ports ? defect.ports(node) : plainPorts(node);
+        if (defect.free) rows = rows.filter(r => portIsFree(node.DeviceIP, r.Port));
         if (defect.needs) rows = rows.filter(r => r[defect.needs] !== null && r[defect.needs] !== undefined);
         return defect.where ? rows.filter(defect.where) : rows;
     };
@@ -2868,6 +2949,102 @@ function injectInferredSegment(rng, fleet) {
     };
 }
 
+// The lower end of a wire, as rules.js's lowestEnd has it: an edge rule anchors its one finding there.
+const lowerEndOf = (link) => {
+    const near = `${link.device.DeviceIP}|${link.nearPort}`;
+    const far = `${link.peer.DeviceIP}|${link.farPort}`;
+    return near <= far
+        ? { deviceIp: link.device.DeviceIP, port: link.nearPort, peerIp: link.peer.DeviceIP, peerPort: link.farPort }
+        : { deviceIp: link.peer.DeviceIP, port: link.farPort, peerIp: link.device.DeviceIP, peerPort: link.nearPort };
+};
+
+// A wire between two switches that came up on two pairs. Both ends move: each end's field is what its
+// PARTNER signalled, and a wire resolves to one speed, so one end alone at 100 Mbps is not a state.
+function injectSwitchLinkSlow(rng, fleet) {
+    const gigabit = (row) => /^(?:1000 Mbps|10 Gbps)$/.test(String(row.SpeedNegotiated));
+    const link = pickReciprocalLink(rng, fleet, (l) => gigabit(l.nearRow) && gigabit(l.farRow));
+    if (!link) return null;
+    link.nearRow.SpeedNegotiated = '100 Mbps';
+    link.farRow.SpeedNegotiated = '100 Mbps';
+    return {
+        kind: 'switch-link-slow', failureModes: [], deviceIp: link.device.DeviceIP, port: link.nearPort, mac: null,
+        params: { peerIp: link.peer.DeviceIP, peerPort: link.farPort, speed: '100 Mbps' },
+        expected: { finding: 'switch-link-below-gigabit', deviceIp: link.device.DeviceIP, port: link.nearPort },
+    };
+}
+
+// A media converter: copper at one end, fibre at the other. The far row is rewritten to the shape an
+// optical port actually prints - no duplex, no autonegotiation, no partner stanza, no remote fault, and
+// the PCS table copper lacks - and the TLV it advertises says so too. Changing MediaType alone would
+// leave a "fibre" port negotiating duplex, which no switch reports.
+function injectMediaConverter(rng, fleet) {
+    const link = pickReciprocalLink(rng, fleet, (l) =>
+        l.nearRow.MediaType === 'Copper' && l.farRow.MediaType === 'Copper'
+        && l.nearRow.AutoNegotiation === 'Enabled' && l.farRow.AutoNegotiation === 'Enabled');
+    if (!link) return null;
+    const far = link.farRow;
+    far.MediaType = 'Fiber';
+    far.Duplex = null; far.DuplexNegotiated = null;
+    far.AutoNegotiation = null; far.NegotiationStatus = null; far.RemoteFault = null;
+    far.SpeedConfigured = '1000mbps'; far.SpeedNegotiated = null;
+    far.PcsStatistics = { 'Bit errors': { Seconds: 0 }, 'Errored blocks': { Seconds: 0 } };
+    const advertised = tlv(link.neighbor, 'MAC/PHY');
+    if (advertised) advertised.Info = 'Autonegotiation [not supported, disabled (0x0)], PMD Autonegotiation Capability (0x0), MAU Type (0x0)';
+    const end = lowerEndOf(link);
+    return {
+        kind: 'media-converter', failureModes: [], deviceIp: end.deviceIp, port: end.port, mac: null,
+        params: { peerIp: end.peerIp, peerPort: end.peerPort, fibreEnd: `${link.peer.DeviceIP} ${link.farPort}` },
+        expected: { finding: 'media-type-mismatch', deviceIp: end.deviceIp, port: end.port },
+    };
+}
+
+// One end moved to flexible-ethernet-services and the other left alone.
+function injectLinkLevelTypeMismatch(rng, fleet) {
+    const link = pickReciprocalLink(rng, fleet, (l) =>
+        l.nearRow.LinkLevelType === 'Ethernet' && l.farRow.LinkLevelType === 'Ethernet');
+    if (!link) return null;
+    link.farRow.LinkLevelType = 'Flexible-Ethernet';
+    const end = lowerEndOf(link);
+    return {
+        kind: 'link-level-type-mismatch', failureModes: [], deviceIp: end.deviceIp, port: end.port, mac: null,
+        params: { peerIp: end.peerIp, peerPort: end.peerPort },
+        expected: { finding: 'link-level-type-mismatch', deviceIp: end.deviceIp, port: end.port },
+    };
+}
+
+// A chassis alarm on a device that had none, in the worker's own shape.
+function injectChassisAlarm(rng, fleet) {
+    const hosts = scanned(fleet).filter(d => d.SectionsCaptured.includes('ALARMS') && !(d.Alarms || []).length);
+    if (!hosts.length) return null;
+    const host = fPick(rng, hosts);
+    const alarm = { Time: '2026-01-01 03:14:07 UTC', Class: 'Major', Description: 'FPC 0 PEM 1 is not powered' };
+    host.Alarms = [alarm];
+    return {
+        kind: 'chassis-alarm', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
+        params: { alarm: alarm },
+        expected: { finding: 'chassis-alarm-active', deviceIp: host.DeviceIP, port: null },
+    };
+}
+
+// R11. A provisioned member that never joined: the row "show virtual-chassis" prints for it carries a
+// member id and NotPrsnt and nothing else. Added rather than converted from a live member, because a
+// member that is absent has no ports, and deleting a real member's would take its links with it.
+function injectAbsentStackMember(rng, fleet) {
+    const hosts = scanned(fleet).filter(d => d.SectionsCaptured.includes('VIRTUAL_CHASSIS') && d.StackMembers.length > 1);
+    if (!hosts.length) return null;
+    const host = fPick(rng, hosts);
+    const fpc = String(Math.max(...host.StackMembers.map(m => Number(m.FPC))) + 1);
+    host.StackMembers.push({
+        FPC: fpc, Model: null, Serial: null, Role: null, Status: 'NotPrsnt',
+        MasterPriority: null, IsMaster: false, NeighborList: [],
+    });
+    return {
+        kind: 'stack-member-absent', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
+        params: { fpc: fpc },
+        expected: { finding: 'stack-member-not-present', deviceIp: host.DeviceIP, port: null },
+    };
+}
+
 const INJECTORS = [
     injectDuplicateMac, injectDuplicateIp, injectOffSubnetClient, injectDot1xHeld,
     injectStpUnconverged, injectAutonegAsymmetric, injectSharedSegment, injectVlanMissingFromTrunk,
@@ -2893,6 +3070,11 @@ const INJECTORS = [
     // The last rule to get an injector: the fixture had no aggregate at all until the base topology
     // grew one, and there was nothing for this to land on.
     injectLagMemberDown,
+    // The link and chassis rules for the retained-and-unread fields; their port-scope siblings are the
+    // L1_RETAINED_DEFECTS table.
+    injectSwitchLinkSlow, injectMediaConverter, injectLinkLevelTypeMismatch,
+    injectChassisAlarm, injectAbsentStackMember,
+    ...L1_RETAINED_DEFECTS.map(injectPortDefect),
 ];
 
 // G1's evidence, which the fixture did not have. A switch learns every MAC it FORWARDS, so a host three

@@ -357,3 +357,19 @@ test('the generated fixture builds a graph consistent with its own neighbour lis
         for (const edge of touching) assert.equal(edge.reciprocal, false);
     }
 });
+
+// The worker keeps a neighbour's advertised address verbatim. 0.0.0.0 and the device's own address
+// name no other switch, and used to become an "unscanned" terminal and an edge from a device to itself.
+test('a neighbour advertising 0.0.0.0 or the device\'s own address is addressless', () => {
+    const node = microNode('10.30.9.10', 'micro-self.example.net', { ports: [microRow('ge-0/0/1'), microRow('ge-0/0/2')] });
+    node.Neighbors = [
+        { LocalPort: 'ge-0/0/1', RemotePort: 'ge-0/0/9', ManagementIP: '10.30.9.10', Hostname: 'echo', Reachable: false },
+        { LocalPort: 'ge-0/0/2', RemotePort: 'eth0', ManagementIP: '0.0.0.0', Hostname: 'bridge', Reachable: false },
+    ];
+    const graph = buildPortGraph([node], { allowedScopes: ALLOWED_SCOPES });
+    assert.deepEqual(graph.edges, []);
+    for (const terminal of graph.terminals) {
+        assert.notEqual(terminal.peerIp, '0.0.0.0');
+        assert.notEqual(terminal.kind, 'unscanned', JSON.stringify(terminal));
+    }
+});

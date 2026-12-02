@@ -26,7 +26,10 @@ function asList(value) {
 
 var IPV4_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 var MAC_RE = /^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/;
-var PORT_RE = /^(?:ge|xe|et|ae|mge|vcp|irb|vme|me|bme|reth)[\w\/\-.]*$/;
+// The prefix has to be followed by what a port name continues with - a digit, '-' or '.' - or nothing.
+// Left open, "media", "meeting", "general" and "ethernet" all read as ports, and a description search
+// for "lobby media" was answered as a port lookup on a device called lobby.
+var PORT_RE = /^(?:ge|xe|et|ae|mge|vcp|irb|vme|me|bme|reth)(?:[-\d.][\w\/\-.]*)?$/;
 
 function normalizeMac(value) {
     return String(value).replace(/-/g, ':').toUpperCase();

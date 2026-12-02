@@ -81,6 +81,8 @@ function carriesVlan(end, tag) {
     if (!end.vlans || !end.vlans.captured) return 'UNKNOWN';
     var members = end.vlans.members || [];
     for (var i = 0; i < members.length; i++) {
+        // A null Tag is unmeasured, and Number(null) is 0: without this it "matches" VLAN 0.
+        if (members[i].Tag === null || members[i].Tag === undefined) continue;
         if (Number(members[i].Tag) === Number(tag)) return 'YES';
     }
     return 'NO';
@@ -296,7 +298,7 @@ function macIndexFor(device) {
 function vlanNameFor(device, tag) {
     var found = null;
     asList(device && device.Vlans).forEach(function (vlan) {
-        if (found === null && vlan && Number(vlan.Tag) === Number(tag)) found = vlan.Name;
+        if (found === null && vlan && vlan.Tag !== null && vlan.Tag !== undefined && Number(vlan.Tag) === Number(tag)) found = vlan.Name;
     });
     return found;
 }
@@ -526,7 +528,10 @@ function computePath(input, options) {
     var graph = graphFor(input, opts);
     var fromIp = String(opts.from);
     var toIp = String(opts.to);
-    var tag = Number(opts.vlanTag);
+    // Number(null) and Number('') are both 0, which would slip past the no-vlan-given check below as
+    // a real tag. VLAN 0 is not one either: it is the priority-tag value, never a membership.
+    var tag = (opts.vlanTag === null || opts.vlanTag === undefined || opts.vlanTag === '') ? NaN : Number(opts.vlanTag);
+    if (tag < 1) tag = NaN;
     var limit = opts.limit === undefined ? DEFAULT_PATH_LIMIT : opts.limit;
     var stepBudget = opts.stepBudget === undefined ? DEFAULT_STEP_BUDGET : opts.stepBudget;
     var agingSeconds = opts.macAgingSeconds === undefined ? DEFAULT_MAC_AGING_SECONDS : opts.macAgingSeconds;
