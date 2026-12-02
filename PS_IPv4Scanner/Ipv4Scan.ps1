@@ -52,8 +52,8 @@ param(
     ParameterSetName = 'CIDR',
     Position = 1,
     Mandatory = $true,
-    HelpMessage = 'CIDR like /24 without "/"')]
-[ValidateRange(0,31)]
+    HelpMessage = 'CIDR like /24 without "/" (1-31)')]
+[ValidateRange(1,31)]
 [Int32]$CIDR,
 
 [Parameter(
@@ -224,7 +224,7 @@ Begin {
                 Position = 1,
                 Mandatory = $true,
                 HelpMessage = 'CIDR like /24 without "/"')]
-            [ValidateRange(0, 31)]
+            [ValidateRange(1, 31)]
             [Int32]$CIDR,
 
             [Parameter(

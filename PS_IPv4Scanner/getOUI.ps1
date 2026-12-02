@@ -9,12 +9,22 @@ $Headers = @{
     "User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 }
 
-$LatestOUIs = (Invoke-WebRequest `
-    -Uri "https://standards-oui.ieee.org/oui/oui.txt" `
-    -WebSession $session `
-    -Headers $Headers `
-    -UseBasicParsing
-).Content
+# Download to a temp file and decode it as UTF-8 ourselves: the response carries no charset, so
+# Windows PowerShell 5.1 would decode .Content as ISO-8859-1 and garble non-ASCII vendor names.
+$TempFile = [IO.Path]::GetTempFileName()
+try {
+    Invoke-WebRequest `
+        -Uri "https://standards-oui.ieee.org/oui/oui.txt" `
+        -WebSession $session `
+        -Headers $Headers `
+        -UseBasicParsing `
+        -OutFile $TempFile
+
+    $LatestOUIs = [IO.File]::ReadAllText($TempFile, [Text.Encoding]::UTF8)
+}
+finally {
+    Remove-Item -LiteralPath $TempFile -Force -ErrorAction SilentlyContinue
+}
 
 $Output = ""
 
