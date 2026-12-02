@@ -64,6 +64,9 @@ $WorkerScript = {
         $v = $Value
         if ($v.Contains('\')) { $v = $v.Substring($v.LastIndexOf('\') + 1) }
         if ($v.Contains('@')) { $v = $v.Split('@')[0] }
+        # Shape first, then digits. Stripping every non-hex character and counting to 12 accepted an IP
+        # address (192.168.100.125 became 19:21:68:10:01:25) and any username with twelve hex letters.
+        if ($v.Trim() -notmatch '^(?:[0-9A-Fa-f]{2}([-:]?)(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})$') { return $null }
         $hex = ($v -replace '[^0-9A-Fa-f]', '')
         if ($hex.Length -ne 12) { return $null }
         $u = $hex.ToUpper()
@@ -137,7 +140,8 @@ $WorkerScript = {
             $mac = $null
             $rawId = $null
             foreach ($key in 'CallingStationID', 'SubjectUserName', 'FullyQualifiedSubjectUserName', 'SubjectMachineName') {
-                if ($d.ContainsKey($key) -and $d[$key]) {
+                # NPS writes "-" for a field it did not use; it is not an identity.
+                if ($d.ContainsKey($key) -and $d[$key] -and $d[$key] -ne '-') {
                     if (-not $rawId) { $rawId = $d[$key] }
                     $try = ConvertTo-Mac -Value $d[$key] -Format $MacFormat
                     if ($try) { $mac = $try; break }
@@ -228,7 +232,9 @@ $WorkerScript = {
         }
     }
     catch {
-        if ($_.Exception.Message -notmatch 'No events were found') {
+        # By error id, not message text: the message is localized, and on a non-English server an
+        # empty window raised an error dialog on every refresh.
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*' -and $_.Exception.Message -notmatch 'No events were found') {
             $result.Error = $_.Exception.Message
             $Shared['Error'] = $result.Error
             $Shared['Done']  = $true

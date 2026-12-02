@@ -1793,6 +1793,36 @@ Test-Case "R11: no members parsed from text that has no member table" {
     @(ConvertFrom-JunosVirtualChassis -Text "Virtual Chassis Mode: Disabled").Count -eq 0
 }
 
+# A member that is NotPrsnt prints no priority and no role, and may print no serial or model either.
+# The sample above gives its NotPrsnt row all four, which is the one shape that never needed this.
+$VcAbsentText = @"
+Member ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface
+0 (FPC 0)  Prsnt    AA0000000001 ex3400-48p     129   Master*      N  VC   1  vcp-255/1/0
+1 (FPC 1)  NotPrsnt BB0000000002 ex3400-24p
+2 (FPC 2)  NotPrsnt
+"@
+$VcAbsent = @(ConvertFrom-JunosVirtualChassis -Text $VcAbsentText)
+Test-Case "R11: a NotPrsnt row with no priority or role is still a member" {
+    $VcAbsent.Count -eq 3 -and $VcAbsent[1].Status -eq 'NotPrsnt' -and $VcAbsent[1].Serial -eq 'BB0000000002' -and
+        $VcAbsent[1].Model -eq 'ex3400-24p' -and $VcAbsent[2].Status -eq 'NotPrsnt' -and $null -eq $VcAbsent[2].Serial
+}
+Test-Case "R11: an absent member's priority is unmeasured, not zero, and it is not the master" {
+    $null -eq $VcAbsent[1].MasterPriority -and -not $VcAbsent[1].IsMaster -and $VcAbsent[1].Role -eq '' -and
+        $VcAbsent[0].MasterPriority -eq 129 -and $VcAbsent[0].IsMaster
+}
+
+# A port disabled in configuration prints "Administratively down" where an enabled one prints "Enabled".
+Test-Case "an administratively down port keeps its extensive block" {
+    $Down = ConvertFrom-JunosInterfaceExtensive -Text "Physical interface: ge-0/0/7, Administratively down, Physical link is Down`n  Link-level type: Ethernet, MTU: 1514"
+    $Down.ContainsKey('ge-0/0/7') -and $Down['ge-0/0/7'].Mtu -eq 1514 -and $Down['ge-0/0/7'].AdminStatus -eq 'Administratively down'
+}
+
+# The ELS stanza with "State:" on the name's own line, which some releases print.
+Test-Case "show vlans extensive: a VLAN Name line that also carries State opens a stanza" {
+    $Inline = @(ConvertFrom-JunosVlanTable -Text "Routing instance: default-switch`nVLAN Name: DATA_VLAN                         State: Active`nTag: 110`nInterfaces: ge-0/0/0.0*,tagged,trunk`n")
+    $Inline.Count -eq 1 -and $Inline[0].Name -eq 'DATA_VLAN' -and $Inline[0].Tag -eq 110
+}
+
 # Fixed-width: Version is "REV 19" (two words) and Description is free text, so the parser reads the
 # header's column offsets rather than splitting on whitespace.
 $HwText = @"

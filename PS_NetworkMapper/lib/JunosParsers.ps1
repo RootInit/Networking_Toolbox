@@ -197,7 +197,9 @@ function ConvertFrom-JunosVlanExtensive {
             continue
         }
         # ELS opens the stanza with the name and prints the tag on its own line further down.
-        if ($Line -match '(?i)^\s*VLAN Name\s*:\s*(?<name>\S+)\s*$') {
+        # Some releases print "State: Active" on the same line as the name; anchoring the name to end
+        # of line there matched no stanza at all, and every VLAN on the device was dropped.
+        if ($Line -match '(?i)^\s*VLAN Name\s*:\s*(?<name>\S+)(?:\s+State\s*:.*)?\s*$') {
             $Current = [PSCustomObject]@{
                 RoutingInstance = $PendingInstance
                 Name            = $Matches.name
@@ -378,7 +380,10 @@ function ConvertFrom-JunosInterfaceExtensive {
     if ([string]::IsNullOrWhiteSpace($Text)) { return $ByPort }
 
     foreach ($Block in ($Text -split '(?=Physical interface:)')) {
-        if ($Block -notmatch "^Physical interface:\s*(?<port>$Script:JunosPhysPortPattern)\s*,\s*(?<admin>Enabled|Disabled)\s*,\s*Physical link is\s*(?<link>\S+)") { continue }
+        # A port disabled in configuration prints "Administratively down" in the admin position, not
+        # "Disabled". Without it the whole block was skipped, and every disabled port lost its MTU,
+        # MAC address, counters and error tables.
+        if ($Block -notmatch "^Physical interface:\s*(?<port>$Script:JunosPhysPortPattern)\s*,\s*(?<admin>Enabled|Disabled|Administratively down)\s*,\s*Physical link is\s*(?<link>\S+)") { continue }
         $Detail = [ordered]@{
             Port               = (ConvertTo-JunosPhysicalPort -Port $Matches.port)
             AdminStatus        = $Matches.admin
@@ -959,8 +964,11 @@ function ConvertFrom-JunosVirtualChassis {
 
     $Current = $null
     foreach ($Line in ($Text -split "`r?`n")) {
-        if ($Line -match '^\s*(?<id>\d+)\s+\(FPC\s+(?<fpc>\d+)\)\s+(?<status>\S+)\s+(?<serial>\S+)\s+(?<model>\S+)\s+(?<prio>\d+)\s+(?<role>\S+)(?<tail>.*)$') {
-            $Role = $Matches.role
+        # Everything after Status is optional. A member that is NotPrsnt prints its serial and model at
+        # most, with no priority and no role - and requiring those skipped the row, which is the one
+        # case the Status column was retained to show.
+        if ($Line -match '^\s*(?<id>\d+)\s+\(FPC\s+(?<fpc>\d+)\)\s+(?<status>\S+)(?:\s+(?<serial>\S+))?(?:\s+(?<model>\S+))?(?:\s+(?<prio>\d+)\s+(?<role>\S+)(?<tail>.*))?\s*$') {
+            $Role = [string]$Matches.role
             $Current = [PSCustomObject]@{
                 MemberId     = $Matches.id
                 FPC          = $Matches.fpc
@@ -968,13 +976,14 @@ function ConvertFrom-JunosVirtualChassis {
                 Status       = $Matches.status
                 Serial       = $Matches.serial
                 Model        = $Matches.model
-                MasterPriority = [int]$Matches.prio
+                # Not a bare [int] cast: [int]$null is 0, and an absent priority is unmeasured.
+                MasterPriority = if ($Matches.prio) { [int]$Matches.prio } else { $null }
                 # Junos marks the member that answered with a trailing "*".
                 Role         = $Role.TrimEnd('*')
                 IsMaster     = $Role.EndsWith('*')
                 NeighborList = @()
             }
-            $Tail = $Matches.tail
+            $Tail = [string]$Matches.tail
             if ($Tail -match '(?<nid>\d+)\s+(?<iface>(?:vcp|ge|xe|et)[\w\-/.:]+)\s*$') {
                 $Current.NeighborList += [PSCustomObject]@{ MemberId = $Matches.nid; Interface = $Matches.iface }
             }

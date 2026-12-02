@@ -311,6 +311,11 @@ try {
     $Sections = $RawOutput -split "(?m)^.*>\s*show\s+"
     
     foreach ($Sec in $Sections) {
+        # A virtual chassis prints "{master:0}" on its own line above every prompt. The split consumes
+        # the prompt line only, so that marker was left as the last line of the PREVIOUS section: a
+        # stray chassis-hardware item, a "captured" section for a command that printed nothing, and a
+        # configuration that differed whenever mastership moved.
+        $Sec = $Sec -replace '\r?\n\{[^{}\r\n]+\}\s*\z', "`n"
         if ($Sec -match '^(?i)version\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VERSION"] = $Matches.content }
         elseif ($Sec -match '^(?i)virtual-chassis\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VIRTUAL_CHASSIS"] = $Matches.content }
         elseif ($Sec -match '^(?i)chassis hardware\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["CHASSIS_HARDWARE"] = $Matches.content }

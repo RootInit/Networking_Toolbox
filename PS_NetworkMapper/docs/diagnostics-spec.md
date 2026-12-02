@@ -1903,7 +1903,34 @@ does.
 | `JunosVersion` | the crawler | Version-matched known issues | Needs a table this tree does not have and cannot derive |
 | `CaptureTimestamp` | R12 | — | Not a subject. It is the clock every other answer is measured against |
 
-The engine holds **42 rules** (`RULES.length`), against the audit's "~44 supported today" — so the
+### The seventeen, and the two chassis rules - written 2026-12-02
+
+Thirteen rules, each with an injector and unit cases. `RULES.length` is now **55**.
+
+| Rule | Scope | Reads | Note |
+|---|---|---|---|
+| `defect-without-alarm` | port | `ActiveDefects` | Only the defects the alarm line does not carry; the rest is `link-alarm-on-up-port`'s finding |
+| `loop-on-port` | port | `DeviceFlags` | `Loop-Detected` or `Loopback`, as whole tokens |
+| `link-layer-down` | port | `InterfaceFlags` | `Link-Layer-Down` on a port whose physical link is up |
+| `duplex-disagrees-with-link-partner` | port | `DuplexNegotiated` | The duplex mismatch one end can see alone. No partner stanza, no subject |
+| `switch-link-below-gigabit` | port | `SpeedNegotiated` | Switch neighbours only. `SpeedConfigured` is evidence, not a condition: "Auto" is not a rate, and a fixed rate the partner does not match is a link that never comes up |
+| `transmits-but-never-received` | port | `OutputPackets` | Against a zero `InputPackets`, since the last clear. `OutputBps` is evidence. Informational |
+| `pcs-errors-present` | port | `PcsStatistics` | Optics only; `MediaType` rides along as evidence |
+| `fec-uncorrected-errors` | port | `FecStatistics` | Uncorrected only - corrected errors are FEC working |
+| `poe-draw-at-limit` | port | `PoePowerConsumption`, `PoeMaxPower` | `PoeClass`, `PoePriority` and `PoePairMode` are evidence. None is a condition without the chassis power budget, which the crawl does not collect |
+| `media-type-mismatch` | edge | `MediaType` | A media converter. Informational |
+| `link-level-type-mismatch` | edge | `LinkLevelType` | Informational |
+| `chassis-alarm-active` | device | `Alarms` | Gated on the `ALARMS` section |
+| `stack-member-not-present` | device | `StackMembers[].Status` | Gated on `VIRTUAL_CHASSIS`: the chassis-hardware fallback writes `Prsnt` on a box it could not ask |
+
+Not written, and not pending: a threshold on `OutputBps` alone (utilisation is health, section 1); a
+"stack with no master" rule (the crawl logs in to the master, so the state cannot reach a snapshot); and
+`ChassisInventory`, which enumerates parts and states nothing about them.
+
+Every vocabulary above is Juniper's documented one and **none has been seen on hardware** - the same
+standing as section 4.3.1, and closed by the same capture.
+
+The engine held **42 rules** at the time of this audit, against the audit's "~44 supported today" — so the
 catalogues have reached that column and the successor question is no longer "what is still discarded"
 but "which of the 17 + 2 above is worth writing". That list is the next work order, and this appendix
 is not it.

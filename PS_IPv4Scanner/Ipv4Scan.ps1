@@ -352,7 +352,7 @@ Process {
         else {
             $AssignVendorToMAC = $false
 
-            Write-Warning -Message "No OUI-File to assign vendor with MAC-Address found! Execute the script ""Create-OUIListFromWeb.ps1"" to download the latest version. This warning does not affect the scanning procedure."
+            Write-Warning -Message "No OUI-File to assign vendor with MAC-Address found! Execute the script ""getOUI.ps1"" to download the latest version. This warning does not affect the scanning procedure."
         }
     }  
     
@@ -472,6 +472,9 @@ for ($i = 0; $i -lt $Tries; $i++) {
     $RunspacePool.Open()
     [System.Collections.ArrayList]$Jobs = @()
 
+    # The try opens here, not at the result loop: job setup is the long phase on a large range, and a
+    # Ctrl+C or an error during it used to leave the pool open with every started ping still running.
+    try {
     Write-Verbose -Message "Setting up jobs..."
 
     for ($i = $StartIPv4Address_Int64; $i -le $EndIPv4Address_Int64; $i++) { 
@@ -514,7 +517,6 @@ for ($i = 0; $i -lt $Tries; $i++) {
     # Total jobs to calculate percent complete, because jobs are removed after they are processed
     $Jobs_Total = $Jobs.Count
 
-    try {
         Do {
             $Jobs_ToProcess = $Jobs | Where-Object -FilterScript { $_.Result.IsCompleted }
 
@@ -585,6 +587,12 @@ for ($i = 0; $i -lt $Tries; $i++) {
     }
     finally {
         Write-Verbose -Message "Closing RunspacePool and free resources..."
+
+        # Whatever is left was interrupted before its result was read.
+        foreach ($Pending in @($Jobs)) {
+            try { $Pending.Pipe.Stop() } catch { }
+            try { $Pending.Pipe.Dispose() } catch { }
+        }
 
         $RunspacePool.Close()
         $RunspacePool.Dispose()

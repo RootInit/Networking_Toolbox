@@ -238,12 +238,46 @@ function Invoke-FleetCrawl {
         return $true
     }
 
+    # Walks a recorded node's neighbours into the queue. Own try/catch: a throw reaching a caller's
+    # catch would append an "Error" placeholder that last-write-wins by DeviceIP would let clobber
+    # good data.
+    function Add-NeighborsToQueueLocal {
+        param($Node, [string]$SourceIP)
+        try {
+            foreach ($Neigh in $Node.Neighbors) {
+                $NIP = $Neigh.ManagementIP
+                # "Unknown" is the initializer default, and R5 records neighbours that advertise
+                # Bridge/Router capability but no management address with Reachable = $false.
+                # Neither is an address to connect to.
+                if ([string]::IsNullOrEmpty($NIP) -or $NIP -eq "Unknown") { continue }
+                if ($Neigh.Reachable -eq $false) { continue }
+                $InScope = Test-IpInAllowedScopes -IP $NIP -AllowedScopes $AllowedScopes
+
+                if ($InScope -and !$Visited.Contains($NIP) -and !$Enqueued.Contains($NIP)) {
+                    $Queue.Enqueue($NIP)
+                    $Enqueued.Add($NIP) | Out-Null
+                    Write-DebugLogLocal "ENQUEUED: $NIP"
+                } elseif (-not $InScope) {
+                    Write-DebugLogLocal "SKIPPED (out of AllowedScopes): $NIP seen as neighbor of $SourceIP"
+                }
+            }
+        } catch {
+            Write-DebugLogLocal "ORCHESTRATOR ERROR: failed while enqueuing neighbors for ${SourceIP}: $_"
+            Write-Host "`n[!] Error enqueuing neighbors for ${SourceIP}: $_" -ForegroundColor Red
+        }
+    }
+
     # Prefers a discarded earlier attempt's data over an empty placeholder. Callers own $PendingWrites.
+    # A stashed node was dropped before its neighbours were walked - the retry was going to rediscover
+    # them - so when the stash is what gets recorded they are walked here, or everything behind that
+    # switch is missing from the crawl. -NoDiscovery is for the abort path, which is draining the queue.
     function Add-FinalNodeLocal {
-        param([string]$IP, [string]$Status, [string]$ScanErrorText)
+        param([string]$IP, [string]$Status, [string]$ScanErrorText, [switch]$NoDiscovery)
         if ($LastFailedNode.ContainsKey($IP)) {
-            $TopologyList.Add($LastFailedNode[$IP])
+            $Stashed = $LastFailedNode[$IP]
+            $TopologyList.Add($Stashed)
             $LastFailedNode.Remove($IP)
+            if (-not $NoDiscovery) { Add-NeighborsToQueueLocal -Node $Stashed -SourceIP $IP }
         } else {
             $TopologyList.Add((New-PlaceholderNodeLocal -IP $IP -Status $Status -ScanErrorText $ScanErrorText))
         }
@@ -418,6 +452,17 @@ function Invoke-FleetCrawl {
                                 continue
                             }
 
+                            # Retries are spent. If the first attempt was a Partial and this one came
+                            # back with nothing, the Partial is the better record: it was stashed for
+                            # exactly this, and recording the empty node instead would lose its data
+                            # and never walk its neighbours. AuthFailed is kept as it is - the
+                            # circuit breaker below has to see it.
+                            if ($LastFailedNode.ContainsKey($Job.IP) -and $LastFailedNode[$Job.IP].ScanStatus -eq 'Partial' `
+                                    -and @('Ok', 'Partial', 'AuthFailed') -notcontains $Node.ScanStatus) {
+                                Write-DebugLogLocal "RETRY WORSE: $($Job.IP) returned '$($Node.ScanStatus)' after a Partial; keeping the Partial."
+                                $Node = $LastFailedNode[$Job.IP]
+                            }
+
                             Write-Host "`n[+] Finished $($Job.IP) ($($Node.Hostname)) - $($Node.Neighbors.Count) Neighbors, $($Node.Clients.Count) Clients" -ForegroundColor Green
 
                             # Before the neighbor loop, so a malformed neighbor can't cost the node its data.
@@ -433,30 +478,7 @@ function Invoke-FleetCrawl {
                                 $ConsecutiveAuthFailures = 0
                             }
 
-                            # Own try/catch: a throw reaching the outer catch would append an "Error"
-                            # placeholder that last-write-wins by DeviceIP would let clobber good data.
-                            try {
-                                foreach ($Neigh in $Node.Neighbors) {
-                                    $NIP = $Neigh.ManagementIP
-                                    # "Unknown" is the initializer default, and R5 records neighbours
-                                    # that advertise Bridge/Router capability but no management address
-                                    # with Reachable = $false. Neither is an address to connect to.
-                                    if ([string]::IsNullOrEmpty($NIP) -or $NIP -eq "Unknown") { continue }
-                                    if ($Neigh.Reachable -eq $false) { continue }
-                                    $InScope = Test-IpInAllowedScopes -IP $NIP -AllowedScopes $AllowedScopes
-
-                                    if ($InScope -and !$Visited.Contains($NIP) -and !$Enqueued.Contains($NIP)) {
-                                        $Queue.Enqueue($NIP)
-                                        $Enqueued.Add($NIP) | Out-Null
-                                        Write-DebugLogLocal "ENQUEUED: $NIP"
-                                    } elseif (-not $InScope) {
-                                        Write-DebugLogLocal "SKIPPED (out of AllowedScopes): $NIP seen as neighbor of $($Job.IP)"
-                                    }
-                                }
-                            } catch {
-                                Write-DebugLogLocal "ORCHESTRATOR ERROR: failed while enqueuing neighbors for $($Job.IP): $_"
-                                Write-Host "`n[!] Error enqueuing neighbors for $($Job.IP): $_" -ForegroundColor Red
-                            }
+                            Add-NeighborsToQueueLocal -Node $Node -SourceIP $Job.IP
                         } else {
                             # Get-JunosNodeData always returns a Node, so the worker died before its own
                             # error handling could. Recorded, or the device vanishes from the output.
@@ -533,7 +555,7 @@ function Invoke-FleetCrawl {
                 # above misses it. Only IPs already dispatched: a merely-enqueued IP has no node expected.
                 foreach ($QueuedIP in @($Queue.ToArray())) {
                     if (-not $Attempts.ContainsKey($QueuedIP)) { continue }
-                    Add-FinalNodeLocal -IP $QueuedIP -Status "Aborted" `
+                    Add-FinalNodeLocal -IP $QueuedIP -Status "Aborted" -NoDiscovery `
                         -ScanErrorText "Crawl aborted (repeated authentication failures) while this device was waiting to be retried."
                     $PendingWrites++
                 }

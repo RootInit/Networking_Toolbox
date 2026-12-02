@@ -520,6 +520,8 @@ reboot.
    reads as a transmitter present; one carrying none reads idle even with a healthy device attached.
 4. **The rate floor is calibrated on one fleet.** 128 B / 0.5 pps separates the clusters observed
    here. It is a default, not a constant, and it must be configurable and displayed.
+   **Done 2026-12-02:** both halves are in Settings, passed into `computeLastUsed`, and printed above
+   the reclaim list. Until then the view applied the module defaults and showed neither.
 5. **MAC aging time is assumed** at the 300 s default — the configuration is not parsed — and dot1x
    session pinning may override it in either direction.
 6. **A counter clear is only detectable after P2.**

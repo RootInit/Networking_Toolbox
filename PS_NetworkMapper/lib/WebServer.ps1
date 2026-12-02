@@ -290,8 +290,9 @@ function Invoke-RescanAction {
             }
             # Unguarded Dispose() would skip RemoveAt on throw, wedging this slot until restart.
             try { $Orphan.PS.Dispose() } catch {}
-            # PS.Dispose() doesn't touch the ssh.exe grandchild this process spawned.
-            Stop-JunosOrphanProcessesLocal -TargetIP $Orphan.IP -SinceTime $Orphan.StartTime.AddSeconds(-2) -DebugLogPath $script:DebugLogPath
+            # No ssh.exe reap here. The job has COMPLETED, so the worker's own finally has already killed
+            # the one process it spawned; a reap keyed on "@<ip>" and a start time could only match some
+            # other session to the same switch - an operator's Connect window opened while the rescan ran.
             $script:OrphanedScans.RemoveAt($i)
         }
     }
@@ -307,7 +308,9 @@ function Invoke-RescanAction {
                 Write-MapperDebugLog "RESCAN ORPHAN [$($Finished.IP)] Job completed after client abandoned poll but failed: $_"
             }
             try { $Finished.PS.Dispose() } catch {}
-            Stop-JunosOrphanProcessesLocal -TargetIP $Finished.IP -SinceTime $Finished.StartTime.AddSeconds(-2) -DebugLogPath $script:DebugLogPath
+            # No ssh.exe reap here. The job has COMPLETED, so the worker's own finally has already killed
+            # the one process it spawned; a reap keyed on "@<ip>" and a start time could only match some
+            # other session to the same switch - an operator's Connect window opened while the rescan ran.
         }
         $script:PendingScan = $null
     }
@@ -532,8 +535,9 @@ function Invoke-RescanStatusAction {
                 Write-MapperDebugLog "RESCAN [$($Job.IP)] Scan failed: $_"
             }
             try { $Job.PS.Dispose() } catch {}
-            # Needed on clean completion too: PS.Dispose() never touches the ssh.exe grandchildren.
-            Stop-JunosOrphanProcessesLocal -TargetIP $Job.IP -SinceTime $Job.StartTime.AddSeconds(-2) -DebugLogPath $script:DebugLogPath
+            # No ssh.exe reap here. The job has COMPLETED, so the worker's own finally has already killed
+            # the one process it spawned; a reap keyed on "@<ip>" and a start time could only match some
+            # other session to the same switch - an operator's Connect window opened while the rescan ran.
             $Job.Collected = $true
         }
 

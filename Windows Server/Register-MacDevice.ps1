@@ -47,16 +47,25 @@ function New-DeviceAccount($mac) {
     $user = New-ADUser -Name $mac -SamAccountName $mac -AccountPassword $TempPassword `
                        -Enabled $true -Path $OUPath -PassThru -Server $script:DC
 
-    Add-ADGroupMember $script:Group -Members $user -Server $script:DC
-    if ($StripOtherGroups) {
-        Set-ADUser $user -Replace @{ primaryGroupID = $script:Group.PrimaryGroupToken } -Server $script:DC
-        $others = Get-ADPrincipalGroupMembership $user -Server $script:DC |
-                  Where-Object ObjectGUID -ne $script:Group.ObjectGUID
-        if ($others) { Remove-ADPrincipalGroupMembership $user -MemberOf $others -Confirm:$false -Server $script:DC }
-    }
+    # All or nothing. If a later step throws - most often the password reset, when the domain's
+    # complexity policy rejects a MAC as a password - the half-made account is removed again.
+    # Left behind it stays enabled with the temporary password, and every later run reports
+    # "already exists" and skips it, so the device never authenticates.
+    try {
+        Add-ADGroupMember $script:Group -Members $user -Server $script:DC
+        if ($StripOtherGroups) {
+            Set-ADUser $user -Replace @{ primaryGroupID = $script:Group.PrimaryGroupToken } -Server $script:DC
+            $others = Get-ADPrincipalGroupMembership $user -Server $script:DC |
+                      Where-Object ObjectGUID -ne $script:Group.ObjectGUID
+            if ($others) { Remove-ADPrincipalGroupMembership $user -MemberOf $others -Confirm:$false -Server $script:DC }
+        }
 
-    Set-ADAccountPassword $user -Reset -Server $script:DC `
-        -NewPassword (ConvertTo-SecureString $mac -AsPlainText -Force)
+        Set-ADAccountPassword $user -Reset -Server $script:DC `
+            -NewPassword (ConvertTo-SecureString $mac -AsPlainText -Force)
+    } catch {
+        try { Remove-ADUser $user -Confirm:$false -Server $script:DC } catch { }
+        throw
+    }
 }
 
 # Returns one status string: 'added' | 'existed' | 'invalid' | 'error'
@@ -233,10 +242,13 @@ $btnBrowse.Add_Click({
 
 $btnFile.Add_Click({
     $path = $txtFile.Text
-    if (-not (Test-Path $path)) { Write-Log "  ERROR file not found: $path" $ColErr; return }
-    $lines = Get-Content $path | Where-Object { $_.Trim() }
-    Write-Log "--- Processing $($lines.Count) entries from $([System.IO.Path]::GetFileName($path)) ---" $ColInfo
+    # -LiteralPath: a name such as "macs[1].txt" is otherwise read as a wildcard and "not found".
+    if (-not (Test-Path -LiteralPath $path)) { Write-Log "  ERROR file not found: $path" $ColErr; return }
+    # Busy before the first log line: Write-Log pumps the message queue, and a second click queued
+    # behind the first would otherwise run the whole batch again.
     Set-Busy $true
+    $lines = @(Get-Content -LiteralPath $path | Where-Object { $_.Trim() })
+    Write-Log "--- Processing $($lines.Count) entries from $([System.IO.Path]::GetFileName($path)) ---" $ColInfo
 
     $batch = @{ added = 0; existed = 0; invalid = 0; error = 0 }
     foreach ($line in $lines) {
