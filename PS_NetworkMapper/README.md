@@ -117,9 +117,11 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
 | `-AgentContext` | off | After each successful crawl (CLI or web-triggered), also write `AgentContext.md` for an AI assistant (see below). |
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
+| `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
-`snapshots`, `help`) — no extra parameter is needed.
+`snapshots`, `help`) — no extra parameter is needed. The switch-change commands (`change`, `plan`,
+`discard`, `apply`, `changes`) need `-EnableChanges`.
 
 ### Debugging with an AI assistant
 
@@ -172,6 +174,138 @@ hashes, ...) are redacted. The context file and dumps are still **plaintext inte
 treat them like `Network_Maps/` (both are git-ignored), and only share them with an assistant you are
 allowed to share that data with. A failure to write the context file is logged and never fails the
 crawl.
+
+### Applying changes suggested by an AI assistant
+
+**Off by default.** Only when the server is started with `-EnableChanges`
+(`.\Start-NetworkMapper.ps1 -EnableChanges`) can its console change switch configuration. Without it,
+`change` and `apply` only print how to enable them, and the tool stays read-only. There is no HTTP
+endpoint for changes, so the web viewer, and any page in your browser, cannot trigger one. Only lines
+typed or pasted into this console can.
+
+`AgentContext.md` tells the assistant how to propose a fix. Before it gives you any console line, it
+must list every change in plain words: the switch, the exact Junos commands and the purpose. It must
+also give a rollback note for anything that is not automatically reversible. The lines it gives you
+only **stage** a plan:
+
+```text
+change -Device uw-mor-acc01,uw-lan-dist01 -Purpose "Carry VLAN 400 on the trunk" -Command 'set interfaces xe-0/1/0 unit 0 family ethernet-switching vlan members PRINTERS'
+change -Device uw-mor-acc01 -Purpose "Re-authenticate the printer" -Command 'clear dot1x interface ge-0/0/12' -Rollback "Nothing to undo: it re-authenticates"
+change -Device uw-mor-acc01 -Purpose "Label the port" -Command 'set interfaces ge-0/0/12 description "Printer room 101"'
+plan                 # show the staged plan; nothing is sent
+discard              # drop it
+apply                # review, then type yes yourself
+changes -Count 20    # the newest change-log entries
+```
+
+`change` parameters:
+
+- `-Device`: one switch, or a comma list. It is matched against the newest snapshot like `diag`, but
+  it must resolve to exactly one switch. Unknown names, ambiguous names, wildcards and switches
+  outside the allowed scopes are refused, and nothing is staged.
+- `-Purpose`: required.
+- `-Command`: one or more Junos lines. Wrap each line in single quotes; inside single quotes, `$`, `"`,
+  `;` and `|` are literal. Double any embedded single quote (`''`).
+- `-Rollback`: free text that explains how to undo an operational command.
+- `-ConfirmMinutes`: 0–60, default 5.
+
+The tool owns the session flow. It refuses `configure`, `commit`, `rollback`, `exit`/`quit`/`top`/`up`,
+`edit`, `load`, `run` and `start` lines, and `plain-text-password` (it prompts). It also refuses
+multi-line input. Every other line is accepted:
+
+- **Configuration statements** are lines that start with `set`, `delete`, `deactivate`, `activate`,
+  `insert`, `rename`, `annotate`, `copy`, `replace pattern`, `protect`, `unprotect` or `wildcard`. The
+  tool runs them as follows:
+  1. It enters `configure exclusive`. If someone else holds the lock, that switch is aborted and the
+     lock holder is reported.
+  2. It sends the lines, captures `show | compare`, and runs `commit check`.
+  3. It commits with `commit confirmed <N> comment "psnm <change id>: <purpose>"`, then exits.
+  4. It opens a fresh SSH login, which proves the switch is still reachable. In that session it checks
+     that `show system commit` lists the commit as pending, then confirms it with
+     `commit comment "psnm <id> confirmed"`.
+  5. If that fresh login fails, nothing confirms the commit, and **Junos rolls it back by itself** after
+     N minutes.
+
+  An error before the commit sends `rollback 0` + `exit`, so nothing is committed.
+  `-ConfirmMinutes 0` makes a plain commit with no automatic rollback. It is allowed, but the review
+  warns about it.
+- **Anything else** (`clear ...`, `request ...`, `restart ...`, `show ...`) runs in operational mode
+  in the given order, after the configuration part. These commands are **not reversible**. The review
+  shows them that way, with the `-Rollback` note. If a command asks for an interactive `[yes,no]`
+  confirmation (for example `request system reboot`), the tool answers **no** and marks the switch
+  failed. Run such commands yourself.
+
+`apply` prints a review grouped by switch. For each switch it shows:
+
+- the name, IP and location;
+- every purpose;
+- the exact lines in execution order, including the lines the tool adds;
+- the rollback behaviour.
+
+The review also contains these warnings:
+
+- a **WARNING block when more than one switch will be changed**;
+- **high-risk** warnings, which do not block the change:
+  - `request system reboot|halt|power-off|zeroize|software` and `restart`;
+  - changes to `system`, `snmp`, `routing-options`, or `protocols lldp|rstp|stp|vstp|mstp`;
+  - anything touching `me0`/`vme`/`em0`/`fxp0`/`irb`/`lo0`;
+  - `delete interfaces`/`delete vlans`;
+  - ports the newest snapshot shows as LLDP uplinks to other switches, LAG bundles, or LAG members.
+
+While a crawl or rescan is running, `apply` is **blocked**. The crawl's orphan cleanup could kill the
+change session, and the snapshot would capture half-changed state.
+
+After the review, the console discards every key that is already buffered and waits a moment. Then it
+asks `Type yes to apply these changes to N device(s), or no to cancel:`. Only a freshly typed `yes`
+applies the plan. Pasted text never approves it, because a `yes` pasted together with `apply` is
+discarded. Any other answer, or no answer within 5 minutes, cancels the apply and keeps the plan.
+The web viewer keeps serving while the prompt waits. It does not serve while the changes run.
+
+The switches are changed one at a time, with the credentials the crawl uses. **The first failure stops
+the rest**, and the remaining switches are reported as not attempted. Each switch ends in one of
+these states:
+
+| Status | Meaning |
+|---|---|
+| `applied-confirmed` | The configuration was committed and then confirmed from a fresh login. |
+| `applied` | A plain commit and/or operational commands ran without error. |
+| `applied-pending-auto-rollback` | The configuration was committed but **not** confirmed, so Junos reverts it at the time shown. Do not commit on that switch until then, because any commit confirms it. |
+| `failed` | Something went wrong. Nothing was committed unless the note says otherwise. |
+| `not-attempted` | An earlier switch failed, so this one was not tried. |
+| `cancelled` | You answered something other than `yes`, or the prompt timed out. |
+
+Every switch's result is appended to `ChangeLog\changes.jsonl`, which is append-only and git-ignored.
+An entry records:
+
+- the time, the change id and your Windows username;
+- the switch;
+- the purposes;
+- the commands and how each was classified;
+- the `show | compare` output;
+- every line sent, with its result and output;
+- the final status.
+
+The full result is also written to `AgentDumps\change_<id>.json` for the assistant, and the console
+prints that path. Then rescan the changed switches and run the `diag -Device ...` line the console
+suggests to verify the change.
+
+Passwords are never printed or logged. Commands and device output in the log and the dump go through
+the same secret redaction as `diag`. Every commit carries the `psnm <id>` comment, so
+`show system commit` on the switch ties it back to the log.
+
+**The risks, plainly:**
+
+- These are arbitrary Junos commands, and some come from an AI. `commit confirmed` protects you
+  against losing management access, but not against a change that is valid and still wrong, for
+  example a VLAN removed from an access port that stays reachable. **Read the review.**
+- Operational commands cannot be rolled back.
+- The changes use your own login. They are attributed to you in the switch's logs and on your
+  RADIUS/TACACS+ server. A login class that limits what that account may do is the switch-side guard.
+- The commit-confirmed window is fleet-visible: another admin's commit on that switch confirms your
+  change early.
+- The exact Junos behaviour of `configure exclusive` combined with `commit confirmed`, the confirming
+  commit from a second session, and prompt detection without a pty has been tested against a simulated
+  CLI only. Try a harmless change, such as a port description, on a lab or low-impact switch first.
 
 ---
 
@@ -355,6 +489,13 @@ A crawl is also deliberately conspicuous: one SSH login per device, all read-onl
 timestamped by the devices themselves. It is designed to be legible in the switch's own audit log, not
 invisible in it.
 
+The crawl, rescans and every diagnostics command are read-only. The one exception is opt-in:
+a server started with `-EnableChanges` can apply configuration and operational commands from its
+console after a review and a typed `yes`. See
+[Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant).
+Those sessions are just as legible. They use your login, every commit carries a `psnm <id>` comment,
+and every change is recorded in the local `ChangeLog\changes.jsonl`.
+
 ### How the credentials are protected
 
 ```mermaid
@@ -491,6 +632,9 @@ plan — is the entire reason this exists.
 - `Start-NetworkMapper.ps1` — entry point.
 - `lib/AgentExport.ps1` — AI-assistant context/dump export and the server console's `diag`/`context`
   commands (keys are read in `lib/WebServer.ps1`'s accept loop).
+- `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
+  commands (`-EnableChanges`) and the prompt-driven SSH session they use.
+- `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
 - `lib/` — crawl engine, SSH/Junos helpers, encryption, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild

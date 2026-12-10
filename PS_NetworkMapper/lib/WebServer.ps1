@@ -959,7 +959,11 @@ function Get-MapperConsoleInputProblem {
 
 function New-MapperConsoleState {
     param([switch]$Disabled)
-    return @{ Enabled = -not $Disabled; Buffer = New-Object System.Text.StringBuilder; Prompted = $false; LastLine = $null; MaxLength = 2000 }
+    # MaxLength fits a multi-line 'change -Command ...' on one line. Approval is the pending typed-yes
+    # prompt after 'apply' (see Start-MapperConsoleApproval); ApprovalHandler replaces the real
+    # apply/cancel calls in tests.
+    return @{ Enabled = -not $Disabled; Buffer = New-Object System.Text.StringBuilder; Prompted = $false; LastLine = $null; MaxLength = 8000
+        Approval = $null; ApprovalHandler = $null; ApprovalSettleMs = 1000; ApprovalTimeoutSec = 300 }
 }
 
 # Applies one key to the line buffer, echoing it. Returns the finished line on Enter, else $null.
@@ -1020,8 +1024,22 @@ function Update-MapperConsoleLine {
     return $null
 }
 
+# What a running crawl or rescan blocks: a change session to a device the crawl abandons would be
+# killed by Stop-JunosOrphanProcessesLocal, and the crawl would snapshot half-changed state. $null
+# when nothing runs.
+function Get-MapperCrawlBusy {
+    if ($script:PendingScanNetwork -and -not $script:PendingScanNetwork.Collected -and -not $script:PendingScanNetwork.Handle.IsCompleted) {
+        return "A network scan (crawl from $($script:PendingScanNetwork.StartIP)) is running"
+    }
+    if ($script:PendingScan -and -not $script:PendingScan.Collected -and -not $script:PendingScan.Handle.IsCompleted) {
+        return "A rescan of $($script:PendingScan.IP) is running"
+    }
+    return $null
+}
+
 # The in-memory session state a console command runs with. The passwords are handed to the export
-# code only; nothing here prints or logs them.
+# and change code only; nothing here prints or logs them. Junos credentials and scopes are read live,
+# so a Settings save is picked up.
 function Get-MapperConsoleSession {
     return @{
         SnapshotDir    = $script:MapperConsoleSnapshotDir
@@ -1031,6 +1049,13 @@ function Get-MapperConsoleSession {
         Password       = $script:MapperConsoleSnapshotPassword
         ConfigPassword = $script:MapperConsoleConfigPassword
         NoPrompt       = $false
+        ChangesEnabled = [bool]$script:MapperChangesEnabled
+        ChangeStore    = $script:MapperChangeStore
+        ChangeLogDir   = $script:MapperChangeLogDir
+        JunosUsername  = $script:JunosUsername
+        JunosPassword  = $script:JunosPassword
+        AllowedScopes  = @($script:AllowedScopes)
+        CrawlBusy      = (Get-MapperCrawlBusy)
     }
 }
 
@@ -1056,24 +1081,142 @@ function Invoke-MapperConsoleLine {
     }
 }
 
-# Drains pending keys without blocking; runs a line when Enter completes one.
-function Invoke-MapperConsolePoll {
+# ------------------------------------------------------------------------------------------------
+# The typed-yes approval after 'apply' - a state machine inside the same non-blocking poll, so the
+# web server keeps serving while the operator reads the review.
+#   1. Start: every key already buffered is drained and DISCARDED (a pasted block that contained
+#      'apply' and then 'yes' must not approve). Keys arriving during a short settle window are
+#      discarded too; only then is the question printed.
+#   2. After the question, keys build an answer line (echoed). Enter: exactly 'yes' (trimmed, any
+#      case) applies; anything else cancels and keeps the plan.
+#   3. No answer within ApprovalTimeoutSec cancels.
+# ------------------------------------------------------------------------------------------------
+
+function Start-MapperConsoleApproval {
+    param([Parameter(Mandatory = $true)][hashtable]$State, [Parameter(Mandatory = $true)]$Request, [System.Collections.Queue]$KeyQueue)
+    $Now = [DateTime]::UtcNow
+    $State.Approval = @{
+        Request = $Request; Buffer = (New-Object System.Text.StringBuilder); Discarded = 0; Asked = $false
+        AskAt = $Now.AddMilliseconds([int]$State.ApprovalSettleMs); Deadline = $Now.AddSeconds([int]$State.ApprovalTimeoutSec)
+    }
+    $State.Approval.Discarded += (Clear-MapperConsoleKeys -KeyQueue $KeyQueue)
+    [void]$State.Buffer.Clear()
+    $State.Prompted = $false
+}
+
+# Discards every key that is already waiting; returns how many.
+function Clear-MapperConsoleKeys {
+    param([System.Collections.Queue]$KeyQueue)
+    $N = 0
+    if ($KeyQueue) { $N = $KeyQueue.Count; $KeyQueue.Clear(); return $N }
+    try { while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true); $N++; if ($N -gt 100000) { break } } } catch {}
+    return $N
+}
+
+function Invoke-MapperConsoleApprovalAnswer {
+    param([Parameter(Mandatory = $true)][hashtable]$State, [string]$Answer, [string]$Reason)
+    $Request = $State.Approval.Request
+    $State.Approval = $null
+    $Yes = ($null -ne $Answer -and $Answer.Trim() -ieq 'yes')
+    if (-not $Reason) { $Reason = $(if ($Yes) { 'approved' } else { 'cancelled by the operator' }) }
+    if ($State.ApprovalHandler) { return (& $State.ApprovalHandler $Request $Yes $Reason) }
+    try {
+        if ($Yes) {
+            Write-MapperDebugLog "CHANGE APPROVED psnm $($Request.ChangeId) ($($Request.DeviceCount) device(s))"
+            $null = Invoke-JunosChangeApproved -Request $Request -Session (Get-MapperConsoleSession)
+        } else {
+            Write-MapperDebugLog "CHANGE NOT APPROVED psnm $($Request.ChangeId) ($Reason)"
+            Invoke-JunosChangeCancelled -Request $Request -Session (Get-MapperConsoleSession) -Reason $Reason
+        }
+    } catch {
+        Write-MapperDebugLog "CHANGE ERROR [$($_.Exception.GetBaseException().GetType().FullName)] $_"
+        Write-Host "Change error: $_" -ForegroundColor Red
+    }
+}
+
+# Runs every poll, key or not: asks the question once the settle window is over, enforces the timeout.
+function Update-MapperConsoleApprovalTick {
     param([Parameter(Mandatory = $true)][hashtable]$State)
+    $A = $State.Approval
+    if (-not $A) { return }
+    $Now = [DateTime]::UtcNow
+    if ($Now -ge $A.Deadline) {
+        Write-Host ''
+        Write-Host "No answer within $([int]$State.ApprovalTimeoutSec) s." -ForegroundColor Yellow
+        $null = Invoke-MapperConsoleApprovalAnswer -State $State -Answer $null -Reason "no answer within $([int]$State.ApprovalTimeoutSec) s (timed out)"
+        return
+    }
+    if (-not $A.Asked -and $Now -ge $A.AskAt) {
+        if ($A.Discarded -gt 0) { Write-Host "($($A.Discarded) key(s) typed or pasted before this question were discarded.)" -ForegroundColor DarkGray }
+        Write-Host "Type yes to apply these changes to $($A.Request.DeviceCount) device(s), or no to cancel: " -NoNewline -ForegroundColor Magenta
+        $A.Asked = $true
+    }
+}
+
+function Update-MapperConsoleApprovalKey {
+    param([Parameter(Mandatory = $true)][hashtable]$State, [Parameter(Mandatory = $true)][System.ConsoleKeyInfo]$Key)
+    $A = $State.Approval
+    if (-not $A.Asked) { $A.Discarded++; return }
+    $Buf = $A.Buffer
+    switch ($Key.Key) {
+        ([System.ConsoleKey]::Enter) {
+            Write-Host ''
+            $null = Invoke-MapperConsoleApprovalAnswer -State $State -Answer $Buf.ToString()
+            return
+        }
+        ([System.ConsoleKey]::Backspace) {
+            if ($Buf.Length -gt 0) { [void]$Buf.Remove($Buf.Length - 1, 1); Write-Host "`b `b" -NoNewline }
+            return
+        }
+        ([System.ConsoleKey]::Escape) {
+            if ($Buf.Length -gt 0) { Write-Host (("`b" * $Buf.Length) + (' ' * $Buf.Length) + ("`b" * $Buf.Length)) -NoNewline }
+            [void]$Buf.Clear()
+            return
+        }
+    }
+    $Ch = $Key.KeyChar
+    if ([int]$Ch -lt 32 -or [int]$Ch -eq 127) { return }
+    if ($Buf.Length -ge 32) { return }
+    [void]$Buf.Append($Ch)
+    Write-Host $Ch -NoNewline
+}
+
+# Drains pending keys without blocking; runs a line when Enter completes one. -KeyQueue (tests)
+# replaces the console keyboard with a queue of ConsoleKeyInfo.
+function Invoke-MapperConsolePoll {
+    param([Parameter(Mandatory = $true)][hashtable]$State, [System.Collections.Queue]$KeyQueue)
     if (-not $State.Enabled) { return }
+    if ($State.Approval) { Update-MapperConsoleApprovalTick -State $State }
     $Budget = 512
     while ($Budget -gt 0) {
         $Budget--
         try {
-            if (-not [Console]::KeyAvailable) { return }
-            $Key = [Console]::ReadKey($true)
+            if ($KeyQueue) {
+                if ($KeyQueue.Count -eq 0) { return }
+                $Key = [System.ConsoleKeyInfo]$KeyQueue.Dequeue()
+            } else {
+                if (-not [Console]::KeyAvailable) { return }
+                $Key = [Console]::ReadKey($true)
+            }
         } catch {
             $State.Enabled = $false
             Write-MapperDebugLog "CONSOLE INPUT DISABLED $_"
             Write-Warning "Console commands disabled - the keyboard can no longer be read ($($_.Exception.Message)). The web viewer keeps running."
             return
         }
+        if ($State.Approval) {
+            Update-MapperConsoleApprovalTick -State $State
+            if ($State.Approval) { Update-MapperConsoleApprovalKey -State $State -Key $Key }
+            continue
+        }
         $Line = Update-MapperConsoleLine -State $State -Key $Key
-        if ($null -ne $Line) { $null = Invoke-MapperConsoleLine -Line $Line }
+        if ($null -ne $Line) {
+            $Result = Invoke-MapperConsoleLine -Line $Line
+            if ($Result -and $Result.ApprovalRequest) {
+                Start-MapperConsoleApproval -State $State -Request $Result.ApprovalRequest -KeyQueue $KeyQueue
+                return
+            }
+        }
     }
 }
 
@@ -1113,6 +1256,10 @@ function Start-MapperWebServer {
         [AllowNull()][AllowEmptyString()][string]$AgentDumpDir,
         [AllowNull()][AllowEmptyString()][string]$AgentConsoleContextPath,
         [switch]$NoConsoleCommands,
+        # Switch changes from the console (change / plan / apply ...). Off by default; console-only,
+        # there is no HTTP route. -ChangeLogDir holds the append-only changes.jsonl audit log.
+        [switch]$EnableChanges,
+        [AllowNull()][AllowEmptyString()][string]$ChangeLogDir,
         [switch]$NoBrowser
     )
 
@@ -1164,6 +1311,10 @@ function Start-MapperWebServer {
     $script:MapperConsoleContextPath = $(if ($AgentConsoleContextPath) { $AgentConsoleContextPath } else { Join-Path (Split-Path -Parent $SnapshotDir) 'AgentContext.md' })
     $script:MapperConsoleSnapshotPassword = $(if ($SnapshotPassword) { $SnapshotPassword } else { $EncryptionPassword })
     $script:MapperConsoleConfigPassword = $(if ($EncryptionPassword) { $EncryptionPassword } else { $SnapshotPassword })
+    $script:MapperChangesEnabled = [bool]$EnableChanges
+    $script:MapperChangeLogDir = $(if ($ChangeLogDir) { $ChangeLogDir } else { Join-Path (Split-Path -Parent $SnapshotDir) 'ChangeLog' })
+    $script:MapperChangeStore = $null
+    if (Get-Command -Name New-JunosChangeStore -ErrorAction SilentlyContinue) { $script:MapperChangeStore = New-JunosChangeStore }
 
     # The SSH launch must reuse the engine running this process - see Get-PowerShellEnginePath.
     $PowerShellExePath = Get-PowerShellEnginePath
@@ -1189,8 +1340,12 @@ function Start-MapperWebServer {
         } else {
             $ConsoleState = New-MapperConsoleState
             Write-Host "Type 'help' for diagnostics commands (diag, context, snapshots)." -ForegroundColor Cyan
+            if ($EnableChanges) {
+                Write-Host "SWITCH CHANGES ENABLED (-EnableChanges): 'change', 'plan' and 'apply' can configure switches after a typed yes. Audit log: $(Join-Path $script:MapperChangeLogDir 'changes.jsonl')" -ForegroundColor Yellow
+            }
         }
     }
+    if ($EnableChanges) { Write-MapperDebugLog "SWITCH CHANGES ENABLED (console only)" }
     # Shorter slices while the prompt is on, so typed keys echo promptly.
     $PollMs = $(if ($ConsoleState.Enabled) { 100 } else { 250 })
 
@@ -1214,7 +1369,7 @@ function Start-MapperWebServer {
                         } else {
                             $Snapshot = "$($Progress.Visited)|$($Progress.QueueDepth)|$($Progress.ActiveJobs)"
                             # Not while a console line is half typed: the \r redraw would overwrite it.
-                            if ($Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted) {
+                            if ($Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
                                 Write-Host "`r[Scan] Visited: $($Progress.Visited)  Queue: $($Progress.QueueDepth)  Active: $($Progress.ActiveJobs)    " -NoNewline -ForegroundColor Cyan
                                 $script:ScanProgressSnapshot = $Snapshot
                             }

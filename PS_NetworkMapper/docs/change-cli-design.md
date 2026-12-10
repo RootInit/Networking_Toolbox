@@ -1,6 +1,32 @@
 # Design: change / reset verbs for the PS_NetworkMapper console
 
-Status: proposal, research only. Nothing in the repo was edited.
+> **Decision update (implemented).** The owner overrode this document's central recommendation
+> (typed verbs only, no raw `set` lines). The console now takes **arbitrary Junos commands**. The
+> safeguards are a staged plan, a full review, and a typed `yes`:
+>
+> - `change -Device ... -Purpose ... -Command '<junos line>',... [-Rollback ...] [-ConfirmMinutes N]`
+>   stages lines. `plan` shows them, `discard` drops them, and `changes` lists the audit log.
+> - `apply` prints the exact lines per switch, including the tool's own lines. It warns on more than
+>   one switch and on high-risk patterns, and it is blocked while a crawl or rescan runs. It then needs
+>   a freshly typed `yes`; buffered or pasted keys are discarded. This replaces the token scheme in §2.2.
+> - Configuration lines run in `configure exclusive`, followed by `show | compare`, `commit check` and
+>   `commit confirmed N`. A fresh login then checks `show system commit` for the pending commit and
+>   confirms it. Exclusive replaces the `configure private` of §2.3: it was chosen for reliable
+>   `commit confirmed` support, and the exclusive lock refuses when someone else is editing.
+> - Operational lines run as given and are marked not reversible.
+>
+> The rest of this document still applies: the SSH plumbing analysis (§0, §3.2), the session-layer
+> design, the crawl orphan-reaper hazard, the audit log, the README posture change and the fake-ssh
+> testing approach. Some parts do **not** apply to arbitrary commands: the catalog, the eligibility
+> refusals, the inverse computation and the plan tokens (§1, §2.1, §2.2, §2.4, §2.6). Uplinks, LAGs and
+> management interfaces are now warnings, not refusals.
+>
+> - Code: `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1`, and the approval state machine in
+>   `lib/WebServer.ps1`.
+> - User documentation: README, "Applying changes suggested by an AI assistant".
+> - The lab checklist in §5 is still open, especially items 1–3 (for exclusive instead of private).
+
+Status: original proposal (research only), superseded in part by the decision update above.
 Scope: let a line the AI suggests, typed at the `mapper>` console, perform a reset or a configuration
 change on one Junos EX/QFX switch, without dropping the project's posture: fail-closed,
 legible in the switch's own audit trail, and no execution of typed text.

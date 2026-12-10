@@ -21,7 +21,13 @@ param (
     [string]$AgentContextPath,
 
     # Don't open a browser tab at startup (headless use, tests); the URL is still printed.
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+
+    # Lets the server console stage and apply switch configuration changes (change / plan / apply,
+    # e.g. lines an AI assistant suggested). Off by default. Every apply prints a review and needs a
+    # typed "yes"; config lines use commit confirmed; every change is logged to ChangeLog\changes.jsonl.
+    # Console only - there is no HTTP route for changes.
+    [switch]$EnableChanges
 )
 
 # A fleet crawl holds the whole topology as live objects - roughly 1.5 GB of object graph at 350
@@ -187,6 +193,8 @@ $WebServerExtraArgs = @{
     SnapshotPassword        = $SnapshotEncryptionPassword
     AgentDumpDir            = (Join-Path $ScriptDir "AgentDumps")
     AgentConsoleContextPath = $(if ($AgentContextFile) { $AgentContextFile } else { Join-Path $ScriptDir "AgentContext.md" })
+    EnableChanges           = [bool]$EnableChanges
+    ChangeLogDir            = (Join-Path $ScriptDir "ChangeLog")
 }
 
 # Proceeds regardless of credentials - browsing snapshots needs none, and the rest fail cleanly.

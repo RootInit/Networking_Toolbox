@@ -16,6 +16,9 @@
 
 . (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
+# The console's switch-change verbs (change / plan / discard / apply / changes) and the SSH session
+# layer they use. Off unless the server runs with -EnableChanges; see that file's header.
+. (Join-Path $PSScriptRoot "JunosChange.ps1")
 
 $script:AgentExportLibDir = $PSScriptRoot
 $script:AgentOuiCache = $null
@@ -1753,6 +1756,59 @@ findings). Other console commands: 'context' (rewrite this file from the newest 
 '@
 }
 
+# The "Making changes" section of the context file. Device/port/VLAN values arrive already formatted
+# for the console (Format-AgentConsoleValue); the Junos lines go inside single quotes, so a quote in a
+# value is doubled there.
+function Get-AgentChangeInstructions {
+    param([string]$DeviceA, [string]$DeviceB, [string]$PortA, [string]$PortB, [string]$EdgeDevice, [string]$EdgePort, [string]$Vlan)
+    $Nl = "`n"
+    $Bare = { param($V) $T = [string]$V; if ($T.Length -ge 2 -and $T.StartsWith("'") -and $T.EndsWith("'")) { $T = $T.Substring(1, $T.Length - 2).Replace("''", "'") }; $T }
+    $Sq = { param($V) ([string]$V).Replace("'", "''") }
+    $Plain = { param($V) ([string](& $Bare $V)) -replace '[`$"]', '' }
+    $VlanJ = & $Sq (& $Bare $Vlan); $PortAJ = & $Sq (& $Bare $PortA); $PortBJ = & $Sq (& $Bare $PortB); $EdgeJ = & $Sq (& $Bare $EdgePort)
+    $Lines = New-Object System.Collections.Generic.List[string]
+    $Lines.Add("## Making changes$Nl")
+    $Lines.Add("The console can also change switches, but only when the operator started the server with ``.\Start-NetworkMapper.ps1 -EnableChanges`` (otherwise ``change`` and ``apply`` just say how to enable it). Each ``change`` line only STAGES Junos lines; ``apply`` prints a review and the operator must TYPE ``yes`` - pasted text never approves. Rules for you, the AI agent:$Nl")
+    $Lines.Add("1. Propose a change only after you have diagnosed the problem from a ``diag`` dump. Prefer the smallest change that fixes it.")
+    $Lines.Add("2. Before any console line, list EVERY change in plain words: the switch, the exact Junos command(s), and the purpose of each. If more than one switch will be changed, say so explicitly and name them all.")
+    $Lines.Add("3. Prefer configuration statements (``set``/``delete``/...) over operational equivalents where one exists: the tool commits them with ``commit confirmed`` and Junos rolls them back automatically if the switch becomes unreachable. Leave ``-ConfirmMinutes`` at its default (5) unless there is a reason.")
+    $Lines.Add("4. Operational commands (``clear ...``, ``request ...``, ``restart ...``) are NOT automatically reversible: say so, and give ``-Rollback`` text that tells the operator how to undo or recover.")
+    $Lines.Add("5. Never include ``configure``, ``commit``, ``rollback``, ``exit``, ``edit``, ``load`` or ``run`` lines - the tool does configure exclusive, show | compare, commit check, commit confirmed and the confirm itself, and refuses those lines.")
+    $Lines.Add("6. Wrap every Junos line in single quotes (double any single quote inside it: ``'it''s'``). Junos double quotes, ```$``, ``;`` and ``|`` are fine inside single quotes. Separate several lines for one switch with commas. Put ``-Purpose`` text in double quotes without ```$``.")
+    $Lines.Add("7. End with ``plan`` and then ``apply``, and tell the operator that they must read the review and type ``yes`` themselves.")
+    $Lines.Add("8. After applying, ask the operator to rescan the changed switches (viewer: Rescan) and give the ``diag -Device ...`` line to verify; the console also writes ``AgentDumps\change_<id>.json`` with every line sent and its output - ask for that file if something failed.$Nl")
+    $Lines.Add("### Change syntax$Nl")
+    $Lines.Add("``````text")
+    $Lines.Add("change -Device <name|IP>[,...] -Purpose ""<why>"" -Command '<junos line>'[,'<junos line>'...] [-Rollback ""<how to undo>""] [-ConfirmMinutes <0-60>]")
+    $Lines.Add("plan        show the staged plan (exact lines per switch, nothing is sent)")
+    $Lines.Add("discard     drop the staged plan")
+    $Lines.Add("apply       review, then the operator types yes; switches run one at a time and the first failure stops the rest")
+    $Lines.Add("changes     show the newest change-log entries")
+    $Lines.Add("``````$Nl")
+    $Lines.Add("-Device must name one switch exactly (name, short name or IP; no wildcards); a comma list stages the same lines on each. Several ``change`` lines build one plan. -ConfirmMinutes 0 is a plain commit with no automatic rollback; avoid it.$Nl")
+    $Lines.Add("### Change examples$Nl")
+    $Lines.Add("(a) Carry VLAN $(& $Plain $Vlan) on the link between $(& $Plain $DeviceA) and $(& $Plain $DeviceB) - two switches, one change each (both ends of a trunk must carry the VLAN):$Nl")
+    $Lines.Add("``````text")
+    $Lines.Add("change -Device $DeviceA -Purpose ""Carry VLAN $(& $Plain $Vlan) on the uplink to $(& $Plain $DeviceB)"" -Command 'set interfaces $PortAJ unit 0 family ethernet-switching vlan members $VlanJ'")
+    $Lines.Add("change -Device $DeviceB -Purpose ""Carry VLAN $(& $Plain $Vlan) on the uplink to $(& $Plain $DeviceA)"" -Command 'set interfaces $PortBJ unit 0 family ethernet-switching vlan members $VlanJ'")
+    $Lines.Add("plan")
+    $Lines.Add("apply")
+    $Lines.Add("``````$Nl")
+    $Lines.Add("(b) Force 802.1X re-authentication on one port - operational, not reversible, so it carries a rollback note:$Nl")
+    $Lines.Add("``````text")
+    $Lines.Add("change -Device $EdgeDevice -Purpose ""Re-authenticate the 802.1X client on $(& $Plain $EdgePort)"" -Command 'clear dot1x interface $EdgeJ' -Rollback ""Nothing to undo: the client re-authenticates by itself. If it stays unauthenticated, check the RADIUS server and the port with diag""")
+    $Lines.Add("plan")
+    $Lines.Add("apply")
+    $Lines.Add("``````$Nl")
+    $Lines.Add("(c) Change a port description (Junos double quotes inside the single-quoted line):$Nl")
+    $Lines.Add("``````text")
+    $Lines.Add("change -Device $EdgeDevice -Purpose ""Label the printer port"" -Command 'set interfaces $EdgeJ description ""Printer room 101""'")
+    $Lines.Add("plan")
+    $Lines.Add("apply")
+    $Lines.Add("``````$Nl")
+    return (($Lines -join $Nl) + $Nl)
+}
+
 # ------------------------------------------------------------------------------------------------
 # The context file
 # ------------------------------------------------------------------------------------------------
@@ -1839,6 +1895,15 @@ function New-AgentContextMarkdown {
     foreach ($E in $Examples) { [void]$Sb.Append("| $(ConvertTo-AgentMdCell $E[0]) | ``$($E[1])`` |$Nl") }
     [void]$Sb.Append("$Nl### Interpretation traps$Nl$Nl")
     foreach ($T in (Get-AgentInterpretationTraps)) { [void]$Sb.Append("- $T$Nl") }
+
+    # Change examples drawn from this fleet: an LLDP link for the trunk example, an edge port for the others.
+    $ChA = $Ex1; $ChB = $Ex2; $ChPortA = 'xe-0/1/0'; $ChPortB = 'xe-0/1/0'
+    $ChLink = $Index.Links | Where-Object { $_.APort -and $_.BPort } | Select-Object -First 1
+    if ($ChLink) {
+        $ChA = & $Q (& $Dn $ChLink.A); $ChB = & $Q (& $Dn $ChLink.B)
+        $ChPortA = Get-AgentLogicalPort -Dev $ChLink.A -Port $ChLink.APort; $ChPortB = Get-AgentLogicalPort -Dev $ChLink.B -Port $ChLink.BPort
+    }
+    [void]$Sb.Append((Get-AgentChangeInstructions -DeviceA $ChA -DeviceB $ChB -PortA $ChPortA -PortB $ChPortB -EdgeDevice $Ex1 -EdgePort $ExPort -Vlan $ExVlan))
 
     # Device table
     [void]$Sb.Append("$Nl## Devices$Nl$Nl")
@@ -2575,6 +2640,16 @@ function Get-AgentConsoleCommandSpecs {
         diag      = $Diag
         context   = [ordered]@{ ContextPath = @{ Type = 'string' }; Snapshot = @{ Type = 'string' }; SnapshotDir = @{ Type = 'string' } }
         snapshots = [ordered]@{ Count = @{ Type = 'int'; Min = 1; Max = 500 }; SnapshotDir = @{ Type = 'string' } }
+        # Switch changes (lib\JunosChange.ps1). Always parseable; they refuse with the -EnableChanges
+        # hint when the server was started without it.
+        change    = [ordered]@{
+            Device = @{ Type = 'list' }; Purpose = @{ Type = 'string' }; Command = @{ Type = 'list' }
+            Rollback = @{ Type = 'string' }; ConfirmMinutes = @{ Type = 'int'; Min = 0; Max = 60 }
+        }
+        plan      = [ordered]@{}
+        discard   = [ordered]@{}
+        apply     = [ordered]@{}
+        changes   = [ordered]@{ Count = @{ Type = 'int'; Min = 1; Max = 500 } }
         help      = [ordered]@{}
     }
 }
@@ -2582,6 +2657,9 @@ function Get-AgentConsoleCommandSpecs {
 # One argument value -> string / number, or $null + an error. Only literal constants (bare words,
 # quoted strings without $, numbers) and comma lists of them are accepted: the typed text is never
 # evaluated, so variables, $(...), @(...), (...), {...} and "...$x..." are refused here.
+# A SINGLE-quoted string is verbatim in PowerShell, so it may hold $, ", ; and | (Junos lines for
+# 'change -Command' need them); the tokenizer reports them inside the string token, never as the
+# Variable/Semi/Pipe tokens refused below.
 function ConvertFrom-AgentConsoleValueAst {
     param($Ast)
     if ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return @{ Value = $Ast.Value } }
@@ -2627,6 +2705,7 @@ function ConvertFrom-AgentConsoleLineCore {
     $Specs = Get-AgentConsoleCommandSpecs
     $Valid = (@($Specs.Keys) -join ', ')
     if ($Line.Trim() -match '^(?i)(exit|quit|stop)$') { $Out.Error = 'Press Ctrl+C to stop the server.'; return $Out }
+    if ($Line -match '[\r\n]') { $Out.Error = 'Type one line at a time (the line contains a line break).'; return $Out }
 
     $Tokens = $null; $Errors = $null
     $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Line, [ref]$Tokens, [ref]$Errors)
@@ -2735,28 +2814,41 @@ Diagnostics commands (type at this console while the server runs; the web viewer
   diag [selectors] [options]        Write a JSON diagnostics dump for an AI assistant; prints its path.
   context [-ContextPath <path>]     Rewrite AgentContext.md from the newest snapshot (or -Snapshot <file>).
   snapshots [-Count <N>]            List the newest snapshots (default 10).
+  change / plan / discard / apply / changes   Stage, review and apply switch changes (see below).
   help                              This text.
 
 Values are literal: quote text with spaces ('my printer'), separate lists with commas (-Vlan 400,401).
-Variables, `$(...), {...}, ';' and '|' are refused - nothing typed here is executed as PowerShell.
+Variables, `$(...), {...}, ';' and '|' are refused outside single quotes - nothing typed here is executed as PowerShell.
 The session's encryption password is used for encrypted snapshots; you are not asked again.
 
 $Ref
+
+$(Get-JunosChangeHelp)
 "@
 }
 
 # Runs one typed line. -Session: @{ SnapshotDir; DumpDir; ContextPath; Locations; Password;
-# ConfigPassword; ConfigFile }. Never throws: errors are printed and returned in .Error. Returns
-# @{ Command; Ok; Error; DumpPath; ContextPath; Findings; Snapshots }.
+# ConfigPassword; ConfigFile } plus, for the change verbs, @{ ChangesEnabled; ChangeStore;
+# ChangeLogDir; JunosUsername; JunosPassword; AllowedScopes; CrawlBusy }. Never throws: errors are
+# printed and returned in .Error. Returns @{ Command; Ok; Error; DumpPath; ContextPath; Findings;
+# Snapshots; ApprovalRequest; Change } - a non-null ApprovalRequest means 'apply' printed a review
+# and the caller must now ask for a typed yes (lib\WebServer.ps1 does).
 function Invoke-AgentConsoleCommand {
     param([AllowNull()][AllowEmptyString()][string]$Line, [hashtable]$Session = @{})
-    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null }
+    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null }
     try {
         $Parsed = ConvertFrom-AgentConsoleLine -Line $Line
         $Res.Command = $Parsed.Command
         if ($Parsed.Error) { throw $Parsed.Error }
         if (-not $Parsed.Command) { $Res.Ok = $true; return $Res }
         $P = $Parsed.Parameters
+        if ($Parsed.Command -in @('change', 'plan', 'discard', 'apply', 'changes')) {
+            $C = Invoke-JunosChangeConsoleCommand -Command $Parsed.Command -Parameters $P -Session $Session
+            $Res.Change = $C
+            $Res.ApprovalRequest = $C.ApprovalRequest
+            $Res.Ok = $true
+            return $Res
+        }
         $SnapDir = if ($P.ContainsKey('SnapshotDir')) { $P.SnapshotDir } else { $Session.SnapshotDir }
         if (-not $SnapDir -and $Parsed.Command -ne 'help') { throw 'No snapshot folder is known; pass -SnapshotDir.' }
 

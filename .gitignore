@@ -50,3 +50,7 @@ PS_NetworkMapper/**/AgentContext.md
 
 # Test-run ledger: per-host run records, not source. Run-AllTests.ps1 appends to it.
 PS_NetworkMapper/test-results/
+
+# Switch-change audit log (the server console's change/apply commands, -EnableChanges): device names,
+# IPs and the (redacted) Junos lines and output of every change - same sensitivity as AgentDumps/.
+PS_NetworkMapper/**/ChangeLog/

@@ -3797,6 +3797,516 @@ return @{ Node = $Node; Logs = @() }
     Remove-Item -LiteralPath $TruncCrawlDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "`n--- 23. Switch changes from the console (JunosChange.ps1 / JunosCliSession.ps1) ---" -ForegroundColor Cyan
+
+# New-JunosAskPass writes to $env:TEMP, which is unset off Windows.
+if (-not $env:TEMP) { $env:TEMP = [System.IO.Path]::GetTempPath() }
+$ChTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("chtest_" + [guid]::NewGuid().ToString('N'))
+$ChMaps = Join-Path $ChTmp 'Network_Maps'
+New-Item -ItemType Directory -Path $ChMaps -Force | Out-Null
+@{ Topology = $AgTopology; ScanTimestamp = '2026-01-02T00:00:00.000Z' } | ConvertTo-Json -Depth 20 -Compress | Set-Content -LiteralPath (Join-Path $ChMaps 'NetworkMap_2026-01-02_000000.json') -Encoding utf8
+$ChState = Join-Path $ChTmp 'fakestate'
+New-Item -ItemType Directory -Path $ChState -Force | Out-Null
+$ChScenario = Join-Path $ChTmp 'scenario.json'
+$ChFake = Join-Path $ChTmp 'FakeSsh.ps1'
+$ChEngine = (Get-Process -Id $PID).Path
+$ChPassword = 'ChPwSecret-7f3!'
+
+# A fake Junos behind the session layer: reads stdin line by line, echoes each line, answers like the
+# CLI (prompts written WITHOUT a newline), and records every received line per IP and login. Its
+# behaviour per IP comes from the scenario JSON (lockedBy, setError, checkError, loginFailFrom, vc).
+Set-Content -LiteralPath $ChFake -Encoding utf8 -Value @'
+$ScenarioPath = $null; $Rest = @()
+for ($I = 0; $I -lt $args.Count; $I++) { if ($args[$I] -eq '-Scenario') { $ScenarioPath = $args[$I + 1]; $I++ } else { $Rest += [string]$args[$I] } }
+$Target = @($Rest | Where-Object { $_ -match '^[^-].*@' })[-1]
+$User = $Target.Split('@')[0]; $Ip = $Target.Split('@')[1]
+$Sc = [System.IO.File]::ReadAllText($ScenarioPath) | ConvertFrom-Json
+$Cfg = $Sc.devices.$Ip
+if ($null -eq $Cfg) { $Cfg = New-Object PSObject }
+$StateDir = $Sc.stateDir
+$LoginFile = Join-Path $StateDir "$Ip.logins"
+$N = 1
+if (Test-Path -LiteralPath $LoginFile) { $N = @(Get-Content -LiteralPath $LoginFile).Count + 1 }
+Add-Content -LiteralPath $LoginFile -Value "login $N args: $($Rest -join ' ')"
+if ($Cfg.loginFailFrom -and $N -ge [int]$Cfg.loginFailFrom) { [Console]::Error.WriteLine("$User@${Ip}: Permission denied (password)."); exit 255 }
+$Tx = Join-Path $StateDir "$Ip.transcript"
+function W([string]$T) { [Console]::Out.Write($T.Replace("`r", '')); [Console]::Out.Flush() }
+$HostName = 'fake' + $Ip.Split('.')[3]
+$P = "$User@$HostName"
+$Mode = 'op'; $Cand = New-Object System.Collections.Generic.List[string]
+W "--- JUNOS 22.4R3.25 Kernel 64-bit`n"
+if ($Cfg.vc) { W "{master:0}`n" }
+W "$P> "
+while ($null -ne ($L = [Console]::In.ReadLine())) {
+    $L = $L.TrimEnd("`r")
+    Add-Content -LiteralPath $Tx -Value "$N|$L"
+    W "$L`n"
+    $Out = ''
+    if ($Mode -eq 'op') {
+        if ($L -match '^set cli ') { }
+        elseif ($L -eq 'configure exclusive') {
+            if ($Cfg.lockedBy) { $Out = "error: configuration database locked by:`n  $($Cfg.lockedBy) terminal pts/0 (pid 4242) on since 2026-12-10 09:00:00 UTC`n      exclusive [edit]" }
+            else { $Out = "warning: uncommitted changes will be discarded on exit`nEntering configuration mode"; $Mode = 'config' }
+        }
+        elseif ($L -match '^(exit|quit)$') { exit 0 }
+        elseif ($L -match '^request system reboot') {
+            W "Reboot the system ? [yes,no] (no) "
+            $Ans = [Console]::In.ReadLine(); Add-Content -LiteralPath $Tx -Value "$N|ANSWER:$Ans"; W "$Ans`n"
+        }
+        elseif ($L -match '^clear dot1x interface (\S+)') { $Out = '' }
+        elseif ($L -eq 'show system commit') {
+            $Pend = Join-Path $StateDir "$Ip.pending"
+            if ((Test-Path -LiteralPath $Pend) -and -not $Cfg.hidePending) { $Out = "0   2026-12-10 10:00:00 UTC by $User via cli commit confirmed, rollback in $(Get-Content -LiteralPath $Pend)mins`n    psnm x`n1   2026-12-09 09:00:00 UTC by $User via cli" }
+            else { $Out = "0   2026-12-10 10:00:00 UTC by $User via cli`n1   2026-12-09 09:00:00 UTC by $User via cli" }
+        }
+        elseif ($L -match '^show ') { $Out = "fake output for: $L`nsecret `$9`$SecretHashValue" }
+        else { $Out = "                ^`nunknown command." }
+    } else {
+        if ($L -match '^(set|delete|deactivate|activate) ') {
+            if ($Cfg.setError -and $L -match $Cfg.setError) { $Out = "                         ^`nsyntax error." } else { $Cand.Add($L) }
+        }
+        elseif ($L -eq 'show | compare') { foreach ($C in $Cand) { $Out += "[edit]`n+  $C`n" } }
+        elseif ($L -eq 'commit check') {
+            if ($Cfg.checkError) { $Out = "error: Vlan PRN2 is not defined`nerror: configuration check-out failed" } else { $Out = 'configuration check succeeds' }
+        }
+        elseif ($L -match '^commit confirmed (\d+)') {
+            $Out = "configuration check succeeds`ncommit confirmed will be automatically rolled back in $($Matches[1]) minutes unless confirmed`ncommit complete"
+            $Cand.Clear()
+            Set-Content -LiteralPath (Join-Path $StateDir "$Ip.pending") -Value $Matches[1]
+        }
+        elseif ($L -match '^commit( comment .*)?$') {
+            $Out = 'commit complete'
+            if (Test-Path -LiteralPath (Join-Path $StateDir "$Ip.pending")) { Remove-Item -LiteralPath (Join-Path $StateDir "$Ip.pending"); Set-Content -LiteralPath (Join-Path $StateDir "$Ip.confirmed") -Value $N }
+            $Cand.Clear()
+        }
+        elseif ($L -eq 'rollback 0') { $Cand.Clear(); $Out = 'load complete' }
+        elseif ($L -eq 'exit') {
+            if ($Cand.Count -gt 0) { W "The configuration has been changed but not committed`nExit with uncommitted changes? [yes,no] (yes) "; $Ans = [Console]::In.ReadLine(); Add-Content -LiteralPath $Tx -Value "$N|ANSWER:$Ans"; W "$Ans`n" }
+            $Mode = 'op'; $Out = 'Exiting configuration mode'
+        }
+        else { $Out = "                ^`nsyntax error, expecting <command>." }
+    }
+    if ($Out) { W "$Out`n" }
+    if ($Mode -eq 'config') { W "`n[edit]`n" } else { W "`n" }
+    if ($Cfg.vc) { W "{master:0}`n" }
+    if ($Mode -eq 'config') { W "$P# " } else { W "$P> " }
+}
+'@
+function Set-ChScenario { param([hashtable]$Devices)
+    Get-ChildItem -LiteralPath $ChState -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    @{ stateDir = $ChState; devices = $Devices } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ChScenario -Encoding utf8
+}
+function Get-ChTranscript { param([string]$Ip) $F = Join-Path $ChState "$Ip.transcript"; if (Test-Path -LiteralPath $F) { @(Get-Content -LiteralPath $F) } else { @() } }
+function New-ChSession { param([switch]$Disabled, [string[]]$Scopes = @('10.0.0.'), $CrawlBusy = $null)
+    @{ SnapshotDir = $ChMaps; DumpDir = (Join-Path $ChTmp 'AgentDumps'); ChangeLogDir = (Join-Path $ChTmp 'ChangeLog'); NoPrompt = $true
+        ChangesEnabled = (-not $Disabled); ChangeStore = (New-JunosChangeStore); JunosUsername = 'admin'; JunosPassword = $ChPassword
+        AllowedScopes = $Scopes; CrawlBusy = $CrawlBusy; ChangeSshExe = $ChEngine; ChangeSshPrefixArgs = @('-NoProfile', '-NonInteractive', '-File', $ChFake, '-Scenario', $ChScenario); ChangeStepTimeoutSec = 30 }
+}
+$ChRun = { param($Line, $Session) Invoke-AgentConsoleCommand -Line $Line -Session $Session 6>$null 3>$null }
+
+# --- parser: single-quoted (verbatim) strings may hold $ " ; |, nothing else is relaxed
+Test-Case "change parser: single-quoted Junos lines keep `$, double quotes, ; and | verbatim" {
+    $R = ConvertFrom-AgentConsoleLine -Line "change -Device swa -Purpose ""Fix it"" -Command 'set system login message ""a;b|c `$x""','show interfaces terse | match ge-','set snmp community ''it''''s'''"
+    $null -eq $R.Error -and $R.Command -eq 'change' -and $R.Parameters.Command.Count -eq 3 -and
+        $R.Parameters.Command[0] -ceq 'set system login message "a;b|c $x"' -and $R.Parameters.Command[1] -ceq 'show interfaces terse | match ge-' -and
+        $R.Parameters.Command[2] -ceq "set snmp community 'it''s'" -and $R.Parameters.Purpose -eq 'Fix it'
+}
+foreach ($ChBad in @(
+        @('change -Device swa -Purpose "costs $5" -Command ''x''', 'strings containing \$'),
+        @('change -Device swa -Purpose p -Command "set a $b"', 'strings containing \$'),
+        @('change -Device swa -Purpose p -Command set a; Remove-Item x', "';' is not allowed"),
+        @('change -Device swa -Purpose p -Command ''x'' | Out-File y', 'Pipelines'),
+        @('change -Device $d -Purpose p -Command ''x''', 'variables'),
+        @('change -Device swa -Purpose p -Command $(Get-Date)', 'subexpressions'),
+        @("change -Device swa -Purpose p -Command 'set a'`n'set b'", 'one line at a time'),
+        @('change -Device swa -ConfirmMinutes 61', 'between 0 and 60'),
+        @('apply now', "Unexpected value 'now'")
+    )) {
+    Test-Case "change parser rejects: $($ChBad[0] -replace "`n", '\n')" { $R = ConvertFrom-AgentConsoleLine -Line $ChBad[0]; [bool]($R.Error -match $ChBad[1]) -and $R.Parameters.Keys.Count -eq 0 }
+}
+
+# --- classification
+Test-Case "classification: set/delete/deactivate/activate/insert/rename/annotate/copy/replace pattern/protect/unprotect are config" {
+    $Lines = @('set vlans PRN vlan-id 400', 'delete interfaces ge-0/0/1 disable', 'deactivate interfaces ge-0/0/2', 'activate interfaces ge-0/0/2', 'insert policy-options x before y',
+        'rename vlans A to B', 'annotate interfaces "note"', 'copy interfaces ge-0/0/1 to ge-0/0/2', 'replace pattern PRN with PRN2', 'protect interfaces', 'unprotect interfaces')
+    @($Lines | Where-Object { (Get-JunosChangeLineClass $_).Class -ne 'config' }).Count -eq 0
+}
+Test-Case "classification: clear/request/show/restart and anything else run in operational mode" {
+    $Lines = @('clear dot1x interface ge-0/0/5', 'request system reboot', 'show interfaces ge-0/0/1', 'restart dot1x-protocol', 'clear ethernet-switching table interface ge-0/0/5')
+    @($Lines | Where-Object { (Get-JunosChangeLineClass $_).Class -ne 'operational' }).Count -eq 0
+}
+foreach ($ChRef in @('configure', 'configure exclusive', 'commit confirmed 5', 'COMMIT', 'rollback 1', 'exit', 'quit', 'top', 'up', 'edit interfaces ge-0/0/1',
+        'load merge terminal', 'run show version', 'start shell', 'set cli screen-length 10', 'set system login user x authentication plain-text-password',
+        "set a`nset b", 'replace foo', '   ')) {
+    Test-Case "classification refuses: '$($ChRef -replace "`n", '\n')'" { [bool](Get-JunosChangeLineClass $ChRef).Error }
+}
+Test-Case "commit comment: tagged with the change id, quotes/backslashes/;/| stripped, truncated" {
+    $C = Get-JunosChangeCommitComment -ChangeId 'ID1' -Purposes @('Fix "printer" \ room; a|b and then a lot more words to push this well past the sixty character cap')
+    $C -match '^"psnm ID1: Fix printer room ab and' -and ($C.Substring(1, $C.Length - 2)) -notmatch '["\;|]' -and $C.Length -le 80 -and $C.EndsWith('..."')
+}
+
+# --- staging through the console dispatcher
+$ChS = New-ChSession -Disabled
+$ChOut = & { $script:ChR = Invoke-AgentConsoleCommand -Line "change -Device swa -Purpose ""x"" -Command 'set interfaces ge-0/0/1 description ""a""'" -Session $ChS } 6>&1 | Out-String
+$ChR2 = & $ChRun 'apply' $ChS
+Test-Case "disabled by default: change and apply refuse with the -EnableChanges hint and stage nothing" {
+    -not $script:ChR.Ok -and $script:ChR.Error -match '-EnableChanges' -and -not $ChR2.Ok -and $ChR2.Error -match '-EnableChanges' -and
+        $ChS.ChangeStore.Entries.Count -eq 0 -and $null -eq $ChR2.ApprovalRequest -and $ChOut -match 'EnableChanges'
+}
+Test-Case "disabled by default: the server's switch and session flag are off unless -EnableChanges is passed" {
+    $Saved = $script:MapperChangesEnabled
+    try {
+        $script:MapperChangesEnabled = $null
+        $Sess = Get-MapperConsoleSession
+        $Cmd = Get-Command Start-MapperWebServer
+        $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        -not $Sess.ChangesEnabled -and $Cmd.Parameters['EnableChanges'].ParameterType -eq [switch] -and
+            $Start -match '\[switch\]\$EnableChanges' -and $Start -match 'EnableChanges\s+= \[bool\]\$EnableChanges'
+    } finally { $script:MapperChangesEnabled = $Saved }
+}
+$ChS = New-ChSession
+foreach ($ChErr in @(
+        @("change -Device nosuch -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'does not match any switch'),
+        @("change -Device example -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'ambiguous'),
+        @("change -Device 'sw*' -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'wildcards'),
+        @("change -Device swa,nosuch -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'does not match'),
+        @("change -Device swa -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable','commit confirmed 3'", "Command 2 .*'commit' lines are not allowed"),
+        @("change -Device swa -Purpose ""p"" -Command 'configure private'", "'configure' lines are not allowed"),
+        @("change -Device swa -Command 'set interfaces ge-0/0/1 disable'", '-Purpose'),
+        @("change -Device swa -Purpose ""p""", '-Command'),
+        @("change -Purpose ""p"" -Command 'clear dot1x interface ge-0/0/5'", '-Device'),
+        @("change -Device swa,swa -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'twice')
+    )) {
+    Test-Case "staging error, nothing staged: $($ChErr[1])" {
+        $R = & $ChRun $ChErr[0] $ChS
+        -not $R.Ok -and $R.Error -match $ChErr[1] -and $ChS.ChangeStore.Entries.Count -eq 0
+    }
+}
+Test-Case "staging error: a switch outside the allowed scopes is refused" {
+    $S = New-ChSession -Scopes @('10.9.')
+    $R = & $ChRun "change -Device swa -Purpose ""p"" -Command 'clear dot1x interface ge-0/0/5'" $S
+    -not $R.Ok -and $R.Error -match 'outside the configured allowed scopes' -and $S.ChangeStore.Entries.Count -eq 0
+}
+$ChA = & $ChRun "change -Device swa,10.0.0.2 -Purpose ""Carry PRN on the uplink"" -Command 'set interfaces xe-0/1/0 unit 0 family ethernet-switching vlan members PRN'" $ChS
+$ChB = & $ChRun "change -Device swa -Purpose ""Re-auth the printer"" -Command 'clear dot1x interface ge-0/0/1' -Rollback ""Nothing to undo""" $ChS
+Test-Case "staging: a device list stages one entry per switch, resolved by short name and IP; several lines build one plan" {
+    $E = @($ChS.ChangeStore.Entries)
+    $ChA.Ok -and $ChB.Ok -and $E.Count -eq 3 -and $E[0].IP -eq '10.0.0.1' -and $E[1].IP -eq '10.0.0.2' -and $E[0].DeviceShort -eq 'swa' -and
+        @($E[0].ConfigLines).Count -eq 1 -and @($E[2].OpLines).Count -eq 1 -and $E[2].Rollback -eq 'Nothing to undo' -and $E[0].ConfirmMinutes -eq 5
+}
+$ChPlanOut = & { $null = Invoke-AgentConsoleCommand -Line 'plan' -Session $ChS } 6>&1 | Out-String
+$ChApplyOut = & { $script:ChApply = Invoke-AgentConsoleCommand -Line 'apply' -Session $ChS } 6>&1 | Out-String
+$ChReq = $script:ChApply.ApprovalRequest
+$ChReview = [string]$ChReq.ReviewText
+Test-Case "review: a multi-switch plan prints the WARNING block with the count and the names" {
+    $ChReview -match '!!! WARNING: 2 SWITCHES WILL BE CHANGED: swa \(10\.0\.0\.1\), swb \(10\.0\.0\.2\)' -and $ChReq.DeviceCount -eq 2 -and $ChApplyOut -match '2 SWITCHES'
+}
+Test-Case "review: per device, the exact lines in order including the tool's configure / compare / check / commit confirmed / fresh-login confirm" {
+    $Id = [regex]::Escape($ChReq.ChangeId)
+    $Swa = $ChReview.Substring($ChReview.IndexOf('[1/2] swa'), $ChReview.IndexOf('[2/2] swb') - $ChReview.IndexOf('[1/2] swa'))
+    $Order = @('configure exclusive', 'set interfaces xe-0/1/0 unit 0 family ethernet-switching vlan members PRN', 'show \| compare', 'commit check',
+        "commit confirmed 5 comment ""psnm ${Id}: Carry PRN on the uplink / Re-auth the printer""", 'exit', 'FRESH login', 'show system commit', 'configure exclusive', "commit comment ""psnm $Id confirmed""", 'exit', 'clear dot1x interface ge-0/0/1')
+    $Pos = -1; $InOrder = $true
+    foreach ($O in $Order) { $M = [regex]::Match($Swa.Substring($Pos + 1), $O); if (-not $M.Success) { $InOrder = $false; break }; $Pos = $Pos + 1 + $M.Index }
+    $InOrder -and $Swa -match 'location: unknown' -and $Swa -match 'Purpose \(entry 1\): Carry PRN' -and $Swa -match 'Purpose \(entry 3\): Re-auth the printer' -and
+        $Swa -match 'admin@10\.0\.0\.1' -and $Swa -match '\[added by the tool\]' -and $Swa -match 'configuration first, then the operational commands'
+}
+Test-Case "review: rollback behaviour per device (auto after N min; operational not reversible with the note)" {
+    $ChReview -match 'AUTOMATIC\. Committed with .commit confirmed 5.' -and $ChReview -match 'rolls the change back by itself 5 minute' -and
+        $ChReview -match 'clear dot1x interface ge-0/0/1 +\[entry 3\] NOT automatically reversible' -and $ChReview -match 'operational \(entry 3\): NOT automatically reversible\. Rollback note: Nothing to undo'
+}
+Test-Case "review: an LLDP uplink in the snapshot is flagged HIGH RISK with the neighbour" {
+    $ChReview -match "WARNING: HIGH RISK: 'set interfaces xe-0/1/0 [^']*' - xe-0/1/0 is an uplink to another switch \(LLDP\) towards swb"
+}
+Test-Case "plan: shows the same plan as not applied and keeps it; apply alone sends nothing" {
+    $ChPlanOut -match 'STAGED PLAN \(not applied\)' -and $ChPlanOut -match 'Nothing has been sent' -and $ChS.ChangeStore.Entries.Count -eq 3 -and
+        $null -ne $ChReq -and @(Get-ChildItem -LiteralPath $ChState -Filter '*.logins' -ErrorAction SilentlyContinue).Count -eq 0
+}
+$ChRisk = New-ChSession
+$null = & $ChRun "change -Device swc -Purpose ""Risky"" -Command 'request system reboot','set system host-name x','delete vlans PRN','set interfaces irb unit 10 family inet address 10.0.0.3/24','set protocols rstp interface ge-0/0/5 edge','restart dot1x-protocol','delete interfaces ge-0/0/5 disable' -ConfirmMinutes 0" $ChRisk
+$ChRiskReq = (& $ChRun 'apply' $ChRisk).ApprovalRequest
+$ChRiskText = [string]$ChRiskReq.ReviewText
+Test-Case "review: high-risk patterns are warned about (reboot, system, delete vlans, irb, rstp, restart, ConfirmMinutes 0) without blocking" {
+    $ChRiskText -match "HIGH RISK: 'request system reboot'" -and $ChRiskText -match "changes the 'system' hierarchy" -and $ChRiskText -match "'delete vlans' removes" -and
+        $ChRiskText -match "touches 'irb'" -and $ChRiskText -match "'protocols rstp'" -and $ChRiskText -match "HIGH RISK: 'restart dot1x-protocol'" -and
+        $ChRiskText -match 'NO AUTOMATIC ROLLBACK' -and $ChRiskText -notmatch "HIGH RISK: 'delete interfaces ge-0/0/5 disable'" -and
+        $ChRiskText -match 'NONE - plain commit' -and $ChRiskText -match 'commit comment "psnm [^"]*: Risky"' -and $ChRiskText -notmatch 'commit confirmed' -and
+        $ChRiskText -notmatch 'SWITCHES WILL BE CHANGED' -and $null -ne $ChRiskReq -and $ChRiskReq.DeviceCount -eq 1
+}
+$ChBusy = New-ChSession -CrawlBusy 'A network scan (crawl from 10.0.0.1) is running'
+$null = & $ChRun "change -Device swa -Purpose ""p"" -Command 'clear dot1x interface ge-0/0/1'" $ChBusy
+$ChBusyR = & $ChRun 'apply' $ChBusy
+Test-Case "review: a running crawl is shown and BLOCKS apply (no approval is asked)" {
+    $ChBusyR.Ok -and $null -eq $ChBusyR.ApprovalRequest -and $ChBusyR.Change.ReviewText -match 'BLOCKED: A network scan .* is running'
+}
+Test-Case "discard clears the plan; apply with nothing staged asks nothing" {
+    $S = New-ChSession
+    $null = & $ChRun "change -Device swa -Purpose ""p"" -Command 'clear dot1x interface ge-0/0/1'" $S
+    $D = & $ChRun 'discard' $S
+    $A = & $ChRun 'apply' $S
+    $D.Ok -and $S.ChangeStore.Entries.Count -eq 0 -and $null -eq $A.ApprovalRequest
+}
+
+# --- the typed-yes approval (WebServer.ps1), fed synthetic keys
+function New-ChKeys { param([string]$Text)
+    $Q = New-Object System.Collections.Queue
+    foreach ($C in $Text.ToCharArray()) {
+        if ($C -eq "`r") { $Q.Enqueue([System.ConsoleKeyInfo]::new([char]13, [System.ConsoleKey]::Enter, $false, $false, $false)) }
+        else { $Q.Enqueue([System.ConsoleKeyInfo]::new($C, [System.ConsoleKey]::A, $false, $false, $false)) }
+    }
+    return , $Q
+}
+function New-ChApprovalState {
+    $St = New-MapperConsoleState
+    $St.Calls = New-Object System.Collections.Generic.List[object]
+    $Calls = $St.Calls
+    $St.ApprovalHandler = { param($Request, $Yes, $Reason) $Calls.Add(@{ Request = $Request; Yes = $Yes; Reason = $Reason }) }.GetNewClosure()
+    return $St
+}
+$ChSaved = @{ En = $script:MapperChangesEnabled; Store = $script:MapperChangeStore; Snap = $script:MapperConsoleSnapshotDir; User = $script:JunosUsername; Pw = $script:JunosPassword; Scopes = $script:AllowedScopes; Log = $script:MapperChangeLogDir }
+try {
+    $script:MapperChangesEnabled = $true; $script:MapperChangeStore = New-JunosChangeStore; $script:MapperConsoleSnapshotDir = $ChMaps
+    $script:JunosUsername = 'admin'; $script:JunosPassword = $ChPassword; $script:AllowedScopes = @('10.0.0.'); $script:MapperChangeLogDir = Join-Path $ChTmp 'ChangeLog'
+    $null = Invoke-MapperConsoleLine -Line "change -Device swa -Purpose ""p"" -Command 'clear dot1x interface ge-0/0/1'" 6>$null
+    # A pasted block: the apply line and a yes right behind it, all buffered at once.
+    $St = New-ChApprovalState
+    $Q = New-ChKeys "apply`ryes`r"
+    Invoke-MapperConsolePoll -State $St -KeyQueue $Q 6>$null
+    $AfterPaste = ($null -ne $St.Approval) -and $St.Calls.Count -eq 0 -and $St.Approval.Discarded -eq 4 -and -not $St.Approval.Asked -and $Q.Count -eq 0
+    Test-Case "approval: a pasted 'yes' right behind 'apply' is drained and discarded, nothing applies" { $AfterPaste }
+    $Q2 = New-ChKeys "yes`r"
+    Invoke-MapperConsolePoll -State $St -KeyQueue $Q2 6>$null
+    Test-Case "approval: keys typed before the question appears (settle window) are discarded too" {
+        $St.Calls.Count -eq 0 -and $St.Approval.Discarded -eq 8 -and -not $St.Approval.Asked
+    }
+    $St.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
+    $AskOut = & { Invoke-MapperConsolePoll -State $St -KeyQueue (New-Object System.Collections.Queue) } 6>&1 | Out-String
+    $Q3 = New-ChKeys "yes`r"
+    Invoke-MapperConsolePoll -State $St -KeyQueue $Q3 6>$null
+    Test-Case "approval: the question names the device count; a freshly typed 'yes' approves the reviewed request" {
+        $AskOut -match 'Type yes to apply these changes to 1 device\(s\), or no to cancel:' -and $AskOut -match '8 key\(s\) typed or pasted before this question were discarded' -and
+            $St.Calls.Count -eq 1 -and $St.Calls[0].Yes -eq $true -and $St.Calls[0].Request.DeviceCount -eq 1 -and $null -eq $St.Approval
+    }
+    foreach ($ChAns in @(@(' YES ', $true), @('Yes', $true), @('no', $false), @('y', $false), @('yes please', $false), @('', $false), @('ye', $false))) {
+        Test-Case "approval: answer '$($ChAns[0])' -> $(if ($ChAns[1]) { 'apply' } else { 'cancel' })" {
+            $S2 = New-ChApprovalState
+            Start-MapperConsoleApproval -State $S2 -Request @{ ChangeId = 'x'; DeviceCount = 1 } -KeyQueue (New-Object System.Collections.Queue)
+            $S2.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
+            Invoke-MapperConsolePoll -State $S2 -KeyQueue (New-Object System.Collections.Queue) 6>$null
+            Invoke-MapperConsolePoll -State $S2 -KeyQueue (New-ChKeys "$($ChAns[0])`r") 6>$null
+            $S2.Calls.Count -eq 1 -and $S2.Calls[0].Yes -eq $ChAns[1] -and $null -eq $S2.Approval
+        }
+    }
+    Test-Case "approval: Backspace edits the answer ('yex' + Backspace + 's' = yes)" {
+        $S3 = New-ChApprovalState
+        Start-MapperConsoleApproval -State $S3 -Request @{ ChangeId = 'x'; DeviceCount = 1 } -KeyQueue (New-Object System.Collections.Queue)
+        $S3.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
+        Invoke-MapperConsolePoll -State $S3 -KeyQueue (New-Object System.Collections.Queue) 6>$null
+        $Q = New-ChKeys 'yex'
+        $Q.Enqueue([System.ConsoleKeyInfo]::new([char]8, [System.ConsoleKey]::Backspace, $false, $false, $false))
+        foreach ($K in (New-ChKeys "s`r")) { $Q.Enqueue($K) }
+        Invoke-MapperConsolePoll -State $S3 -KeyQueue $Q 6>$null
+        $S3.Calls.Count -eq 1 -and $S3.Calls[0].Yes
+    }
+    Test-Case "approval: no answer before the deadline cancels (timed out), even with no key pressed" {
+        $S4 = New-ChApprovalState
+        Start-MapperConsoleApproval -State $S4 -Request @{ ChangeId = 'x'; DeviceCount = 2 } -KeyQueue (New-Object System.Collections.Queue)
+        $S4.Approval.Deadline = [DateTime]::UtcNow.AddSeconds(-1)
+        Invoke-MapperConsolePoll -State $S4 -KeyQueue (New-Object System.Collections.Queue) 6>$null
+        $S4.Calls.Count -eq 1 -and -not $S4.Calls[0].Yes -and $S4.Calls[0].Reason -match 'timed out' -and $null -eq $S4.Approval -and $S4.ApprovalTimeoutSec -eq 300
+    }
+    # The real handler on 'no': the plan stays, a cancelled line is logged, nothing is sent.
+    $S5 = New-MapperConsoleState
+    Invoke-MapperConsolePoll -State $S5 -KeyQueue (New-ChKeys "apply`r") 6>$null
+    $S5.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
+    Invoke-MapperConsolePoll -State $S5 -KeyQueue (New-ChKeys "no`r") 6>$null
+    $ChCancelLog = @(Get-JunosChangeAuditEntries -Path (Join-Path (Join-Path $ChTmp 'ChangeLog') 'changes.jsonl') -Count 5)
+    Test-Case "approval: 'no' through the real handler keeps the plan, logs 'cancelled' and sends nothing" {
+        $null -eq $S5.Approval -and $script:MapperChangeStore.Entries.Count -eq 1 -and @($ChCancelLog).Count -ge 1 -and $ChCancelLog[-1].status -eq 'cancelled' -and
+            $ChCancelLog[-1].device.ip -eq '10.0.0.1' -and @(Get-ChildItem -LiteralPath $ChState -Filter '*.logins' -ErrorAction SilentlyContinue).Count -eq 0
+    }
+} finally {
+    $script:MapperChangesEnabled = $ChSaved.En; $script:MapperChangeStore = $ChSaved.Store; $script:MapperConsoleSnapshotDir = $ChSaved.Snap
+    $script:JunosUsername = $ChSaved.User; $script:JunosPassword = $ChSaved.Pw; $script:AllowedScopes = $ChSaved.Scopes; $script:MapperChangeLogDir = $ChSaved.Log
+}
+
+# --- execution against the fake Junos
+function Invoke-ChApply { param([hashtable]$Session, [string[]]$Lines)
+    foreach ($L in $Lines) { $R = & $ChRun $L $Session; if (-not $R.Ok) { throw "staging failed: $($R.Error)" } }
+    $Req = (& $ChRun 'apply' $Session).ApprovalRequest
+    if (-not $Req) { throw 'no approval request' }
+    $Out = & { $script:ChExec = Invoke-JunosChangeApproved -Request $Req -Session $Session } 6>&1 3>$null | Out-String
+    return @{ Exec = $script:ChExec; Out = $Out; Req = $Req }
+}
+try {
+    Set-ChScenario @{}
+    $X1 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Label the printer port"" -Command 'set interfaces ge-0/0/1 description ""Printer room 101""'")
+    $T1 = Get-ChTranscript '10.0.0.1'
+    $Id1 = $X1.Req.ChangeId
+    Test-Case "execute: config change commits confirmed in session 1, then a FRESH login confirms it (applied-confirmed)" {
+        $S1 = @($T1 | Where-Object { $_ -like '1|*' } | ForEach-Object { $_.Substring(2) })
+        $S2 = @($T1 | Where-Object { $_ -like '2|*' } | ForEach-Object { $_.Substring(2) })
+        $X1.Exec.Ok -and $X1.Exec.Results[0].Status -eq 'applied-confirmed' -and
+            ($S1 -join '|') -eq ("set cli screen-length 0|set cli screen-width 0|set cli complete-on-space off|configure exclusive|set interfaces ge-0/0/1 description ""Printer room 101""|show | compare|commit check|commit confirmed 5 comment ""psnm ${Id1}: Label the printer port""|exit|exit") -and
+            ($S2 -join '|') -eq ("set cli screen-length 0|set cli screen-width 0|set cli complete-on-space off|show system commit|configure exclusive|commit comment ""psnm $Id1 confirmed""|exit|exit") -and
+            (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.confirmed')) -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.pending'))
+    }
+    Test-Case "execute: the compare output is captured, the dump and log are written, the plan is cleared, the next diag line is offered" {
+        $Rec = $X1.Exec.Results[0].Result
+        $Dump = if ($X1.Exec.DumpPath) { [System.IO.File]::ReadAllText($X1.Exec.DumpPath) | ConvertFrom-Json } else { $null }
+        $Rec.Compare -match '\+  set interfaces ge-0/0/1 description "Printer room 101"' -and $Rec.Compare -notmatch '\[edit\]\s*$' -and
+            $X1.Exec.DumpPath -like '*change_*.json' -and $Dump.results[0].status -eq 'applied-confirmed' -and $Dump.next -match 'diag -Device swa' -and
+            $X1.Out -match 'Give this file to the AI agent' -and $X1.Out -match 'Next: rescan these switches .*diag -Device swa' -and
+            (@(Get-JunosChangeAuditEntries -Path $X1.Exec.LogPath -Count 1))[0].status -eq 'applied-confirmed'
+    }
+
+    Set-ChScenario @{ '10.0.0.1' = @{ checkError = $true } }
+    $X2 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Add PRN2"" -Command 'set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members PRN2'")
+    $T2 = @(Get-ChTranscript '10.0.0.1' | ForEach-Object { $_.Substring(2) })
+    Test-Case "execute: a commit check error sends rollback 0 + exit, commits nothing, and marks the device failed" {
+        -not $X2.Exec.Ok -and $X2.Exec.Results[0].Status -eq 'failed' -and $X2.Exec.Results[0].Error -match 'commit check failed.*Vlan PRN2 is not defined' -and
+            ($T2 -join '|') -match 'commit check\|rollback 0\|exit' -and ($T2 -join '|') -notmatch 'commit confirmed|commit comment' -and @($T2 | Where-Object { $_ -match '^ANSWER' }).Count -eq 0 -and
+            @(Get-Content -LiteralPath (Join-Path $ChState '10.0.0.1.logins')).Count -eq 1
+    }
+
+    Set-ChScenario @{ '10.0.0.1' = @{ loginFailFrom = 2 } }
+    $X3 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Disable unused port"" -Command 'set interfaces ge-0/0/2 disable' -ConfirmMinutes 3")
+    $T3 = @(Get-ChTranscript '10.0.0.1')
+    Test-Case "execute: when the fresh login fails the change is NOT confirmed and is reported as pending automatic rollback" {
+        $R = $X3.Exec.Results[0]
+        $R.Status -eq 'applied-pending-auto-rollback' -and $R.Error -match 'AuthFailed' -and $R.Note -match 'rolls it back by itself' -and
+            ($T3 -join '|') -match 'commit confirmed 3 comment' -and @($T3 | Where-Object { $_ -like '2|*' }).Count -eq 0 -and
+            (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.pending')) -and $X3.Out -match 'applied-pending-auto-rollback' -and $X3.Out -notmatch 'Next: rescan'
+    }
+
+    Set-ChScenario @{ '10.0.0.1' = @{ hidePending = $true } }
+    $X3b = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""p"" -Command 'set interfaces ge-0/0/2 disable'")
+    Test-Case "execute: if the fresh login does not see the commit as pending, it is NOT confirmed (pending auto-rollback)" {
+        $R = $X3b.Exec.Results[0]
+        $R.Status -eq 'applied-pending-auto-rollback' -and $R.Error -match "no pending 'commit confirmed'" -and
+            ((Get-ChTranscript '10.0.0.1') -join '|') -notmatch 'confirmed"' -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.confirmed'))
+    }
+
+    Set-ChScenario @{ '10.0.0.1' = @{ setError = 'bogus' } }
+    $X4 = Invoke-ChApply (New-ChSession) @(
+        "change -Device swa -Purpose ""Bad line"" -Command 'set interfaces ge-0/0/1 bogus'",
+        "change -Device swb -Purpose ""Never reached"" -Command 'set interfaces xe-0/1/1 description ""x""'")
+    Test-Case "execute: multi-device plan stops at the first failure; the rest are not attempted (and never logged in to)" {
+        $X4.Exec.Results.Count -eq 2 -and $X4.Exec.Results[0].Status -eq 'failed' -and $X4.Exec.Results[0].Error -match "syntax error" -and
+            $X4.Exec.Results[1].Status -eq 'not-attempted' -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.2.logins')) -and
+            ((Get-ChTranscript '10.0.0.1') -join '|') -match 'bogus\|1\|rollback 0\|1\|exit' -and
+            @(Get-JunosChangeAuditEntries -Path $X4.Exec.LogPath -Count 2 | Where-Object { $_.status -eq 'not-attempted' }).Count -eq 1
+    }
+
+    Set-ChScenario @{ '10.0.0.1' = @{ lockedBy = 'jdoe' } }
+    $X5 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'")
+    Test-Case "execute: a held exclusive lock aborts the device and reports who holds it; no set line is sent" {
+        $X5.Exec.Results[0].Status -eq 'failed' -and $X5.Exec.Results[0].Error -match 'exclusive configuration lock.*jdoe' -and
+            ((Get-ChTranscript '10.0.0.1') -join '|') -notmatch 'set interfaces'
+    }
+
+    Set-ChScenario @{ '10.0.0.3' = @{ vc = $true } }
+    $X6 = Invoke-ChApply (New-ChSession) @("change -Device swc -Purpose ""Show it"" -Command 'show interfaces ge-0/0/5','clear dot1x interface ge-0/0/5'")
+    Test-Case "execute: operational-only plan on a virtual chassis ({master:0} prompts) runs in order in one session (applied)" {
+        $R = $X6.Exec.Results[0]
+        $R.Status -eq 'applied' -and @($R.Result.Steps).Count -eq 2 -and $R.Result.Steps[0].Output -match '^fake output for: show interfaces ge-0/0/5' -and
+            $R.Result.Steps[0].Output -notmatch 'master' -and @(Get-Content -LiteralPath (Join-Path $ChState '10.0.0.3.logins')).Count -eq 1
+    }
+
+    Set-ChScenario @{}
+    $X7 = Invoke-ChApply (New-ChSession) @("change -Device swc -Purpose ""Reboot"" -Command 'request system reboot' -Rollback ""None""")
+    Test-Case "execute: a command that asks [yes,no] is answered no by the tool and the device fails" {
+        $X7.Exec.Results[0].Status -eq 'failed' -and $X7.Exec.Results[0].Error -match 'interactive \[yes,no\] confirmation' -and
+            ((Get-ChTranscript '10.0.0.3') -join '|') -match 'ANSWER:no'
+    }
+
+    Set-ChScenario @{}
+    $X8 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Hash test"" -Command 'set system login user ops authentication encrypted-password ""`$6`$saltsalt`$HashValueXyz""','show snmp'")
+    $ChLogText = [System.IO.File]::ReadAllText($X8.Exec.LogPath)
+    $ChDumpText = [System.IO.File]::ReadAllText($X8.Exec.DumpPath)
+    Test-Case "audit log and dump: required fields, operator, no password, hashes and device secrets redacted" {
+        $Last = (@(Get-JunosChangeAuditEntries -Path $X8.Exec.LogPath -Count 1))[0]
+        $Last.changeId -eq "psnm $($X8.Req.ChangeId)" -and $Last.operator -and $Last.device.name -eq 'swa.example.net' -and @($Last.purposes)[0] -eq 'Hash test' -and
+            @($Last.classification).Count -eq 2 -and $Last.status -eq 'applied-confirmed' -and @($Last.steps).Count -gt 5 -and $null -ne $Last.compare -and
+            $ChLogText -notmatch [regex]::Escape($ChPassword) -and $ChDumpText -notmatch [regex]::Escape($ChPassword) -and
+            $ChLogText -notmatch 'HashValueXyz|SecretHashValue' -and $ChDumpText -notmatch 'HashValueXyz|SecretHashValue' -and $X8.Out -notmatch 'HashValueXyz|SecretHashValue' -and
+            $X8.Out -notmatch [regex]::Escape($ChPassword) -and @([System.IO.File]::ReadAllLines($X8.Exec.LogPath)).Count -ge 8
+    }
+    Test-Case "execute: refused at approval time when a crawl started while the prompt waited (nothing sent)" {
+        Set-ChScenario @{}
+        $S = New-ChSession
+        $null = & $ChRun "change -Device swa -Purpose ""p"" -Command 'clear dot1x interface ge-0/0/1'" $S
+        $Req = (& $ChRun 'apply' $S).ApprovalRequest
+        $S.CrawlBusy = 'A rescan of 10.0.0.1 is running'
+        $E = Invoke-JunosChangeApproved -Request $Req -Session $S 6>$null
+        -not $E.Ok -and $E.Error -match 'rescan of 10\.0\.0\.1 is running' -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.logins')) -and $S.ChangeStore.Entries.Count -eq 1
+    }
+    Test-Case "changes command: lists the newest log entries" {
+        $S = New-ChSession -Disabled
+        $Out = & { $script:ChChanges = Invoke-AgentConsoleCommand -Line 'changes -Count 3' -Session $S } 6>&1 | Out-String
+        $script:ChChanges.Ok -and @($script:ChChanges.Change.Entries).Count -eq 3 -and $Out -match 'change-log entries' -and $Out -match 'psnm '
+    }
+    Test-Case "session layer: an askpass is created for the login and removed afterwards" {
+        @(Get-ChildItem -LiteralPath $env:TEMP -Filter "ssh_pass_$($PID)_*" -ErrorAction SilentlyContinue).Count -eq 0
+    }
+} catch {
+    Test-Case "change execution tests could run ($_)" { $false }
+}
+
+# --- source shape
+$ChWeb = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
+$ChChangeSrc = (Get-Content (Join-Path $LibDir 'JunosChange.ps1') -Raw) + (Get-Content (Join-Path $LibDir 'JunosCliSession.ps1') -Raw)
+Test-Case "no HTTP route: the router has no change/plan/apply path and never calls the change code" {
+    $Routes = @([regex]::Matches($ChWeb, 'AbsolutePath -eq "([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    $Router = $ChWeb.Substring($ChWeb.IndexOf('$Request = $Context.Request'))
+    $Routes.Count -ge 10 -and @($Routes | Where-Object { $_ -match '(?i)change|apply|plan|discard|junos' }).Count -eq 0 -and
+        $Router -notmatch 'JunosChange|ApprovalRequest|Invoke-AgentConsoleCommand'
+}
+Test-Case "no Invoke-Expression / AddScript / ScriptBlock::Create in the change and session code" {
+    $ChChangeSrc -notmatch 'Invoke-Expression|\biex\b|ScriptBlock\]::Create|NewScriptBlock|AddScript' -and $ChChangeSrc -notmatch 'ArgumentList\.Add'
+}
+Test-Case "the session layer reuses the crawl's ssh choke point and askpass, and kills ssh on close" {
+    $ChChangeSrc -match 'Get-JunosSshArgs -Username \$Username -TargetIP \$TargetIP' -and $ChChangeSrc -match 'New-JunosAskPass -Password' -and
+        $ChChangeSrc -match 'Remove-JunosAskPass -AskPassContext' -and $ChChangeSrc -match '\.Kill\(\)'
+}
+Test-Case "argument quoting for the 5.1 Arguments string (spaces, quotes, trailing backslashes)" {
+    (ConvertTo-JunosProcessArgument 'a b') -eq '"a b"' -and (ConvertTo-JunosProcessArgument 'plain') -eq 'plain' -and
+        (ConvertTo-JunosProcessArgument 'C:\x y\') -eq '"C:\x y\\"' -and (ConvertTo-JunosProcessArgument 'say "hi"') -eq '"say \"hi\""'
+}
+Test-Case "prompt detection: user@host> / # at the end only, with {master:0} and [edit] lines above" {
+    $A = Get-JunosCliPromptMatch -Text "out`n{master:0}`nadmin@sw1> " -PromptId $null
+    $B = Get-JunosCliPromptMatch -Text "x`r`n[edit]`r`nadmin@sw1# " -PromptId 'admin@sw1'
+    $C = Get-JunosCliPromptMatch -Text "admin@sw1> show`nmore output" -PromptId 'admin@sw1'
+    $D = Get-JunosCliPromptMatch -Text "line ends in other@host> " -PromptId 'admin@sw1'
+    $A.Mode -eq 'op' -and $A.PromptId -eq 'admin@sw1' -and $B.Mode -eq 'config' -and $null -eq $C -and $null -eq $D
+}
+Test-Case "error detection: error:, syntax error, unknown command, missing argument, is ambiguous; warnings are not errors" {
+    @(Get-JunosCliErrorLines "error: x`n  ^`nsyntax error.`nunknown command.`nmissing argument.`n'ge' is ambiguous.`nwarning: fine").Count -eq 5
+}
+Test-Case "context file: has the 'Making changes' instructions" {
+    $AgContext -match '## Making changes' -and $AgContext -match '-EnableChanges' -and $AgContext -match 'list EVERY change' -and
+        $AgContext -match 'smallest change' -and $AgContext -match 'NOT automatically reversible' -and $AgContext -match '-Rollback' -and
+        $AgContext -match 'more than one switch' -and $AgContext -match 'Never include ``?configure' -and $AgContext -match 'single quotes' -and
+        $AgContext -match 'type ``?yes``? themselves' -and $AgContext -match 'rescan' -and $AgContext -match 'commit confirmed' -and $AgContext -match '-ConfirmMinutes'
+}
+Test-Case "context file: every change example line parses, stages nothing invalid and uses the fleet's names" {
+    $Lines = @([regex]::Matches($AgContext, '(?m)^(change -Device .*|plan|apply)$') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notmatch '<' })
+    $Changes = @($Lines | Where-Object { $_ -like 'change *' })
+    $Bad = @($Lines | Where-Object { (ConvertFrom-AgentConsoleLine -Line $_).Error })
+    $Classes = @($Changes | ForEach-Object { (ConvertFrom-AgentConsoleLine -Line $_).Parameters.Command } | ForEach-Object { (Get-JunosChangeLineClass $_).Class })
+    $Changes.Count -eq 4 -and $Bad.Count -eq 0 -and ($Classes -join ',') -eq 'config,config,operational,config' -and
+        $AgContext -match "change -Device swa -Purpose ""Carry VLAN \S+ on the uplink to swb"" -Command 'set interfaces xe-0/1/0 unit 0 family ethernet-switching vlan members" -and
+        $AgContext -match "-Command 'clear dot1x interface [^']+' -Rollback " -and $AgContext -match "description ""Printer room 101""'"
+}
+Test-Case "help lists the change verbs" {
+    $H = Get-AgentConsoleHelp
+    $H -match 'change -Device <name\|IP>' -and $H -match 'apply  ' -and $H -match 'changes \[-Count' -and $H -match 'type yes'
+}
+Test-Case ".gitignore keeps ChangeLog/ out of git" {
+    (Get-Content (Join-Path (Split-Path -Parent $ProjectRoot) '.gitignore') -Raw) -match '(?m)^PS_NetworkMapper/\*\*/ChangeLog/'
+}
+Remove-Item -LiteralPath $ChTmp -Recurse -Force -ErrorAction SilentlyContinue
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green
