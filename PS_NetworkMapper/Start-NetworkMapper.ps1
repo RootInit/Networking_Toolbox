@@ -14,10 +14,14 @@ param (
     [int]$WebPort = 8787,
 
     # After every crawl (this one and web-triggered ones) write AgentContext.md: the fleet summary
-    # and CLI docs an AI agent reads to build an Export-NetworkDiagnostics.ps1 command. Plaintext.
+    # and command docs an AI agent reads to build a `diag ...` line for the operator to type into
+    # this server's console (type 'help' there). Plaintext.
     [switch]$AgentContext,
     # Where to write it; implies -AgentContext. Default: AgentContext.md next to this script.
-    [string]$AgentContextPath
+    [string]$AgentContextPath,
+
+    # Don't open a browser tab at startup (headless use, tests); the URL is still printed.
+    [switch]$NoBrowser
 )
 
 # A fleet crawl holds the whole topology as live objects - roughly 1.5 GB of object graph at 350
@@ -176,9 +180,18 @@ if ($AgentContext -or $AgentContextPath) {
 $AgentContextLocations = @()
 if ($ConfigParsed -and $ConfigParsed.devices) { $AgentContextLocations = @($ConfigParsed.devices) }
 
+# The server console's diagnostics commands (diag / context / snapshots / help) reuse this session's
+# snapshot password, so the operator is not asked again; it is never printed or logged.
+$WebServerExtraArgs = @{
+    NoBrowser               = [bool]$NoBrowser
+    SnapshotPassword        = $SnapshotEncryptionPassword
+    AgentDumpDir            = (Join-Path $ScriptDir "AgentDumps")
+    AgentConsoleContextPath = $(if ($AgentContextFile) { $AgentContextFile } else { Join-Path $ScriptDir "AgentContext.md" })
+}
+
 # Proceeds regardless of credentials - browsing snapshots needs none, and the rest fail cleanly.
 if (-not $SwitchIP) {
-    Start-MapperWebServer -NoEncryption:$NoEncryption -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath -ConnectScriptPath $ConnectScriptPath -WorkerPath $WorkerPath -Port $WebPort -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -JunosUsername $JunosUsername -JunosPassword $JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS -DebugLogPath $DebugLog -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations
+    Start-MapperWebServer -NoEncryption:$NoEncryption -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath -ConnectScriptPath $ConnectScriptPath -WorkerPath $WorkerPath -Port $WebPort -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -JunosUsername $JunosUsername -JunosPassword $JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS -DebugLogPath $DebugLog -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations @WebServerExtraArgs
     return
 }
 
@@ -223,4 +236,4 @@ $null = Invoke-FleetCrawl -StartIP $SwitchIP -AllowedScopes $AllowedScopes -MaxC
     -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations
 
 # Blocks serving requests until Ctrl+C.
-Start-MapperWebServer -NoEncryption:$NoEncryption -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath -ConnectScriptPath $ConnectScriptPath -WorkerPath $WorkerPath -Port $WebPort -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -JunosUsername $JunosUsername -JunosPassword $JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS -DebugLogPath $DebugLog -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations
+Start-MapperWebServer -NoEncryption:$NoEncryption -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath -ConnectScriptPath $ConnectScriptPath -WorkerPath $WorkerPath -Port $WebPort -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -JunosUsername $JunosUsername -JunosPassword $JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS -DebugLogPath $DebugLog -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations @WebServerExtraArgs

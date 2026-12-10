@@ -2793,8 +2793,9 @@ Test-Case "a placeholder node's uptime is null, never zero" {
 }
 
 # The AI-agent CLI's library. Everything below runs against small synthetic topologies built here, so
-# the suite needs no fixture files; Export-NetworkDiagnostics.ps1 itself is run end to end.
-Write-Host "`n--- 21. AI agent export (AgentExport.ps1 / Export-NetworkDiagnostics.ps1) ---" -ForegroundColor Cyan
+# the suite needs no fixture files; the server console's diag/context commands are run end to end
+# through Invoke-AgentConsoleCommand (the dispatcher the keyboard loop in WebServer.ps1 calls).
+Write-Host "`n--- 21. AI agent export (AgentExport.ps1 / server console commands) ---" -ForegroundColor Cyan
 
 . (Join-Path $LibDir 'AgentExport.ps1')
 
@@ -2992,7 +2993,7 @@ Test-Case "JSON writer: single-item and empty arrays stay arrays, nulls stay nul
 # --- context
 $AgContext = New-AgentContextMarkdown -Topology $AgTopology -SnapshotFile 'NetworkMap_2026-01-01_000000.json' -ScanTimestamp '2026-01-01T00:00:00Z' -Locations @([ordered]@{ key = 'SER-swa.example.net'; keyType = 'serial'; building = 'Bldg A'; room = '101' })
 Test-Case "context file: has the agent instructions, CLI reference, device table, VLAN catalog, LLDP and gateway sections" {
-    $AgContext -match '## Instructions for the AI agent' -and $AgContext -match 'Export-NetworkDiagnostics\.ps1 -Device' -and $AgContext -match '## Devices' -and
+    $AgContext -match '## Instructions for the AI agent' -and $AgContext -match '`diag -Device swa' -and $AgContext -match '## Devices' -and
         $AgContext -match '\| swa \| 10\.0\.0\.1 \|' -and $AgContext -match 'Bldg A / 101' -and $AgContext -match '## VLAN catalog' -and $AgContext -match 'PRN \(400\)' -and
         $AgContext -match 'swa:xe-0/1/0 <-> swb:xe-0/1/0' -and $AgContext -match '## Gateways and L3 interfaces' -and $AgContext -match 'null means NOT MEASURED'
 }
@@ -3010,34 +3011,78 @@ $AgOldTopology[0] = $AgTopology[0].Clone(); $AgOldTopology[0].UptimeSeconds = 50
 @{ Topology = $AgTopology; ScanTimestamp = '2026-01-02T00:00:00.000Z' } | ConvertTo-Json -Depth 20 -Compress | Set-Content -LiteralPath (Join-Path $AgMaps 'NetworkMap_2026-01-02_000000.json') -Encoding utf8
 $AgCfg = Join-Path $AgTmp 'Configuration.json'
 '{"devices":[{"key":"10.0.0.1","keyType":"ip","building":"Bldg A","room":"101"}],"credentials":{"username":"admin","password":"CredSecretXyz"}}' | Set-Content -LiteralPath $AgCfg -Encoding utf8
-$AgCli = Join-Path $ProjectRoot 'Export-NetworkDiagnostics.ps1'
 $AgDumpPath = Join-Path $AgTmp 'dump.json'
+$AgCtxPath = Join-Path $AgTmp 'AgentContext.md'
+$AgSession = @{ SnapshotDir = $AgMaps; DumpDir = (Join-Path $AgTmp 'AgentDumps'); ContextPath = $AgCtxPath; NoPrompt = $true }
 $AgDumpText = $null
+$AgRun = $null
 try {
-    $null = & $AgCli -SnapshotDir $AgMaps -ConfigFile $AgCfg -Device swa -Find printer -From swa -To swc -Vlan PRN -OutFile $AgDumpPath -Context -ContextPath (Join-Path $AgTmp 'AgentContext.md') 6>$null
+    $AgRun = Invoke-AgentConsoleCommand -Line "diag -ConfigFile '$AgCfg' -Device swa -Find printer -From swa -To swc -Vlan PRN -OutFile '$AgDumpPath' -Context" -Session $AgSession 6>$null
     $AgDumpText = [System.IO.File]::ReadAllText($AgDumpPath)
-} catch { Write-Host "       CLI run failed: $_" -ForegroundColor Yellow }
+} catch { Write-Host "       diag run failed: $_" -ForegroundColor Yellow }
 $AgDump = if ($AgDumpText) { $AgDumpText | ConvertFrom-Json } else { $null }
-Test-Case "CLI: writes a parseable dump with readme, query, snapshot, findings, paths and devices" {
+Test-Case "diag: writes a parseable dump with readme, query, snapshot, findings, paths and devices" {
     $null -ne $AgDump -and $AgDump.readme.traps.Count -gt 5 -and $AgDump.snapshot.file -eq 'NetworkMap_2026-01-02_000000.json' -and
         $null -ne $AgDump.findings.items -and @($AgDump.paths).Count -eq 1 -and @($AgDump.devices).Count -ge 2
 }
-Test-Case "CLI: the path finds VLAN PRN missing on the B-C trunk" {
+Test-Case "diag: the dispatcher reports success, the dump path, the findings counts and the context path" {
+    $null -ne $AgRun -and $AgRun.Ok -and $AgRun.Command -eq 'diag' -and $AgRun.DumpPath -eq (Resolve-Path -LiteralPath $AgDumpPath).ProviderPath -and
+        $null -ne $AgRun.Findings.high -and $AgRun.ContextPath -eq $AgCtxPath
+}
+Test-Case "diag: the path finds VLAN PRN missing on the B-C trunk" {
     $null -ne $AgDump -and @($AgDump.findings.items | Where-Object { $_.code -eq 'queried-vlan-not-carried' -and $_.device -eq 'swb.example.net' }).Count -ge 1 -and
         @($AgDump.paths[0].hops).Count -eq 2 -and $AgDump.paths[0].hops[1].queriedVlans[0].carriedOnFromPort -eq $false
 }
-Test-Case "CLI: history detects the reboot between the two snapshots" {
+Test-Case "diag: history detects the reboot between the two snapshots" {
     $null -ne $AgDump -and @($AgDump.history.snapshots).Count -eq 2 -and @($AgDump.findings.items | Where-Object { $_.code -eq 'history-reboot' }).Count -ge 1
 }
-Test-Case "CLI: no credentials and no config secrets anywhere in the dump or the context file" {
-    $Ctx = [System.IO.File]::ReadAllText((Join-Path $AgTmp 'AgentContext.md'))
+Test-Case "diag: no credentials and no config secrets anywhere in the dump or the context file" {
+    $Ctx = [System.IO.File]::ReadAllText($AgCtxPath)
     $null -ne $AgDumpText -and $AgDumpText -notmatch 'CredSecretXyz|QwErTy|hunter2|sharedkey1|plainpsk' -and $Ctx -notmatch 'CredSecretXyz' -and $AgDumpText -match 'Bldg A'
 }
-Test-Case "CLI: an unmeasured counter is null in the dump, not 0" {
+Test-Case "diag: an unmeasured counter is null in the dump, not 0" {
     $null -ne $AgDumpText -and $AgDumpText -match '\{"port": "ge-0/0/2", [^\n]*"inErrors": null'
 }
+Test-Case "diag: the query echo records the typed parameters (lists as arrays, switches as booleans)" {
+    $null -ne $AgDump -and @($AgDump.query.parameters.Device) -join ',' -eq 'swa' -and @($AgDump.query.parameters.Vlan) -join ',' -eq 'PRN' -and
+        $AgDump.query.parameters.Snapshots -eq 3
+}
+# In-memory locations (what the server holds) are used when -ConfigFile is not typed.
+$AgMemRun = Invoke-AgentConsoleCommand -Line 'diag -Device swa -Snapshots 1' -Session ($AgSession + @{ Locations = @(@{ key = '10.0.0.1'; keyType = 'ip'; building = 'Memory Bldg'; room = '7' }) }) 6>$null
+Test-Case "diag: default dump folder from the session, in-memory device locations, -Snapshots 1 skips history" {
+    $T = if ($AgMemRun.DumpPath) { [System.IO.File]::ReadAllText($AgMemRun.DumpPath) } else { '' }
+    $AgMemRun.Ok -and $AgMemRun.DumpPath -like (Join-Path $AgTmp 'AgentDumps*') -and $T -match 'Memory Bldg' -and $null -eq ($T | ConvertFrom-Json).history
+}
+Remove-Item -LiteralPath $AgCtxPath -ErrorAction SilentlyContinue
+$AgCtxRun = Invoke-AgentConsoleCommand -Line 'context' -Session $AgSession 6>$null
+Test-Case "context command: rewrites AgentContext.md at the session's path from the newest snapshot, no dump" {
+    $Ctx = if (Test-Path -LiteralPath $AgCtxPath) { [System.IO.File]::ReadAllText($AgCtxPath) } else { '' }
+    $AgCtxRun.Ok -and $AgCtxRun.Command -eq 'context' -and $AgCtxRun.ContextPath -eq $AgCtxPath -and $null -eq $AgCtxRun.DumpPath -and
+        $Ctx -match 'NetworkMap_2026-01-02_000000\.json' -and $Ctx -match '`diag -Device '
+}
+$AgCtxAlt = Join-Path $AgTmp 'sub\Ctx2.md'
+$AgCtxRun2 = Invoke-AgentConsoleCommand -Line "context -ContextPath '$AgCtxAlt' -Snapshot 2026-01-01" -Session $AgSession 6>$null
+Test-Case "context command: -ContextPath and -Snapshot are honoured (folder created)" {
+    $AgCtxRun2.Ok -and (Test-Path -LiteralPath $AgCtxAlt) -and [System.IO.File]::ReadAllText($AgCtxAlt) -match 'Snapshot: NetworkMap_2026-01-01_000000\.json'
+}
+$AgSnapRun = Invoke-AgentConsoleCommand -Line 'snapshots -Count 1' -Session $AgSession 6>$null
+Test-Case "snapshots command: lists the newest first, limited by -Count" {
+    $AgSnapRun.Ok -and @($AgSnapRun.Snapshots).Count -eq 1 -and $AgSnapRun.Snapshots[0] -eq 'NetworkMap_2026-01-02_000000.json'
+}
+$AgHelpOut = & { Invoke-AgentConsoleCommand -Line 'help' -Session @{} } 6>&1 | Out-String
+Test-Case "help command: prints the console reference (diag, context, snapshots, the diag parameters)" {
+    $AgHelpOut -match 'diag \[selectors\]' -and $AgHelpOut -match 'context \[-ContextPath' -and $AgHelpOut -match 'snapshots' -and $AgHelpOut -match '-Gateway' -and
+        $AgHelpOut -notmatch 'Export-NetworkDiagnostics'
+}
+$AgErrOut = & { $script:AgErrRun = Invoke-AgentConsoleCommand -Line 'diag -Snapshot nosuch' -Session $AgSession } 6>&1 | Out-String
+Test-Case "a failing command returns Ok=false with the error and prints it instead of throwing" {
+    -not $script:AgErrRun.Ok -and $script:AgErrRun.Error -match "Snapshot 'nosuch' not found" -and $AgErrOut -match 'Error: Snapshot'
+}
+$AgRejRun = Invoke-AgentConsoleCommand -Line 'diag -Device $(Remove-Item x)' -Session $AgSession 6>$null
+Test-Case "a rejected line runs nothing and reports why" { -not $AgRejRun.Ok -and $AgRejRun.Error -match 'subexpressions' -and $null -eq $AgRejRun.DumpPath }
+Test-Case "an empty line is a no-op" { $R = Invoke-AgentConsoleCommand -Line '   ' -Session $AgSession 6>$null; $R.Ok -and $null -eq $R.Command }
 
-# Encrypted snapshot, password supplied as a SecureString (no prompt).
+# Encrypted snapshot, password taken from the session (what the server holds) - no prompt.
 $AgEncPassword = 'agent test password'
 $AgSalt = [byte[]](1..16)
 $AgKeys = Get-TopologyKeyMaterial -Password $AgEncPassword -Salt $AgSalt -Iterations 1000
@@ -3048,17 +3093,236 @@ $AgEnv = Protect-TopologyPayload -PlainJson $AgPlain -EncKey $AgKeys.EncKey -Mac
 $AgEnv | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $AgEncMaps 'NetworkMap_2026-01-02_000000.json.enc') -Encoding utf8
 $AgEncDump = Join-Path $AgTmp 'dump_enc.json'
 $AgEncOk = $false
+$AgEncSession = @{ SnapshotDir = $AgEncMaps; DumpDir = (Join-Path $AgTmp 'AgentDumps'); Password = $AgEncPassword; NoPrompt = $true }
+$AgEncOut = ''
 try {
-    $Secure = ConvertTo-SecureString $AgEncPassword -AsPlainText -Force
-    $null = & $AgCli -SnapshotDir $AgEncMaps -ConfigFile $AgCfg -Mac F80D.AC11.2233 -Gateway -OutFile $AgEncDump -Password $Secure 6>$null
+    $AgEncOut = & { $script:AgEncRun = Invoke-AgentConsoleCommand -Line "diag -ConfigFile '$AgCfg' -Mac F80D.AC11.2233 -Gateway -OutFile '$AgEncDump'" -Session $AgEncSession } 6>&1 | Out-String
     $AgEncJson = [System.IO.File]::ReadAllText($AgEncDump) | ConvertFrom-Json
-    $AgEncOk = $AgEncJson.snapshot.encrypted -eq $true -and $AgEncJson.matches.mac[0].edgeSightings[0].port -eq 'ge-0/0/1' -and $AgEncJson.matches.mac[0].vendor -eq 'HP Inc.'
-} catch { Write-Host "       encrypted CLI run failed: $_" -ForegroundColor Yellow }
-Test-Case "CLI: an encrypted snapshot is read with a SecureString -Password and the MAC is located" { $AgEncOk }
-Test-Case "CLI: the wrong password fails cleanly" {
-    & $AgCli -SnapshotDir $AgEncMaps -ConfigFile $AgCfg -Mac F80D.AC11.2233 -OutFile (Join-Path $AgTmp 'x.json') -Password (ConvertTo-SecureString 'nope' -AsPlainText -Force) 6>$null
-} -ExpectThrowMatch 'Incorrect password'
+    $AgEncOk = $script:AgEncRun.Ok -and $AgEncJson.snapshot.encrypted -eq $true -and $AgEncJson.matches.mac[0].edgeSightings[0].port -eq 'ge-0/0/1' -and $AgEncJson.matches.mac[0].vendor -eq 'HP Inc.'
+} catch { Write-Host "       encrypted diag run failed: $_" -ForegroundColor Yellow }
+Test-Case "diag: an encrypted snapshot is read with the session's password and the MAC is located" { $AgEncOk }
+Test-Case "diag: the session password never appears in the console output or the dump" {
+    $AgEncOut -notmatch [regex]::Escape($AgEncPassword) -and (Test-Path -LiteralPath $AgEncDump) -and [System.IO.File]::ReadAllText($AgEncDump) -notmatch [regex]::Escape($AgEncPassword)
+}
+Test-Case "diag: the wrong session password fails cleanly (Ok=false, no throw)" {
+    $R = Invoke-AgentConsoleCommand -Line 'diag -Mac F80D.AC11.2233' -Session ($AgEncSession + @{}) 6>$null
+    $R2 = $null
+    $S2 = $AgEncSession.Clone(); $S2.Password = 'nope'
+    $R2 = Invoke-AgentConsoleCommand -Line 'diag -Mac F80D.AC11.2233' -Session $S2 6>$null
+    $R.Ok -and -not $R2.Ok -and $R2.Error -match 'Incorrect password'
+}
+Test-Case "diag: an encrypted snapshot with no session password and prompting off says so" {
+    $S3 = $AgEncSession.Clone(); $S3.Remove('Password')
+    $R = Invoke-AgentConsoleCommand -Line 'diag' -Session $S3 6>$null
+    -not $R.Ok -and $R.Error -match 'no encryption password is available'
+}
 Remove-Item -LiteralPath $AgTmp -Recurse -Force -ErrorAction SilentlyContinue
+
+# --- the console line parser: literal values only, nothing is ever executed
+$AgP = { param($L) ConvertFrom-AgentConsoleLine -Line $L }
+Test-Case "console parser: names, bare words, lists, quoted values with spaces, numbers and switches" {
+    $R = & $AgP "diag -Device uw-mor-acc01,'sw two' -Find ""HP LaserJet"" -Mac aa:bb:cc:dd:ee:ff -IP 10.4.20.31 -Vlan 400,401 -Port ge-0/0/12,*0/0/1* -Snapshots 5 -Detail full -Gateway"
+    $null -eq $R.Error -and $R.Command -eq 'diag' -and ($R.Parameters.Device -join '|') -eq 'uw-mor-acc01|sw two' -and $R.Parameters.Find[0] -eq 'HP LaserJet' -and
+        $R.Parameters.Mac[0] -eq 'aa:bb:cc:dd:ee:ff' -and $R.Parameters.IP[0] -eq '10.4.20.31' -and ($R.Parameters.Vlan -join ',') -eq '400,401' -and
+        ($R.Parameters.Port -join ',') -eq 'ge-0/0/12,*0/0/1*' -and $R.Parameters.Snapshots -eq 5 -and $R.Parameters.Snapshots -is [int] -and
+        $R.Parameters.Detail -ceq 'Full' -and $R.Parameters.Gateway -eq $true -and $R.Parameters.Device -is [string[]]
+}
+Test-Case "console parser: -Name:value, unambiguous prefixes, -Switch:false, case-insensitive command" {
+    $R = & $AgP "DIAG -Dev:swa -Detail:Summary -Gateway:false -Config None"
+    $null -eq $R.Error -and $R.Command -eq 'diag' -and $R.Parameters.Device[0] -eq 'swa' -and $R.Parameters.Detail -eq 'Summary' -and $R.Parameters.Gateway -eq $false -and $R.Parameters.Config -eq 'None'
+}
+Test-Case "console parser: number-like values keep the typed text (a VLAN named 1kb stays '1kb')" {
+    $R = & $AgP "diag -Vlan 1kb,0x10,007"
+    ($R.Parameters.Vlan -join ',') -eq '1kb,0x10,007'
+}
+Test-Case "console parser: context/snapshots/help parse; ? means help" {
+    $C = & $AgP "context -ContextPath 'C:\My Docs\ctx.md'"; $S = & $AgP 'snapshots -Count 4'; $H = & $AgP '?'; $H2 = & $AgP 'help diag'
+    $C.Parameters.ContextPath -eq 'C:\My Docs\ctx.md' -and $S.Parameters['Count'] -eq 4 -and $H.Command -eq 'help' -and $null -eq $H2.Error -and $H2.Command -eq 'help'
+}
+foreach ($AgBad in @(
+        @('diag -Device $x', 'variables'),
+        @('diag -Device $env:USERNAME', 'variables'),
+        @('diag -Find $(Get-Process)', 'subexpressions'),
+        @('diag -Find @(1,2)', 'array subexpressions'),
+        @('diag -Find (Get-Date)', 'parenthesized'),
+        @('diag -Find {Remove-Item x}', 'script blocks'),
+        @('diag -Find "a$b"', 'strings containing \$'),
+        @('diag -Find @{a=1}', 'hashtables'),
+        @('diag; Remove-Item x', "';' is not allowed"),
+        @('diag -Device swa | Out-File x', "Pipelines"),
+        @('diag > out.txt', 'Redirections'),
+        @('& diag', "'&' is not allowed"),
+        @('. diag', 'Invocation operators'),
+        @('Remove-Item x', "Unknown command 'Remove-Item'"),
+        @('diag -Password secret', 'Unknown parameter -Password .*Valid: -Device -Port'),
+        @('context -Device swa', "Unknown parameter -Device for 'context'"),
+        @('diag -Snap x', 'ambiguous'),
+        @('diag swa', "Unexpected value 'swa'"),
+        @('diag -Device', 'needs a value'),
+        @('diag -Device a -Device b', 'more than once'),
+        @('diag -Snapshots 0', 'between 1 and 50'),
+        @('diag -Snapshots five', 'whole number'),
+        @('diag -Detail Huge', 'one of: Auto, Summary, Full'),
+        @('diag -From a,b', 'one value, not a list'),
+        @('diag -Find "unterminated', 'Could not parse'),
+        @('exit', 'Ctrl\+C')
+    )) {
+    Test-Case "console parser rejects: $($AgBad[0])" { $R = & $AgP $AgBad[0]; [bool]($R.Error -match $AgBad[1]) -and $R.Parameters.Keys.Count -eq 0 }
+}
+Test-Case "console parser: a rejected line never runs the expression (no side effect)" {
+    $Marker = Join-Path ([System.IO.Path]::GetTempPath()) "agconsole_$([guid]::NewGuid().ToString('N')).txt"
+    $null = Invoke-AgentConsoleCommand -Line "diag -Find `$(Set-Content -LiteralPath '$Marker' -Value x)" -Session @{ SnapshotDir = 'nowhere' } 6>$null
+    $null = Invoke-AgentConsoleCommand -Line "diag -Find {Set-Content -LiteralPath '$Marker' -Value x}" -Session @{ SnapshotDir = 'nowhere' } 6>$null
+    -not (Test-Path -LiteralPath $Marker)
+}
+Test-Case "AgentExport.ps1 never uses Invoke-Expression / ScriptBlock::Create on typed text" {
+    $Src = Get-Content (Join-Path $LibDir 'AgentExport.ps1') -Raw
+    $Src -notmatch 'Invoke-Expression|\biex\b|ScriptBlock\]::Create|NewScriptBlock'
+}
+Test-Case "console values: Format-AgentConsoleValue leaves safe words bare and single-quotes the rest" {
+    (Format-AgentConsoleValue 'uw-mor-acc01') -eq 'uw-mor-acc01' -and (Format-AgentConsoleValue 'ge-0/0/1') -eq 'ge-0/0/1' -and
+        (Format-AgentConsoleValue "My VLAN's") -eq "'My VLAN''s'" -and (Format-AgentConsoleValue '-x') -eq "'-x'" -and
+        ((& $AgP "diag -Vlan $(Format-AgentConsoleValue "My VLAN's")").Parameters.Vlan[0]) -eq "My VLAN's"
+}
+Test-Case "context file: tells the agent to give a console line for the running Start-NetworkMapper.ps1, never the old script" {
+    $AgContext -match 'running PS_NetworkMapper console' -and $AgContext -match 'Start-NetworkMapper\.ps1 -AgentContext' -and
+        $AgContext -match '`diag -Mac ' -and $AgContext -match '\| `diag` \|' -and $AgContext -notmatch 'Export-NetworkDiagnostics' -and $AgContext -notmatch '`\.\\diag'
+}
+Test-Case "context file: every example line parses with the console parser" {
+    $Lines = @([regex]::Matches($AgContext, '\| `(diag[^`]*)` \|') | ForEach-Object { $_.Groups[1].Value })
+    $Bad = @($Lines | Where-Object { (ConvertFrom-AgentConsoleLine -Line $_).Error })
+    $Lines.Count -ge 10 -and $Bad.Count -eq 0
+}
+Test-Case "the standalone Export-NetworkDiagnostics.ps1 is gone and nothing references it" {
+    $Files = @(Get-ChildItem -LiteralPath $ProjectRoot -File) + @(Get-ChildItem -LiteralPath $LibDir -File)
+    $Refs = @($Files | Where-Object { $_.Extension -in @('.ps1', '.md') } |
+        Where-Object { $_.Name -ne 'Run-Tests.ps1' -and (Get-Content -LiteralPath $_.FullName -Raw) -match 'Export-NetworkDiagnostics' })
+    -not (Test-Path -LiteralPath (Join-Path $ProjectRoot 'Export-NetworkDiagnostics.ps1')) -and $Refs.Count -eq 0
+}
+
+# --- the server's keyboard handling (WebServer.ps1), fed synthetic keys: no console needed
+function New-AgKey { param([char]$Ch, [System.ConsoleKey]$K) [System.ConsoleKeyInfo]::new($Ch, $K, $false, $false, $false) }
+function Send-AgKeys {
+    param([hashtable]$State, [string]$Text)
+    $Done = @()
+    foreach ($C in $Text.ToCharArray()) {
+        $K = [System.ConsoleKey]::A
+        if ($C -eq ' ') { $K = [System.ConsoleKey]::Spacebar }
+        $R = Update-MapperConsoleLine -State $State -Key (New-AgKey $C $K)
+        if ($null -ne $R) { $Done += , $R }
+    }
+    return , $Done
+}
+Test-Case "console keys: typed characters echo into the buffer and Enter returns the line" {
+    $St = New-MapperConsoleState
+    $null = Send-AgKeys $St 'diag -Find x' 6>$null
+    $Line = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]13) ([System.ConsoleKey]::Enter)) 6>$null
+    $Line -eq 'diag -Find x' -and $St.Buffer.Length -eq 0 -and -not $St.Prompted -and $St.LastLine -eq 'diag -Find x'
+}
+Test-Case "console keys: Backspace deletes, Escape clears, control keys are ignored, UpArrow recalls the last line" {
+    $St = New-MapperConsoleState
+    $null = Send-AgKeys $St 'helpx' 6>$null
+    $null = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]8) ([System.ConsoleKey]::Backspace)) 6>$null
+    $null = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]9) ([System.ConsoleKey]::Tab)) 6>$null
+    $null = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]0) ([System.ConsoleKey]::LeftArrow)) 6>$null
+    $A = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]13) ([System.ConsoleKey]::Enter)) 6>$null
+    $null = Send-AgKeys $St 'junk' 6>$null
+    $null = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]27) ([System.ConsoleKey]::Escape)) 6>$null
+    $Cleared = $St.Buffer.Length -eq 0
+    $null = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]0) ([System.ConsoleKey]::UpArrow)) 6>$null
+    $B = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]13) ([System.ConsoleKey]::Enter)) 6>$null
+    $A -eq 'help' -and $Cleared -and $B -eq 'help'
+}
+Test-Case "console keys: Enter on an empty, unprompted line does nothing; a long line is capped" {
+    $St = New-MapperConsoleState
+    $E = Update-MapperConsoleLine -State $St -Key (New-AgKey ([char]13) ([System.ConsoleKey]::Enter)) 6>$null
+    $St.MaxLength = 5
+    $null = Send-AgKeys $St 'abcdefgh' 6>$null
+    $null -eq $E -and $St.Buffer.ToString() -eq 'abcde'
+}
+Test-Case "console: a disabled state polls nothing, and a redirected stdin is reported as the reason" {
+    $St = New-MapperConsoleState -Disabled
+    Invoke-MapperConsolePoll -State $St
+    # This suite runs with stdin redirected under CI; on an interactive console the probe returns $null.
+    $Problem = Get-MapperConsoleInputProblem
+    -not $St.Enabled -and ($null -eq $Problem -or $Problem -is [string])
+}
+Test-Case "console: Invoke-MapperConsoleLine runs the command, logs only its name, never the typed text" {
+    $Log = Join-Path ([System.IO.Path]::GetTempPath()) "agconsole_log_$([guid]::NewGuid().ToString('N')).log"
+    $Saved = $script:DebugLogPath
+    $script:DebugLogPath = $Log
+    $script:MapperConsoleSnapshotDir = Join-Path ([System.IO.Path]::GetTempPath()) 'no_such_snapshot_dir_agconsole'
+    try {
+        $R = Invoke-MapperConsoleLine -Line 'diag -Find TypedSecretWord' 6>$null
+        $T = if (Test-Path -LiteralPath $Log) { [System.IO.File]::ReadAllText($Log) } else { '' }
+        $R.Command -eq 'diag' -and -not $R.Ok -and $T -match 'CONSOLE COMMAND \[diag\] ok=False' -and $T -notmatch 'TypedSecretWord'
+    } finally {
+        $script:DebugLogPath = $Saved
+        Remove-Item -LiteralPath $Log -ErrorAction SilentlyContinue
+    }
+}
+Test-Case "console: the session hands the export the server's snapshot password, dirs and live locations" {
+    $script:MapperConsoleSnapshotPassword = 'pw-for-session-test'; $script:MapperConsoleDumpDir = 'D'; $script:MapperConsoleContextPath = 'C'
+    $SavedCtx = $script:AgentContextPath; $SavedLoc = $script:AgentContextLocations
+    try {
+        $script:AgentContextPath = $null; $script:AgentContextLocations = @(@{ key = 'k' })
+        $S = Get-MapperConsoleSession
+        $S.Password -eq 'pw-for-session-test' -and $S.DumpDir -eq 'D' -and $S.ContextPath -eq 'C' -and @($S.Locations).Count -eq 1
+    } finally { $script:AgentContextPath = $SavedCtx; $script:AgentContextLocations = $SavedLoc; $script:MapperConsoleSnapshotPassword = $null }
+}
+Test-Case "WebServer: the accept loop polls the console between WaitOne slices and the start hint is printed" {
+    $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
+    $Web -match 'WaitOne\(\$PollMs\)\) \{[\s\S]{0,2500}Invoke-MapperConsolePoll -State \$ConsoleState' -and
+        $Web -match "Type 'help' for diagnostics commands" -and $Web -notmatch 'TreatControlCAsInput\s*=' -and
+        $Web -notmatch 'Invoke-Expression'
+}
+Test-Case "Start-NetworkMapper passes the snapshot password and dump/context paths to the server" {
+    $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+    $Start -match 'SnapshotPassword\s+= \$SnapshotEncryptionPassword' -and ([regex]::Matches($Start, '@WebServerExtraArgs')).Count -eq 2
+}
+
+# The real loop, end to end: a copy of the app in a temp folder, served by a child engine with stdin
+# redirected (as under CI). It must serve HTTP and warn once that console commands are off.
+$AgLive = Join-Path ([System.IO.Path]::GetTempPath()) "agconsole_live_$([guid]::NewGuid().ToString('N'))"
+$AgLiveProc = $null
+try {
+    New-Item -ItemType Directory -Path (Join-Path $AgLive 'Network_Maps') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Destination $AgLive
+    Copy-Item -LiteralPath $LibDir -Destination (Join-Path $AgLive 'lib') -Recurse
+    '{"Topology":[{"DeviceIP":"10.9.0.1","Hostname":"live-sw","ScanStatus":"Ok"}],"ScanTimestamp":"2026-01-01T00:00:00Z"}' |
+        Set-Content -LiteralPath (Join-Path $AgLive 'Network_Maps\NetworkMap_2026-01-01_000000.json') -Encoding utf8
+    $Tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $Tcp.Start(); $AgPort = $Tcp.LocalEndpoint.Port; $Tcp.Stop()
+    $AgStdin = Join-Path $AgLive 'stdin.txt'; Set-Content -LiteralPath $AgStdin -Value '' -Encoding ascii
+    $AgStdout = Join-Path $AgLive 'stdout.txt'; $AgStderr = Join-Path $AgLive 'stderr.txt'
+    $Engine = (Get-Process -Id $PID).Path
+    $AgLiveProc = Start-Process -FilePath $Engine -PassThru -NoNewWindow -RedirectStandardInput $AgStdin -RedirectStandardOutput $AgStdout -RedirectStandardError $AgStderr `
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $AgLive 'Start-NetworkMapper.ps1'), '-NoEncryption', '-NoBrowser', '-WebPort', "$AgPort")
+    $AgBody = $null
+    $Deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while ($null -eq $AgBody -and [DateTime]::UtcNow -lt $Deadline -and -not $AgLiveProc.HasExited) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $Req = [System.Net.HttpWebRequest]::Create("http://localhost:$AgPort/api/snapshots")
+            $Req.Proxy = $null; $Req.Timeout = 5000
+            $Req.Headers.Add('Origin', "http://localhost:$AgPort")
+            $Resp = $Req.GetResponse()
+            $Reader = [System.IO.StreamReader]::new($Resp.GetResponseStream())
+            $AgBody = $Reader.ReadToEnd(); $Reader.Dispose(); $Resp.Dispose()
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 300
+    $AgOut = (Get-Content -LiteralPath $AgStdout -Raw -ErrorAction SilentlyContinue) + (Get-Content -LiteralPath $AgStderr -Raw -ErrorAction SilentlyContinue)
+    Test-Case "live server: serves HTTP while the console prompt is disabled because stdin is redirected" {
+        $null -ne $AgBody -and $AgBody -match 'NetworkMap_2026-01-01_000000\.json' -and -not $AgLiveProc.HasExited -and
+            $AgOut -match 'Console diagnostics commands are disabled: console input is redirected' -and
+            ([regex]::Matches($AgOut, 'Console diagnostics commands are disabled')).Count -eq 1 -and $AgOut -notmatch "Type 'help' for diagnostics"
+    }
+} catch {
+    Test-Case "live server: the smoke test could start ($_)" { $false }
+} finally {
+    if ($AgLiveProc -and -not $AgLiveProc.HasExited) { try { Stop-Process -Id $AgLiveProc.Id -Force -ErrorAction Stop; $AgLiveProc.WaitForExit(10000) | Out-Null } catch {} }
+    Remove-Item -LiteralPath $AgLive -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # --- crawl hooks
 $AgFleetSrc = Get-Content (Join-Path $LibDir 'FleetCrawl.ps1') -Raw

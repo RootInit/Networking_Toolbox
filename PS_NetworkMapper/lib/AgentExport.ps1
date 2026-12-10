@@ -1,9 +1,11 @@
-# AI-assisted diagnostics export, shared by Export-NetworkDiagnostics.ps1 (the on-demand CLI) and
-# FleetCrawl.ps1 (which writes the agent context file after a crawl). Dot-source it.
+# AI-assisted diagnostics export, shared by the console commands of the running server
+# (Start-NetworkMapper.ps1 -> lib\WebServer.ps1 reads keys, Invoke-AgentConsoleCommand here runs them)
+# and FleetCrawl.ps1 (which writes the agent context file after a crawl). Dot-source it.
 #
 # Two products:
-#   - the CONTEXT file (markdown): a compact fleet summary plus CLI usage docs, so an AI agent can
-#     answer "why are printers on <switch> not working" with one Export-NetworkDiagnostics.ps1 command;
+#   - the CONTEXT file (markdown): a compact fleet summary plus command docs, so an AI agent can
+#     answer "why are printers on <switch> not working" with one `diag ...` line for the operator
+#     to type into the PS_NetworkMapper console;
 #   - the DUMP file (JSON): everything that command selected, for the agent to diagnose from.
 #
 # Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&, and no 7-only parameters
@@ -1721,7 +1723,7 @@ function Get-AgentInterpretationTraps {
 
 function Get-AgentCliReference {
     @'
-.\Export-NetworkDiagnostics.ps1 [selectors] [options]     (run from the PS_NetworkMapper folder)
+diag [selectors] [options]     (typed into the running PS_NetworkMapper console - Start-NetworkMapper.ps1 - not a separate script)
 
 Selectors - combine freely; each narrows or adds to what the dump contains:
   -Device <name|IP|serial>[,...]  Switch(es) to dump in full. Exact name/IP/serial, short name, substring, or wildcard (uw-cse-*).
@@ -1742,16 +1744,26 @@ Options:
   -Config None|Relevant|Full      Switch config to include (default Relevant: interfaces/vlans/protocols/poe/switching/routing stanzas for the
                                   selected ports and VLANs). Secrets are always redacted.
   -OutFile <path>                 Dump path (default AgentDumps\dump_<timestamp>.json). The path is printed at the end.
-  -Context [-ContextPath <path>]  (Re)write this context file from the selected snapshot.
+  -Context [-ContextPath <path>]  Also (re)write this context file from the selected snapshot (the 'context' command does only that).
   -SnapshotDir <dir> -ConfigFile <path>   Override the Network_Maps folder / Configuration.json(.enc) used for locations.
-If snapshots are encrypted the command prompts once for the encryption password. With no selectors it writes a fleet overview
-(every device's summary plus fleet-wide high/medium findings).
+Values are literal: quote text with spaces ("-Find 'HP LaserJet'"), separate lists with commas (-Vlan 400,401). Parameter
+names may be shortened while unambiguous. The console uses the server's in-memory encryption password and device locations,
+so it does not prompt. With no selectors 'diag' writes a fleet overview (every device's summary plus fleet-wide high/medium
+findings). Other console commands: 'context' (rewrite this file from the newest snapshot), 'snapshots' (list), 'help'.
 '@
 }
 
 # ------------------------------------------------------------------------------------------------
 # The context file
 # ------------------------------------------------------------------------------------------------
+
+# A value as it must be typed into the console: bare when safe, otherwise single-quoted.
+function Format-AgentConsoleValue {
+    param($Value)
+    $T = [string]$Value
+    if ($T -match '^[A-Za-z0-9_.:/*+-]+$' -and $T -notmatch '^-') { return $T }
+    return "'" + $T.Replace("'", "''") + "'"
+}
 
 function ConvertTo-AgentMdCell {
     param($Value)
@@ -1794,31 +1806,35 @@ function New-AgentContextMarkdown {
     $PrinterVlan = $VlanCount.Keys | Where-Object { $_ -match '(?i)print' } | Select-Object -First 1
     if ($VlanCount.Count -gt 0) { $ExVlan = ($VlanCount.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key }
     $ExPrinterVlan = if ($PrinterVlan) { $PrinterVlan } else { $ExVlan }
+    # Typed into the console, whose parser takes literal values only: quote anything unusual.
+    $Q = { param($V) Format-AgentConsoleValue $V }
+    $Ex1 = & $Q $Ex1; $Ex2 = & $Q $Ex2; $ExVlan = & $Q $ExVlan; $ExPrinterVlan = & $Q $ExPrinterVlan; $ExPort = & $Q $ExPort
 
     [void]$Sb.Append("## Instructions for the AI agent$Nl$Nl")
     [void]$Sb.Append("You are helping an operator debug a Juniper EX/QFX campus network crawled by PS_NetworkMapper. Workflow:$Nl$Nl")
     [void]$Sb.Append("1. From the user's question and the tables below, identify the switch(es), port, VLAN, and client MAC/IP involved.$Nl")
-    [void]$Sb.Append("2. Give the user exactly ONE PowerShell command (reference below) to run in the PS_NetworkMapper folder. Prefer one combined command over several. It reads the newest snapshot (prompting for the encryption password if snapshots are encrypted), writes a JSON dump, and prints the dump's path.$Nl")
-    [void]$Sb.Append("3. Ask the user to attach that dump file. Diagnose from it: start with ``findings`` (heuristic hints, verify them), then confirm in ``devices``, ``paths``, ``matches`` and ``history``. The dump's ``readme`` explains every section.$Nl")
-    [void]$Sb.Append("4. If something is missing, give one narrower follow-up command (e.g. add -Port, -Mac, -Detail Full, -Config Full, -Snapshots 6).$Nl")
-    [void]$Sb.Append("5. Snapshots are point-in-time; if the problem started after the scan time above, ask the user to run a new scan first.$Nl$Nl")
+    [void]$Sb.Append("2. Give the user exactly ONE ``diag ...`` line (reference below) to type into the running PS_NetworkMapper console - the PowerShell window where ``Start-NetworkMapper.ps1`` is serving the web viewer (start it with ``.\Start-NetworkMapper.ps1 -AgentContext`` if it is not running; -AgentContext keeps this file fresh after every scan). It is NOT a separate script and NOT a PowerShell command line: do not prefix it with ``.\`` or a script name. Prefer one combined line over several. It reads the newest snapshot with the session's encryption password, writes a JSON dump, and prints the dump's path in that console.$Nl")
+    [void]$Sb.Append("3. Ask the user to attach the dump file whose path the console printed. Diagnose from it: start with ``findings`` (heuristic hints, verify them), then confirm in ``devices``, ``paths``, ``matches`` and ``history``. The dump's ``readme`` explains every section.$Nl")
+    [void]$Sb.Append("4. If something is missing, give one narrower follow-up ``diag`` line (e.g. add -Port, -Mac, -Detail Full, -Config Full, -Snapshots 6).$Nl")
+    [void]$Sb.Append("5. Snapshots are point-in-time; if the problem started after the scan time above, ask the user to run a new scan first (from the web viewer), then type ``context`` in the console if this file is not refreshed automatically.$Nl$Nl")
     [void]$Sb.Append("### Command reference$Nl$Nl``````text$Nl$(Get-AgentCliReference)$Nl``````$Nl$Nl")
-    [void]$Sb.Append("### Example commands$Nl$Nl")
-    [void]$Sb.Append("| User says | Command |$Nl|---|---|$Nl")
+    [void]$Sb.Append("### Example console lines$Nl$Nl")
+    [void]$Sb.Append("| User says | Type into the PS_NetworkMapper console |$Nl|---|---|$Nl")
     $Examples = @(
-        @("Printers on $Ex1 are not working", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Find printer -Gateway"),
-        @("A computer on $Ex1 can't reach the gateway (MAC known)", ".\Export-NetworkDiagnostics.ps1 -Mac $ExMac -Gateway"),
-        @("A computer on $Ex1 can't reach the gateway (port known)", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Port $ExPort -Gateway"),
-        @("Host $ExIp can't reach a server/printer on $Ex2", ".\Export-NetworkDiagnostics.ps1 -From $ExIp -To $Ex2 -Vlan $ExPrinterVlan"),
-        @("Users on $Ex1 can't reach things on $Ex2 in VLAN $ExVlan", ".\Export-NetworkDiagnostics.ps1 -From $Ex1 -To $Ex2 -Vlan $ExVlan"),
-        @("Where is MAC $ExMac / what is on that port", ".\Export-NetworkDiagnostics.ps1 -Mac $ExMac"),
-        @("Where is $ExIp", ".\Export-NetworkDiagnostics.ps1 -IP $ExIp"),
-        @("Find the device called/printer model X", ".\Export-NetworkDiagnostics.ps1 -Find ""X"""),
-        @("Port $ExPort on $Ex1 keeps dropping / flapping", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Port $ExPort -Snapshots 6 -Detail Full"),
-        @("Phone/AP/camera on $Ex1 has no power", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Find phone"),
-        @("802.1X login fails for user jdoe / on a port", ".\Export-NetworkDiagnostics.ps1 -Find jdoe   (or -Device $Ex1 -Port $ExPort)"),
-        @("Everything in VLAN $ExVlan is broken", ".\Export-NetworkDiagnostics.ps1 -Vlan $ExVlan -Device $Ex1 -Gateway"),
-        @("What is wrong anywhere?", ".\Export-NetworkDiagnostics.ps1")
+        @("Printers on $Ex1 are not working", "diag -Device $Ex1 -Find printer -Gateway"),
+        @("A computer on $Ex1 can't reach the gateway (MAC known)", "diag -Mac $ExMac -Gateway"),
+        @("A computer on $Ex1 can't reach the gateway (port known)", "diag -Device $Ex1 -Port $ExPort -Gateway"),
+        @("Host $ExIp can't reach a server/printer on $Ex2", "diag -From $ExIp -To $Ex2 -Vlan $ExPrinterVlan"),
+        @("Users on $Ex1 can't reach things on $Ex2 in VLAN $ExVlan", "diag -From $Ex1 -To $Ex2 -Vlan $ExVlan"),
+        @("Where is MAC $ExMac / what is on that port", "diag -Mac $ExMac"),
+        @("Where is $ExIp", "diag -IP $ExIp"),
+        @("Find the device called/printer model X", "diag -Find 'model X'"),
+        @("Port $ExPort on $Ex1 keeps dropping / flapping", "diag -Device $Ex1 -Port $ExPort -Snapshots 6 -Detail Full"),
+        @("Phone/AP/camera on $Ex1 has no power", "diag -Device $Ex1 -Find phone"),
+        @("802.1X login fails for user jdoe", "diag -Find jdoe"),
+        @("802.1X login fails on port $ExPort of $Ex1", "diag -Device $Ex1 -Port $ExPort"),
+        @("Everything in VLAN $ExVlan is broken", "diag -Vlan $ExVlan -Device $Ex1 -Gateway"),
+        @("What is wrong anywhere?", "diag")
     )
     foreach ($E in $Examples) { [void]$Sb.Append("| $(ConvertTo-AgentMdCell $E[0]) | ``$($E[1])`` |$Nl") }
     [void]$Sb.Append("$Nl### Interpretation traps$Nl$Nl")
@@ -1944,7 +1960,7 @@ function Write-AgentContextFile {
 
 function Get-AgentDumpReadme {
     return [ordered]@{
-        purpose = 'Diagnostics dump from PS_NetworkMapper for an AI agent. Built from a crawl snapshot (and optionally older snapshots) by Export-NetworkDiagnostics.ps1. Credentials are never included; config secrets are redacted.'
+        purpose = 'Diagnostics dump from PS_NetworkMapper for an AI agent. Built from a crawl snapshot (and optionally older snapshots) by the ''diag'' command of the PS_NetworkMapper console (Start-NetworkMapper.ps1). Credentials are never included; config secrets are redacted.'
         howToRead = @(
             'Start with findings.items (sorted high -> medium -> info). They are heuristics: each names a device/port; confirm in devices[].interfaces / paths / history.',
             'query shows the parameters used and how each was resolved (resolved devices, ports, MACs, VLANs) plus warnings (e.g. a name that matched nothing).',
@@ -2375,4 +2391,415 @@ function Add-AgentHistoryToDump {
         $Dump.findings.counts.medium = @($Dump.findings.items | Where-Object { $_.severity -eq 'medium' }).Count
         $Dump.findings.counts.info = @($Dump.findings.items | Where-Object { $_.severity -eq 'info' }).Count
     }
+}
+
+# ------------------------------------------------------------------------------------------------
+# The export run: snapshot selection, history, dump file. Called by the console's diag/context
+# commands (Invoke-AgentConsoleCommand) inside the running Start-NetworkMapper.ps1 server.
+# ------------------------------------------------------------------------------------------------
+
+function Resolve-AgentUserPath {
+    param([string]$Path)
+    if (-not $Path) { return $Path }
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    return (Join-Path (Get-Location).ProviderPath $Path)
+}
+
+# Returns @{ DumpPath; Dump; ContextPath; SnapshotFile }. -Password/-ConfigPassword are plaintext
+# passwords the caller already holds (the server's session password); when an encrypted file needs
+# one and none was given, the operator is prompted once (unless -NoPrompt). -Locations (config
+# "devices" entries) is used when -ConfigFile is not given. Progress goes to Write-Host; nothing
+# here prints or returns a password.
+function Invoke-AgentDiagnosticsExport {
+    [CmdletBinding()]
+    param(
+        [string[]]$Device, [string[]]$Port, [string[]]$Mac, [string[]]$IP, [string[]]$Vlan,
+        [string]$From, [string]$To, [switch]$Gateway, [string[]]$Find,
+        [ValidateRange(1, 50)][int]$Snapshots = 3,
+        [string]$Snapshot,
+        [ValidateSet('Auto', 'Summary', 'Full')][string]$Detail = 'Auto',
+        [ValidateSet('None', 'Relevant', 'Full')][string]$Config = 'Relevant',
+        [Parameter(Mandatory = $true)][string]$SnapshotDir,
+        [string]$ConfigFile,
+        $Locations,
+        [string]$OutFile,
+        [string]$DumpDir,
+        [switch]$Context,
+        [string]$ContextPath,
+        [AllowNull()][AllowEmptyString()][string]$Password,
+        [AllowNull()][AllowEmptyString()][string]$ConfigPassword,
+        [switch]$NoPrompt
+    )
+
+    # Read lazily (and dynamically scoped) by the scriptblocks below; one prompt per run at most.
+    $AgentExportPwState = @{ Snapshot = $Password; Config = $ConfigPassword; NoPrompt = [bool]$NoPrompt }
+    $GetPassword = {
+        if ([string]::IsNullOrEmpty($AgentExportPwState.Snapshot)) {
+            if ($AgentExportPwState.NoPrompt) { throw 'This snapshot is encrypted and no encryption password is available in this session.' }
+            $Secure = Read-Host -Prompt 'Enter encryption password' -AsSecureString
+            $Plain = [System.Net.NetworkCredential]::new('', $Secure).Password
+            if ([string]::IsNullOrEmpty($Plain)) { throw 'Password cannot be empty.' }
+            $AgentExportPwState.Snapshot = $Plain
+        }
+        return $AgentExportPwState.Snapshot
+    }
+    $GetConfigPassword = {
+        if (-not [string]::IsNullOrEmpty($AgentExportPwState.Config)) { return $AgentExportPwState.Config }
+        return (& $GetPassword)
+    }
+
+    $SnapshotDir = Resolve-AgentUserPath $SnapshotDir
+    $AllSnapshots = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)
+    $Chosen = $null
+    if ($Snapshot) {
+        $SnapPath = Resolve-AgentUserPath $Snapshot
+        if (Test-Path -LiteralPath $SnapPath -PathType Leaf) { $Chosen = Get-Item -LiteralPath $SnapPath }
+        else {
+            $Chosen = $AllSnapshots | Where-Object { $_.Name -eq $Snapshot -or $_.Name -like "*$Snapshot*" } | Select-Object -First 1
+        }
+        if (-not $Chosen) { throw "Snapshot '$Snapshot' not found (looked in $SnapshotDir)." }
+    } else {
+        if ($AllSnapshots.Count -eq 0) { throw "No NetworkMap_*.json(.enc) snapshots in $SnapshotDir. Run a scan first, or pass -SnapshotDir." }
+        $Chosen = $AllSnapshots[0]
+    }
+    # Older = everything after the chosen one in newest-first order (a -Snapshot path outside the
+    # folder has no history).
+    $Names = @($AllSnapshots | ForEach-Object { $_.FullName })
+    $Pos = [array]::IndexOf($Names, $Chosen.FullName)
+    $Older = if ($Pos -ge 0) { @($AllSnapshots | Select-Object -Skip ($Pos + 1)) } else { @() }
+
+    Write-Host "Reading snapshot $($Chosen.Name) ..." -ForegroundColor Cyan
+    $Current = Read-AgentSnapshotFile -Path $Chosen.FullName -GetPassword $GetPassword
+
+    $LocationList = @()
+    if ($ConfigFile) {
+        $ConfigFile = Resolve-AgentUserPath $ConfigFile
+        if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { throw "Config file '$ConfigFile' not found." }
+        try { $LocationList = @(Read-AgentConfigLocations -Path $ConfigFile -GetPassword $GetConfigPassword) }
+        catch { Write-Warning "Device locations unavailable (could not read $ConfigFile): $_" }
+    } elseif ($Locations) {
+        $LocationList = @(ConvertTo-AgentLocationList $Locations)
+    }
+
+    $Result = @{ DumpPath = $null; Dump = $null; ContextPath = $null; SnapshotFile = $Chosen.FullName }
+    $HasQuery = $Device -or $Port -or $Mac -or $IP -or $Vlan -or $From -or $To -or $Gateway -or $Find
+
+    if ($Context) {
+        if (-not $ContextPath) { throw 'No context path: pass -ContextPath.' }
+        $ContextPath = Resolve-AgentUserPath $ContextPath
+        $Written = Write-AgentContextFile -Topology $Current.Topology -SnapshotFile $Chosen.FullName -ScanTimestamp $Current.ScanTimestamp -Locations $LocationList -Path $ContextPath -SnapshotDir $SnapshotDir
+        $Size = (Get-Item -LiteralPath $Written).Length
+        Write-Host "Agent context written: $Written ($([math]::Round($Size / 1KB, 1)) KB)" -ForegroundColor Green
+        $Result.ContextPath = $Written
+        if (-not $HasQuery) { return $Result }
+    }
+
+    $Index = New-AgentFleetIndex -Topology $Current.Topology -Locations $LocationList
+
+    $StatusCounts = [ordered]@{}
+    foreach ($D in $Index.Devices) { $S = [string]$D.Node.ScanStatus; if (-not $S) { $S = 'Unknown' }; if ($StatusCounts.Contains($S)) { $StatusCounts[$S]++ } else { $StatusCounts[$S] = 1 } }
+    $SnapshotInfo = [ordered]@{
+        file = $Chosen.Name; encrypted = $Current.Encrypted; scanTimestamp = $Current.ScanTimestamp
+        deviceCount = $Index.Devices.Count; scanStatusCounts = $StatusCounts; lldpLinks = $Index.Links.Count
+        locationsLoaded = @($LocationList).Count
+        newerSnapshotsExist = ($Pos -gt 0)
+    }
+
+    $Echo = [ordered]@{}
+    foreach ($K in @('Device', 'Port', 'Mac', 'IP', 'Vlan', 'From', 'To', 'Gateway', 'Find', 'Snapshots', 'Snapshot', 'Detail', 'Config')) {
+        if ($PSBoundParameters.ContainsKey($K)) {
+            $V = $PSBoundParameters[$K]
+            if ($V -is [switch]) { $Echo[$K] = [bool]$V } else { $Echo[$K] = $V }
+        }
+    }
+    $Echo['Detail'] = $Detail; $Echo['Config'] = $Config; $Echo['Snapshots'] = $Snapshots
+
+    Write-Host "Building diagnostics ..." -ForegroundColor Cyan
+    $Built = New-AgentDiagnosticsDump -Index $Index -SnapshotInfo $SnapshotInfo -Device $Device -Port $Port -Mac $Mac -IP $IP -Vlan $Vlan `
+        -From $From -To $To -Gateway:$Gateway -Find $Find -Detail $Detail -Config $Config -QueryEcho $Echo
+    $Dump = $Built.Dump
+
+    if ($Snapshots -gt 1 -and $Built.HistoryTargets.Count -gt 0) {
+        $HistFiles = @($Older | Select-Object -First ($Snapshots - 1))
+        if ($HistFiles.Count -gt 0) {
+            Write-Host "Comparing with $($HistFiles.Count) older snapshot(s) ..." -ForegroundColor Cyan
+            $Reader = { param($File) Read-AgentSnapshotFile -Path $File.FullName -GetPassword $GetPassword }
+            $Hist = Get-AgentHistory -Targets $Built.HistoryTargets -Files $HistFiles -ReadSnapshot $Reader -Current @{ Label = $Chosen.Name; ScanTimestamp = $Current.ScanTimestamp; Topology = $Current.Topology }
+            Add-AgentHistoryToDump -Dump $Dump -History $Hist
+        }
+    }
+
+    if (-not $OutFile) {
+        if (-not $DumpDir) { $DumpDir = Join-Path (Split-Path -Parent $SnapshotDir) 'AgentDumps' }
+        $DumpDir = Resolve-AgentUserPath $DumpDir
+        if (-not (Test-Path -LiteralPath $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
+        $OutFile = Join-Path $DumpDir ("dump_{0}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        # Two dumps in the same second must not overwrite each other.
+        $N = 2
+        while (Test-Path -LiteralPath $OutFile) { $OutFile = Join-Path $DumpDir ("dump_{0}_{1}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $N); $N++ }
+    } else {
+        $OutFile = Resolve-AgentUserPath $OutFile
+        $OutDir = Split-Path -Parent $OutFile
+        if ($OutDir -and -not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
+    }
+    $Json = ConvertTo-AgentJson $Dump
+    Set-FileContentAtomic -DestinationPath $OutFile -Content $Json -Encoding utf8
+    $Full = (Resolve-Path -LiteralPath $OutFile).ProviderPath
+    $Size = (Get-Item -LiteralPath $Full).Length
+
+    foreach ($W in $Dump.query.warnings) { Write-Warning $W }
+    $C = $Dump.findings.counts
+    Write-Host ("Findings: {0} high, {1} medium, {2} info; {3} device section(s), {4} path(s)." -f $C.high, $C.medium, $C.info, @($Dump.devices).Count, @($Dump.paths).Count) -ForegroundColor White
+    Write-Host "Diagnostics dump written ($([math]::Round($Size / 1KB, 1)) KB). Give this file to the AI agent:" -ForegroundColor Green
+    Write-Host $Full
+    $Result.DumpPath = $Full
+    $Result.Dump = $Dump
+    return $Result
+}
+
+# ------------------------------------------------------------------------------------------------
+# Console commands typed into the running server (lib\WebServer.ps1 reads the keys)
+# ------------------------------------------------------------------------------------------------
+
+# Type: list = string[] (comma list), string, int (with Min/Max), switch, set (one of Values).
+function Get-AgentConsoleCommandSpecs {
+    $Diag = [ordered]@{
+        Device = @{ Type = 'list' }; Port = @{ Type = 'list' }; Mac = @{ Type = 'list' }; IP = @{ Type = 'list' }; Vlan = @{ Type = 'list' }
+        From = @{ Type = 'string' }; To = @{ Type = 'string' }; Gateway = @{ Type = 'switch' }; Find = @{ Type = 'list' }
+        Snapshots = @{ Type = 'int'; Min = 1; Max = 50 }; Snapshot = @{ Type = 'string' }
+        Detail = @{ Type = 'set'; Values = @('Auto', 'Summary', 'Full') }; Config = @{ Type = 'set'; Values = @('None', 'Relevant', 'Full') }
+        OutFile = @{ Type = 'string' }; Context = @{ Type = 'switch' }; ContextPath = @{ Type = 'string' }
+        SnapshotDir = @{ Type = 'string' }; ConfigFile = @{ Type = 'string' }
+    }
+    return [ordered]@{
+        diag      = $Diag
+        context   = [ordered]@{ ContextPath = @{ Type = 'string' }; Snapshot = @{ Type = 'string' }; SnapshotDir = @{ Type = 'string' } }
+        snapshots = [ordered]@{ Count = @{ Type = 'int'; Min = 1; Max = 500 }; SnapshotDir = @{ Type = 'string' } }
+        help      = [ordered]@{}
+    }
+}
+
+# One argument value -> string / number, or $null + an error. Only literal constants (bare words,
+# quoted strings without $, numbers) and comma lists of them are accepted: the typed text is never
+# evaluated, so variables, $(...), @(...), (...), {...} and "...$x..." are refused here.
+function ConvertFrom-AgentConsoleValueAst {
+    param($Ast)
+    if ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return @{ Value = $Ast.Value } }
+    # Numbers keep the text as typed: the parser would turn a VLAN named 1kb into 1024, 0x10 into 16.
+    if ($Ast -is [System.Management.Automation.Language.ConstantExpressionAst]) { return @{ Value = $Ast.Extent.Text } }
+    if ($Ast -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+        $Items = @()
+        foreach ($E in $Ast.Elements) {
+            $R = ConvertFrom-AgentConsoleValueAst $E
+            if ($R.Error) { return $R }
+            if ($R.Value -is [System.Array]) { return @{ Error = "nested lists are not supported ('$($Ast.Extent.Text)')" } }
+            $Items += , $R.Value
+        }
+        return @{ Value = $Items; IsList = $true }
+    }
+    $What = switch ($Ast.GetType().Name) {
+        'VariableExpressionAst' { 'variables ($name)' }
+        'SubExpressionAst' { 'subexpressions $(...)' }
+        'ArrayExpressionAst' { 'array subexpressions @(...)' }
+        'ParenExpressionAst' { 'parenthesized expressions (...)' }
+        'ScriptBlockExpressionAst' { 'script blocks {...}' }
+        'ExpandableStringExpressionAst' { 'strings containing $ (use single quotes for literal text)' }
+        'HashtableAst' { 'hashtables @{...}' }
+        default { "expressions ($($Ast.GetType().Name -replace 'Ast$', ''))" }
+    }
+    return @{ Error = "$What are not allowed: '$($Ast.Extent.Text)'. Type literal values only." }
+}
+
+# Parses one typed line into @{ Command; Parameters (hashtable, canonical names); Error }. Uses the
+# PowerShell parser for tokenizing/quoting only - nothing is executed. On an error Parameters is
+# empty, so a half-parsed line can never be run.
+function ConvertFrom-AgentConsoleLine {
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    $Out = ConvertFrom-AgentConsoleLineCore -Line $Line
+    if ($Out.Error) { $Out.Parameters = @{} }
+    return $Out
+}
+
+function ConvertFrom-AgentConsoleLineCore {
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    $Out = @{ Command = $null; Parameters = @{}; Error = $null }
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $Out }
+    $Specs = Get-AgentConsoleCommandSpecs
+    $Valid = (@($Specs.Keys) -join ', ')
+    if ($Line.Trim() -match '^(?i)(exit|quit|stop)$') { $Out.Error = 'Press Ctrl+C to stop the server.'; return $Out }
+
+    $Tokens = $null; $Errors = $null
+    $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Line, [ref]$Tokens, [ref]$Errors)
+    if ($Errors -and $Errors.Count -gt 0) { $Out.Error = "Could not parse the line: $($Errors[0].Message)"; return $Out }
+    foreach ($T in $Tokens) {
+        if ($T.Kind -eq 'Semi') { $Out.Error = "Only one command per line (';' is not allowed)."; return $Out }
+        if ($T.Kind -eq 'Pipe') { $Out.Error = "Pipelines ('|') are not allowed."; return $Out }
+        if ([string]$T.Kind -in @('AndAnd', 'OrOr', 'Ampersand')) { $Out.Error = "'$($T.Text)' is not allowed."; return $Out }
+    }
+    if ($Ast.ParamBlock -or $Ast.BeginBlock -or $Ast.ProcessBlock -or ($Ast.EndBlock.Statements.Count -ne 1) -or ($Ast.EndBlock.Traps)) {
+        $Out.Error = 'Type exactly one command.'; return $Out
+    }
+    $Stmt = $Ast.EndBlock.Statements[0]
+    if (-not ($Stmt -is [System.Management.Automation.Language.PipelineAst]) -or $Stmt.PipelineElements.Count -ne 1 -or
+        -not ($Stmt.PipelineElements[0] -is [System.Management.Automation.Language.CommandAst])) {
+        $Out.Error = "Not a command. Start the line with one of: $Valid."; return $Out
+    }
+    $Cmd = $Stmt.PipelineElements[0]
+    if ($Cmd.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown) { $Out.Error = "Invocation operators ('&', '.') are not allowed."; return $Out }
+    if ($Cmd.Redirections.Count -gt 0) { $Out.Error = 'Redirections are not allowed.'; return $Out }
+    $Elements = $Cmd.CommandElements
+    $NameAst = $Elements[0]
+    if (-not ($NameAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) -or $NameAst.StringConstantType -ne 'BareWord') {
+        $Out.Error = "Start the line with one of: $Valid."; return $Out
+    }
+    $Name = $NameAst.Value.ToLowerInvariant()
+    if ($Name -eq '?') { $Name = 'help' }
+    if (-not $Specs.Contains($Name)) { $Out.Error = "Unknown command '$($NameAst.Value)'. Commands: $Valid."; return $Out }
+    $Out.Command = $Name
+    $Spec = $Specs[$Name]
+    $ParamList = if (@($Spec.Keys).Count -gt 0) { (@($Spec.Keys | ForEach-Object { "-$_" }) -join ' ') } else { '(none)' }
+
+    $I = 1
+    while ($I -lt $Elements.Count) {
+        $E = $Elements[$I]
+        if ($Name -eq 'help') { $I++; continue }   # 'help diag' etc.: the topic is ignored, help prints everything
+        if (-not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
+            $Bad = ConvertFrom-AgentConsoleValueAst $E
+            if ($Bad.Error) { $Out.Error = $Bad.Error } else { $Out.Error = "Unexpected value '$($E.Extent.Text)'. Name the parameter it belongs to (valid for ${Name}: $ParamList)." }
+            return $Out
+        }
+        $Typed = $E.ParameterName
+        $Canon = $null
+        foreach ($K in $Spec.Keys) { if ($K -eq $Typed) { $Canon = $K } }
+        if (-not $Canon) {
+            $Prefix = @($Spec.Keys | Where-Object { $_.StartsWith($Typed, [System.StringComparison]::OrdinalIgnoreCase) })
+            if ($Prefix.Count -eq 1 -and $Typed.Length -gt 0) { $Canon = $Prefix[0] }
+            elseif ($Prefix.Count -gt 1) { $Out.Error = "Parameter -$Typed is ambiguous ($(@($Prefix | ForEach-Object { "-$_" }) -join ', '))."; return $Out }
+        }
+        if (-not $Canon) { $Out.Error = "Unknown parameter -$Typed for '$Name'. Valid: $ParamList"; return $Out }
+        if ($Out.Parameters.ContainsKey($Canon)) { $Out.Error = "-$Canon is given more than once."; return $Out }
+        $P = $Spec[$Canon]
+        $I++
+
+        if ($P.Type -eq 'switch') {
+            if ($E.Argument) {
+                $R = ConvertFrom-AgentConsoleValueAst $E.Argument
+                if ($R.Error) { $Out.Error = $R.Error; return $Out }
+                $Text = [string]$R.Value
+                if ($Text -match '^(?i)(true|1|yes)$') { $Out.Parameters[$Canon] = $true }
+                elseif ($Text -match '^(?i)(false|0|no)$') { $Out.Parameters[$Canon] = $false }
+                else { $Out.Error = "-${Canon}:$Text - use -$Canon on its own (or -${Canon}:false)."; return $Out }
+            } else { $Out.Parameters[$Canon] = $true }
+            continue
+        }
+
+        $ValueAst = $E.Argument
+        if (-not $ValueAst) {
+            if ($I -ge $Elements.Count -or $Elements[$I] -is [System.Management.Automation.Language.CommandParameterAst]) {
+                $Out.Error = "-$Canon needs a value."; return $Out
+            }
+            $ValueAst = $Elements[$I]
+            $I++
+        }
+        $R = ConvertFrom-AgentConsoleValueAst $ValueAst
+        if ($R.Error) { $Out.Error = $R.Error; return $Out }
+        $V = $R.Value
+        switch ($P.Type) {
+            'list' { $Out.Parameters[$Canon] = [string[]]@($V | ForEach-Object { [string]$_ }) }
+            'string' {
+                if ($R.IsList) { $Out.Error = "-$Canon takes one value, not a list."; return $Out }
+                $Out.Parameters[$Canon] = [string]$V
+            }
+            'int' {
+                $N = 0
+                if ($R.IsList -or -not [int]::TryParse([string]$V, [ref]$N)) { $Out.Error = "-$Canon needs a whole number."; return $Out }
+                if ($N -lt $P.Min -or $N -gt $P.Max) { $Out.Error = "-$Canon must be between $($P.Min) and $($P.Max)."; return $Out }
+                $Out.Parameters[$Canon] = $N
+            }
+            'set' {
+                $Match = $null
+                if (-not $R.IsList) { foreach ($A in $P.Values) { if ($A -eq [string]$V) { $Match = $A } } }
+                if (-not $Match) { $Out.Error = "-$Canon must be one of: $($P.Values -join ', ')."; return $Out }
+                $Out.Parameters[$Canon] = $Match
+            }
+        }
+    }
+    return $Out
+}
+
+function Get-AgentConsoleHelp {
+    $Ref = (Get-AgentCliReference) -replace '\r', ''
+    @"
+Diagnostics commands (type at this console while the server runs; the web viewer keeps working):
+
+  diag [selectors] [options]        Write a JSON diagnostics dump for an AI assistant; prints its path.
+  context [-ContextPath <path>]     Rewrite AgentContext.md from the newest snapshot (or -Snapshot <file>).
+  snapshots [-Count <N>]            List the newest snapshots (default 10).
+  help                              This text.
+
+Values are literal: quote text with spaces ('my printer'), separate lists with commas (-Vlan 400,401).
+Variables, `$(...), {...}, ';' and '|' are refused - nothing typed here is executed as PowerShell.
+The session's encryption password is used for encrypted snapshots; you are not asked again.
+
+$Ref
+"@
+}
+
+# Runs one typed line. -Session: @{ SnapshotDir; DumpDir; ContextPath; Locations; Password;
+# ConfigPassword; ConfigFile }. Never throws: errors are printed and returned in .Error. Returns
+# @{ Command; Ok; Error; DumpPath; ContextPath; Findings; Snapshots }.
+function Invoke-AgentConsoleCommand {
+    param([AllowNull()][AllowEmptyString()][string]$Line, [hashtable]$Session = @{})
+    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null }
+    try {
+        $Parsed = ConvertFrom-AgentConsoleLine -Line $Line
+        $Res.Command = $Parsed.Command
+        if ($Parsed.Error) { throw $Parsed.Error }
+        if (-not $Parsed.Command) { $Res.Ok = $true; return $Res }
+        $P = $Parsed.Parameters
+        $SnapDir = if ($P.ContainsKey('SnapshotDir')) { $P.SnapshotDir } else { $Session.SnapshotDir }
+        if (-not $SnapDir -and $Parsed.Command -ne 'help') { throw 'No snapshot folder is known; pass -SnapshotDir.' }
+
+        switch ($Parsed.Command) {
+            'help' {
+                Write-Host (Get-AgentConsoleHelp)
+            }
+            'snapshots' {
+                $Count = if ($P.ContainsKey('Count')) { [int]$P['Count'] } else { 10 }
+                $Files = @(Get-AgentSnapshotFiles -SnapshotDir (Resolve-AgentUserPath $SnapDir))
+                if ($Files.Count -eq 0) { Write-Host "No snapshots in $SnapDir." -ForegroundColor Yellow }
+                else {
+                    Write-Host "$($Files.Count) snapshot(s) in $SnapDir, newest first:" -ForegroundColor Cyan
+                    foreach ($F in ($Files | Select-Object -First $Count)) { Write-Host ("  {0}  ({1} KB)" -f $F.Name, [math]::Round($F.Length / 1KB)) }
+                }
+                $Res.Snapshots = @($Files | Select-Object -First $Count | ForEach-Object { $_.Name })
+            }
+            default {
+                $Args2 = @{ SnapshotDir = $SnapDir; NoPrompt = [bool]$Session.NoPrompt }
+                if ($Session.Password) { $Args2.Password = [string]$Session.Password }
+                if ($Session.ConfigPassword) { $Args2.ConfigPassword = [string]$Session.ConfigPassword }
+                if ($Session.DumpDir) { $Args2.DumpDir = $Session.DumpDir }
+                if ($null -ne $Session.Locations) { $Args2.Locations = @($Session.Locations) }
+                if ($Parsed.Command -eq 'context') {
+                    $Args2.Context = $true
+                    $Args2.ContextPath = if ($P.ContainsKey('ContextPath')) { $P.ContextPath } else { $Session.ContextPath }
+                    if ($P.ContainsKey('Snapshot')) { $Args2.Snapshot = $P.Snapshot }
+                } else {
+                    foreach ($K in $P.Keys) { if ($K -ne 'SnapshotDir') { $Args2[$K] = $P[$K] } }
+                    if ($Args2.ContainsKey('Context') -and -not $Args2.ContainsKey('ContextPath')) { $Args2.ContextPath = $Session.ContextPath }
+                }
+                Write-Host 'Working... (the web viewer waits until this finishes)' -ForegroundColor DarkGray
+                $Out = Invoke-AgentDiagnosticsExport @Args2
+                $Res.DumpPath = $Out.DumpPath
+                $Res.ContextPath = $Out.ContextPath
+                if ($Out.Dump) { $Res.Findings = $Out.Dump.findings.counts }
+            }
+        }
+        $Res.Ok = $true
+    } catch {
+        $Res.Error = "$_"
+        Write-Host "Error: $_" -ForegroundColor Red
+        if ($Res.Command -and $Res.Command -ne 'help') { Write-Host "Type 'help' for the command reference." -ForegroundColor DarkGray }
+    }
+    return $Res
 }

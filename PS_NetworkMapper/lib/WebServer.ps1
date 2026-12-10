@@ -939,6 +939,144 @@ function Invoke-SingleFileVisualizer {
     Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.IO.File]::ReadAllBytes($SingleFileVisualizerPath)) -ContentType "text/html; charset=utf-8"
 }
 
+# ------------------------------------------------------------------------------------------------
+# Console commands (diag / context / snapshots / help) typed while the server runs. The accept loop
+# polls the keyboard between WaitOne() slices, so serving never blocks on input; a finished line is
+# handed to Invoke-AgentConsoleCommand (lib\AgentExport.ps1), which parses it as literal values only.
+# ------------------------------------------------------------------------------------------------
+
+# $null when the keyboard can be polled, else why not (redirected stdin, ISE, no console at all).
+function Get-MapperConsoleInputProblem {
+    try {
+        if ($Host.Name -match 'ISE') { return 'the PowerShell ISE has no console keyboard to poll' }
+        if ([Console]::IsInputRedirected) { return 'console input is redirected' }
+        $null = [Console]::KeyAvailable
+        return $null
+    } catch {
+        return "console input is unavailable ($($_.Exception.Message))"
+    }
+}
+
+function New-MapperConsoleState {
+    param([switch]$Disabled)
+    return @{ Enabled = -not $Disabled; Buffer = New-Object System.Text.StringBuilder; Prompted = $false; LastLine = $null; MaxLength = 2000 }
+}
+
+# Applies one key to the line buffer, echoing it. Returns the finished line on Enter, else $null.
+# Ctrl+C never arrives here (TreatControlCAsInput stays off), so it still stops the server.
+function Update-MapperConsoleLine {
+    param([Parameter(Mandatory = $true)][hashtable]$State, [Parameter(Mandatory = $true)][System.ConsoleKeyInfo]$Key)
+    $Buf = $State.Buffer
+    $Erase = {
+        param([int]$Count)
+        if ($Count -gt 0) { Write-Host (("`b" * $Count) + (' ' * $Count) + ("`b" * $Count)) -NoNewline }
+    }
+    $Prompt = {
+        if (-not $State.Prompted) {
+            # Starts on a fresh line when a scan progress line (written with -NoNewline) is showing.
+            # Tracked, not read from [Console]::CursorLeft: off Windows that sends a cursor-position
+            # query whose reply arrives as keyboard input (or never, and garbles later reads).
+            if ($script:ScanProgressSnapshot -and $script:ScanProgressSnapshot -ne 'done') { Write-Host '' }
+            Write-Host 'mapper> ' -NoNewline -ForegroundColor DarkCyan
+            $State.Prompted = $true
+        }
+    }
+    switch ($Key.Key) {
+        ([System.ConsoleKey]::Enter) {
+            if (-not $State.Prompted -and $Buf.Length -eq 0) { return $null }
+            Write-Host ''
+            $Line = $Buf.ToString()
+            [void]$Buf.Clear()
+            $State.Prompted = $false
+            if ($Line.Trim()) { $State.LastLine = $Line }
+            return $Line
+        }
+        ([System.ConsoleKey]::Backspace) {
+            if ($Buf.Length -gt 0) { [void]$Buf.Remove($Buf.Length - 1, 1); & $Erase 1 }
+            return $null
+        }
+        ([System.ConsoleKey]::Escape) {
+            & $Erase $Buf.Length
+            [void]$Buf.Clear()
+            return $null
+        }
+        ([System.ConsoleKey]::UpArrow) {
+            if ($State.LastLine) {
+                & $Prompt
+                & $Erase $Buf.Length
+                [void]$Buf.Clear()
+                [void]$Buf.Append($State.LastLine)
+                Write-Host $State.LastLine -NoNewline
+            }
+            return $null
+        }
+    }
+    $Ch = $Key.KeyChar
+    if ([int]$Ch -lt 32 -or [int]$Ch -eq 127) { return $null }
+    if ($Buf.Length -ge $State.MaxLength) { return $null }
+    & $Prompt
+    [void]$Buf.Append($Ch)
+    Write-Host $Ch -NoNewline
+    return $null
+}
+
+# The in-memory session state a console command runs with. The passwords are handed to the export
+# code only; nothing here prints or logs them.
+function Get-MapperConsoleSession {
+    return @{
+        SnapshotDir    = $script:MapperConsoleSnapshotDir
+        DumpDir        = $script:MapperConsoleDumpDir
+        ContextPath    = $(if ($script:AgentContextPath) { $script:AgentContextPath } else { $script:MapperConsoleContextPath })
+        Locations      = @($script:AgentContextLocations)
+        Password       = $script:MapperConsoleSnapshotPassword
+        ConfigPassword = $script:MapperConsoleConfigPassword
+        NoPrompt       = $false
+    }
+}
+
+# Runs one finished line. Never throws: a failing command prints an error and the server carries on.
+function Invoke-MapperConsoleLine {
+    param([string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+    try {
+        if (-not (Get-Command -Name Invoke-AgentConsoleCommand -ErrorAction SilentlyContinue)) {
+            Write-Host "Diagnostics commands are unavailable: lib\AgentExport.ps1 did not load (see the warning at startup)." -ForegroundColor Red
+            return $null
+        }
+        $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $Result = Invoke-AgentConsoleCommand -Line $Line -Session (Get-MapperConsoleSession)
+        $Stopwatch.Stop()
+        # The command name only - never the typed line, which could hold anything.
+        Write-MapperDebugLog "CONSOLE COMMAND [$($Result.Command)] ok=$($Result.Ok) in $([math]::Round($Stopwatch.Elapsed.TotalSeconds, 1))s"
+        return $Result
+    } catch {
+        Write-MapperDebugLog "CONSOLE COMMAND ERROR [$($_.Exception.GetBaseException().GetType().FullName)] $_"
+        Write-Host "Error: $_" -ForegroundColor Red
+        return $null
+    }
+}
+
+# Drains pending keys without blocking; runs a line when Enter completes one.
+function Invoke-MapperConsolePoll {
+    param([Parameter(Mandatory = $true)][hashtable]$State)
+    if (-not $State.Enabled) { return }
+    $Budget = 512
+    while ($Budget -gt 0) {
+        $Budget--
+        try {
+            if (-not [Console]::KeyAvailable) { return }
+            $Key = [Console]::ReadKey($true)
+        } catch {
+            $State.Enabled = $false
+            Write-MapperDebugLog "CONSOLE INPUT DISABLED $_"
+            Write-Warning "Console commands disabled - the keyboard can no longer be read ($($_.Exception.Message)). The web viewer keeps running."
+            return
+        }
+        $Line = Update-MapperConsoleLine -State $State -Key $Key
+        if ($null -ne $Line) { $null = Invoke-MapperConsoleLine -Line $Line }
+    }
+}
+
 # Starts the listener, opens a browser, then serves one request at a time until Ctrl+C.
 function Start-MapperWebServer {
     param(
@@ -967,7 +1105,15 @@ function Start-MapperWebServer {
         [AllowNull()][AllowEmptyString()][string]$DebugLogPath,
         # Optional - when set, web-triggered scans also rewrite the AI agent context file here.
         [AllowNull()][AllowEmptyString()][string]$AgentContextPath,
-        [object[]]$AgentContextLocations = @()
+        [object[]]$AgentContextLocations = @(),
+        # Console diagnostics commands: the password new snapshots are encrypted with (normally the
+        # same as -EncryptionPassword), where dumps go, and where 'context' writes when
+        # -AgentContextPath is not set. -NoConsoleCommands turns the keyboard prompt off.
+        [AllowNull()][AllowEmptyString()][string]$SnapshotPassword,
+        [AllowNull()][AllowEmptyString()][string]$AgentDumpDir,
+        [AllowNull()][AllowEmptyString()][string]$AgentConsoleContextPath,
+        [switch]$NoConsoleCommands,
+        [switch]$NoBrowser
     )
 
     # Must precede anything that can fail: Write-MapperDebugLog is a no-op until this is set.
@@ -1013,6 +1159,11 @@ function Start-MapperWebServer {
     $script:AllowedScopes = $AllowedScopes
     $script:AgentContextPath = $AgentContextPath
     $script:AgentContextLocations = @($AgentContextLocations)
+    $script:MapperConsoleSnapshotDir = $SnapshotDir
+    $script:MapperConsoleDumpDir = $(if ($AgentDumpDir) { $AgentDumpDir } else { Join-Path (Split-Path -Parent $SnapshotDir) 'AgentDumps' })
+    $script:MapperConsoleContextPath = $(if ($AgentConsoleContextPath) { $AgentConsoleContextPath } else { Join-Path (Split-Path -Parent $SnapshotDir) 'AgentContext.md' })
+    $script:MapperConsoleSnapshotPassword = $(if ($SnapshotPassword) { $SnapshotPassword } else { $EncryptionPassword })
+    $script:MapperConsoleConfigPassword = $(if ($EncryptionPassword) { $EncryptionPassword } else { $SnapshotPassword })
 
     # The SSH launch must reuse the engine running this process - see Get-PowerShellEnginePath.
     $PowerShellExePath = Get-PowerShellEnginePath
@@ -1020,12 +1171,28 @@ function Start-MapperWebServer {
     Write-Host "`nWeb UI listening on $Prefix (localhost only - Ctrl+C to stop)" -ForegroundColor Cyan
     # Guarded: an unguarded throw would leave the listener bound with the accept loop never entered.
     try {
-        Start-Process $Prefix
+        if (-not $NoBrowser) { Start-Process $Prefix }
     } catch {
         Write-MapperDebugLog "BROWSER LAUNCH FAILED [$Prefix] $_"
         Write-Host "Could not open a browser automatically ($_)." -ForegroundColor Yellow
         Write-Host "The server is running - open $Prefix manually." -ForegroundColor Yellow
     }
+
+    # Keyboard commands for the AI diagnostics export. Checked once: without a pollable console
+    # (redirected stdin, ISE, a service) the server runs exactly as before, minus the prompt.
+    $ConsoleState = New-MapperConsoleState -Disabled
+    if (-not $NoConsoleCommands) {
+        $ConsoleProblem = Get-MapperConsoleInputProblem
+        if ($ConsoleProblem) {
+            Write-MapperDebugLog "CONSOLE COMMANDS OFF ($ConsoleProblem)"
+            Write-Warning "Console diagnostics commands are disabled: $ConsoleProblem. The web viewer is unaffected."
+        } else {
+            $ConsoleState = New-MapperConsoleState
+            Write-Host "Type 'help' for diagnostics commands (diag, context, snapshots)." -ForegroundColor Cyan
+        }
+    }
+    # Shorter slices while the prompt is on, so typed keys echo promptly.
+    $PollMs = $(if ($ConsoleState.Enabled) { 100 } else { 250 })
 
     # The crawl runs in a background runspace, so FleetCrawl.ps1's Write-Host never reaches here.
     $script:ScanProgressSnapshot = $null
@@ -1033,10 +1200,10 @@ function Start-MapperWebServer {
         while ($Listener.IsListening) {
           # Outermost per-iteration guard: anything escaping the inner try/catches dies unlogged.
           try {
-            # BeginGetContext/WaitOne(250), not a blocking GetContext(): a blocking call ignores Ctrl+C.
+            # BeginGetContext/WaitOne($PollMs), not a blocking GetContext(): a blocking call ignores Ctrl+C.
             try {
                 $AsyncResult = $Listener.BeginGetContext($null, $null)
-                while (-not $AsyncResult.AsyncWaitHandle.WaitOne(250)) {
+                while (-not $AsyncResult.AsyncWaitHandle.WaitOne($PollMs)) {
                     if ($script:PendingScanNetwork) {
                         $Progress = $script:PendingScanNetwork.ProgressTable
                         if ($Progress.Done) {
@@ -1046,7 +1213,8 @@ function Start-MapperWebServer {
                             }
                         } else {
                             $Snapshot = "$($Progress.Visited)|$($Progress.QueueDepth)|$($Progress.ActiveJobs)"
-                            if ($Snapshot -ne $script:ScanProgressSnapshot) {
+                            # Not while a console line is half typed: the \r redraw would overwrite it.
+                            if ($Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted) {
                                 Write-Host "`r[Scan] Visited: $($Progress.Visited)  Queue: $($Progress.QueueDepth)  Active: $($Progress.ActiveJobs)    " -NoNewline -ForegroundColor Cyan
                                 $script:ScanProgressSnapshot = $Snapshot
                             }
@@ -1054,6 +1222,8 @@ function Start-MapperWebServer {
                     } elseif ($script:ScanProgressSnapshot) {
                         $script:ScanProgressSnapshot = $null
                     }
+                    # Synchronous: a diag run (~10 s on a large fleet) holds queued requests until done.
+                    if ($ConsoleState.Enabled) { Invoke-MapperConsolePoll -State $ConsoleState }
                 }
                 $Context = $Listener.EndGetContext($AsyncResult)
             } catch {
