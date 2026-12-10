@@ -76,7 +76,11 @@ function Test-Case {
 Write-Host "`n--- 1. RawDumps secret-redaction regex (Get-JunosNodeData.ps1:147) ---" -ForegroundColor Cyan
 
 $JunosNodeDataPath = Join-Path $LibDir 'Get-JunosNodeData.ps1'
-$JunosNodeDataSrc = Get-Content -LiteralPath $JunosNodeDataPath -Raw
+# The worker's post-session parse now lives in JunosParsers.ps1 (ConvertFrom-JunosCapture), so the
+# source-shape assertions below read the worker and the parsers it dot-sources as one text. Section 21
+# feeds whole synthetic captures through the real function, which is what most of these approximate.
+$JunosNodeDataSrc = (Get-Content -LiteralPath $JunosNodeDataPath -Raw) + "`n" +
+    (Get-Content -LiteralPath (Join-Path $LibDir 'JunosParsers.ps1') -Raw)
 $RedactMatch = [regex]::Match(
     $JunosNodeDataSrc,
     "(?s)\`$RedactedOutput\s*=\s*\`$RawOutput\s*-replace\s*'((?:[^']|'')*)'\s*,\s*'((?:[^']|'')*)'"
@@ -275,6 +279,73 @@ try {
     Test-Case "Set-FileContentAtomic overwrites existing destination content" { (Get-Content -LiteralPath $Dst3 -Raw) -eq "updated content" }
     Test-Case "Set-FileContentAtomic leaves no leftover .tmp file behind" {
         -not (Get-ChildItem -Path $TestDir -Filter "dst3.txt.*.tmp" -File -ErrorAction SilentlyContinue)
+    }
+
+    # The final snapshot write has nothing behind it to retry, so a sharing violation from antivirus or
+    # the web server's ReadAllBytes used to lose the crawl's result. File.Replace ignores advisory locks
+    # off Windows, so the collision is simulated through the -ReplaceAction seam.
+    $Src4 = Join-Path $TestDir "src4.txt"
+    $Dst4 = Join-Path $TestDir "dst4.txt"
+    Set-Content -LiteralPath $Src4 -Value "after retry" -NoNewline
+    $script:ReplaceCalls = 0
+    Move-FileAtomic -SourcePath $Src4 -DestinationPath $Dst4 -InitialDelayMilliseconds 1 -ReplaceAction {
+        param($S, $D)
+        $script:ReplaceCalls++
+        if ($script:ReplaceCalls -le 2) { throw [System.IO.IOException]::new("The process cannot access the file because it is being used by another process.") }
+        [System.IO.File]::Replace($S, $D, [NullString]::Value)
+    }
+    Test-Case "Move-FileAtomic retries a sharing violation and then completes the swap" {
+        $script:ReplaceCalls -eq 3 -and (Get-Content -LiteralPath $Dst4 -Raw) -eq "after retry" -and -not (Test-Path -LiteralPath $Src4)
+    }
+    Test-Case "Move-FileAtomic retries an access-denied (pending delete) the same way" {
+        $Src5 = Join-Path $TestDir "src5.txt"; $Dst5 = Join-Path $TestDir "dst5.txt"
+        Set-Content -LiteralPath $Src5 -Value "x" -NoNewline
+        $script:ReplaceCalls = 0
+        Move-FileAtomic -SourcePath $Src5 -DestinationPath $Dst5 -InitialDelayMilliseconds 1 -ReplaceAction {
+            param($S, $D)
+            $script:ReplaceCalls++
+            if ($script:ReplaceCalls -eq 1) { throw [System.UnauthorizedAccessException]::new("Access to the path is denied.") }
+            [System.IO.File]::Replace($S, $D, [NullString]::Value)
+        }
+        $script:ReplaceCalls -eq 2 -and (Get-Content -LiteralPath $Dst5 -Raw) -eq "x"
+    }
+    Test-Case "Move-FileAtomic gives up after five attempts and rethrows the sharing violation" {
+        $Src6 = Join-Path $TestDir "src6.txt"; $Dst6 = Join-Path $TestDir "dst6.txt"
+        Set-Content -LiteralPath $Src6 -Value "x" -NoNewline
+        $script:ReplaceCalls = 0
+        $Threw = $false
+        try {
+            Move-FileAtomic -SourcePath $Src6 -DestinationPath $Dst6 -InitialDelayMilliseconds 1 -ReplaceAction {
+                $script:ReplaceCalls++
+                throw [System.IO.IOException]::new("sharing violation")
+            }
+        } catch { $Threw = $_.Exception.Message -match 'sharing violation' }
+        $Threw -and $script:ReplaceCalls -eq 5 -and (Test-Path -LiteralPath $Src6)
+    }
+    Test-Case "Move-FileAtomic does not retry an error that waiting cannot fix" {
+        $Src7 = Join-Path $TestDir "src7.txt"; $Dst7 = Join-Path $TestDir "dst7.txt"
+        Set-Content -LiteralPath $Src7 -Value "x" -NoNewline
+        $script:ReplaceCalls = 0
+        $Threw = $false
+        try {
+            Move-FileAtomic -SourcePath $Src7 -DestinationPath $Dst7 -InitialDelayMilliseconds 1 -ReplaceAction {
+                $script:ReplaceCalls++
+                throw [System.IO.FileNotFoundException]::new("gone")
+            }
+        } catch { $Threw = $true }
+        $Threw -and $script:ReplaceCalls -eq 1
+    }
+    Test-Case "Move-FileAtomic's real path retries: a .NET IOException wrapped by the method call is still seen" {
+        # File.Replace onto a destination that is a DIRECTORY throws a genuine IOException/Unauthorized
+        # from .NET itself, wrapped in MethodInvocationException - the shape the retry has to unwrap.
+        $Src8 = Join-Path $TestDir "src8.txt"; $Dst8 = Join-Path $TestDir "dst8dir"
+        Set-Content -LiteralPath $Src8 -Value "x" -NoNewline
+        New-Item -ItemType Directory -Path $Dst8 -Force | Out-Null
+        $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $Threw = $false
+        try { Move-FileAtomic -SourcePath $Src8 -DestinationPath $Dst8 -InitialDelayMilliseconds 20 } catch { $Threw = $true }
+        # 20+40+80+160 ms of back-off between five attempts: well over 250ms only if it retried.
+        $Threw -and $Clock.ElapsedMilliseconds -ge 250
     }
 } finally {
     Remove-Item -LiteralPath $TestDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -989,15 +1060,16 @@ Write-Host "`n--- 9. Placeholder nodes and crawl abort (FleetCrawl.ps1) ---" -Fo
 $NodeDataSrc = Get-Content -LiteralPath (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
 $FleetCrawlSrc = Get-Content -LiteralPath (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
 
-$RealInitMatch = [regex]::Match($NodeDataSrc, '(?s)\$NodeData\s*=\s*@\{(.*?)\n\}')
+# The real initializer is New-JunosNodeData (JunosParsers.ps1), which the worker calls - so its keys are
+# read from the object it builds rather than scraped from source.
 $PlaceholderMatch = [regex]::Match($FleetCrawlSrc, '(?s)function New-PlaceholderNodeLocal\s*\{(.*?)\n    \}')
 
-if (-not $RealInitMatch.Success -or -not $PlaceholderMatch.Success) {
-    Write-Host "[FAIL] Could not locate the \$NodeData initializer and/or New-PlaceholderNodeLocal - have they moved or been rewritten? (skipping parity test cases)" -ForegroundColor Red
+if ($NodeDataSrc -notmatch '\$NodeData = New-JunosNodeData -TargetIP \$TargetIP' -or -not $PlaceholderMatch.Success) {
+    Write-Host "[FAIL] Could not locate the worker's New-JunosNodeData call and/or New-PlaceholderNodeLocal - have they moved or been rewritten? (skipping parity test cases)" -ForegroundColor Red
     $script:Total++
 } else {
     $KeyRegex = [regex]'(?m)(?:^|;)\s*([A-Za-z][A-Za-z0-9]*)\s*='
-    $RealKeys = @($KeyRegex.Matches($RealInitMatch.Groups[1].Value) | ForEach-Object { $_.Groups[1].Value }) | Sort-Object -Unique
+    $RealKeys = @((New-JunosNodeData -TargetIP '192.0.2.1').Keys | ForEach-Object { [string]$_ }) | Sort-Object -Unique
     $PlaceholderKeys = @($KeyRegex.Matches($PlaceholderMatch.Groups[1].Value) | ForEach-Object { $_.Groups[1].Value }) |
         Where-Object { $_ -notin @('IP', 'Status', 'ScanErrorText') } | Sort-Object -Unique
 
@@ -1191,9 +1263,14 @@ return @{ Node = $Base; Logs = @() }
     Remove-Item -LiteralPath $AbortRetryDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# A batch killed mid-stream still parses, so the node used to come back ScanStatus="Ok".
+# A batch killed mid-stream still parses, so the node used to come back ScanStatus="Ok". Section 21
+# covers the other ways a session ends early; this is the timeout case, end to end.
 Test-Case "a timed-out batch that still produced output is flagged Partial, not Ok" {
-    $JunosNodeDataSrc -match '(?s)\$Result\.TimedOut[^\r\n]*\r?\n[^\r\n]*ScanStatus\s*=\s*"Partial"'
+    $TimedOutNode = ConvertFrom-JunosCapture -RawOutput "admin@sw> show version`nHostname: sw`nJunos: 21.4R3`n" -TargetIP '192.0.2.1' -TimedOut
+    $TimedOutNode.ScanStatus -eq 'Partial' -and $TimedOutNode.ScanError -match 'timed out' -and $TimedOutNode.Hostname -eq 'sw'
+}
+Test-Case "the worker hands the session's timeout and exit code to the parse that decides Partial" {
+    $JunosNodeDataSrc -match '-TimedOut:\$Result\.TimedOut -ExitCode \$Result\.ExitCode'
 }
 Test-Case "the retryable statuses exclude AuthFailed and Aborted" {
     if ($FleetCrawlSrc -notmatch '\$RetryableStatuses\s*=\s*@\(([^\)]*)\)') { throw "Could not find `$RetryableStatuses in FleetCrawl.ps1" }
@@ -2151,8 +2228,22 @@ Test-Case "R1: text with no header yields nothing rather than guessing at column
 # Interfaces[] identity is the physical port (R14), so the node-level array is what holds a unit whose
 # parent - irb, vme, me0 - never gets a row there at all.
 Test-Case "R1: the worker keeps a node-level array and mirrors each unit onto its parent's row" {
+    # Behavioural since the parse moved into ConvertFrom-JunosCapture: a unit on a physical port lands
+    # on that port's row AND in the node-level array; one on irb lands only in the node-level array.
+    $R1Raw = @"
+admin@sw> show interfaces terse
+Interface               Admin Link Proto    Local                 Remote
+ge-0/0/1                up    up
+ge-0/0/1.0              up    up   eth-switch
+irb                     up    up
+irb.10                  up    up   inet     10.10.0.1/24
+"@
+    $R1Node = ConvertFrom-JunosCapture -RawOutput $R1Raw -TargetIP '192.0.2.1'
+    $R1Port = @($R1Node.Interfaces | Where-Object { $_.Port -eq 'ge-0/0/1' })[0]
     $JunosNodeDataSrc -match '\$NodeData\.LogicalUnits = @\(ConvertFrom-JunosInterfacesTerse' -and
-        $JunosNodeDataSrc -match '\$NodeData\.Interfaces\[\$LogicalUnit\.Parent\]\.LogicalUnits \+= \$LogicalUnit'
+        @($R1Node.LogicalUnits).Count -eq 2 -and @($R1Port.LogicalUnits).Count -eq 1 -and
+        $R1Port.LogicalUnits[0].Family -eq 'eth-switch' -and $R1Port.LogicalUnits -is [array] -and
+        @($R1Node.LogicalUnits | Where-Object { $_.Parent -eq 'irb' }).Count -eq 1
 }
 
 Write-Host "`n--- 18. Phase 2 correctness (C1, C2, C4, C5) ---" -ForegroundColor Cyan
@@ -3035,6 +3126,411 @@ Test-Case "WebServer passes the context path into the scan runspace and Start-Ne
     $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
     $Web -match 'AddParameter\("AgentContextPath", \$AgentContextPath\)' -and $Start -match '\[switch\]\$AgentContext' -and
         ([regex]::Matches($Start, '-AgentContextPath \$AgentContextFile')).Count -eq 3
+}
+
+Write-Host "`n--- 22. Whole-capture parse, end to end (ConvertFrom-JunosCapture) ---" -ForegroundColor Cyan
+
+# Builds a raw stream the way the worker receives it: the two "set cli" lines, then every command of
+# the batch echoed behind the prompt (and, on a virtual chassis, behind a {master:N} line), then the
+# closing quit. Bodies are keyed by the exact command text the worker writes.
+function New-TestJunosCapture {
+    param(
+        [System.Collections.Specialized.OrderedDictionary]$Bodies,
+        [string]$Prompt = 'admin@SW1>',
+        [string]$Marker,
+        [switch]$NoQuit
+    )
+    $Pre = if ($Marker) { "$Marker`n" } else { '' }
+    $Sb = [System.Text.StringBuilder]::new()
+    [void]$Sb.Append("${Pre}$Prompt set cli screen-length 0`nScreen length set to 0`n")
+    [void]$Sb.Append("${Pre}$Prompt set cli screen-width 0`nScreen width set to 0`n")
+    foreach ($Cmd in $Bodies.Keys) {
+        [void]$Sb.Append("${Pre}$Prompt $Cmd`n$($Bodies[$Cmd])`n`n")
+    }
+    if (-not $NoQuit) { [void]$Sb.Append("${Pre}$Prompt quit`n") }
+    return $Sb.ToString()
+}
+
+# --- A two-member virtual chassis on an EVPN-capable ELS release, fpc1 master, with a breakout uplink.
+$VcBodies = [ordered]@{
+    'show version' = @'
+fpc0:
+--------------------------------------------------------------------------
+Hostname: SW1-OLDMASTER
+Model: ex4300-48p
+Junos: 18.4R3-S9.2
+
+fpc1:
+--------------------------------------------------------------------------
+Hostname: SW1
+Model: ex4300-48p
+Junos: 20.4R3-S4.8
+'@
+    'show virtual-chassis' = @'
+Preprovisioned Virtual Chassis
+Virtual Chassis ID: 1234.5678.9abc
+Virtual Chassis Mode: Enabled
+                                                Mstr           Mixed Route Neighbor List
+Member ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface
+0 (FPC 0)  Prsnt    PE3714100218 ex4300-48p     128   Backup       N  VC   1  vcp-255/1/0
+1 (FPC 1)  Prsnt    PE3714100219 ex4300-48p     128   Master*      N  VC   0  vcp-255/1/0
+'@
+    'show chassis hardware' = @'
+Hardware inventory:
+Item             Version  Part number  Serial number     Description
+Chassis                                NW0217450140      Virtual Chassis
+'@
+    'show route 0/0 exact' = @'
+inet.0: 12 destinations, 12 routes (12 active, 0 holddown, 0 hidden)
++ = Active Route, - = Last Active, * = Both
+
+0.0.0.0/0          *[Static/5] 1w2d 03:04:05
+                    >  to 10.10.0.254 via irb.10
+'@
+    'show interfaces terse' = @'
+Interface               Admin Link Proto    Local                 Remote
+ge-0/0/1                up    up
+ge-0/0/1.0              up    up   eth-switch
+ge-1/0/2                up    up
+ge-1/0/2.0              up    up   eth-switch
+xe-0/0/48:1             up    up
+xe-0/0/48:1.0           up    up   eth-switch
+irb                     up    up
+irb.10                  up    up   inet     10.10.0.1/24
+vcp-255/1/0             up    up
+'@
+    'show interfaces descriptions' = @'
+Interface       Admin Link Description
+ge-0/0/1        up    up   Desk-101
+xe-0/0/48:1     up    up   UPLINK-CORE
+'@
+    'show spanning-tree interface' = ''
+    'show spanning-tree bridge' = ''
+    'show poe interface' = @'
+Interface    Admin       Oper    Pair/mode  Max        Priority  Power          Class
+                                             power               consumption
+ge-0/0/1     Enabled     ON      2-pair     30.0W      Low       6.4W           4
+'@
+    'show dot1x interface detail' = ''
+    'show lldp neighbors detail' = @'
+LLDP Neighbor Information:
+Local Information:
+Index: 1 Time to live: 120 Time mark: Tue Sep  9 12:34:56 2026 Age: 15 secs
+Local Interface    : xe-0/0/48:1
+Parent Interface   : -
+Local Port ID      : 600
+Ageout Count       : 0
+
+Neighbour Information:
+Chassis type       : Mac address
+Chassis ID         : 00:11:22:33:44:55
+Port type          : Locally assigned
+Port ID            : xe-0/0/0
+System name        : CORE-SW
+
+System capabilities
+        Supported  : Bridge Router
+        Enabled    : Bridge Router
+
+Management address
+        Address Type  : IPv4(1)
+        Address       : 10.0.0.2
+'@
+    'show vlans extensive' = @'
+Routing instance: default-switch
+VLAN Name: DATA                           State: Active
+Tag: 10
+Interfaces: ge-0/0/1.0*,untagged,access
+            ge-1/0/2.0*,untagged,access
+            xe-0/0/48:1.0*,tagged,trunk
+'@
+    'show ethernet-switching table' = @'
+MAC flags (S - static MAC, D - dynamic MAC, L - locally learned, P - Persistent static
+           SE - statistics enabled, NM - non configured MAC, R - remote PE MAC, O - ovsdb MAC)
+
+Ethernet switching table : 4 entries, 4 learned
+Routing instance : default-switch
+   Vlan                MAC                 MAC         Age    Logical                NH        RTR
+   name                address             flags              interface              Index     ID
+   DATA                aa:bb:cc:00:00:01   DL            -    ge-0/0/1.0             0         0
+   DATA                aa:bb:cc:00:00:02   DLR           -    ge-1/0/2.0             0         0
+   DATA                aa:bb:cc:00:00:09   DL            -    xe-0/0/48:1.0          0         0
+   DATA                aa:bb:cc:00:00:0a   DR            -    esi.1797               1797      0
+'@
+    'show arp no-resolve expiration-time' = @'
+MAC Address       Address         Interface                Flags    TTE
+aa:bb:cc:00:00:01 10.10.0.50      irb.10 [ge-0/0/1.0]      none     1157
+aa:bb:cc:00:00:02 10.10.0.51      irb.10 [ge-1/0/2.0]      none     900
+Total entries: 2
+'@
+    'show system uptime' = @'
+fpc0:
+--------------------------------------------------------------------------
+Current time: 2026-08-28 09:15:22 UTC
+System booted: 2026-01-04 02:11:07 UTC (33w4d 07:04 ago)
+Last configured: 2026-08-01 12:00:00 UTC (4w0d 00:00 ago) by olduser
+
+fpc1:
+--------------------------------------------------------------------------
+Current time: 2026-08-28 09:15:22 UTC
+System booted: 2026-08-20 18:44:31 UTC (1w0d 14:30 ago)
+Last configured: 2026-08-01 12:00:00 UTC (4w0d 00:00 ago) by netops
+'@
+    'show chassis alarms' = 'No alarms currently active'
+    'show chassis routing-engine' = @'
+Routing Engine status:
+Slot 0:
+    Current state                  Backup
+    Memory utilization          20 percent
+    Idle                        90 percent
+Slot 1:
+    Current state                  Master
+    Memory utilization          35 percent
+    Idle                        75 percent
+'@
+    'show configuration | display set' = @'
+set system host-name SW1
+set interfaces ge-0/0/1 description Desk-101
+'@
+    'show interfaces extensive' = @'
+Physical interface: ge-0/0/1, Enabled, Physical link is Up
+  Description: Desk-101
+  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: 1000mbps, Auto-negotiation: Enabled
+  Last flapped   : 2026-08-20 18:50:00 UTC (1w0d 14:25 ago)
+
+Physical interface: xe-0/0/48:1, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 9216, Speed: 10Gbps
+  Last flapped   : Never
+'@
+}
+
+$VcRaw = New-TestJunosCapture -Bodies $VcBodies -Marker '{master:1}'
+$VcLog = [System.Collections.Generic.List[string]]::new()
+$VcNode = ConvertFrom-JunosCapture -RawOutput $VcRaw -TargetIP '10.10.0.1' -LogMessages $VcLog -ExitCode 0
+
+Test-Case "E2E VC: a complete capture is Ok, with every batch section attempted" {
+    $VcNode.ScanStatus -eq 'Ok' -and $null -eq $VcNode.ScanError -and
+        @($VcNode.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count
+}
+Test-Case "E2E VC: identity comes from the {master:1} member, not fpc0" {
+    $VcNode.Hostname -eq 'SW1' -and $VcNode.JunosVersion -eq '20.4R3-S4.8' -and
+        $VcNode.LastConfiguredBy -eq 'netops' -and $VcNode.UptimeSeconds -eq 657000 -and @($VcNode.FpcUptimes).Count -eq 2
+}
+Test-Case "E2E VC: {master:N} lines leave no trace in sections (config, captured list)" {
+    $VcNode.Configuration -notmatch 'master' -and $VcNode.Configuration -match '^set system host-name SW1' -and
+        @($VcNode.SectionsCaptured) -notcontains 'STP' -and @($VcNode.SectionsAttempted) -contains 'STP'
+}
+Test-Case "E2E VC: both members, the master flagged, and the master RE's health" {
+    @($VcNode.StackMembers).Count -eq 2 -and @($VcNode.StackMembers | Where-Object { $_.IsMaster }).FPC -eq '1' -and
+        $VcNode.MasterCpuUtilization -eq '25%' -and $VcNode.MasterMemoryUtilization -eq '35%' -and
+        $VcNode.Gateway -eq '10.10.0.254'
+}
+Test-Case "E2E VC: the breakout port keeps its ':N' channel everywhere it is named" {
+    $Ports = @($VcNode.Interfaces | ForEach-Object { $_.Port })
+    $Xe = @($VcNode.Interfaces | Where-Object { $_.Port -eq 'xe-0/0/48:1' })[0]
+    $Ports -contains 'xe-0/0/48:1' -and $Ports -notcontains 'xe-0/0/48' -and $Xe.Desc -eq 'UPLINK-CORE' -and
+        $Xe.Mtu -eq 9216 -and $Xe.LastFlappedState -eq 'Never' -and @($Xe.Vlans).Count -eq 1 -and $Xe.Vlans[0].Tagged -eq $true -and
+        @($VcNode.Neighbors).Count -eq 1 -and $VcNode.Neighbors[0].LocalPort -eq 'xe-0/0/48:1'
+}
+Test-Case "E2E VC: multi-letter EVPN flags (DL, DLR) are clients, not dropped rows" {
+    $Macs = @($VcNode.Clients | ForEach-Object { $_.MAC })
+    $Macs -contains 'aa:bb:cc:00:00:01' -and $Macs -contains 'aa:bb:cc:00:00:02' -and
+        @($VcNode.Clients | Where-Object { $_.Type -ne 'Dynamic' }).Count -eq 0
+}
+Test-Case "E2E VC: a MAC learned on the breakout UPLINK is not a phantom client" {
+    # The old regex cut "xe-0/0/48:1.0" to "xe-0/0/48", which is not the LLDP-facing port, so every MAC
+    # behind the core switch was reported as plugged into this one.
+    @($VcNode.Clients | Where-Object { $_.MAC -eq 'aa:bb:cc:00:00:09' -or $_.Port -match ':' }).Count -eq 0 -and
+        @($VcNode.MacTable | Where-Object { $_.Interface -eq 'xe-0/0/48:1.0' -and $_.Flags -eq 'DL' }).Count -eq 1
+}
+Test-Case "E2E VC: a remote (esi) EVPN entry is neither a client nor a phantom port" {
+    @($VcNode.Clients).Count -eq 2 -and @($VcNode.MacTable).Count -eq 3
+}
+Test-Case "E2E VC: the client join fills IP, VLAN tag and port description" {
+    $C = @($VcNode.Clients | Where-Object { $_.MAC -eq 'aa:bb:cc:00:00:01' })[0]
+    $C.IP -eq '10.10.0.50' -and $C.VLAN_Tag -eq 10 -and $C.VLAN_Name -eq 'DATA' -and $C.PortDesc -eq 'Desk-101' -and
+        $C.Port -eq 'ge-0/0/1.0' -and $C.Dot1x_State -eq 'Unknown'
+}
+Test-Case "E2E VC: per-port PoE, STP default and logical units land on the physical row" {
+    $Ge = @($VcNode.Interfaces | Where-Object { $_.Port -eq 'ge-0/0/1' })[0]
+    $Ge.PoE -eq 'ON (6.4W)' -and $Ge.PoeClass -eq '4' -and $Ge.STP -eq 'Unknown' -and
+        @($Ge.LogicalUnits).Count -eq 1 -and $Ge.LastFlappedSeconds -eq 656700
+}
+Test-Case "E2E VC: array-valued fields stay arrays, even with one element" {
+    $VcNode.Interfaces -is [array] -and $VcNode.Neighbors -is [array] -and $VcNode.Clients -is [array] -and
+        $VcNode.ArpEntries -is [array] -and $VcNode.MacTable -is [array] -and $VcNode.Alarms -is [array] -and
+        @($VcNode.Alarms).Count -eq 0 -and $VcNode.MedNeighbors -is [array] -and $VcNode.Vlans -is [array]
+}
+Test-Case "E2E VC: the node survives the JSON round-trip with its arrays intact" {
+    $Back = ConvertTo-Json -InputObject $VcNode -Depth 20 -Compress | ConvertFrom-Json
+    @($Back.Clients).Count -eq 2 -and @($Back.Interfaces).Count -eq 3 -and @($Back.ArpEntries).Count -eq 2 -and
+        $Back.ScanStatus -eq 'Ok'
+}
+Test-Case "E2E VC: nothing was logged for a clean capture" {
+    $VcLog.Count -eq 0
+}
+
+# --- Pre-ELS EX: no {master} marker, "Learned"/"Static" type words, flood and Router rows.
+$OldBodies = [ordered]@{}
+foreach ($Cmd in $VcBodies.Keys) { $OldBodies[$Cmd] = '' }
+$OldBodies['show version'] = "Hostname: EX-OLD`nModel: ex4200-48t`nJunos: 12.3R12.4"
+$OldBodies['show chassis hardware'] = @'
+Hardware inventory:
+Item             Version  Part number  Serial number     Description
+Chassis                                BP0208111234      EX4200-48T
+'@
+$OldBodies['show interfaces terse'] = @'
+Interface               Admin Link Proto    Local                 Remote
+ge-0/0/1                up    up
+ge-0/0/1.0              up    up   eth-switch
+ge-0/0/2                up    up
+ge-0/0/2.0              up    up   eth-switch
+ge-0/0/3                up    down
+ge-0/0/3.0              up    down eth-switch
+'@
+$OldBodies['show vlans extensive'] = @'
+VLAN: default, Created at: Tue May 11 18:16:05 2010
+802.1Q Tag: 1, Internal index: 3, Admin State: Enabled
+Number of interfaces: Tagged 0 (Active = 0), Untagged 3 (Active = 3)
+      ge-0/0/1.0*, untagged, access
+      ge-0/0/2.0*, untagged, access
+      ge-0/0/3.0, untagged, access
+'@
+$OldBodies['show ethernet-switching table'] = @'
+Ethernet-switching table: 5 entries, 2 learned, 0 persistent entries
+  VLAN              MAC address       Type         Age Interfaces
+  default           *                 Flood          - All-members
+  default           00:10:94:00:00:02 Learned        0 ge-0/0/1.0
+  default           00:10:94:00:00:03 Static         - ge-0/0/2.0
+  default           00:10:94:00:00:04 Learned     1:20 ge-0/0/3.0
+  default           00:10:94:00:00:05 Static         - Router
+'@
+$OldBodies['show arp no-resolve expiration-time'] = @'
+MAC Address       Address         Interface     Flags
+00:10:94:00:00:02 10.1.1.20       vlan.1        none
+'@
+$OldBodies['show chassis alarms'] = @'
+2 alarms currently active
+Alarm time               Class  Description
+2026-08-01 10:00:00 UTC  Major  FPC 0 PEM 1 Not Powered
+2026-08-01 10:00:05 UTC  Minor  Loss of communication with Backup RE
+'@
+$OldRaw = New-TestJunosCapture -Bodies $OldBodies -Prompt 'admin@EX-OLD>'
+$OldNode = ConvertFrom-JunosCapture -RawOutput $OldRaw -TargetIP '10.1.1.1' -ExitCode 0
+
+Test-Case "E2E pre-ELS: Learned and Static rows are parsed; flood and Router rows are not" {
+    @($OldNode.MacTable).Count -eq 3 -and
+        ((@($OldNode.MacTable | ForEach-Object { $_.Flags }) | Sort-Object -Unique) -join ',') -eq 'Learned,Static'
+}
+Test-Case "E2E pre-ELS: Learned is Dynamic and Static is Static/Other on the client rows" {
+    $ByMac = @{}; foreach ($C in $OldNode.Clients) { $ByMac[$C.MAC] = $C }
+    @($OldNode.Clients).Count -eq 3 -and $ByMac['00:10:94:00:00:02'].Type -eq 'Dynamic' -and
+        $ByMac['00:10:94:00:00:04'].Type -eq 'Dynamic' -and $ByMac['00:10:94:00:00:03'].Type -eq 'Static/Other' -and
+        $ByMac['00:10:94:00:00:02'].IP -eq '10.1.1.20' -and $ByMac['00:10:94:00:00:02'].VLAN_Tag -eq 1
+}
+Test-Case "E2E pre-ELS: no 'members' phantom interface from the flood row's All-members" {
+    @($OldNode.MacTable | Where-Object { $_.Interface -match 'members' }).Count -eq 0
+}
+Test-Case "E2E pre-ELS: a standalone box falls back to the chassis row, and alarms are read" {
+    @($OldNode.StackMembers).Count -eq 1 -and @($OldNode.StackMembers)[0].Role -eq 'Standalone' -and
+        @($OldNode.StackMembers)[0].Model -eq 'EX4200-48T' -and @($OldNode.Alarms).Count -eq 2 -and
+        $OldNode.Hostname -eq 'EX-OLD' -and $OldNode.ScanStatus -eq 'Ok'
+}
+
+# --- Truncated streams: the session dies and the text simply stops. No error is reported anywhere.
+$CutAt = $VcRaw.IndexOf('aa:bb:cc:00:00:02')
+$TruncRaw = $VcRaw.Substring(0, $CutAt)
+$TruncLog = [System.Collections.Generic.List[string]]::new()
+$TruncNode = ConvertFrom-JunosCapture -RawOutput $TruncRaw -TargetIP '10.10.0.1' -LogMessages $TruncLog -ExitCode 255
+
+Test-Case "E2E truncated: a stream cut mid-batch is Partial, not Ok" {
+    $TruncNode.ScanStatus -eq 'Partial'
+}
+Test-Case "E2E truncated: ScanError names the exit code and the sections never reached" {
+    $TruncNode.ScanError -match 'ssh exit=255' -and $TruncNode.ScanError -match 'ARP_TABLE' -and
+        $TruncNode.ScanError -match 'INTERFACES_EXT' -and $TruncNode.ScanError -notmatch 'MAC_TABLE'
+}
+Test-Case "E2E truncated: SectionsAttempted stops where the stream did, and SectionErrors stays for refusals" {
+    @($TruncNode.SectionsAttempted) -contains 'MAC_TABLE' -and @($TruncNode.SectionsAttempted) -notcontains 'ARP_TABLE' -and
+        $TruncNode.SectionErrors.Count -eq 0
+}
+Test-Case "E2E truncated: what arrived before the cut is still parsed" {
+    $TruncNode.Hostname -eq 'SW1' -and @($TruncNode.Clients).Count -eq 1 -and $TruncNode.Clients[0].MAC -eq 'aa:bb:cc:00:00:01' -and
+        $TruncNode.Clients[0].IP -eq 'Unknown' -and $TruncNode.Configuration -eq 'Unknown'
+}
+Test-Case "E2E truncated: the verdict is logged for the worker to write" {
+    @($TruncLog | Where-Object { $_ -match '^PARTIAL: ' }).Count -eq 1
+}
+
+# Cut inside the LAST command's output: every section was echoed, so only the missing quit says so.
+$LastCut = $VcRaw.Substring(0, $VcRaw.IndexOf('Physical interface: xe-0/0/48:1'))
+Test-Case "E2E truncated: cut inside the final section with ssh exit 255 is Partial" {
+    $N = ConvertFrom-JunosCapture -RawOutput $LastCut -TargetIP '10.10.0.1' -ExitCode 255
+    $N.ScanStatus -eq 'Partial' -and $N.ScanError -match 'quit' -and @($N.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count
+}
+Test-Case "E2E: a missing quit echo alone (exit 0 or unknown) is not called Partial" {
+    # Whether every release echoes the quit is unverified, and a false Partial retries the whole fleet.
+    $NoQuitRaw = New-TestJunosCapture -Bodies $VcBodies -Marker '{master:1}' -NoQuit
+    (ConvertFrom-JunosCapture -RawOutput $NoQuitRaw -TargetIP '10.10.0.1' -ExitCode 0).ScanStatus -eq 'Ok' -and
+        (ConvertFrom-JunosCapture -RawOutput $NoQuitRaw -TargetIP '10.10.0.1').ScanStatus -eq 'Ok'
+}
+Test-Case "E2E: a complete capture with a non-zero exit after the quit is still Ok" {
+    (ConvertFrom-JunosCapture -RawOutput $VcRaw -TargetIP '10.10.0.1' -ExitCode 255).ScanStatus -eq 'Ok'
+}
+Test-Case "E2E: CRLF and LF streams parse identically" {
+    $Crlf = ConvertFrom-JunosCapture -RawOutput ($VcRaw -replace "`n", "`r`n") -TargetIP '10.10.0.1' -ExitCode 0
+    $Crlf.ScanStatus -eq 'Ok' -and @($Crlf.Clients).Count -eq 2 -and $Crlf.Hostname -eq 'SW1'
+}
+Test-Case "the worker no longer carries its own copy of the parse" {
+    $WorkerOnly = Get-Content -LiteralPath (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
+    $WorkerOnly -match 'ConvertFrom-JunosCapture -RawOutput \$RawOutput' -and
+        $WorkerOnly -notmatch '\$DataDict\s*=' -and $WorkerOnly -notmatch '\$RawMacs' -and
+        $WorkerOnly -match '\. \(Join-Path \$WorkerScriptDir "JunosParsers\.ps1"\)'
+}
+
+# --- FleetCrawl treats a truncated session like any other Partial: retried, and kept if retries fail.
+$TruncCrawlDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_trunc_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $TruncCrawlDir -Force | Out-Null
+try {
+    [System.IO.File]::WriteAllText((Join-Path $TruncCrawlDir 'full.txt'), $VcRaw)
+    [System.IO.File]::WriteAllText((Join-Path $TruncCrawlDir 'trunc.txt'), $TruncRaw)
+    $TruncWorker = Join-Path $TruncCrawlDir 'TruncWorker.ps1'
+    $ParsersLiteral = (Join-Path $LibDir 'JunosParsers.ps1') -replace "'", "''"
+    Set-Content -LiteralPath $TruncWorker -Encoding utf8 -Value (@'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
+. '__PARSERS__'
+$AttemptDir = Join-Path $PSScriptRoot 'attempts'
+if (-not (Test-Path $AttemptDir)) { New-Item -ItemType Directory -Path $AttemptDir -Force | Out-Null }
+$Attempt = @(Get-ChildItem -LiteralPath $AttemptDir -Filter "$TargetIP`_*" -ErrorAction SilentlyContinue).Count + 1
+New-Item -ItemType File -Path (Join-Path $AttemptDir "$TargetIP`_$Attempt") -Force | Out-Null
+# .1 dies mid-batch once, then completes; .2 dies mid-batch every time.
+$File = if ($TargetIP -eq '10.8.0.1' -and $Attempt -gt 1) { 'full.txt' } else { 'trunc.txt' }
+$Raw = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $File))
+$Exit = if ($File -eq 'full.txt') { 0 } else { 255 }
+$Node = ConvertFrom-JunosCapture -RawOutput $Raw -TargetIP $TargetIP -ExitCode $Exit
+return @{ Node = $Node; Logs = @() }
+'@ -replace '__PARSERS__', $ParsersLiteral)
+
+    $TruncCrawlA = Invoke-FleetCrawl -StartIP '10.8.0.1' -AllowedScopes @('10.8.0.') -MaxConcurrent 2 `
+        -WorkerPath $TruncWorker -Username 'u' -Password 'p' -SnapshotDir $TruncCrawlDir -ProgressTable @{} 3>$null 6>$null
+    $TruncCrawlB = Invoke-FleetCrawl -StartIP '10.8.0.2' -AllowedScopes @('10.8.0.') -MaxConcurrent 2 `
+        -WorkerPath $TruncWorker -Username 'u' -Password 'p' -SnapshotDir $TruncCrawlDir -ProgressTable @{} 3>$null 6>$null
+    function Get-TruncAttemptCount { param([string]$IP)
+        @(Get-ChildItem -LiteralPath (Join-Path $TruncCrawlDir 'attempts') -Filter "$IP`_*" -ErrorAction SilentlyContinue).Count
+    }
+
+    Test-Case "FleetCrawl: a session that ended early is retried, and the complete retry is what is kept" {
+        $Nodes = @($TruncCrawlA.Topology | Where-Object { $_.DeviceIP -eq '10.8.0.1' })
+        (Get-TruncAttemptCount '10.8.0.1') -eq 2 -and $Nodes.Count -eq 1 -and $Nodes[0].ScanStatus -eq 'Ok' -and
+            @($Nodes[0].Clients).Count -eq 2
+    }
+    Test-Case "FleetCrawl: a device that ends early every time stops at the cap and keeps its Partial data" {
+        $Nodes = @($TruncCrawlB.Topology | Where-Object { $_.DeviceIP -eq '10.8.0.2' })
+        (Get-TruncAttemptCount '10.8.0.2') -eq 2 -and $Nodes.Count -eq 1 -and $Nodes[0].ScanStatus -eq 'Partial' -and
+            $Nodes[0].Hostname -eq 'SW1' -and $Nodes[0].ScanError -match 'ssh exit=255'
+    }
+} finally {
+    Remove-Item -LiteralPath $TruncCrawlDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan

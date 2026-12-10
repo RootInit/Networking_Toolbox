@@ -107,7 +107,9 @@ test('micro-topologies are byte-identical between two imports of the module', as
 // The shape contract: a consumer written against a real snapshot must read these unchanged. Checked
 // against the worker's own initializers rather than against the generator, which omits fields itself.
 test('every node and interface key exists in the worker initializers', () => {
-    const worker = fs.readFileSync(path.join(ROOT, 'lib', 'Get-JunosNodeData.ps1'), 'utf8');
+    // Both initializers moved with the parse into JunosParsers.ps1 (New-JunosNodeData and
+    // ConvertFrom-JunosCapture); the worker calls them, so they are still the worker's shape.
+    const worker = fs.readFileSync(path.join(ROOT, 'lib', 'JunosParsers.ps1'), 'utf8');
     // Both initializers are one hashtable literal ending on a line with a bare closing brace, so the
     // key set can be read from the source rather than restated here and left to rot.
     const blockAfter = (marker) => {
@@ -119,7 +121,7 @@ test('every node and interface key exists in the worker initializers', () => {
         const block = worker.slice(start, end);
         return new Set([...block.matchAll(/(?:^|[{;\s])([A-Z]\w+)\s*=/gm)].map(m => m[1]));
     };
-    const nodeKeys = blockAfter('$NodeData = @{');
+    const nodeKeys = blockAfter('    return @{\n        DeviceIP = $TargetIP');
     const rowKeys = blockAfter('                $NodeData.Interfaces[$p] = @{');
     // Guard against a regex that silently matched nothing: these counts only ever grow.
     assert.ok(nodeKeys.size > 20, `only ${nodeKeys.size} node keys read from the worker`);

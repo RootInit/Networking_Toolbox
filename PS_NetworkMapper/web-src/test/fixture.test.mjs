@@ -177,9 +177,10 @@ test('failed scans appear as placeholder nodes carrying a status and an error', 
 
 // A key the crawler always writes but the fixture omits reaches the UI as `undefined`.
 test('fixture devices carry every key Get-JunosNodeData.ps1 initializes', () => {
-    const source = fs.readFileSync(path.join(ROOT, 'lib', 'Get-JunosNodeData.ps1'), 'utf8');
-    const init = source.match(/\$NodeData = @\{([\s\S]*?)\n\}/);
-    assert.ok(init, 'could not locate the $NodeData initializer - has it moved?');
+    // The initializer is New-JunosNodeData in JunosParsers.ps1, which the worker calls.
+    const source = fs.readFileSync(path.join(ROOT, 'lib', 'JunosParsers.ps1'), 'utf8');
+    const init = source.match(/function New-JunosNodeData \{[\s\S]*?return @\{([\s\S]*?)\n    \}/);
+    assert.ok(init, 'could not locate the New-JunosNodeData initializer - has it moved?');
     const expected = [...init[1].matchAll(/(?:^|;)\s*([A-Za-z][A-Za-z0-9]*)\s*=/gm)].map(m => m[1]).sort();
     assert.ok(expected.length > 10, `only found ${expected.length} keys`);
     for (const device of [topology.find(d => d.ScanStatus === 'Ok'), topology.find(d => d.ScanStatus !== 'Ok')]) {
@@ -552,7 +553,8 @@ test('a --out that is not a Network_Maps directory writes no Configuration.json'
 const ACCESS_ROW_GAP = [];
 
 function interfaceInitializerKeys() {
-    const source = fs.readFileSync(path.join(ROOT, 'lib', 'Get-JunosNodeData.ps1'), 'utf8');
+    // In ConvertFrom-JunosCapture (JunosParsers.ps1) since the worker's parse moved there.
+    const source = fs.readFileSync(path.join(ROOT, 'lib', 'JunosParsers.ps1'), 'utf8');
     // Anchored on the opening line's own indentation via a backreference, NOT on a brace at column
     // zero: this initializer's closing brace is indented 16 spaces, so the device-level test's
     // regex matches nothing here and its length guard would be what fired.
@@ -1282,7 +1284,8 @@ test('a non-master member reboots on its own, leaving the device-level uptime un
 // (the worker asks for the largest command last), and dropping a section must drop what it supplies
 // - otherwise the fixture asserts a state no switch can produce.
 test('R15: captured-section lists are real, tail-truncated, and consistent with the data present', () => {
-    const source = fs.readFileSync(path.join(ROOT, 'lib', 'Get-JunosNodeData.ps1'), 'utf8');
+    // The section splitter is Split-JunosCaptureSections in JunosParsers.ps1, which the worker calls.
+    const source = fs.readFileSync(path.join(ROOT, 'lib', 'JunosParsers.ps1'), 'utf8');
     const workerKeys = new Set([...source.matchAll(/\$DataDict\["([A-Z0-9_]+)"\]/g)].map(m => m[1]));
     assert.ok(workerKeys.size > 10, `only found ${workerKeys.size} DataDict keys in the worker`);
 
