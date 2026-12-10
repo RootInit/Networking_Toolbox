@@ -562,7 +562,8 @@ function Invoke-RescanStatusAction {
 function Invoke-ScanNetworkAction {
     param($Response, [string]$Body, [string]$WorkerPath, [string]$JunosUsername, [string]$JunosPassword,
           [string]$MaxConcurrent, [string[]]$AllowedScopes, [string]$SnapshotDir,
-          [byte[]]$EncKey, [byte[]]$MacKey, [byte[]]$Salt, [int]$Iterations)
+          [byte[]]$EncKey, [byte[]]$MacKey, [byte[]]$Salt, [int]$Iterations,
+          [string]$AgentContextPath, [object[]]$AgentContextLocations)
 
     if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
         Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No Juniper login configured - set it in the Settings tab, then try again." }
@@ -625,6 +626,9 @@ function Invoke-ScanNetworkAction {
         AddParameter("ProgressTable", $ProgressTable).
         AddParameter("DebugLogPath", $DebugLogPath)
     if ($EncKey) { $PS.AddParameter("EncKey", $EncKey).AddParameter("MacKey", $MacKey).AddParameter("Salt", $Salt).AddParameter("Iterations", $Iterations) | Out-Null }
+    # Start-NetworkMapper.ps1 -AgentContext: FleetCrawl.ps1 (the runspace's startup script) loads
+    # AgentExport.ps1 and rewrites the context after the final snapshot write.
+    if ($AgentContextPath) { $PS.AddParameter("AgentContextPath", $AgentContextPath).AddParameter("AgentContextLocations", @($AgentContextLocations)) | Out-Null }
 
     # A fresh runspace doesn't inherit Invoke-FleetCrawl's definition from this session.
     $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -887,6 +891,8 @@ function Invoke-SaveConfigAction {
         if ($null -ne $NewScopes) {
             $script:AllowedScopes = $NewScopes
         }
+        # Locations only, for the AI agent context written after the next web-triggered scan.
+        $script:AgentContextLocations = @($Parsed.devices)
 
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = "saved" }
     } catch {
@@ -958,7 +964,10 @@ function Start-MapperWebServer {
         [int]$Iterations,
         [int]$Port = 8787,
         # Optional - Write-MapperDebugLog no-ops without it rather than failing to start.
-        [AllowNull()][AllowEmptyString()][string]$DebugLogPath
+        [AllowNull()][AllowEmptyString()][string]$DebugLogPath,
+        # Optional - when set, web-triggered scans also rewrite the AI agent context file here.
+        [AllowNull()][AllowEmptyString()][string]$AgentContextPath,
+        [object[]]$AgentContextLocations = @()
     )
 
     # Must precede anything that can fail: Write-MapperDebugLog is a no-op until this is set.
@@ -1002,6 +1011,8 @@ function Start-MapperWebServer {
     $script:JunosUsername = $JunosUsername
     $script:JunosPassword = $JunosPassword
     $script:AllowedScopes = $AllowedScopes
+    $script:AgentContextPath = $AgentContextPath
+    $script:AgentContextLocations = @($AgentContextLocations)
 
     # The SSH launch must reuse the engine running this process - see Get-PowerShellEnginePath.
     $PowerShellExePath = Get-PowerShellEnginePath
@@ -1107,7 +1118,7 @@ function Start-MapperWebServer {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
-                        Invoke-ScanNetworkAction -Response $Response -Body $Body -WorkerPath $WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $script:AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations $Iterations
+                        Invoke-ScanNetworkAction -Response $Response -Body $Body -WorkerPath $WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $script:AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations $Iterations -AgentContextPath $script:AgentContextPath -AgentContextLocations $script:AgentContextLocations
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/scan-network/status") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {

@@ -2701,6 +2701,342 @@ Test-Case "a placeholder node's uptime is null, never zero" {
     $FleetCrawlSrc -match 'UptimeSeconds = \$null; FpcUptimes = @\(\)'
 }
 
+# The AI-agent CLI's library. Everything below runs against small synthetic topologies built here, so
+# the suite needs no fixture files; Export-NetworkDiagnostics.ps1 itself is run end to end.
+Write-Host "`n--- 21. AI agent export (AgentExport.ps1 / Export-NetworkDiagnostics.ps1) ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'AgentExport.ps1')
+
+# --- redaction
+$AgSecretConfig = @"
+set system host-name sw1
+set system root-authentication encrypted-password "`$6`$abc`$def"
+set system root-authentication plain-text-password
+set system radius-server 10.0.0.5 secret "`$9`$QwErTy"
+set snmp community s3cretcomm authorization read-only
+set protocols ospf area 0 interface vlan.10 authentication md5 1 key "`$9`$md5hash"
+set protocols isis interface ge-0/0/0 level 2 hello-authentication-key "`$9`$xyz"
+set security ike policy p1 pre-shared-key ascii-text "plainpsk"
+set protocols vrrp simple-password hunter2
+set protocols bgp group g authentication-key plainbgp
+set protocols vrrp authentication md5 2 key plainmd5
+set access radius-server 10.0.0.6 authentication-key sharedkey1
+set interfaces ge-0/0/1 description "printer room"
+"@
+$AgRedacted = Protect-AgentConfigText $AgSecretConfig
+Test-Case "redaction removes every secret value and hash from config text" {
+    $AgRedacted -notmatch 'QwErTy|s3cretcomm|md5hash|plainpsk|hunter2|sharedkey1|plainbgp|plainmd5|abc|\$9\$|\$6\$|\$1\$|\$5\$'
+}
+Test-Case "redaction keeps the keyword (so the agent sees a secret is configured) and leaves other lines intact" {
+    $AgRedacted -match 'secret "<REDACTED>"' -and $AgRedacted -match 'community "<REDACTED>" authorization read-only' -and
+        $AgRedacted -match 'set interfaces ge-0/0/1 description "printer room"' -and
+        $AgRedacted -match '(?m)^set system root-authentication plain-text-password\r?$'
+}
+Test-Case "a bare 'plain-text-password' does not swallow the next line" {
+    $Out = Protect-AgentConfigText "set system root-authentication plain-text-password`nset system host-name keepme"
+    $Out -match 'host-name keepme'
+}
+Test-Case "Get-AgentRelevantConfig output is redacted in every mode" {
+    $R = Get-AgentRelevantConfig -Text $AgSecretConfig -Mode Full
+    $V = Get-AgentRelevantConfig -Text $AgSecretConfig -Mode Relevant
+    $R.text -notmatch 'QwErTy|sharedkey1|plainpsk' -and $V.text -notmatch 'QwErTy|sharedkey1' -and $V.text -notmatch 'set system'
+}
+Test-Case "Relevant config filters interface stanzas to the selected ports" {
+    $Ports = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [void]$Ports.Add('ge-0/0/1')
+    $Txt = "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members PRN`nset interfaces ge-0/0/2 description other`nset vlans PRN vlan-id 400`nset protocols dot1x authenticator interface ge-0/0/2`nset protocols dot1x authenticator interface ge-0/0/1"
+    $R = Get-AgentRelevantConfig -Text $Txt -Mode Relevant -Ports $Ports -VlanNames $null
+    $R.text -match 'ge-0/0/1 unit 0' -and $R.text -notmatch 'ge-0/0/2' -and $R.text -match 'vlans PRN'
+}
+
+# --- as-list normalization (snapshot serialization quirks)
+Test-Case "ConvertTo-AgentList: null is an empty list, not a one-item list" { @(ConvertTo-AgentList $null).Count -eq 0 }
+Test-Case "ConvertTo-AgentList: a bare object (single item) becomes a one-item list" {
+    @(ConvertTo-AgentList @{ Port = 'ge-0/0/1' }).Count -eq 1 -and @(ConvertTo-AgentList ([PSCustomObject]@{ A = 1 })).Count -eq 1
+}
+Test-Case "ConvertTo-AgentList: a Dictionary[string,object] (5.1 JavaScriptSerializer node) is one item" {
+    $D = New-Object 'System.Collections.Generic.Dictionary[string,object]'; $D['Port'] = 'x'
+    @(ConvertTo-AgentList $D).Count -eq 1
+}
+Test-Case "ConvertTo-AgentList: arrays pass through with null members dropped; a string stays one item" {
+    @(ConvertTo-AgentList @(1, $null, 2)).Count -eq 2 -and @(ConvertTo-AgentList 'abc').Count -eq 1 -and @(ConvertTo-AgentList @()).Count -eq 0
+}
+
+# --- MAC normalization
+Test-Case "MAC formats all normalize to the same key" {
+    $Keys = @('AA:BB:CC:DD:EE:FF', 'aa-bb-cc-dd-ee-ff', 'aabb.ccdd.eeff', 'AABBCCDDEEFF', ' aa:bb:cc:dd:ee:ff ') | ForEach-Object { ConvertTo-AgentMacKey $_ }
+    @($Keys | Select-Object -Unique).Count -eq 1 -and $Keys[0] -eq 'aabbccddeeff' -and (ConvertTo-AgentMac 'AABB.CCDD.EEFF') -eq 'aa:bb:cc:dd:ee:ff'
+}
+Test-Case "MAC prefixes are accepted; junk is rejected" {
+    (ConvertTo-AgentMacKey 'F8:0D:AC') -eq 'f80dac' -and $null -eq (ConvertTo-AgentMacKey 'Unknown') -and
+        $null -eq (ConvertTo-AgentMacKey 'printer') -and $null -eq (ConvertTo-AgentMacKey 'aa:bb') -and $null -eq (ConvertTo-AgentMacKey 'aa:bb:cc:dd:ee:ff:00')
+}
+
+# --- OUI extraction
+Test-Case "OUI extraction reads quoted, bare-identifier, bare-number and exponent keys, and escapes" {
+    $Txt = 'var x=1;window.OUI_DATABASE={"286FB9":"Nokia Shanghai Bell Co., Ltd.",E80AB9:"Cisco Systems, Inc",480033:"Numeric Key Co",983e3:"Exponent Key Co","00AA01":"Quote \"Inc\" Ltd"};var y=2;'
+    $Db = ConvertFrom-AgentOuiText -Text $Txt
+    $Db.Count -eq 5 -and $Db['286FB9'] -eq 'Nokia Shanghai Bell Co., Ltd.' -and $Db['E80AB9'] -eq 'Cisco Systems, Inc' -and
+        $Db['480033'] -eq 'Numeric Key Co' -and $Db['983000'] -eq 'Exponent Key Co' -and $Db['00AA01'] -eq 'Quote "Inc" Ltd'
+}
+Test-Case "the shipped OUI database parses to (nearly) every entry, from the built viewer or oui-data.js" {
+    (Get-AgentOuiDatabase).Count -gt 39000
+}
+Test-Case "vendor lookup: HP Inc. is a printer candidate, Brother is category Printer, a randomized MAC has no vendor" {
+    $Hp = Get-AgentVendorInfo 'F8:0D:AC:11:22:33'
+    $Br = Get-AgentVendorInfo 'B0-7C-8E-11-22-33'
+    $Rnd = Get-AgentVendorInfo 'aa:bb:cc:11:22:33'
+    $Hp.vendor -eq 'HP Inc.' -and $Hp.printerVendor -and $Br.category -eq 'Printer' -and $Br.printerVendor -and
+        $null -eq $Rnd.vendor -and $Rnd.category -eq 'LocallyAdministered'
+}
+
+# --- synthetic fleet: A - B - C chain, plus A - D - C where D's link to C is STP-blocking
+function New-AgTestPort {
+    param([string]$Port, [string]$Link = 'up', [string]$Stp = 'FWD', $Vlans = @(), [string]$Desc = 'Unknown', $InputErrors = @{ Errors = 0; Drops = 0 })
+    return @{ Port = $Port; Admin = 'up'; Link = $Link; Desc = $Desc; STP = $Stp; Mtu = 1514; SpeedNegotiated = '1000 Mbps'
+        InputErrors = $InputErrors; OutputErrors = @{ Errors = 0; Drops = 0 }; Vlans = $Vlans; LastFlappedSeconds = 900000; CarrierTransitions = 1
+        BpduError = 'None'; LoopDetectPduError = 'None'; ActiveAlarms = 'None'; ActiveDefects = 'None'; Dot1x = $null; Bundle = $null }
+}
+function New-AgTestNode {
+    param([string]$Ip, [string]$Name, $Ports, $Neighbors, $Clients = $null, [string]$Config = 'set system host-name x', $Uptime = 1000000)
+    return @{ DeviceIP = $Ip; Hostname = $Name; JunosVersion = '22.4R3'; ScanStatus = 'Ok'; Gateway = '10.0.0.254'
+        StackMembers = @{ FPC = '0'; Model = 'EX4100-48P'; Serial = "SER-$Name"; Role = 'Standalone'; Status = 'Prsnt'; IsMaster = $true }
+        Interfaces = $Ports; Neighbors = $Neighbors; Clients = $Clients; MacTable = $null; ArpEntries = $null; MedNeighbors = $null
+        Vlans = @(@{ Name = 'MGMT'; Tag = 10; Interfaces = @() }, @{ Name = 'PRN'; Tag = 400; Interfaces = @() })
+        SectionsCaptured = @('VLANS', 'LLDP', 'INTERFACES_EXT', 'MAC_TABLE'); SectionsAttempted = @('VLANS', 'LLDP', 'INTERFACES_EXT', 'MAC_TABLE', 'POE'); SectionErrors = @{}
+        StpBridge = @{ Scope = 'instance 0'; RootId = '4096.02:00:00:00:00:03'; BridgeId = "32768.02:00:00:00:00:$($Ip.Split('.')[3].PadLeft(2,'0'))" }
+        DefaultRoute = @{ NextHop = '10.0.0.254' }; LogicalUnits = @{ Parent = 'vme'; Unit = 0; Family = 'inet'; LocalAddress = "$Ip/24"; Admin = 'up'; Link = 'up' }
+        Configuration = $Config; UptimeSeconds = $Uptime; Uptime = '2026-01-01 00:00:00 UTC'; Alarms = $null; MasterCpuUtilization = '10%' }
+}
+function New-AgTestNeighbor { param($Local, $Remote, $Name, $Ip) @{ LocalPort = $Local; RemotePort = $Remote; Hostname = $Name; ManagementIP = $Ip; Description = 'Juniper Networks'; Reachable = $true } }
+$AgVTrunk = @(@{ Name = 'MGMT'; Tag = 10; Tagged = $false; Mode = 'trunk' }, @{ Name = 'PRN'; Tag = 400; Tagged = $true; Mode = 'trunk' })
+$AgVMgmtOnly = @(@{ Name = 'MGMT'; Tag = 10; Tagged = $false; Mode = 'trunk' })
+$AgVPrn = @(@{ Name = 'PRN'; Tag = 400; Tagged = $false; Mode = 'access' })
+$AgTopology = @(
+    (New-AgTestNode '10.0.0.1' 'swa.example.net' @(
+        (New-AgTestPort 'ge-0/0/1' -Vlans $AgVPrn -Desc 'HP printer'),
+        (New-AgTestPort 'ge-0/0/2' -Vlans $AgVPrn -InputErrors $null),
+        (New-AgTestPort 'xe-0/1/0' -Vlans $AgVTrunk),
+        (New-AgTestPort 'xe-0/1/1' -Vlans $AgVTrunk)
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/1/0' 'swb.example.net' '10.0.0.2'), (New-AgTestNeighbor 'xe-0/1/1' 'xe-0/1/0' 'swd.example.net' '10.0.0.4')) `
+      @{ IP = '10.0.4.50'; MAC = 'f8:0d:ac:11:22:33'; Port = 'ge-0/0/1.0'; VLAN_Name = 'PRN'; VLAN_Tag = 400; Dot1x_User = 'Unknown'; Dot1x_State = 'Unknown' } `
+      -Config $AgSecretConfig),
+    (New-AgTestNode '10.0.0.2' 'swb.example.net' @(
+        (New-AgTestPort 'xe-0/1/0' -Vlans $AgVTrunk),
+        (New-AgTestPort 'xe-0/1/1' -Vlans $AgVMgmtOnly)
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/1/0' 'swa.example.net' '10.0.0.1'), (New-AgTestNeighbor 'xe-0/1/1' 'xe-0/1/0' 'swc' '10.0.0.3'))),
+    (New-AgTestNode '10.0.0.3' 'swc.example.net' @(
+        (New-AgTestPort 'xe-0/1/0' -Vlans $AgVTrunk),
+        (New-AgTestPort 'xe-0/1/1' -Vlans $AgVTrunk -Stp 'BLK'),
+        (New-AgTestPort 'ge-0/0/5' -Vlans $AgVPrn)
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/1/1' 'swb.example.net' '10.0.0.2'), (New-AgTestNeighbor 'xe-0/1/1' 'xe-0/1/1' 'swd.example.net' '10.0.0.4')) `
+      @{ IP = '10.0.4.60'; MAC = 'aa:bb:cc:00:00:60'; Port = 'ge-0/0/5.0'; VLAN_Name = 'PRN'; VLAN_Tag = 400 }),
+    (New-AgTestNode '10.0.0.4' 'swd.example.net' @(
+        (New-AgTestPort 'xe-0/1/0' -Vlans $AgVTrunk),
+        (New-AgTestPort 'xe-0/1/1' -Vlans $AgVTrunk)
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/1/1' 'swa.example.net' '10.0.0.1'), (New-AgTestNeighbor 'xe-0/1/1' 'xe-0/1/1' 'swc.example.net' '10.0.0.3'))),
+    (New-AgTestNode '10.0.0.9' 'island.example.net' @((New-AgTestPort 'ge-0/0/1')) $null)
+)
+$AgIndex = New-AgentFleetIndex -Topology $AgTopology
+$AgA = $AgIndex.ByIp['10.0.0.1']; $AgC = $AgIndex.ByIp['10.0.0.3']
+
+Test-Case "LLDP links: both directions of one cable merge into one two-sided link" {
+    $AB = @($AgIndex.Links | Where-Object { ($_.A.IP -eq '10.0.0.1' -and $_.B.IP -eq '10.0.0.2') -or ($_.A.IP -eq '10.0.0.2' -and $_.B.IP -eq '10.0.0.1') })
+    $AgIndex.Links.Count -eq 4 -and $AB.Count -eq 1 -and $null -ne $AB[0].FromA -and $null -ne $AB[0].FromB
+}
+Test-Case "a neighbor named by short hostname (no domain) still resolves to the scanned device" {
+    $BC = @($AgIndex.Links | Where-Object { $_.A.IP -eq '10.0.0.2' -and $_.B.IP -eq '10.0.0.3' })
+    $BC.Count -eq 1 -and $BC[0].BPort -eq 'xe-0/1/0'
+}
+Test-Case "path BFS prefers the forwarding path (A-B-C) over the STP-blocked one (A-D-C)" {
+    $R = Find-AgentPath -Index $AgIndex -FromDev $AgA -ToDev $AgC
+    $R.Found -and -not $R.UsedBlockedLinks -and $R.Steps.Count -eq 2 -and $R.Steps[0].To.IP -eq '10.0.0.2' -and $R.Steps[0].FromPort -eq 'xe-0/1/0' -and $R.Steps[1].ToPort -eq 'xe-0/1/0'
+}
+Test-Case "path BFS reports no path to an isolated device" {
+    $R = Find-AgentPath -Index $AgIndex -FromDev $AgA -ToDev $AgIndex.ByIp['10.0.0.9']
+    -not $R.Found -and $R.Steps.Count -eq 0
+}
+Test-Case "gateway resolution falls back to the STP root when no device owns the next hop" {
+    $G = Resolve-AgentGatewayTarget -Index $AgIndex -Dev $AgA
+    $G.Method -eq 'stp-root-bridge' -and $G.Target.IP -eq '10.0.0.3' -and $G.NextHop -eq '10.0.0.254'
+}
+Test-Case "device lookup: exact IP, short name, serial, substring and wildcard" {
+    (@(Find-AgentDevice -Index $AgIndex -Query '10.0.0.2'))[0].IP -eq '10.0.0.2' -and (@(Find-AgentDevice -Index $AgIndex -Query 'swc'))[0].IP -eq '10.0.0.3' -and
+        (@(Find-AgentDevice -Index $AgIndex -Query 'SER-swd.example.net'))[0].IP -eq '10.0.0.4' -and @(Find-AgentDevice -Index $AgIndex -Query 'sw*').Count -eq 4 -and
+        @(Find-AgentDevice -Index $AgIndex -Query 'example').Count -eq 5
+}
+Test-Case "-Find printer matches a printer-vendor client and a printer port description" {
+    $Hits = @(Find-AgentText -Index $AgIndex -Devices @($AgA) -Term 'printer')
+    @($Hits | Where-Object { $_.kind -eq 'client' -and $_.vendor -eq 'HP Inc.' }).Count -eq 1 -and @($Hits | Where-Object { $_.kind -eq 'port-description' }).Count -eq 1
+}
+Test-Case "-Find HP matches 'HP Inc.' by word, not inside other words" {
+    @(Find-AgentText -Index $AgIndex -Devices @($AgA) -Term 'HP' | Where-Object { $_.kind -eq 'client' }).Count -eq 1
+}
+Test-Case "the 5.1 node shape (Dictionary[string,object] + object[]) indexes the same as hashtables" {
+    $D = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+    $D['DeviceIP'] = '10.9.9.9'; $D['Hostname'] = 'dict.example.net'; $D['Interfaces'] = [object[]]@(@{ Port = 'ge-0/0/0'; Link = 'up' })
+    $D['StackMembers'] = $null; $D['Neighbors'] = $null
+    $I = New-AgentFleetIndex -Topology @($D)
+    $I.Devices.Count -eq 1 -and $I.Devices[0].Short -eq 'dict' -and $I.Devices[0].IfMap.ContainsKey('ge-0/0/0')
+}
+
+# --- null stays null
+Test-Case "a null (unmeasured) counter stays null in the port summary and in the JSON" {
+    $Row = Get-AgentPortSummary -Dev $AgA -Iface $AgA.IfMap['ge-0/0/2']
+    $Json = ConvertTo-AgentJson $Row
+    $null -eq $Row.inErrors -and $null -eq $Row.crcErrors -and $Json -match '"inErrors": null' -and $Json -notmatch '"inErrors": 0' -and $Row.macs -eq 0
+}
+Test-Case "macs is null (not 0) when MAC_TABLE was not captured" {
+    $N = New-AgTestNode '10.1.1.1' 'nomac' @((New-AgTestPort 'ge-0/0/1')) $null
+    $N.SectionsCaptured = @('VLANS')
+    $I = New-AgentFleetIndex -Topology @($N)
+    $null -eq (Get-AgentPortSummary -Dev $I.Devices[0] -Iface $I.Devices[0].IfMap['ge-0/0/1']).macs
+}
+Test-Case "JSON writer: single-item and empty arrays stay arrays, nulls stay null, output parses" {
+    $Json = ConvertTo-AgentJson ([ordered]@{ one = @(5); none = @(); nul = $null; s = "q`"x`n"; n = 1.5; b = $false; nested = @{ a = @(@{ x = 1 }) } })
+    $Back = $Json | ConvertFrom-Json
+    $Json -match '"one": \[5\]' -and $Json -match '"none": \[\]' -and $Json -match '"nul": null' -and $Back.s -eq "q`"x`n" -and $Back.n -eq 1.5 -and $Back.b -eq $false -and $Back.nested.a[0].x -eq 1
+}
+
+# --- context
+$AgContext = New-AgentContextMarkdown -Topology $AgTopology -SnapshotFile 'NetworkMap_2026-01-01_000000.json' -ScanTimestamp '2026-01-01T00:00:00Z' -Locations @([ordered]@{ key = 'SER-swa.example.net'; keyType = 'serial'; building = 'Bldg A'; room = '101' })
+Test-Case "context file: has the agent instructions, CLI reference, device table, VLAN catalog, LLDP and gateway sections" {
+    $AgContext -match '## Instructions for the AI agent' -and $AgContext -match 'Export-NetworkDiagnostics\.ps1 -Device' -and $AgContext -match '## Devices' -and
+        $AgContext -match '\| swa \| 10\.0\.0\.1 \|' -and $AgContext -match 'Bldg A / 101' -and $AgContext -match '## VLAN catalog' -and $AgContext -match 'PRN \(400\)' -and
+        $AgContext -match 'swa:xe-0/1/0 <-> swb:xe-0/1/0' -and $AgContext -match '## Gateways and L3 interfaces' -and $AgContext -match 'null means NOT MEASURED'
+}
+Test-Case "context file: never carries config text or secrets" {
+    $AgContext -notmatch 'QwErTy|hunter2|set system' -and $AgContext -cnotmatch 'REDACTED'
+}
+
+# --- end to end: the CLI on a plaintext snapshot pair, then on an encrypted copy
+$AgTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("agtest_" + [guid]::NewGuid().ToString('N'))
+$AgMaps = Join-Path $AgTmp 'Network_Maps'
+New-Item -ItemType Directory -Path $AgMaps -Force | Out-Null
+$AgOldTopology = @($AgTopology | ForEach-Object { $C = $_.Clone(); $C })
+$AgOldTopology[0] = $AgTopology[0].Clone(); $AgOldTopology[0].UptimeSeconds = 5000000
+@{ Topology = $AgOldTopology; ScanTimestamp = '2026-01-01T00:00:00.000Z' } | ConvertTo-Json -Depth 20 -Compress | Set-Content -LiteralPath (Join-Path $AgMaps 'NetworkMap_2026-01-01_000000.json') -Encoding utf8
+@{ Topology = $AgTopology; ScanTimestamp = '2026-01-02T00:00:00.000Z' } | ConvertTo-Json -Depth 20 -Compress | Set-Content -LiteralPath (Join-Path $AgMaps 'NetworkMap_2026-01-02_000000.json') -Encoding utf8
+$AgCfg = Join-Path $AgTmp 'Configuration.json'
+'{"devices":[{"key":"10.0.0.1","keyType":"ip","building":"Bldg A","room":"101"}],"credentials":{"username":"admin","password":"CredSecretXyz"}}' | Set-Content -LiteralPath $AgCfg -Encoding utf8
+$AgCli = Join-Path $ProjectRoot 'Export-NetworkDiagnostics.ps1'
+$AgDumpPath = Join-Path $AgTmp 'dump.json'
+$AgDumpText = $null
+try {
+    $null = & $AgCli -SnapshotDir $AgMaps -ConfigFile $AgCfg -Device swa -Find printer -From swa -To swc -Vlan PRN -OutFile $AgDumpPath -Context -ContextPath (Join-Path $AgTmp 'AgentContext.md') 6>$null
+    $AgDumpText = [System.IO.File]::ReadAllText($AgDumpPath)
+} catch { Write-Host "       CLI run failed: $_" -ForegroundColor Yellow }
+$AgDump = if ($AgDumpText) { $AgDumpText | ConvertFrom-Json } else { $null }
+Test-Case "CLI: writes a parseable dump with readme, query, snapshot, findings, paths and devices" {
+    $null -ne $AgDump -and $AgDump.readme.traps.Count -gt 5 -and $AgDump.snapshot.file -eq 'NetworkMap_2026-01-02_000000.json' -and
+        $null -ne $AgDump.findings.items -and @($AgDump.paths).Count -eq 1 -and @($AgDump.devices).Count -ge 2
+}
+Test-Case "CLI: the path finds VLAN PRN missing on the B-C trunk" {
+    $null -ne $AgDump -and @($AgDump.findings.items | Where-Object { $_.code -eq 'queried-vlan-not-carried' -and $_.device -eq 'swb.example.net' }).Count -ge 1 -and
+        @($AgDump.paths[0].hops).Count -eq 2 -and $AgDump.paths[0].hops[1].queriedVlans[0].carriedOnFromPort -eq $false
+}
+Test-Case "CLI: history detects the reboot between the two snapshots" {
+    $null -ne $AgDump -and @($AgDump.history.snapshots).Count -eq 2 -and @($AgDump.findings.items | Where-Object { $_.code -eq 'history-reboot' }).Count -ge 1
+}
+Test-Case "CLI: no credentials and no config secrets anywhere in the dump or the context file" {
+    $Ctx = [System.IO.File]::ReadAllText((Join-Path $AgTmp 'AgentContext.md'))
+    $null -ne $AgDumpText -and $AgDumpText -notmatch 'CredSecretXyz|QwErTy|hunter2|sharedkey1|plainpsk' -and $Ctx -notmatch 'CredSecretXyz' -and $AgDumpText -match 'Bldg A'
+}
+Test-Case "CLI: an unmeasured counter is null in the dump, not 0" {
+    $null -ne $AgDumpText -and $AgDumpText -match '\{"port": "ge-0/0/2", [^\n]*"inErrors": null'
+}
+
+# Encrypted snapshot, password supplied as a SecureString (no prompt).
+$AgEncPassword = 'agent test password'
+$AgSalt = [byte[]](1..16)
+$AgKeys = Get-TopologyKeyMaterial -Password $AgEncPassword -Salt $AgSalt -Iterations 1000
+$AgEncMaps = Join-Path $AgTmp 'EncMaps'
+New-Item -ItemType Directory -Path $AgEncMaps -Force | Out-Null
+$AgPlain = [System.IO.File]::ReadAllText((Join-Path $AgMaps 'NetworkMap_2026-01-02_000000.json'))
+$AgEnv = Protect-TopologyPayload -PlainJson $AgPlain -EncKey $AgKeys.EncKey -MacKey $AgKeys.MacKey -Salt $AgSalt -Iterations 1000
+$AgEnv | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $AgEncMaps 'NetworkMap_2026-01-02_000000.json.enc') -Encoding utf8
+$AgEncDump = Join-Path $AgTmp 'dump_enc.json'
+$AgEncOk = $false
+try {
+    $Secure = ConvertTo-SecureString $AgEncPassword -AsPlainText -Force
+    $null = & $AgCli -SnapshotDir $AgEncMaps -ConfigFile $AgCfg -Mac F80D.AC11.2233 -Gateway -OutFile $AgEncDump -Password $Secure 6>$null
+    $AgEncJson = [System.IO.File]::ReadAllText($AgEncDump) | ConvertFrom-Json
+    $AgEncOk = $AgEncJson.snapshot.encrypted -eq $true -and $AgEncJson.matches.mac[0].edgeSightings[0].port -eq 'ge-0/0/1' -and $AgEncJson.matches.mac[0].vendor -eq 'HP Inc.'
+} catch { Write-Host "       encrypted CLI run failed: $_" -ForegroundColor Yellow }
+Test-Case "CLI: an encrypted snapshot is read with a SecureString -Password and the MAC is located" { $AgEncOk }
+Test-Case "CLI: the wrong password fails cleanly" {
+    & $AgCli -SnapshotDir $AgEncMaps -ConfigFile $AgCfg -Mac F80D.AC11.2233 -OutFile (Join-Path $AgTmp 'x.json') -Password (ConvertTo-SecureString 'nope' -AsPlainText -Force) 6>$null
+} -ExpectThrowMatch 'Incorrect password'
+Remove-Item -LiteralPath $AgTmp -Recurse -Force -ErrorAction SilentlyContinue
+
+# --- crawl hooks
+$AgFleetSrc = Get-Content (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
+Test-Case "FleetCrawl.ps1 loads AgentExport.ps1 inside a try, so a broken file cannot stop a crawl" {
+    $AgFleetSrc -match 'try \{ \. \(Join-Path \$PSScriptRoot "AgentExport\.ps1"\) \} catch'
+}
+Test-Case "Invoke-FleetCrawl writes the context inside try/catch, after the final write and before reporting Done" {
+    $CtxIdx = $AgFleetSrc.IndexOf('Write-AgentContextFile -Topology $TopologyList')
+    $FinalIdx = $AgFleetSrc.IndexOf('FINAL WRITE FAILED')
+    $DoneIdx = $AgFleetSrc.IndexOf('$ProgressTable.Done = $true')
+    $CatchIdx = $AgFleetSrc.IndexOf('AGENT CONTEXT WRITE FAILED')
+    $CtxIdx -gt $FinalIdx -and $CtxIdx -lt $DoneIdx -and $CatchIdx -gt $CtxIdx -and $CatchIdx -lt $DoneIdx
+}
+Test-Case "the web scan runspace (FleetCrawl.ps1 as startup script) has Write-AgentContextFile" {
+    $Iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $null = $Iss.StartupScripts.Add((Join-Path $LibDir 'FleetCrawl.ps1'))
+    $Rs = [runspacefactory]::CreateRunspace($Iss)
+    try {
+        $Rs.Open()
+        $Ps = [powershell]::Create(); $Ps.Runspace = $Rs
+        $Found = $Ps.AddScript('[bool](Get-Command Write-AgentContextFile -ErrorAction SilentlyContinue)').Invoke()
+        $Ps.Dispose()
+        [bool]($Found -and $Found[0])
+    } finally { $Rs.Dispose() }
+}
+# A real Invoke-FleetCrawl with a fake worker: the context lands next to the snapshot, and an
+# unwritable context path warns without failing the crawl.
+. (Join-Path $LibDir 'FleetCrawl.ps1')
+$AgCrawlDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_agctx_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $AgCrawlDir -Force | Out-Null
+try {
+    $AgWorker = Join-Path $AgCrawlDir 'FakeWorker.ps1'
+    Set-Content -LiteralPath $AgWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
+$Node = @{
+    DeviceIP = $TargetIP; Hostname = "agsw-$($TargetIP.Split('.')[3])"; JunosVersion = "22.4R3"; Gateway = "x";
+    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @(@{ Port = 'ge-0/0/0'; Admin = 'up'; Link = 'up' });
+    Uptime = "x"; LastConfigured = "x"; LastConfiguredBy = "x"; Alarms = @();
+    MasterCpuUtilization = "x"; MasterMemoryUtilization = "x"; MedNeighbors = @();
+    Configuration = "set system radius-server 1.2.3.4 secret plaintextsecret"; ScanStatus = "Ok"; ScanError = $null
+}
+if ($TargetIP -eq '10.7.0.1') { $Node.Neighbors = @(@{ LocalPort = 'xe-0/1/0'; RemotePort = 'xe-0/1/0'; Hostname = 'agsw-2'; ManagementIP = '10.7.0.2' }) }
+return @{ Node = $Node; Logs = @() }
+'@
+    $AgCtxPath = Join-Path $AgCrawlDir 'AgentContext.md'
+    $AgCrawl = Invoke-FleetCrawl -StartIP '10.7.0.1' -AllowedScopes @('10.7.0.') -MaxConcurrent 2 -WorkerPath $AgWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $AgCrawlDir -ProgressTable @{} -AgentContextPath $AgCtxPath -AgentContextLocations @(@{ key = '10.7.0.2'; keyType = 'ip'; building = 'Crawl Bldg'; room = 'R1' }) 3>$null 6>$null
+    Test-Case "a CLI crawl with -AgentContextPath writes the context with every crawled device and its location" {
+        $Ctx = if (Test-Path -LiteralPath $AgCtxPath) { [System.IO.File]::ReadAllText($AgCtxPath) } else { '' }
+        $AgCrawl.Topology.Count -eq 2 -and $Ctx -match '\| agsw-1 \| 10\.7\.0\.1 \|' -and $Ctx -match 'Crawl Bldg / R1' -and $Ctx -notmatch 'plaintextsecret'
+    }
+    $AgBlocker = Join-Path $AgCrawlDir 'not-a-dir.txt'
+    Set-Content -LiteralPath $AgBlocker -Value 'x'
+    $AgCrawl2 = Invoke-FleetCrawl -StartIP '10.7.0.1' -AllowedScopes @('10.7.0.') -MaxConcurrent 2 -WorkerPath $AgWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $AgCrawlDir -ProgressTable @{} -AgentContextPath (Join-Path $AgBlocker 'AgentContext.md') 3>$null 6>$null
+    Test-Case "an unwritable context path does not fail the crawl (warning only)" {
+        $null -ne $AgCrawl2 -and $AgCrawl2.Topology.Count -eq 2 -and -not $AgCrawl2.Aborted -and (Test-Path -LiteralPath $AgCrawl2.OutputFile)
+    }
+} finally {
+    Remove-Item -LiteralPath $AgCrawlDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Test-Case "WebServer passes the context path into the scan runspace and Start-NetworkMapper exposes -AgentContext" {
+    $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
+    $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+    $Web -match 'AddParameter\("AgentContextPath", \$AgentContextPath\)' -and $Start -match '\[switch\]\$AgentContext' -and
+        ([regex]::Matches($Start, '-AgentContextPath \$AgentContextFile')).Count -eq 3
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

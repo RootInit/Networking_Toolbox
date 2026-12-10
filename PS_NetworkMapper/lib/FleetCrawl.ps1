@@ -4,6 +4,9 @@
 . (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
+# Optional: the AI agent context writer. Guarded so a missing/broken file can never stop a crawl -
+# Invoke-FleetCrawl checks for Write-AgentContextFile before using it.
+try { . (Join-Path $PSScriptRoot "AgentExport.ps1") } catch { Write-Warning "AgentExport.ps1 not loaded - the AI agent context file will not be written: $_" }
 
 # The single scope fence, also called from WebServer.ps1 so a manually-entered entry-point IP gets
 # the same rules. Not a bare prefix match: "10.1" must not match "10.19.5.5".
@@ -101,7 +104,11 @@ function Invoke-FleetCrawl {
         [byte[]]$Salt,
         [int]$Iterations,
         [string]$DebugLogPath,
-        [switch]$Log
+        [switch]$Log,
+        # When set, the AI agent context markdown is (re)written here after the final snapshot write.
+        [string]$AgentContextPath,
+        # Configuration.json `devices` (location entries only) for the context's location column.
+        [object[]]$AgentContextLocations
     )
 
     # Sweep up plaintext credential/askpass files a prior crashed run left in %TEMP%.
@@ -609,6 +616,18 @@ function Invoke-FleetCrawl {
         }
         Write-Host "Topology saved to: $OutputFile" -ForegroundColor White
         Write-Host "=================================================" -ForegroundColor Cyan
+
+        # Never allowed to fail the scan: the snapshot is already on disk, the context is a convenience.
+        if ($AgentContextPath) {
+            try {
+                if (-not (Get-Command -Name Write-AgentContextFile -ErrorAction SilentlyContinue)) { throw "lib\AgentExport.ps1 is not loaded" }
+                $null = Write-AgentContextFile -Topology $TopologyList -SnapshotFile $OutputFile -ScanTimestamp $ScanTimestampIso -Locations $AgentContextLocations -Path $AgentContextPath -SnapshotDir $SnapshotDir
+                Write-Host "AI agent context written to: $AgentContextPath" -ForegroundColor White
+            } catch {
+                Write-DebugLogLocal "AGENT CONTEXT WRITE FAILED (scan unaffected): $_"
+                Write-Warning "AI agent context was not written (the scan itself succeeded): $_"
+            }
+        }
 
         # Cleared alongside Done, or a post-crawl poll keeps reporting work that no longer exists.
         $ProgressTable.ActiveJobs = 0

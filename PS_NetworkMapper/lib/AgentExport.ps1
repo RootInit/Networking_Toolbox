@@ -1,0 +1,2378 @@
+# AI-assisted diagnostics export, shared by Export-NetworkDiagnostics.ps1 (the on-demand CLI) and
+# FleetCrawl.ps1 (which writes the agent context file after a crawl). Dot-source it.
+#
+# Two products:
+#   - the CONTEXT file (markdown): a compact fleet summary plus CLI usage docs, so an AI agent can
+#     answer "why are printers on <switch> not working" with one Export-NetworkDiagnostics.ps1 command;
+#   - the DUMP file (JSON): everything that command selected, for the agent to diagnose from.
+#
+# Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&, and no 7-only parameters
+# without a version branch. Snapshot nodes arrive as Hashtable/OrderedHashtable (pwsh 7
+# -AsHashtable), Dictionary[string,object] (5.1 JavaScriptSerializer), or PSCustomObject (live crawl
+# objects); PowerShell's member access ($Node.Field) reads all three, so code here uses it throughout.
+# $null in a snapshot means "not measured" and must stay null in every output - never coerce it to 0.
+
+. (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
+. (Join-Path $PSScriptRoot "FileHelpers.ps1")
+
+$script:AgentExportLibDir = $PSScriptRoot
+$script:AgentOuiCache = $null
+$script:AgentExportSchemaVersion = 1
+
+# ------------------------------------------------------------------------------------------------
+# Generic helpers
+# ------------------------------------------------------------------------------------------------
+
+# Serialized snapshots store an empty array as null and a single item as a bare object. Callers wrap
+# the call in @() - this function streams items, so a one-item result would otherwise unwrap.
+function ConvertTo-AgentList {
+    param($Value)
+    if ($null -eq $Value) { return }
+    if ($Value -is [string] -or $Value -is [System.Collections.IDictionary] -or $Value -is [System.Management.Automation.PSCustomObject]) {
+        return $Value
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        foreach ($Item in $Value) { if ($null -ne $Item) { $Item } }
+        return
+    }
+    return $Value
+}
+
+# First argument that is not null (and not the crawler's "Unknown" placeholder when -SkipUnknown).
+function Get-AgentFirstValue {
+    param([object[]]$Values, [switch]$SkipUnknown)
+    foreach ($V in $Values) {
+        if ($null -eq $V) { continue }
+        if ($SkipUnknown -and ($V -is [string]) -and ($V -eq 'Unknown' -or $V -eq '')) { continue }
+        return $V
+    }
+    return $null
+}
+
+# The crawler writes "Unknown" for strings it could not read. For output, that is the same as null.
+function Get-AgentKnown {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string] -and ($Value -eq 'Unknown' -or $Value -eq '' -or $Value -eq 'Unparsed')) { return $null }
+    return $Value
+}
+
+function Test-AgentIPv4 {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ($Text -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
+    foreach ($O in $Text.Split('.')) { if ([int]$O -gt 255) { return $false } }
+    return $true
+}
+
+function ConvertTo-AgentIPv4Number {
+    param([string]$Text)
+    if (-not (Test-AgentIPv4 $Text)) { return $null }
+    $P = $Text.Split('.')
+    return ([long]$P[0] * 16777216) + ([long]$P[1] * 65536) + ([long]$P[2] * 256) + [long]$P[3]
+}
+
+# "10.1.2.3/24" contains "10.1.2.200"?
+function Test-AgentIpInCidr {
+    param([string]$IP, [string]$Cidr)
+    if ([string]::IsNullOrEmpty($Cidr) -or $Cidr -notmatch '^(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})$') { return $false }
+    $Net = ConvertTo-AgentIPv4Number $Matches[1]
+    $Bits = [int]$Matches[2]
+    $Addr = ConvertTo-AgentIPv4Number $IP
+    if ($null -eq $Net -or $null -eq $Addr -or $Bits -gt 32) { return $false }
+    if ($Bits -eq 0) { return $true }
+    $Block = [long][math]::Pow(2, 32 - $Bits)
+    return ([math]::Floor($Net / $Block) -eq [math]::Floor($Addr / $Block))
+}
+
+# Lower-case hex digits only, or $null. Accepts aa:bb:cc:dd:ee:ff, AA-BB-.., aabb.ccdd.eeff,
+# aabbccddeeff, and prefixes of any of those (for an OUI search).
+function ConvertTo-AgentMacKey {
+    param($Mac)
+    if ($null -eq $Mac) { return $null }
+    $S = ([string]$Mac).Trim()
+    if ($S -notmatch '^[0-9A-Fa-f]{2}([:\-\.]?[0-9A-Fa-f]{1,2})*$' -and $S -notmatch '^[0-9A-Fa-f]{4}(\.[0-9A-Fa-f]{1,4}){0,2}$') { return $null }
+    $Hex = ($S -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+    if ($Hex.Length -lt 6 -or $Hex.Length -gt 12) { return $null }
+    return $Hex
+}
+
+# aa:bb:cc:dd:ee:ff for a full MAC; the colon form of a prefix otherwise.
+function ConvertTo-AgentMac {
+    param($Mac)
+    $Key = ConvertTo-AgentMacKey $Mac
+    if ($null -eq $Key) { return $null }
+    $Parts = New-Object System.Collections.Generic.List[string]
+    for ($I = 0; $I -lt $Key.Length; $I += 2) { $Parts.Add($Key.Substring($I, [math]::Min(2, $Key.Length - $I))) }
+    return ($Parts -join ':')
+}
+
+# Fast key for a MAC field already known to be a MAC (snapshot data): strip separators, lower-case.
+function Get-AgentMacFieldKey {
+    param($Mac)
+    if ($null -eq $Mac) { return $null }
+    $S = [string]$Mac
+    if ($S -eq '' -or $S -eq 'Unknown') { return $null }
+    $K = ($S -replace '[:\-\.]', '').ToLowerInvariant()
+    if ($K -notmatch '^[0-9a-f]+$') { return $null }
+    return $K
+}
+
+function Get-AgentPortBase {
+    param([string]$Port)
+    if ([string]::IsNullOrEmpty($Port)) { return $Port }
+    return ($Port -replace '\.\d+$', '')
+}
+
+function Get-AgentShortName {
+    param([string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return $Name }
+    if (Test-AgentIPv4 $Name) { return $Name }
+    return $Name.Split('.')[0]
+}
+
+# "15.4W" -> 15.4; anything unparseable -> $null (not 0).
+function ConvertTo-AgentNumber {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single]) { return [double]$Value }
+    $M = [regex]::Match([string]$Value, '-?\d+(?:\.\d+)?')
+    if (-not $M.Success) { return $null }
+    return [double]::Parse($M.Value, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# ------------------------------------------------------------------------------------------------
+# JSON in / out
+# ------------------------------------------------------------------------------------------------
+
+# Windows PowerShell 5.1's ConvertFrom-Json is slow and size-limited on a fleet snapshot (tens of
+# MB), so 5.1 uses JavaScriptSerializer directly; pwsh 7 uses -AsHashtable, which is faster than
+# building PSCustomObjects. Either way the result is dictionaries and object[] arrays.
+function ConvertFrom-AgentJsonText {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        try {
+            return (ConvertFrom-Json -InputObject $Text -AsHashtable)
+        } catch {
+            # -AsHashtable rejects keys that differ only by case; PSCustomObject tolerates them.
+            return (ConvertFrom-Json -InputObject $Text)
+        }
+    }
+    Add-Type -AssemblyName System.Web.Extensions
+    $Serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $Serializer.MaxJsonLength = [int]::MaxValue
+    $Serializer.RecursionLimit = 1000
+    return $Serializer.DeserializeObject($Text)
+}
+
+# pwsh 7's ConvertFrom-Json turns ISO-8601 strings into DateTime; 5.1's serializer leaves them as
+# strings. Rendered back to the text the snapshot held, so both runtimes produce the same output.
+function Format-AgentDate {
+    param($Value)
+    if ($Value -isnot [datetime]) { return $Value }
+    $Ci = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($Value.Kind -eq [System.DateTimeKind]::Utc) { return $Value.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Ci) }
+    if ($Value.Kind -eq [System.DateTimeKind]::Local) { return $Value.ToString('o', $Ci) }
+    return $Value.ToString('yyyy-MM-ddTHH:mm:ss.FFFFFFF', $Ci).TrimEnd('.')
+}
+
+function ConvertTo-AgentJsonString {
+    param([string]$Text)
+    $S = $Text.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+    if ($S -match '[\x00-\x1f]') {
+        $S = [regex]::Replace($S, '[\x00-\x1f]', { param($M) '\u{0:x4}' -f [int][char]$M.Value })
+    }
+    return '"' + $S + '"'
+}
+
+function Test-AgentJsonScalar {
+    param($Value)
+    if ($null -eq $Value) { return $true }
+    if ($Value -is [string] -or $Value -is [bool] -or $Value -is [char] -or $Value -is [datetime] -or $Value -is [enum]) { return $true }
+    if ($Value -is [System.ValueType]) { return $true }
+    return $false
+}
+
+function Get-AgentJsonEntries {
+    param($Value)
+    # Returns ordered (name, value) pairs for a dictionary or PSCustomObject; $null if neither.
+    if ($Value -is [System.Collections.IDictionary]) {
+        $Out = New-Object System.Collections.Generic.List[object]
+        foreach ($K in $Value.Keys) { $Out.Add(@([string]$K, $Value[$K])) }
+        return , $Out
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $Out = New-Object System.Collections.Generic.List[object]
+        foreach ($P in $Value.PSObject.Properties) { $Out.Add(@([string]$P.Name, $P.Value)) }
+        return , $Out
+    }
+    return $null
+}
+
+function Write-AgentJsonValue {
+    param([System.Text.StringBuilder]$Sb, $Value, [int]$Level, [int]$MaxDepth)
+    if ($null -eq $Value) { [void]$Sb.Append('null'); return }
+    if ($Value -is [string]) { [void]$Sb.Append((ConvertTo-AgentJsonString $Value)); return }
+    if ($Value -is [char]) { [void]$Sb.Append((ConvertTo-AgentJsonString ([string]$Value))); return }
+    if ($Value -is [bool]) { if ($Value) { [void]$Sb.Append('true') } else { [void]$Sb.Append('false') }; return }
+    if ($Value -is [datetime]) { [void]$Sb.Append((ConvertTo-AgentJsonString (Format-AgentDate $Value))); return }
+    if ($Value -is [enum]) { [void]$Sb.Append((ConvertTo-AgentJsonString ([string]$Value))); return }
+    if ($Value -is [double] -or $Value -is [single]) {
+        if ([double]::IsNaN($Value) -or [double]::IsInfinity($Value)) { [void]$Sb.Append('null'); return }
+        [void]$Sb.Append(([double]$Value).ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)); return
+    }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [decimal] -or $Value -is [int16] -or $Value -is [byte] -or $Value -is [uint32] -or $Value -is [uint64] -or $Value -is [sbyte] -or $Value -is [uint16]) {
+        [void]$Sb.Append(([System.IConvertible]$Value).ToString([System.Globalization.CultureInfo]::InvariantCulture)); return
+    }
+    if ($Value -is [System.Security.SecureString]) { [void]$Sb.Append('"<REDACTED>"'); return }
+    if ($Level -ge $MaxDepth) { [void]$Sb.Append((ConvertTo-AgentJsonString ([string]$Value))); return }
+
+    $Pad = ' ' * ($Level + 1)
+    $Entries = Get-AgentJsonEntries $Value
+    if ($null -ne $Entries) {
+        if ($Entries.Count -eq 0) { [void]$Sb.Append('{}'); return }
+        # An object whose values are all scalars goes on one line: a port row stays one row.
+        $Flat = $true
+        foreach ($E in $Entries) { if (-not (Test-AgentJsonScalar $E[1])) { $Flat = $false; break } }
+        if ($Flat) {
+            [void]$Sb.Append('{')
+            $First = $true
+            foreach ($E in $Entries) {
+                if (-not $First) { [void]$Sb.Append(', ') }
+                $First = $false
+                [void]$Sb.Append((ConvertTo-AgentJsonString $E[0])).Append(': ')
+                Write-AgentJsonValue -Sb $Sb -Value $E[1] -Level ($Level + 1) -MaxDepth $MaxDepth
+            }
+            [void]$Sb.Append('}')
+            return
+        }
+        [void]$Sb.Append("{`n")
+        $First = $true
+        foreach ($E in $Entries) {
+            if (-not $First) { [void]$Sb.Append(",`n") }
+            $First = $false
+            [void]$Sb.Append($Pad).Append((ConvertTo-AgentJsonString $E[0])).Append(': ')
+            Write-AgentJsonValue -Sb $Sb -Value $E[1] -Level ($Level + 1) -MaxDepth $MaxDepth
+        }
+        [void]$Sb.Append("`n").Append(' ' * $Level).Append('}')
+        return
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $Items = @(foreach ($I in $Value) { , $I })
+        if ($Items.Count -eq 0) { [void]$Sb.Append('[]'); return }
+        $Flat = $true
+        foreach ($I in $Items) { if (-not (Test-AgentJsonScalar $I)) { $Flat = $false; break } }
+        if ($Flat) {
+            [void]$Sb.Append('[')
+            for ($X = 0; $X -lt $Items.Count; $X++) {
+                if ($X -gt 0) { [void]$Sb.Append(', ') }
+                Write-AgentJsonValue -Sb $Sb -Value $Items[$X] -Level ($Level + 1) -MaxDepth $MaxDepth
+            }
+            [void]$Sb.Append(']')
+            return
+        }
+        [void]$Sb.Append("[`n")
+        for ($X = 0; $X -lt $Items.Count; $X++) {
+            if ($X -gt 0) { [void]$Sb.Append(",`n") }
+            [void]$Sb.Append($Pad)
+            Write-AgentJsonValue -Sb $Sb -Value $Items[$X] -Level ($Level + 1) -MaxDepth $MaxDepth
+        }
+        [void]$Sb.Append("`n").Append(' ' * $Level).Append(']')
+        return
+    }
+    [void]$Sb.Append((ConvertTo-AgentJsonString ([string]$Value)))
+}
+
+# Own serializer rather than ConvertTo-Json: identical output on 5.1 and 7 (5.1 wraps some arrays as
+# {value,Count}), nulls preserved, and flat objects kept on one line so a dump stays readable.
+function ConvertTo-AgentJson {
+    param($InputObject, [int]$MaxDepth = 60)
+    $Sb = New-Object System.Text.StringBuilder
+    Write-AgentJsonValue -Sb $Sb -Value $InputObject -Level 0 -MaxDepth $MaxDepth
+    return $Sb.ToString()
+}
+
+# ------------------------------------------------------------------------------------------------
+# Snapshot / configuration loading
+# ------------------------------------------------------------------------------------------------
+
+function ConvertFrom-AgentSecureString {
+    param([System.Security.SecureString]$SecureString)
+    if ($null -eq $SecureString) { return $null }
+    return [System.Net.NetworkCredential]::new('', $SecureString).Password
+}
+
+# Newest first. The timestamp in the file name orders them; LastWriteTime breaks ties / odd names.
+function Get-AgentSnapshotFiles {
+    param([Parameter(Mandatory = $true)][string]$SnapshotDir)
+    if (-not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return }
+    $Files = @(Get-ChildItem -LiteralPath $SnapshotDir -File |
+        Where-Object { $_.Name -match '^NetworkMap_.*\.json(\.enc)?$' -and $_.Name -notmatch '\.tmp(\.json)?(\.enc)?$' })
+    $Rows = foreach ($F in $Files) {
+        $Stamp = $F.LastWriteTimeUtc
+        $M = [regex]::Match($F.Name, '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
+        if ($M.Success) {
+            $Parsed = [datetime]::MinValue
+            if ([datetime]::TryParseExact($M.Groups[1].Value, 'yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$Parsed)) { $Stamp = $Parsed }
+        }
+        [PSCustomObject]@{ File = $F; Stamp = $Stamp }
+    }
+    $Rows | Sort-Object -Property @{ Expression = 'Stamp'; Descending = $true }, @{ Expression = { $_.File.LastWriteTimeUtc }; Descending = $true } | ForEach-Object { $_.File }
+}
+
+# Returns @{ Topology; ScanTimestamp; Path; Encrypted }. -GetPassword is a scriptblock returning the
+# plaintext password, called only when the file is an encrypted envelope.
+function Read-AgentSnapshotFile {
+    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
+    $Parsed = ConvertFrom-AgentJsonText -Text $Text
+    $Text = $null
+    $Encrypted = $false
+    $Format = $Parsed.format
+    if ($Format -is [string] -and $Format -match '^PSNetworkMapper-Encrypted') {
+        if (-not $GetPassword) { throw "$Path is encrypted and no password was supplied." }
+        $PlainPassword = & $GetPassword
+        $Plain = Unprotect-TopologyPayload -Envelope $Parsed -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
+        $Parsed = $null
+        $Parsed = ConvertFrom-AgentJsonText -Text $Plain
+        $Plain = $null
+        $Encrypted = $true
+    }
+    $Topology = $Parsed.Topology
+    $Scan = $Parsed.ScanTimestamp
+    if ($null -eq $Topology -and ($Parsed -is [System.Collections.IEnumerable]) -and -not ($Parsed -is [System.Collections.IDictionary])) {
+        # Very old snapshots were a bare array of nodes.
+        $Topology = $Parsed
+    }
+    return @{ Topology = @(ConvertTo-AgentList $Topology); ScanTimestamp = (Format-AgentDate $Scan); Path = $Path; Encrypted = $Encrypted }
+}
+
+# Only the non-secret location fields ever leave this function - never credentials or settings.
+function ConvertTo-AgentLocationList {
+    param($Devices)
+    foreach ($E in @(ConvertTo-AgentList $Devices)) {
+        if ($null -eq $E.key) { continue }
+        [ordered]@{
+            key = [string]$E.key; keyType = [string]$E.keyType
+            building = $E.building; room = $E.room; notes = $E.notes; lat = $E.lat; lng = $E.lng
+        }
+    }
+}
+
+function Read-AgentConfigLocations {
+    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
+    $Parsed = ConvertFrom-AgentJsonText -Text $Text
+    $Format = $Parsed.format
+    if ($Format -is [string] -and $Format -match '^PSNetworkMapper-Encrypted') {
+        if (-not $GetPassword) { throw "$Path is encrypted and no password was supplied." }
+        $Plain = Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedConfig')
+        $Parsed = ConvertFrom-AgentJsonText -Text $Plain
+    }
+    # Copy out the locations and drop the rest (credentials included) immediately.
+    $Locations = @(ConvertTo-AgentLocationList $Parsed.devices)
+    $Parsed = $null
+    return , $Locations
+}
+
+# Same tiers as web-src/config-resolve.js: Master/Standalone serial, then hostname, then IP; exact.
+function Resolve-AgentDeviceLocation {
+    param($Node, $Locations)
+    if (-not $Locations) { return $null }
+    $Serial = $null
+    foreach ($M in @(ConvertTo-AgentList $Node.StackMembers)) {
+        if ($null -eq $Serial -and ($M.Role -eq 'Standalone' -or $M.Role -eq 'Master') -and $M.Serial) { $Serial = [string]$M.Serial }
+    }
+    $HostName = Get-AgentKnown $Node.Hostname
+    $Ip = if ($Node.DeviceIP) { [string]$Node.DeviceIP } else { $null }
+    foreach ($Tier in @(@('serial', $Serial), @('hostname', $HostName), @('ip', $Ip))) {
+        if (-not $Tier[1]) { continue }
+        foreach ($E in $Locations) {
+            if ($E.keyType -ceq $Tier[0] -and $E.key -ceq [string]$Tier[1]) { return $E }
+        }
+    }
+    return $null
+}
+
+function Format-AgentLocation {
+    param($Location)
+    if ($null -eq $Location) { return $null }
+    $Parts = @($Location.building, $Location.room) | Where-Object { $_ }
+    if (-not $Parts) { return $null }
+    return ($Parts -join ' / ')
+}
+
+# ------------------------------------------------------------------------------------------------
+# Config redaction / relevance
+# ------------------------------------------------------------------------------------------------
+
+# Every config string that leaves this module passes through here. Values after the secret-bearing
+# keywords are replaced, and any crypt/Junos hash ($1$ $5$ $6$ $8$ $9$) anywhere is replaced too.
+function Protect-AgentConfigText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    # "md5 <n> key" (OSPF/BGP/VRRP auth) and the ascii-text/hexadecimal qualifier of pre-shared-key
+    # put the secret one token later, so they are part of the keyword match.
+    $Keywords = 'secret|encrypted-password|authentication-key|community|pre-shared-key|simple-password|password|key-string|hello-authentication-key|shared-secret|passphrase|md5[ \t]+\d+[ \t]+key'
+    $Out = [regex]::Replace($Text, "(?im)((?<![\w-])(?:$Keywords)[ \t]+(?:(?:ascii-text|hexadecimal)[ \t]+)?)(""(?:[^""\\\r\n]|\\.)*""|[^\s;]+)", '$1"<REDACTED>"')
+    $Out = [regex]::Replace($Out, '\$(?:1|5|6|8|9)\$[^\s";]*', '<REDACTED>')
+    return $Out
+}
+
+# -Ports / -VlanNames: HashSets (case-insensitive) to filter on, or $null for "no filter".
+function Get-AgentRelevantConfig {
+    param([string]$Text, [ValidateSet('None', 'Relevant', 'Full')][string]$Mode = 'Relevant', $Ports, $VlanNames)
+    if ($Mode -eq 'None') { return $null }
+    if ([string]::IsNullOrWhiteSpace($Text) -or $Text -eq 'Unknown') {
+        return [ordered]@{ mode = $Mode; available = $false; note = 'Configuration was not captured for this device in this snapshot (see sections.captured: CONFIG).'; text = $null }
+    }
+    $Lines = @($Text -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+    if ($Mode -eq 'Full') {
+        return [ordered]@{ mode = 'Full'; totalLines = $Lines.Count; includedLines = $Lines.Count; text = (Protect-AgentConfigText ($Lines -join "`n")) }
+    }
+    $LineRx = '^(?:set|deactivate|delete|activate|protect)\s+(\S+)\s*(\S*)'
+    # Interface ranges that cover a selected port are kept whole.
+    $Ranges = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $Ports) {
+        foreach ($L in $Lines) {
+            $M = [regex]::Match($L, '^\S+\s+interfaces\s+interface-range\s+(\S+)\s+member\s+"?([^"\s]+)')
+            if ($M.Success -and $Ports.Contains((Get-AgentPortBase $M.Groups[2].Value))) { [void]$Ranges.Add($M.Groups[1].Value) }
+        }
+    }
+    $Keep = New-Object System.Collections.Generic.List[string]
+    $Filters = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($L in $Lines) {
+        $T = $L.Trim()
+        $M = [regex]::Match($T, $LineRx)
+        if (-not $M.Success) { continue }
+        $Top = $M.Groups[1].Value
+        $Second = $M.Groups[2].Value
+        $Include = $false
+        switch -Regex ($Top) {
+            '^interfaces$' {
+                if ($null -eq $Ports) { $Include = $true }
+                elseif ($Second -match '^(irb|vlan|lo0)$') { $Include = $true }
+                elseif ($Second -eq 'interface-range') {
+                    $R = [regex]::Match($T, 'interface-range\s+(\S+)')
+                    $Include = $R.Success -and $Ranges.Contains($R.Groups[1].Value)
+                }
+                else { $Include = $Ports.Contains((Get-AgentPortBase $Second)) }
+            }
+            '^vlans$' {
+                $Include = ($null -eq $VlanNames) -or $VlanNames.Contains($Second)
+            }
+            '^(protocols|poe)$' {
+                $I = [regex]::Match($T, '\binterface\s+"?([^"\s]+)')
+                if ($I.Success -and $null -ne $Ports) {
+                    $Name = Get-AgentPortBase $I.Groups[1].Value
+                    $Include = ($Name -eq 'all') -or $Ports.Contains($Name) -or $Ranges.Contains($Name)
+                } else { $Include = $true }
+            }
+            '^(ethernet-switching-options|switch-options|routing-options|forwarding-options|routing-instances|access|chassis|virtual-chassis|multi-chassis)$' { $Include = $true }
+            default { $Include = $false }
+        }
+        if ($Include) {
+            $Keep.Add($T)
+            foreach ($F in [regex]::Matches($T, '\bfilter\s+(?:input|output|input-list|output-list)\s+"?([^"\s]+)')) { [void]$Filters.Add($F.Groups[1].Value) }
+        }
+    }
+    if ($Filters.Count -gt 0) {
+        foreach ($L in $Lines) {
+            $M = [regex]::Match($L.Trim(), '^\S+\s+firewall\s+(?:family\s+\S+\s+)?filter\s+(\S+)')
+            if ($M.Success -and $Filters.Contains($M.Groups[1].Value)) { $Keep.Add($L.Trim()) }
+        }
+    }
+    return [ordered]@{
+        mode = 'Relevant'
+        note = 'interfaces/vlans/protocols/poe/switching/routing/access/chassis stanzas for the selected ports and VLANs; system, snmp, security and similar stanzas omitted. Secrets are redacted.'
+        totalLines = $Lines.Count; includedLines = $Keep.Count
+        text = (Protect-AgentConfigText ($Keep -join "`n"))
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# OUI vendor lookup
+# ------------------------------------------------------------------------------------------------
+
+# Parses OUI_DATABASE={...} out of the built viewer or web-src/vendor/oui-data.js. The minified
+# bundle writes keys quoted ("286FB9"), as bare identifiers (E80AB9), as bare numbers (480033), and
+# as exponent numbers (983e3 = 983000) - all four are handled.
+function ConvertFrom-AgentOuiText {
+    param([string]$Text)
+    $Db = @{}
+    if ([string]::IsNullOrEmpty($Text)) { return $Db }
+    $Start = [regex]::Match($Text, 'OUI_DATABASE\s*=\s*\{')
+    if (-not $Start.Success) { return $Db }
+    $Rx = New-Object System.Text.RegularExpressions.Regex('\G\s*,?\s*(?:"([0-9A-Fa-f]{6})"|([0-9A-Fa-f]{6})|(\d+(?:\.\d+)?[eE]\+?\d+))\s*:\s*"((?:[^"\\]|\\.)*)"')
+    $M = $Rx.Match($Text, $Start.Index + $Start.Length)
+    while ($M.Success) {
+        $Key = $null
+        if ($M.Groups[1].Success) { $Key = $M.Groups[1].Value }
+        elseif ($M.Groups[2].Success) { $Key = $M.Groups[2].Value }
+        else {
+            $Num = [double]::Parse($M.Groups[3].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+            $Key = ([long]$Num).ToString([System.Globalization.CultureInfo]::InvariantCulture).PadLeft(6, '0')
+        }
+        $Vendor = $M.Groups[4].Value
+        if ($Vendor.IndexOf('\') -ge 0) { try { $Vendor = [regex]::Unescape($Vendor) } catch {} }
+        if ($Key.Length -eq 6) { $Db[$Key.ToUpperInvariant()] = $Vendor }
+        $M = $M.NextMatch()
+    }
+    return $Db
+}
+
+function Get-AgentOuiDatabase {
+    if ($null -ne $script:AgentOuiCache) { return $script:AgentOuiCache }
+    $LibDir = $script:AgentExportLibDir
+    if (-not $LibDir) { $LibDir = $PSScriptRoot }
+    $Candidates = @((Join-Path $LibDir 'Network_Visualizer.html'), (Join-Path (Split-Path $LibDir -Parent) 'web-src\vendor\oui-data.js'), (Join-Path (Split-Path $LibDir -Parent) 'web-src/vendor/oui-data.js'))
+    $Db = @{}
+    foreach ($Path in $Candidates) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { continue }
+        try {
+            $Db = ConvertFrom-AgentOuiText -Text ([System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8))
+        } catch { $Db = @{} }
+        if ($Db.Count -gt 0) { break }
+    }
+    $script:AgentOuiCache = $Db
+    return $Db
+}
+
+# Mirrors web-src/utils.js VENDOR_CATEGORY_RULES, plus a Printer category for printer-only vendors.
+$script:AgentVendorCategoryRules = @(
+    @{ Category = 'Crypto/INE'; Keywords = @('general dynamics', 'gd mission') },
+    @{ Category = 'Network-Infra'; Keywords = @('cisco', 'juniper', 'aruba', 'hewlett packard enterprise', 'hpe ', 'arista', 'ubiquiti', 'extreme networks', 'netgear', 'fortinet', 'palo alto') },
+    @{ Category = 'Printer'; Keywords = @('brother industries', 'canon', 'seiko epson', 'epson', 'lexmark', 'xerox', 'kyocera', 'ricoh', 'konica', 'sharp corporation', 'zebra technologies', 'toshiba tec', 'oki electric', 'oki data') },
+    @{ Category = 'Phone'; Keywords = @('poly', 'yealink', 'avaya', 'grandstream', 'mitel', 'snom', 'shoretel', 'aastra') },
+    @{ Category = 'Laptop-OEM'; Keywords = @('dell', 'hewlett packard', 'hewlett-packard', 'lenovo', 'panasonic', 'getac', 'apple', 'microsoft') },
+    @{ Category = 'Dock/Adapter-Chipset'; Keywords = @('realtek', 'asix electronics') }
+)
+# HP Inc. builds both PCs and printers, so an HP OUI makes a port a printer CANDIDATE, not a printer.
+$script:AgentPrinterVendorKeywords = @('hp inc', 'hewlett packard', 'hewlett-packard', 'brother industries', 'canon', 'epson', 'lexmark', 'xerox', 'kyocera', 'ricoh', 'konica', 'sharp corporation', 'zebra technologies', 'toshiba tec', 'oki electric', 'oki data')
+$script:AgentPrinterTextRx = '(?i)print|\bprn|\bmfp\b|copier|plotter|laserjet|officejet|pagewide|designjet|imagerunner|bizhub|workcentre|versalink|altalink|ecosys|taskalfa'
+
+function Get-AgentVendorInfo {
+    param($Mac)
+    $Key = Get-AgentMacFieldKey $Mac
+    $Result = [ordered]@{ vendor = $null; category = 'Unknown'; printerVendor = $false }
+    if ($null -eq $Key -or $Key.Length -lt 6) { return $Result }
+    # Second-least-significant bit of the first octet: a locally administered (often randomized) MAC
+    # has no registered vendor at all, which is a different answer from "unregistered OUI".
+    $First = [Convert]::ToInt32($Key.Substring(0, 2), 16)
+    if (($First -band 2) -ne 0) { $Result.category = 'LocallyAdministered'; return $Result }
+    $Db = Get-AgentOuiDatabase
+    $Vendor = $Db[$Key.Substring(0, 6).ToUpperInvariant()]
+    if (-not $Vendor) { return $Result }
+    $Result.vendor = $Vendor
+    $Lower = $Vendor.ToLowerInvariant()
+    $Result.category = 'Other'
+    foreach ($Rule in $script:AgentVendorCategoryRules) {
+        $Hit = $false
+        foreach ($Kw in $Rule.Keywords) { if ($Lower.Contains($Kw)) { $Hit = $true; break } }
+        if ($Hit) { $Result.category = $Rule.Category; break }
+    }
+    if ($Lower.Contains('hewlett packard enterprise')) { $Result.printerVendor = $false }
+    else {
+        foreach ($Kw in $script:AgentPrinterVendorKeywords) { if ($Lower.Contains($Kw)) { $Result.printerVendor = $true; break } }
+    }
+    return $Result
+}
+
+# ------------------------------------------------------------------------------------------------
+# Fleet index: devices, interfaces, LLDP links
+# ------------------------------------------------------------------------------------------------
+
+function New-AgentDeviceRecord {
+    param($Node, [int]$Id, $Locations)
+    $Ip = if ($Node.DeviceIP) { [string]$Node.DeviceIP } else { $null }
+    $HostName = Get-AgentKnown $Node.Hostname
+    $Name = if ($HostName) { [string]$HostName } else { $Ip }
+    $Members = @(ConvertTo-AgentList $Node.StackMembers)
+    $Model = $null; $Serials = @()
+    foreach ($M in $Members) {
+        if ($M.Serial) { $Serials += [string]$M.Serial }
+        if ($null -eq $Model -and ($M.IsMaster -eq $true -or $M.Role -eq 'Master' -or $M.Role -eq 'Standalone') -and $M.Model) { $Model = [string]$M.Model }
+    }
+    if ($null -eq $Model) { foreach ($M in $Members) { if ($M.Model) { $Model = [string]$M.Model; break } } }
+    $Present = @($Members | Where-Object { $_.Status -eq 'Prsnt' }).Count
+
+    $Addresses = New-Object System.Collections.Generic.List[string]
+    if ($Ip) { $Addresses.Add($Ip) }
+    $L3 = New-Object System.Collections.Generic.List[object]
+    foreach ($U in @(ConvertTo-AgentList $Node.LogicalUnits)) {
+        if ($U.Family -eq 'inet' -and $U.LocalAddress) {
+            $A = ([string]$U.LocalAddress).Split('/')[0]
+            if (-not $Addresses.Contains($A)) { $Addresses.Add($A) }
+            $L3.Add($U)
+        }
+    }
+
+    $Ifaces = @(ConvertTo-AgentList $Node.Interfaces)
+    $IfMap = @{}
+    foreach ($I in $Ifaces) { if ($I.Port -and -not $IfMap.ContainsKey([string]$I.Port)) { $IfMap[[string]$I.Port] = $I } }
+
+    $Captured = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($S in @(ConvertTo-AgentList $Node.SectionsCaptured)) { [void]$Captured.Add([string]$S) }
+
+    $MacCount = @{}
+    foreach ($R in @(ConvertTo-AgentList $Node.MacTable)) {
+        $P = if ($R.PhysicalPort) { [string]$R.PhysicalPort } else { Get-AgentPortBase ([string]$R.Interface) }
+        if (-not $P) { continue }
+        if ($MacCount.ContainsKey($P)) { $MacCount[$P]++ } else { $MacCount[$P] = 1 }
+    }
+    $ClientCount = @{}
+    foreach ($C in @(ConvertTo-AgentList $Node.Clients)) {
+        $P = Get-AgentPortBase ([string]$C.Port)
+        if (-not $P) { continue }
+        if ($ClientCount.ContainsKey($P)) { $ClientCount[$P]++ } else { $ClientCount[$P] = 1 }
+    }
+    $Location = Resolve-AgentDeviceLocation -Node $Node -Locations $Locations
+
+    return @{
+        Id = $Id; Node = $Node; IP = $Ip; Name = $Name; Short = (Get-AgentShortName $Name)
+        Model = $Model; MemberCount = $Members.Count; PresentMembers = $Present; Serials = $Serials
+        Addresses = $Addresses; L3Units = $L3; Ifaces = $Ifaces; IfMap = $IfMap; Captured = $Captured
+        MacCount = $MacCount; ClientCount = $ClientCount; Location = $Location
+        Links = (New-Object System.Collections.Generic.List[object])
+        ExternalNeighbors = (New-Object System.Collections.Generic.List[object])
+        UplinkPorts = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+    }
+}
+
+# A LAG member's VLANs/STP live on its ae parent.
+function Get-AgentLogicalPort {
+    param($Dev, [string]$Port)
+    $Base = Get-AgentPortBase $Port
+    $I = $Dev.IfMap[$Base]
+    if ($I -and $I.Bundle) { return [string]$I.Bundle }
+    return $Base
+}
+
+function Get-AgentInterface {
+    param($Dev, [string]$Port)
+    if (-not $Port) { return $null }
+    return $Dev.IfMap[(Get-AgentPortBase $Port)]
+}
+
+function Resolve-AgentNeighborDevice {
+    param($Index, $Neighbor)
+    $Ip = [string]$Neighbor.ManagementIP
+    if ($Ip -and $Index.ByIp.ContainsKey($Ip)) { return $Index.ByIp[$Ip] }
+    $Hn = Get-AgentKnown $Neighbor.Hostname
+    if ($Hn) {
+        $L = ([string]$Hn).ToLowerInvariant()
+        if ($Index.ByName.ContainsKey($L)) { return $Index.ByName[$L] }
+        $S = (Get-AgentShortName $L)
+        if ($Index.ByShort.ContainsKey($S)) { return $Index.ByShort[$S] }
+    }
+    return $null
+}
+
+function New-AgentFleetIndex {
+    param($Topology, $Locations)
+    $Index = @{
+        Devices = (New-Object System.Collections.Generic.List[object])
+        ByIp = @{}; ByName = @{}; ByShort = @{}; BySerial = @{}
+        Links = (New-Object System.Collections.Generic.List[object])
+        DomainSuffix = $null
+    }
+    $Id = 0
+    foreach ($Node in @(ConvertTo-AgentList $Topology)) {
+        $Dev = New-AgentDeviceRecord -Node $Node -Id $Id -Locations $Locations
+        $Id++
+        $Index.Devices.Add($Dev)
+        foreach ($A in $Dev.Addresses) { if (-not $Index.ByIp.ContainsKey($A)) { $Index.ByIp[$A] = $Dev } }
+        if ($Dev.Name) {
+            $L = $Dev.Name.ToLowerInvariant()
+            if (-not $Index.ByName.ContainsKey($L)) { $Index.ByName[$L] = $Dev }
+            $S = $Dev.Short.ToLowerInvariant()
+            if (-not $Index.ByShort.ContainsKey($S)) { $Index.ByShort[$S] = $Dev }
+        }
+        foreach ($Sr in $Dev.Serials) { if (-not $Index.BySerial.ContainsKey($Sr)) { $Index.BySerial[$Sr] = $Dev } }
+    }
+
+    # Common hostname suffix, so tables can print short names.
+    $Suffixes = @{}
+    foreach ($D in $Index.Devices) {
+        if ($D.Name -and -not (Test-AgentIPv4 $D.Name) -and $D.Name.Contains('.')) {
+            $Sfx = $D.Name.Substring($D.Name.IndexOf('.'))
+            if ($Suffixes.ContainsKey($Sfx)) { $Suffixes[$Sfx]++ } else { $Suffixes[$Sfx] = 1 }
+        }
+    }
+    if ($Suffixes.Count -gt 0) {
+        $Top = $Suffixes.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 1
+        if ($Top.Value -ge [math]::Max(2, [math]::Ceiling($Index.Devices.Count / 2))) { $Index.DomainSuffix = $Top.Key }
+    }
+
+    # LLDP links between scanned devices, merging the two directions of one cable.
+    $ByKey = @{}
+    foreach ($Dev in $Index.Devices) {
+        foreach ($N in @(ConvertTo-AgentList $Dev.Node.Neighbors)) {
+            $LocalPort = Get-AgentPortBase ([string]$N.LocalPort)
+            $RemotePort = Get-AgentKnown $N.RemotePort
+            if ($RemotePort) { $RemotePort = Get-AgentPortBase ([string]$RemotePort) }
+            $Far = Resolve-AgentNeighborDevice -Index $Index -Neighbor $N
+            if ($null -eq $Far -or $Far.Id -eq $Dev.Id) {
+                if ($null -eq $Far) { $Dev.ExternalNeighbors.Add($N) }
+                continue
+            }
+            if ($Dev.Id -lt $Far.Id) { $Key = "$($Dev.Id)|$LocalPort|$($Far.Id)|$RemotePort" } else { $Key = "$($Far.Id)|$RemotePort|$($Dev.Id)|$LocalPort" }
+            $Link = $ByKey[$Key]
+            if ($null -eq $Link) {
+                # The far end may name the port differently (or not at all) - pair a one-sided record.
+                foreach ($Cand in $Far.Links) {
+                    if ($Cand.A.Id -eq $Far.Id -and $Cand.B.Id -eq $Dev.Id -and $null -eq $Cand.FromB -and $Cand.BPort -eq $LocalPort) { $Link = $Cand; break }
+                    if ($Cand.B.Id -eq $Far.Id -and $Cand.A.Id -eq $Dev.Id -and $null -eq $Cand.FromA -and $Cand.APort -eq $LocalPort) { $Link = $Cand; break }
+                }
+            }
+            if ($null -eq $Link) {
+                $Link = @{ A = $Dev; APort = $LocalPort; B = $Far; BPort = $RemotePort; FromA = $N; FromB = $null }
+                $ByKey[$Key] = $Link
+                $Index.Links.Add($Link)
+                $Dev.Links.Add($Link)
+                $Far.Links.Add($Link)
+            } elseif ($Link.A.Id -eq $Dev.Id) {
+                if ($null -eq $Link.FromA) { $Link.FromA = $N }
+                if (-not $Link.APort) { $Link.APort = $LocalPort }
+            } else {
+                if ($null -eq $Link.FromB) { $Link.FromB = $N }
+                if (-not $Link.BPort) { $Link.BPort = $LocalPort }
+            }
+        }
+    }
+    foreach ($Link in $Index.Links) {
+        foreach ($Side in @(@($Link.A, $Link.APort), @($Link.B, $Link.BPort))) {
+            if (-not $Side[1]) { continue }
+            [void]$Side[0].UplinkPorts.Add($Side[1])
+            [void]$Side[0].UplinkPorts.Add((Get-AgentLogicalPort -Dev $Side[0] -Port $Side[1]))
+        }
+    }
+    foreach ($Dev in $Index.Devices) {
+        foreach ($N in $Dev.ExternalNeighbors) {
+            # An unscanned neighbor that is itself a switch/router still makes this an uplink.
+            if ([string]$N.Description -match '(?i)juniper|cisco|arista|aruba|switch|router|ex\d{4}|qfx') {
+                $P = Get-AgentPortBase ([string]$N.LocalPort)
+                [void]$Dev.UplinkPorts.Add($P)
+                [void]$Dev.UplinkPorts.Add((Get-AgentLogicalPort -Dev $Dev -Port $P))
+            }
+        }
+        foreach ($I in $Dev.Ifaces) {
+            if ([string]$I.Port -match '^ae\d+$') { [void]$Dev.UplinkPorts.Add([string]$I.Port) }
+            if ($I.Bundle -and $Dev.UplinkPorts.Contains([string]$I.Bundle)) { [void]$Dev.UplinkPorts.Add([string]$I.Port) }
+        }
+    }
+    return $Index
+}
+
+function Get-AgentDisplayName {
+    param($Index, $Dev)
+    if ($null -eq $Dev) { return $null }
+    if ($Index.DomainSuffix -and $Dev.Name.EndsWith($Index.DomainSuffix)) { return $Dev.Name.Substring(0, $Dev.Name.Length - $Index.DomainSuffix.Length) }
+    return $Dev.Name
+}
+
+# Exact IP / hostname / short name / serial first, then wildcard (-like) or substring.
+function Find-AgentDevice {
+    param($Index, [string]$Query)
+    $Q = $Query.Trim()
+    if (-not $Q) { return }
+    $L = $Q.ToLowerInvariant()
+    if ($Q -match '[\*\?]') {
+        foreach ($D in $Index.Devices) {
+            $Hit = ($D.Name -like $Q) -or ($D.Short -like $Q) -or ($D.IP -like $Q)
+            if (-not $Hit) { foreach ($S in $D.Serials) { if ($S -like $Q) { $Hit = $true } } }
+            if ($Hit) { $D }
+        }
+        return
+    }
+    if ($Index.ByIp.ContainsKey($Q)) { return $Index.ByIp[$Q] }
+    if ($Index.ByName.ContainsKey($L)) { return $Index.ByName[$L] }
+    if ($Index.ByShort.ContainsKey($L)) { return $Index.ByShort[$L] }
+    if ($Index.BySerial.ContainsKey($Q)) { return $Index.BySerial[$Q] }
+    foreach ($D in $Index.Devices) { if ($D.Name -and $D.Name.ToLowerInvariant().Contains($L)) { $D } }
+}
+
+function Test-AgentLinkBlocked {
+    param($Link)
+    foreach ($Side in @(@($Link.A, $Link.APort), @($Link.B, $Link.BPort))) {
+        if (-not $Side[1]) { continue }
+        $I = Get-AgentInterface -Dev $Side[0] -Port $Side[1]
+        $LI = Get-AgentInterface -Dev $Side[0] -Port (Get-AgentLogicalPort -Dev $Side[0] -Port $Side[1])
+        if ($I -and $I.Link -eq 'down') { return $true }
+        if ($LI -and $LI.STP -eq 'BLK') { return $true }
+        if ($I -and $I.STP -eq 'BLK') { return $true }
+    }
+    return $false
+}
+
+# BFS over LLDP links. Tries forwarding links first (the path traffic actually takes); falls back to
+# any link, and says so. Returns @{ Found; Steps; UsedBlockedLinks }.
+function Find-AgentPath {
+    param($Index, $FromDev, $ToDev)
+    if ($null -eq $FromDev -or $null -eq $ToDev) { return @{ Found = $false; Steps = @(); UsedBlockedLinks = $false } }
+    if ($FromDev.Id -eq $ToDev.Id) { return @{ Found = $true; Steps = @(); UsedBlockedLinks = $false } }
+    foreach ($AllowBlocked in @($false, $true)) {
+        $Prev = @{}
+        $Visited = New-Object 'System.Collections.Generic.HashSet[int]'
+        [void]$Visited.Add($FromDev.Id)
+        $Queue = New-Object System.Collections.Generic.Queue[object]
+        $Queue.Enqueue($FromDev)
+        $Done = $false
+        while ($Queue.Count -gt 0 -and -not $Done) {
+            $Cur = $Queue.Dequeue()
+            $Ordered = @($Cur.Links | Sort-Object -Property @{ Expression = { if ($_.A.Id -eq $Cur.Id) { $_.B.Id } else { $_.A.Id } } }, @{ Expression = { [int](Test-AgentLinkBlocked $_) } })
+            foreach ($L in $Ordered) {
+                $Other = if ($L.A.Id -eq $Cur.Id) { $L.B } else { $L.A }
+                if ($Visited.Contains($Other.Id)) { continue }
+                if (-not $AllowBlocked -and (Test-AgentLinkBlocked $L)) { continue }
+                [void]$Visited.Add($Other.Id)
+                $Prev[$Other.Id] = @{ From = $Cur; Link = $L }
+                if ($Other.Id -eq $ToDev.Id) { $Done = $true; break }
+                $Queue.Enqueue($Other)
+            }
+        }
+        if ($Done) {
+            $Steps = New-Object System.Collections.Generic.List[object]
+            $Cur = $ToDev
+            while ($Cur.Id -ne $FromDev.Id) {
+                $P = $Prev[$Cur.Id]
+                $L = $P.Link
+                if ($L.A.Id -eq $P.From.Id) { $FP = $L.APort; $TP = $L.BPort } else { $FP = $L.BPort; $TP = $L.APort }
+                $Steps.Insert(0, @{ From = $P.From; FromPort = $FP; To = $Cur; ToPort = $TP; Link = $L })
+                $Cur = $P.From
+            }
+            return @{ Found = $true; Steps = $Steps.ToArray(); UsedBlockedLinks = $AllowBlocked }
+        }
+    }
+    return @{ Found = $false; Steps = @(); UsedBlockedLinks = $false }
+}
+
+# Where is the default gateway for this device? Returns @{ Target; Method; NextHop; Note }.
+function Resolve-AgentGatewayTarget {
+    param($Index, $Dev)
+    $Route = $Dev.Node.DefaultRoute
+    $NextHop = Get-AgentKnown $Route.NextHop
+    if (-not $NextHop) {
+        $Gw = Get-AgentKnown $Dev.Node.Gateway
+        if ($Gw -and (Test-AgentIPv4 ([string]$Gw))) { $NextHop = [string]$Gw }
+    }
+    if ($NextHop -and $Index.ByIp.ContainsKey([string]$NextHop)) {
+        $T = $Index.ByIp[[string]$NextHop]
+        return @{ Target = $T; Method = 'device-owns-next-hop'; NextHop = $NextHop; Note = "Scanned device $($T.Name) owns the default next hop $NextHop." }
+    }
+    if ($NextHop) {
+        foreach ($D in $Index.Devices) {
+            foreach ($U in $D.L3Units) {
+                if ($U.Parent -match '^(irb|vlan)$' -and (Test-AgentIpInCidr -IP $NextHop -Cidr ([string]$U.LocalAddress))) {
+                    return @{ Target = $D; Method = 'device-routes-next-hop-subnet'; NextHop = $NextHop; Note = "$($D.Name) has $($U.Parent).$($U.Unit) $($U.LocalAddress), the subnet of next hop $NextHop." }
+                }
+            }
+        }
+    }
+    # The router is outside the scanned fleet: walk toward the STP root bridge, which in a campus is
+    # the core/distribution layer the router hangs off.
+    $Bridge = @(ConvertTo-AgentList $Dev.Node.StpBridge) | Select-Object -First 1
+    if ($Bridge -and $Bridge.RootId) {
+        $RootMac = ([string]$Bridge.RootId) -replace '^\d+\.', ''
+        foreach ($D in $Index.Devices) {
+            foreach ($B in @(ConvertTo-AgentList $D.Node.StpBridge)) {
+                if ($B.BridgeId -and ((([string]$B.BridgeId) -replace '^\d+\.', '') -eq $RootMac)) {
+                    $What = if ($NextHop) { "No scanned switch owns next hop $NextHop" } else { 'This device has no parsed default route' }
+                    return @{ Target = $D; Method = 'stp-root-bridge'; NextHop = $NextHop; Note = "$What; path is traced toward the STP root bridge $($D.Name) ($($Bridge.Scope)), where the routed gateway normally attaches. Check that the router/firewall beyond it answers for the next hop." }
+                }
+            }
+        }
+    }
+    return @{ Target = $null; Method = 'unresolved'; NextHop = $NextHop; Note = 'Could not identify a scanned device toward the gateway (no device owns the next hop, and the STP root bridge is not a scanned device).' }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Port views
+# ------------------------------------------------------------------------------------------------
+
+function Format-AgentVlanMembership {
+    param($Iface)
+    foreach ($V in @(ConvertTo-AgentList $Iface.Vlans)) {
+        $Tag = if ($null -ne $V.Tag) { [string]$V.Tag } else { '?' }
+        $TU = if ($V.Tagged -eq $true) { 'T' } elseif ($V.Tagged -eq $false) { 'U' } else { '?' }
+        "$($V.Name)($Tag,$TU,$($V.Mode))"
+    }
+}
+
+function Get-AgentPortSummary {
+    param($Dev, $Iface)
+    $I = $Iface
+    $Port = [string]$I.Port
+    $Scope = $null; $Role = $null
+    $Stp = $I.StpDetail
+    if ($Stp) {
+        $E = Get-AgentJsonEntries $Stp
+        if ($E -and $E.Count -gt 0) { $Role = $E[0][1].Role }
+    }
+    $Dot1x = @(foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) {
+        if (-not ($D.State -or $D.User -or $D.MacAddress)) { continue }
+        $Bits = @("$($D.State)")
+        if ($D.User) { $Bits += "user=$($D.User)" }
+        if ($D.MacAddress) { $Bits += "mac=$($D.MacAddress)" }
+        if ($D.AuthenticatedVlan) { $Bits += "vlan=$($D.AuthenticatedVlan)" }
+        if ($D.GuestVlan) { $Bits += "guestVlanConfigured=$($D.GuestVlan)" }
+        $Bits -join ' '
+    })
+    $LldpText = @(foreach ($N in @(ConvertTo-AgentList $Dev.Node.Neighbors)) { if ((Get-AgentPortBase ([string]$N.LocalPort)) -eq $Port) { "$($N.Hostname):$($N.RemotePort)" } })
+    $MedText = @(foreach ($N in @(ConvertTo-AgentList $Dev.Node.MedNeighbors)) { if ((Get-AgentPortBase ([string]$N.LocalPort)) -eq $Port) { "$($N.Hostname) ($($N.Description); $($N.Manufacturer) $($N.ModelName))" } })
+    $MacCount = $null
+    if ($Dev.Captured.Contains('MAC_TABLE')) { $MacCount = 0; if ($Dev.MacCount.ContainsKey($Port)) { $MacCount = $Dev.MacCount[$Port] } }
+    $Clients = 0
+    if ($Dev.ClientCount.ContainsKey($Port)) { $Clients = $Dev.ClientCount[$Port] }
+    $Crc = $null
+    if ($I.MacStatistics) { $CrcRow = $I.MacStatistics.'CRC/Align errors'; if ($CrcRow) { $Crc = $CrcRow.Receive } }
+    $Fec = $null
+    if ($I.FecStatistics) { $FecRow = $I.FecStatistics.'FEC Uncorrected Errors'; if ($FecRow) { $Fec = $FecRow.Errors } }
+    $InE = $I.InputErrors; $OutE = $I.OutputErrors
+    $Row = [ordered]@{
+        port = $Port; admin = $I.Admin; link = $I.Link; desc = (Get-AgentKnown $I.Desc)
+        speed = (Get-AgentFirstValue @($I.SpeedNegotiated, $I.SpeedConfigured)); duplex = (Get-AgentFirstValue @($I.DuplexNegotiated, $I.Duplex))
+        autoneg = $I.AutoNegotiation; negotiation = $I.NegotiationStatus; mtu = $I.Mtu; media = $I.MediaType
+        stp = $I.STP; stpRole = $Role
+        vlans = (@(Format-AgentVlanMembership $I) -join ' ')
+        bundle = $I.Bundle; bundleMembers = (@(ConvertTo-AgentList $I.BundleMembers) -join ' ')
+        uplink = $Dev.UplinkPorts.Contains($Port)
+        lastFlappedSeconds = $I.LastFlappedSeconds; carrierTransitions = $I.CarrierTransitions
+        inErrors = $(if ($InE) { $InE.Errors } else { $null }); inDrops = $(if ($InE) { $InE.Drops } else { $null })
+        framingErrors = $(if ($InE) { $InE.'Framing errors' } else { $null }); crcErrors = $Crc; fecUncorrected = $Fec
+        outErrors = $(if ($OutE) { $OutE.Errors } else { $null }); outDrops = $(if ($OutE) { $OutE.Drops } else { $null })
+        inBps = $I.InputBps; outBps = $I.OutputBps
+        alarms = $I.ActiveAlarms; defects = $I.ActiveDefects; remoteFault = $I.RemoteFault
+        bpduError = $I.BpduError; loopDetectError = $I.LoopDetectPduError
+        poe = (Get-AgentKnown $I.PoE); poeAdmin = $I.PoeAdminStatus; poeOper = $I.PoeOperStatus; poeMax = $I.PoeMaxPower; poeUsed = $I.PoePowerConsumption; poeClass = $I.PoeClass
+        dot1x = ($Dot1x -join ' | ')
+        clients = $Clients; macs = $MacCount
+        lldp = ($LldpText -join ' | '); med = ($MedText -join ' | ')
+    }
+    foreach ($K in @('vlans', 'bundleMembers', 'dot1x', 'lldp', 'med')) { if ($Row[$K] -eq '') { $Row[$K] = $null } }
+    return $Row
+}
+
+# ------------------------------------------------------------------------------------------------
+# Heuristic findings
+# ------------------------------------------------------------------------------------------------
+
+function New-AgentFinding {
+    param([string]$Severity, [string]$Code, $Device, [string]$Port, [string]$Message, $Evidence)
+    return [ordered]@{ severity = $Severity; code = $Code; device = $Device; port = $Port; message = $Message; evidence = $Evidence }
+}
+
+function Test-AgentNoneish {
+    param($Value)
+    if ($null -eq $Value) { return $true }
+    $S = ([string]$Value).Trim()
+    return ($S -eq '' -or $S -eq 'None' -or $S -eq 'Unknown' -or $S -eq 'none')
+}
+
+function Get-AgentInterfaceFindings {
+    param($Dev, $Iface, [switch]$Selected)
+    $I = $Iface
+    $Name = $Dev.Name
+    $Port = [string]$I.Port
+    $Uplink = $Dev.UplinkPorts.Contains($Port)
+    if (-not (Test-AgentNoneish $I.BpduError)) { New-AgentFinding 'high' 'bpdu-error' $Name $Port "BPDU error state '$($I.BpduError)' - BPDU protection has likely err-disabled this port (a switch or looped device was plugged in)." @{ BpduError = $I.BpduError; Link = $I.Link } }
+    if (-not (Test-AgentNoneish $I.LoopDetectPduError)) { New-AgentFinding 'high' 'loop-detect-error' $Name $Port "Loop-detect PDU error '$($I.LoopDetectPduError)' - a physical loop was detected and the port is likely blocked." @{ LoopDetectPduError = $I.LoopDetectPduError } }
+    if (-not (Test-AgentNoneish $I.EthernetSwitchingError)) { New-AgentFinding 'medium' 'ethernet-switching-error' $Name $Port "Ethernet-switching error '$($I.EthernetSwitchingError)' (e.g. MAC limit / storm control / port security shutdown)." @{ EthernetSwitchingError = $I.EthernetSwitchingError } }
+    if (-not (Test-AgentNoneish $I.MacRewriteError)) { New-AgentFinding 'medium' 'mac-rewrite-error' $Name $Port "MAC rewrite error '$($I.MacRewriteError)'." @{ MacRewriteError = $I.MacRewriteError } }
+
+    $Oper = [string]$I.PoeOperStatus
+    if ($Oper -match '(?i)fault|denied|overload|error|short') { New-AgentFinding 'high' 'poe-fault' $Name $Port "PoE operational status '$Oper' - the powered device is not being powered." @{ PoeOperStatus = $I.PoeOperStatus; PoeAdminStatus = $I.PoeAdminStatus; PoePowerConsumption = $I.PoePowerConsumption; PoeMaxPower = $I.PoeMaxPower } }
+    $HasMed = $false
+    foreach ($N in @(ConvertTo-AgentList $Dev.Node.MedNeighbors)) { if ((Get-AgentPortBase ([string]$N.LocalPort)) -eq $Port) { $HasMed = $true } }
+    if ([string]$I.PoeAdminStatus -match '(?i)disabled' -and ($HasMed -or ($Dev.ClientCount.ContainsKey($Port)))) { New-AgentFinding 'medium' 'poe-disabled-with-endpoint' $Name $Port 'PoE is administratively disabled on a port with an endpoint (a phone/AP/camera may need power).' @{ PoeAdminStatus = $I.PoeAdminStatus; LldpMed = $HasMed } }
+    $Used = ConvertTo-AgentNumber $I.PoePowerConsumption
+    $Max = ConvertTo-AgentNumber $I.PoeMaxPower
+    if ($null -ne $Used -and $null -ne $Max -and $Max -gt 0 -and $Used -ge (0.98 * $Max)) { New-AgentFinding 'medium' 'poe-at-limit' $Name $Port "PoE draw $($I.PoePowerConsumption) is at the port limit $($I.PoeMaxPower)." @{ PoePowerConsumption = $I.PoePowerConsumption; PoeMaxPower = $I.PoeMaxPower; PoeClass = $I.PoeClass } }
+
+    foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) {
+        $St = [string]$D.State
+        if ($St -and $St -notmatch '^(?i)(authenticated|initialize|initializing|disabled|)$') {
+            New-AgentFinding 'medium' 'dot1x-not-authenticated' $Name $Port "802.1X state '$St' for user '$($D.User)' mac $($D.MacAddress) - the supplicant is not authorized." @{ State = $D.State; User = $D.User; MacAddress = $D.MacAddress; AuthenticatedVlan = $D.AuthenticatedVlan; GuestVlan = $D.GuestVlan }
+        }
+        # GuestVlan alone is configuration; the client is IN it when it was authorized into that VLAN.
+        if ($D.GuestVlan -and $D.AuthenticatedVlan -and [string]$D.AuthenticatedVlan -eq [string]$D.GuestVlan) { New-AgentFinding 'medium' 'dot1x-guest-vlan' $Name $Port "802.1X placed client $($D.MacAddress) (user '$($D.User)') in the guest/fallback VLAN '$($D.GuestVlan)' - it failed or skipped authentication and lands in a restricted VLAN." @{ State = $D.State; User = $D.User; MacAddress = $D.MacAddress; AuthenticatedVlan = $D.AuthenticatedVlan; GuestVlan = $D.GuestVlan } }
+    }
+
+    if ($I.Link -eq 'up') {
+        $InE = $I.InputErrors; $OutE = $I.OutputErrors
+        $InErr = $(if ($InE) { $InE.Errors } else { $null })
+        $OutErr = $(if ($OutE) { $OutE.Errors } else { $null })
+        $Crc = $null
+        if ($I.MacStatistics -and $I.MacStatistics.'CRC/Align errors') { $Crc = $I.MacStatistics.'CRC/Align errors'.Receive }
+        $Framing = $(if ($InE) { $InE.'Framing errors' } else { $null })
+        if (($null -ne $InErr -and $InErr -gt 0) -or ($null -ne $Crc -and $Crc -gt 0) -or ($null -ne $Framing -and $Framing -gt 0)) { New-AgentFinding 'medium' 'input-errors' $Name $Port "Input errors on an up port (errors=$InErr, CRC/align=$Crc, framing=$Framing) - suspect cabling, optics, or a duplex mismatch. Counters are cumulative since $($I.StatisticsLastCleared)." @{ InputErrors = $InE; CrcAlign = $Crc } }
+        if ($null -ne $OutErr -and $OutErr -gt 0) { New-AgentFinding 'medium' 'output-errors' $Name $Port "Output errors on an up port (errors=$OutErr)." @{ OutputErrors = $OutE } }
+        if ($Selected -and $OutE -and $null -ne $OutE.Drops -and $OutE.Drops -gt 0) { New-AgentFinding 'info' 'output-drops' $Name $Port "Output drops=$($OutE.Drops): congestion/queue drops, not a physical error." @{ Drops = $OutE.Drops } }
+        $Duplex = Get-AgentFirstValue @($I.DuplexNegotiated, $I.Duplex)
+        if ([string]$Duplex -match '(?i)half') { New-AgentFinding 'medium' 'half-duplex-up' $Name $Port "Link is up at half duplex ($Duplex) - likely an autonegotiation/duplex mismatch with the endpoint." @{ Duplex = $I.Duplex; DuplexNegotiated = $I.DuplexNegotiated; AutoNegotiation = $I.AutoNegotiation; Speed = (Get-AgentFirstValue @($I.SpeedNegotiated, $I.SpeedConfigured)) } }
+        if ([string]$I.NegotiationStatus -match '(?i)incomplete') { New-AgentFinding 'medium' 'autoneg-incomplete-up' $Name $Port 'Autonegotiation incomplete on an UP link (on a down copper port this is normal noise).' @{ NegotiationStatus = $I.NegotiationStatus; AutoNegotiation = $I.AutoNegotiation } }
+        if (-not (Test-AgentNoneish $I.ActiveAlarms) -or -not (Test-AgentNoneish $I.ActiveDefects)) { New-AgentFinding 'medium' 'link-alarm-on-up-port' $Name $Port "Active alarms/defects '$($I.ActiveAlarms)'/'$($I.ActiveDefects)' on an UP port." @{ ActiveAlarms = $I.ActiveAlarms; ActiveDefects = $I.ActiveDefects } }
+        if ($I.RemoteFault -and $I.RemoteFault -ne 'Online') { New-AgentFinding 'medium' 'remote-fault' $Name $Port "Remote fault '$($I.RemoteFault)' - the far end reports a link problem." @{ RemoteFault = $I.RemoteFault } }
+        # An access port going down/up within a day is usually just an endpoint sleeping or rebooting;
+        # an uplink doing it is not.
+        if ($null -ne $I.LastFlappedSeconds -and $I.LastFlappedSeconds -lt 86400) {
+            if ($Uplink) { New-AgentFinding 'medium' 'flapped-recently' $Name $Port "Uplink last changed state $([int]$I.LastFlappedSeconds)s before capture (within 24h). Carrier transitions: $($I.CarrierTransitions)." @{ LastFlappedSeconds = $I.LastFlappedSeconds; CarrierTransitions = $I.CarrierTransitions } }
+            elseif ($Selected) { New-AgentFinding 'info' 'edge-flapped-recently' $Name $Port "Link last changed state $([int]$I.LastFlappedSeconds)s before capture (an endpoint powering off/on is normal; repeated flaps are not - compare carrierTransitions in history). Carrier transitions: $($I.CarrierTransitions)." @{ LastFlappedSeconds = $I.LastFlappedSeconds; CarrierTransitions = $I.CarrierTransitions } }
+        }
+        if ($I.STP -eq 'BLK' -and -not $Uplink) { New-AgentFinding 'medium' 'stp-blocking-edge-port' $Name $Port 'STP is BLOCKING an up port with no switch neighbor - a client here cannot pass traffic (look for a loop or rogue switch).' @{ STP = $I.STP; StpDetail = $I.StpDetail } }
+        elseif ($I.STP -and $I.STP -notmatch '^(FWD|BLK|Unknown)$') { New-AgentFinding 'medium' 'stp-not-forwarding' $Name $Port "STP state '$($I.STP)' on an up port - not converged (learning/listening/discarding)." @{ STP = $I.STP; StpDetail = $I.StpDetail } }
+        elseif ($I.STP -eq 'BLK' -and $Uplink -and $Selected) { New-AgentFinding 'info' 'stp-blocking-uplink' $Name $Port 'STP is blocking this uplink (normal for a redundant ALT/BKUP link; abnormal if it is the only uplink).' @{ StpDetail = $I.StpDetail } }
+        if ($I.FecStatistics -and $I.FecStatistics.'FEC Uncorrected Errors' -and $I.FecStatistics.'FEC Uncorrected Errors'.Errors -gt 0) { New-AgentFinding 'medium' 'fec-uncorrected' $Name $Port 'FEC uncorrected errors on an up port - optics/fiber problem.' @{ FecStatistics = $I.FecStatistics } }
+        if ($I.PcsStatistics -and $I.PcsStatistics.'Bit errors' -and $I.PcsStatistics.'Bit errors'.Seconds -gt 0) { New-AgentFinding 'medium' 'pcs-bit-errors' $Name $Port 'PCS bit-error seconds on an up port - optics/fiber problem.' @{ PcsStatistics = $I.PcsStatistics } }
+        if ($null -ne $I.InputBytes -and $null -ne $I.OutputBytes -and $I.InputBytes -eq 0 -and $I.OutputBytes -gt 0 -and -not $Uplink) { New-AgentFinding 'info' 'transmit-only' $Name $Port 'Port transmits but has never received a byte - the endpoint may be powered off, misconfigured, or the cable is one-way.' @{ InputBytes = $I.InputBytes; OutputBytes = $I.OutputBytes } }
+        foreach ($C in @(ConvertTo-AgentList $Dev.Node.Clients)) {
+            if ((Get-AgentPortBase ([string]$C.Port)) -ne $Port -or -not $C.VLAN_Name) { continue }
+            $PortVlans = @(ConvertTo-AgentList $I.Vlans)
+            if ($PortVlans.Count -gt 0 -and -not ($PortVlans | Where-Object { $_.Name -eq $C.VLAN_Name })) {
+                New-AgentFinding 'medium' 'client-vlan-not-on-port' $Name $Port "Client $($C.MAC) was learned in VLAN '$($C.VLAN_Name)' but the port's VLAN membership does not include it." @{ ClientVlan = $C.VLAN_Name; PortVlans = (@(Format-AgentVlanMembership $I) -join ' ') }
+            }
+        }
+    } elseif ($Selected -and $I.Admin -eq 'up' -and $I.Link -eq 'down') {
+        New-AgentFinding 'info' 'link-down' $Name $Port 'Port is admin-up but link-down (no device, unplugged, or bad cable). A LINK alarm, half-duplex and negotiation-incomplete on a down copper port are expected noise.' @{ Desc = $I.Desc; LastFlappedSeconds = $I.LastFlappedSeconds }
+    } elseif ($Selected -and $I.Admin -eq 'down') {
+        New-AgentFinding 'medium' 'admin-down' $Name $Port 'Port is administratively disabled.' @{ Admin = $I.Admin }
+    }
+}
+
+function Get-AgentDeviceFindings {
+    param($Index, $Dev)
+    $N = $Dev.Node
+    $Name = $Dev.Name
+    if ($N.ScanStatus -and $N.ScanStatus -ne 'Ok') {
+        $Note = if ($N.ScanStatus -eq 'AuthFailed') { ' (AuthFailed means the device WAS reachable over SSH; only the login failed)' } else { '' }
+        New-AgentFinding 'high' 'scan-not-ok' $Name $null "Scan status '$($N.ScanStatus)'$Note - its data in this snapshot is missing or partial. $($N.ScanError)" @{ ScanStatus = $N.ScanStatus; ScanError = $N.ScanError }
+    }
+    foreach ($A in @(ConvertTo-AgentList $N.Alarms)) {
+        $Sev = if ([string]$A.Class -match '(?i)major') { 'high' } else { 'medium' }
+        New-AgentFinding $Sev 'chassis-alarm' $Name $null "Chassis alarm [$($A.Class)] $($A.Description) since $($A.Time)." $A
+    }
+    foreach ($M in @(ConvertTo-AgentList $N.StackMembers)) {
+        if ($M.Status -and $M.Status -ne 'Prsnt') { New-AgentFinding 'high' 'stack-member-not-present' $Name $null "Virtual-chassis member FPC $($M.FPC) status '$($M.Status)' (its ports are gone)." $M }
+    }
+    $Errs = Get-AgentJsonEntries $N.SectionErrors
+    if ($Errs) { foreach ($E in $Errs) { New-AgentFinding 'info' 'section-error' $Name $null "Capture section $($E[0]) returned an error: $($E[1])" $null } }
+    if ($null -ne $N.UptimeSeconds -and $N.UptimeSeconds -lt 86400) { New-AgentFinding 'medium' 'recently-rebooted' $Name $null "Device booted $([int]$N.UptimeSeconds)s before capture (Uptime $($N.Uptime))." @{ UptimeSeconds = $N.UptimeSeconds; Uptime = $N.Uptime } }
+    foreach ($B in @(ConvertTo-AgentList $N.StpBridge)) {
+        if ($null -ne $B.TimeSinceLastChangeSeconds -and $B.TimeSinceLastChangeSeconds -lt 3600) { New-AgentFinding 'medium' 'stp-recent-topology-change' $Name $null "STP topology change $($B.TimeSinceLastChangeSeconds)s before capture in $($B.Scope) (count $($B.TopologyChangeCount)) - something flapped or a loop is forming." $B }
+    }
+    $Cpu = ConvertTo-AgentNumber $N.MasterCpuUtilization
+    if ($null -ne $Cpu -and $Cpu -ge 85) { New-AgentFinding 'medium' 'high-cpu' $Name $null "Routing-engine CPU at $($N.MasterCpuUtilization)." $null }
+    $Route = $N.DefaultRoute
+    $NextHop = $null
+    if ($Route) { $NextHop = Get-AgentKnown $Route.NextHop }
+    if ($N.ScanStatus -eq 'Ok' -and -not $NextHop) {
+        New-AgentFinding 'info' 'no-default-route' $Name $null "No parsed default route (state '$(if ($Route) { $Route.State } else { $null })'). Normal for a core router that learns routes dynamically; a problem for an access switch's management plane." $Route
+    } elseif ($NextHop -and (Test-AgentIPv4 ([string]$NextHop))) {
+        $OnLink = $false
+        foreach ($U in $Dev.L3Units) { if (Test-AgentIpInCidr -IP ([string]$NextHop) -Cidr ([string]$U.LocalAddress)) { $OnLink = $true } }
+        if ($Dev.L3Units.Count -gt 0 -and -not $OnLink) { New-AgentFinding 'medium' 'gateway-off-subnet' $Name $null "Default next hop $NextHop is not inside any of this device's own inet subnets ($(@($Dev.L3Units | ForEach-Object { "$($_.Parent).$($_.Unit)=$($_.LocalAddress)" }) -join ', '))." $Route }
+    }
+    foreach ($U in $Dev.L3Units) {
+        if ($U.Link -eq 'down' -or $U.Admin -eq 'down') { New-AgentFinding 'medium' 'routed-unit-down' $Name "$($U.Parent).$($U.Unit)" "L3 unit $($U.Parent).$($U.Unit) ($($U.LocalAddress)) is admin $($U.Admin) / link $($U.Link)." $U }
+    }
+    foreach ($Nb in $Dev.ExternalNeighbors) {
+        if ($Nb.ManagementIP -or ([string]$Nb.Description -match '(?i)juniper|switch|router')) {
+            New-AgentFinding 'info' 'neighbor-not-scanned' $Name (Get-AgentPortBase ([string]$Nb.LocalPort)) "LLDP neighbor $($Nb.Hostname) ($($Nb.ManagementIP)) on this port is not in the snapshot (out of scope, unreachable, or never crawled)." @{ Hostname = $Nb.Hostname; ManagementIP = $Nb.ManagementIP; Description = $Nb.Description; Reachable = $Nb.Reachable }
+        }
+    }
+}
+
+function Get-AgentVlanNameSet {
+    param($Iface)
+    $Set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($V in @(ConvertTo-AgentList $Iface.Vlans)) { if ($V.Name) { [void]$Set.Add([string]$V.Name) } }
+    return , $Set
+}
+
+# Cross-checks both ends of one LLDP link.
+function Get-AgentLinkFindings {
+    param($Index, $Link, $QueryVlans)
+    $A = $Link.A; $B = $Link.B
+    $Where = "$($A.Name):$($Link.APort) <-> $($B.Name):$($Link.BPort)"
+    if ($null -eq $Link.FromA -or $null -eq $Link.FromB) {
+        $Silent = if ($null -eq $Link.FromA) { $A.Name } else { $B.Name }
+        New-AgentFinding 'info' 'lldp-one-sided' $Silent $null "LLDP link $Where is seen from one end only; $Silent does not report the neighbor (LLDP disabled on that port, or the link is via an unmanaged device)." $null
+    }
+    if (-not $Link.APort -or -not $Link.BPort) { return }
+    $IA = Get-AgentInterface -Dev $A -Port $Link.APort
+    $IB = Get-AgentInterface -Dev $B -Port $Link.BPort
+    if (-not $IA -or -not $IB) { return }
+    if ($null -ne $IA.Mtu -and $null -ne $IB.Mtu -and $IA.Mtu -ne $IB.Mtu) { New-AgentFinding 'medium' 'mtu-mismatch' $A.Name $Link.APort "MTU mismatch on $Where ($($IA.Mtu) vs $($IB.Mtu)) - large frames are dropped one way." @{ AMtu = $IA.Mtu; BMtu = $IB.Mtu } }
+    $SA = Get-AgentFirstValue @($IA.SpeedNegotiated, $IA.SpeedConfigured); $SB = Get-AgentFirstValue @($IB.SpeedNegotiated, $IB.SpeedConfigured)
+    $NA = ConvertTo-AgentNumber $SA; $NB = ConvertTo-AgentNumber $SB
+    if ($IA.Link -eq 'up' -and $IB.Link -eq 'up' -and $null -ne $NA -and $null -ne $NB -and ([string]$SA -notmatch '(?i)auto') -and ([string]$SB -notmatch '(?i)auto')) {
+        $Ma = if ([string]$SA -match '(?i)g') { $NA * 1000 } else { $NA }
+        $Mb = if ([string]$SB -match '(?i)g') { $NB * 1000 } else { $NB }
+        if ($Ma -ne $Mb -and -not $IA.Bundle -and -not $IB.Bundle -and -not ([string]$IA.Port -match '^ae')) { New-AgentFinding 'medium' 'speed-mismatch' $A.Name $Link.APort "Speed differs across $Where ($SA vs $SB)." @{ A = $SA; B = $SB } }
+    }
+    $DA = Get-AgentFirstValue @($IA.DuplexNegotiated, $IA.Duplex); $DB = Get-AgentFirstValue @($IB.DuplexNegotiated, $IB.Duplex)
+    if ($IA.Link -eq 'up' -and $IB.Link -eq 'up' -and $DA -and $DB -and $DA -ne $DB) { New-AgentFinding 'medium' 'duplex-mismatch' $A.Name $Link.APort "Duplex differs across $Where ($DA vs $DB)." @{ A = $DA; B = $DB } }
+    if ($IA.AutoNegotiation -and $IB.AutoNegotiation -and $IA.AutoNegotiation -ne $IB.AutoNegotiation) { New-AgentFinding 'medium' 'autoneg-mismatch' $A.Name $Link.APort "Autonegotiation differs across $Where ($($IA.AutoNegotiation) vs $($IB.AutoNegotiation))." $null }
+    if ($IA.LinkLevelType -and $IB.LinkLevelType -and $IA.LinkLevelType -ne $IB.LinkLevelType) { New-AgentFinding 'medium' 'link-level-type-mismatch' $A.Name $Link.APort "Link-level type differs across $Where ($($IA.LinkLevelType) vs $($IB.LinkLevelType))." $null }
+    # VLANs: compare the logical (bundle) ports.
+    $LA = Get-AgentInterface -Dev $A -Port (Get-AgentLogicalPort -Dev $A -Port $Link.APort)
+    $LB = Get-AgentInterface -Dev $B -Port (Get-AgentLogicalPort -Dev $B -Port $Link.BPort)
+    if ($LA -and $LB -and $A.Captured.Contains('VLANS') -and $B.Captured.Contains('VLANS')) {
+        $VA = Get-AgentVlanNameSet $LA; $VB = Get-AgentVlanNameSet $LB
+        if ($VA.Count -gt 0 -or $VB.Count -gt 0) {
+            $OnlyA = @($VA | Where-Object { -not $VB.Contains($_) } | Sort-Object)
+            $OnlyB = @($VB | Where-Object { -not $VA.Contains($_) } | Sort-Object)
+            if ($OnlyA.Count -gt 0 -or $OnlyB.Count -gt 0) {
+                $Queried = @(foreach ($Q in @($QueryVlans)) { if ($Q -and (($OnlyA -contains $Q.Name) -or ($OnlyB -contains $Q.Name))) { $Q.Name } })
+                $Sev = if ($Queried.Count -gt 0) { 'high' } else { 'medium' }
+                New-AgentFinding $Sev 'vlan-mismatch-on-link' $A.Name ([string]$LA.Port) "VLAN membership differs across $Where. Only on $($A.Name):$($LA.Port): [$($OnlyA -join ', ')]; only on $($B.Name):$($LB.Port): [$($OnlyB -join ', ')]. Traffic in those VLANs cannot cross this link." @{ onlyOnA = $OnlyA; onlyOnB = $OnlyB; queriedVlansAffected = $Queried }
+            }
+        }
+        $NatA = @(ConvertTo-AgentList $LA.Vlans | Where-Object { $_.Mode -eq 'trunk' -and $_.Tagged -eq $false } | ForEach-Object { $_.Name })
+        $NatB = @(ConvertTo-AgentList $LB.Vlans | Where-Object { $_.Mode -eq 'trunk' -and $_.Tagged -eq $false } | ForEach-Object { $_.Name })
+        if ($NatA.Count -gt 0 -and $NatB.Count -gt 0 -and (($NatA -join ',') -ne ($NatB -join ','))) { New-AgentFinding 'medium' 'native-vlan-mismatch' $A.Name ([string]$LA.Port) "Native (untagged) VLAN differs across $Where ($($NatA -join ',') vs $($NatB -join ','))." $null }
+    }
+    $StA = if ($LA) { $LA.STP } else { $IA.STP }
+    $StB = if ($LB) { $LB.STP } else { $IB.STP }
+    if ($IA.Link -eq 'up' -and $IB.Link -eq 'up' -and $StA -and $StB -and $StA -ne 'BLK' -and $StB -ne 'BLK' -and ($StA -notmatch '^(FWD|Unknown)$' -or $StB -notmatch '^(FWD|Unknown)$')) {
+        New-AgentFinding 'medium' 'stp-link-not-converged' $A.Name $Link.APort "STP states across $Where are $StA / $StB - not converged." $null
+    }
+}
+
+# Fleet-wide: one MAC on access ports of several switches, one IP answered by several MACs.
+function Get-AgentFleetDuplicateFindings {
+    param($Index)
+    $MacEdges = @{}
+    $IpMacs = @{}
+    foreach ($D in $Index.Devices) {
+        foreach ($C in @(ConvertTo-AgentList $D.Node.Clients)) {
+            $P = Get-AgentPortBase ([string]$C.Port)
+            $K = Get-AgentMacFieldKey $C.MAC
+            if (-not $K) { continue }
+            if (-not $D.UplinkPorts.Contains($P)) {
+                if (-not $MacEdges.ContainsKey($K)) { $MacEdges[$K] = @{} }
+                $MacEdges[$K]["$($D.Name):$P"] = $D.Name
+            }
+            $Ip = Get-AgentKnown $C.IP
+            if ($Ip) { if (-not $IpMacs.ContainsKey([string]$Ip)) { $IpMacs[[string]$Ip] = @{} }; $IpMacs[[string]$Ip][$K] = $true }
+        }
+        foreach ($A in @(ConvertTo-AgentList $D.Node.ArpEntries)) {
+            if ([string]$A.Interface -match '^bme') { continue }
+            $K = Get-AgentMacFieldKey $A.MAC
+            if (-not $K -or -not $A.IP) { continue }
+            if (-not $IpMacs.ContainsKey([string]$A.IP)) { $IpMacs[[string]$A.IP] = @{} }
+            $IpMacs[[string]$A.IP][$K] = $true
+        }
+    }
+    foreach ($K in $MacEdges.Keys) {
+        $Devs = @($MacEdges[$K].Values | Select-Object -Unique)
+        if ($Devs.Count -gt 1) {
+            $Where = @($MacEdges[$K].Keys | Sort-Object)
+            New-AgentFinding 'high' 'mac-on-multiple-edge-ports' $Devs[0] $null "MAC $(ConvertTo-AgentMac $K) is learned on access ports of $($Devs.Count) switches ($($Where -join ', ')) - duplicate/cloned MAC, a loop, or a bridged device." @{ edges = $Where }
+        }
+    }
+    foreach ($Ip in $IpMacs.Keys) {
+        if ($IpMacs[$Ip].Count -gt 1) {
+            New-AgentFinding 'high' 'ip-on-multiple-macs' $null $null "IP $Ip is claimed by $($IpMacs[$Ip].Count) MACs ($(@($IpMacs[$Ip].Keys | Sort-Object | ForEach-Object { ConvertTo-AgentMac $_ }) -join ', ')) - duplicate IP / IP conflict." $null
+        }
+    }
+}
+
+function Get-AgentSeverityRank {
+    param([string]$Severity)
+    switch ($Severity) { 'high' { 0 } 'medium' { 1 } default { 2 } }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Searches: MAC, IP, text
+# ------------------------------------------------------------------------------------------------
+
+function Find-AgentMacSightings {
+    param($Index, [string]$MacKey)
+    $Prefix = $MacKey.Length -lt 12
+    foreach ($Dev in $Index.Devices) {
+        $N = $Dev.Node
+        $Seen = @{}
+        foreach ($C in @(ConvertTo-AgentList $N.Clients)) {
+            $K = Get-AgentMacFieldKey $C.MAC
+            if ($null -eq $K -or -not ($(if ($Prefix) { $K.StartsWith($MacKey) } else { $K -eq $MacKey }))) { continue }
+            $P = Get-AgentPortBase ([string]$C.Port)
+            $Seen["$K|$P"] = $true
+            [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = $P; source = 'Clients'; mac = (ConvertTo-AgentMac $K); ip = (Get-AgentKnown $C.IP); vlan = $C.VLAN_Name; vlanTag = $C.VLAN_Tag; uplinkPort = $Dev.UplinkPorts.Contains($P); dot1xUser = (Get-AgentKnown $C.Dot1x_User); dot1xState = (Get-AgentKnown $C.Dot1x_State); DevId = $Dev.Id }
+        }
+        foreach ($R in @(ConvertTo-AgentList $N.MacTable)) {
+            $K = Get-AgentMacFieldKey $R.MacAddress
+            if ($null -eq $K -or -not ($(if ($Prefix) { $K.StartsWith($MacKey) } else { $K -eq $MacKey }))) { continue }
+            $P = if ($R.PhysicalPort) { [string]$R.PhysicalPort } else { Get-AgentPortBase ([string]$R.Interface) }
+            if ($Seen.ContainsKey("$K|$P")) { continue }
+            $Seen["$K|$P"] = $true
+            [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = $P; source = 'MacTable'; mac = (ConvertTo-AgentMac $K); ip = $null; vlan = $R.VlanName; vlanTag = $null; uplinkPort = $Dev.UplinkPorts.Contains($P); flags = $R.Flags; DevId = $Dev.Id }
+        }
+        foreach ($R in @(ConvertTo-AgentList $N.ArpEntries)) {
+            $K = Get-AgentMacFieldKey $R.MAC
+            if ($null -eq $K -or -not ($(if ($Prefix) { $K.StartsWith($MacKey) } else { $K -eq $MacKey }))) { continue }
+            [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = (Get-AgentKnown $R.Interface); source = 'Arp'; mac = (ConvertTo-AgentMac $K); ip = $R.IP; vlan = $null; vlanTag = $null; uplinkPort = $null; DevId = $Dev.Id }
+        }
+        foreach ($R in @(ConvertTo-AgentList $N.MedNeighbors)) {
+            $K = Get-AgentMacFieldKey $R.MacAddress
+            if ($null -eq $K -or -not ($(if ($Prefix) { $K.StartsWith($MacKey) } else { $K -eq $MacKey }))) { continue }
+            $P = Get-AgentPortBase ([string]$R.LocalPort)
+            [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = $P; source = 'LldpMed'; mac = (ConvertTo-AgentMac $K); ip = $R.ManagementIP; vlan = $null; vlanTag = $null; uplinkPort = $false; name = $R.Hostname; description = $R.Description; DevId = $Dev.Id }
+        }
+        foreach ($R in @(ConvertTo-AgentList $N.Neighbors)) {
+            $K = Get-AgentMacFieldKey $R.MacAddress
+            if ($null -eq $K -or -not ($(if ($Prefix) { $K.StartsWith($MacKey) } else { $K -eq $MacKey }))) { continue }
+            [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = (Get-AgentPortBase ([string]$R.LocalPort)); source = 'Lldp'; mac = (ConvertTo-AgentMac $K); ip = $R.ManagementIP; vlan = $null; vlanTag = $null; uplinkPort = $true; name = $R.Hostname; DevId = $Dev.Id }
+        }
+        foreach ($I in $Dev.Ifaces) {
+            $K = Get-AgentMacFieldKey $I.MacAddress
+            if ($null -eq $K -or -not ($(if ($Prefix) { $K.StartsWith($MacKey) } else { $K -eq $MacKey }))) { continue }
+            [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = [string]$I.Port; source = 'SwitchOwnPortMac'; mac = (ConvertTo-AgentMac $K); ip = $null; vlan = $null; vlanTag = $null; uplinkPort = $null; DevId = $Dev.Id }
+        }
+    }
+}
+
+# The access-port sighting(s) of a MAC: where the endpoint is actually plugged in.
+function Select-AgentEdgeSightings {
+    param($Sightings)
+    @($Sightings | Where-Object { $_.source -in @('Clients', 'MacTable', 'LldpMed') -and $_.uplinkPort -eq $false -and $_.port })
+}
+
+function Find-AgentIpSightings {
+    param($Index, [string]$Ip)
+    foreach ($Dev in $Index.Devices) {
+        if ($Dev.Addresses.Contains($Ip)) { [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = $null; source = 'DeviceAddress'; mac = $null; ip = $Ip; DevId = $Dev.Id } }
+        foreach ($C in @(ConvertTo-AgentList $Dev.Node.Clients)) {
+            if ([string]$C.IP -eq $Ip) { [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = (Get-AgentPortBase ([string]$C.Port)); source = 'Clients'; mac = (ConvertTo-AgentMac $C.MAC); ip = $Ip; vlan = $C.VLAN_Name; DevId = $Dev.Id } }
+        }
+        foreach ($R in @(ConvertTo-AgentList $Dev.Node.ArpEntries)) {
+            if ([string]$R.IP -eq $Ip) { [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = (Get-AgentKnown $R.Interface); source = 'Arp'; mac = (ConvertTo-AgentMac $R.MAC); ip = $Ip; DevId = $Dev.Id } }
+        }
+        foreach ($R in @(ConvertTo-AgentList $Dev.Node.MedNeighbors)) {
+            if ([string]$R.ManagementIP -eq $Ip) { [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = (Get-AgentPortBase ([string]$R.LocalPort)); source = 'LldpMed'; mac = (ConvertTo-AgentMac $R.MacAddress); ip = $Ip; name = $R.Hostname; DevId = $Dev.Id } }
+        }
+        foreach ($R in @(ConvertTo-AgentList $Dev.Node.Neighbors)) {
+            if ([string]$R.ManagementIP -eq $Ip) { [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = (Get-AgentPortBase ([string]$R.LocalPort)); source = 'Lldp'; mac = (ConvertTo-AgentMac $R.MacAddress); ip = $Ip; name = $R.Hostname; DevId = $Dev.Id } }
+        }
+        foreach ($U in $Dev.L3Units) {
+            if ($U.Parent -notmatch '^(vme|me0|em0|fxp0)$' -and (Test-AgentIpInCidr -IP $Ip -Cidr ([string]$U.LocalAddress)) -and ([string]$U.LocalAddress).Split('/')[0] -ne $Ip) {
+                [ordered]@{ device = $Dev.Name; deviceIp = $Dev.IP; port = "$($U.Parent).$($U.Unit)"; source = 'RoutedSubnet'; mac = $null; ip = $Ip; subnet = $U.LocalAddress; DevId = $Dev.Id }
+            }
+        }
+    }
+}
+
+# Text search over everything an operator would call a device by. "printer"/"printers" also matches
+# printer vendors (OUI), LLDP-MED printer descriptions, and printer-ish VLAN names/port descriptions.
+function Find-AgentText {
+    param($Index, $Devices, [string]$Term)
+    $T = $Term.Trim()
+    if (-not $T) { return }
+    $PrinterMode = $T -match '^(?i)printers?$'
+    $Rx = if ($T.Length -le 3) { '(?i)\b' + [regex]::Escape($T) + '\b' } else { '(?i)' + [regex]::Escape($T) }
+    if ($T -match '^(?i)hp$') { $Rx = '(?i)\bhp\b|hewlett[ -]packard' }
+    $VendorCache = @{}
+    foreach ($Dev in $Devices) {
+        $N = $Dev.Node
+        foreach ($I in $Dev.Ifaces) {
+            $D = Get-AgentKnown $I.Desc
+            if ($D -and (([string]$D -match $Rx) -or ($PrinterMode -and [string]$D -match $script:AgentPrinterTextRx))) {
+                [ordered]@{ device = $Dev.Name; port = [string]$I.Port; kind = 'port-description'; matched = $D; mac = $null; DevId = $Dev.Id }
+            }
+        }
+        foreach ($V in @(ConvertTo-AgentList $N.Vlans)) {
+            if ($V.Name -and (([string]$V.Name -match $Rx) -or ($PrinterMode -and [string]$V.Name -match $script:AgentPrinterTextRx))) {
+                [ordered]@{ device = $Dev.Name; port = $null; kind = 'vlan'; matched = "$($V.Name)($($V.Tag))"; vlan = $V.Name; vlanTag = $V.Tag; mac = $null; DevId = $Dev.Id }
+            }
+        }
+        foreach ($C in @(ConvertTo-AgentList $N.Clients)) {
+            $K = Get-AgentMacFieldKey $C.MAC
+            if (-not $VendorCache.ContainsKey([string]$K)) { $VendorCache[[string]$K] = Get-AgentVendorInfo $C.MAC }
+            $Vi = $VendorCache[[string]$K]
+            $Reasons = @()
+            if ($Vi.vendor -and $Vi.vendor -match $Rx) { $Reasons += "vendor $($Vi.vendor)" }
+            if ($C.VLAN_Name -and [string]$C.VLAN_Name -match $Rx) { $Reasons += "vlan $($C.VLAN_Name)" }
+            if ((Get-AgentKnown $C.Dot1x_User) -and [string]$C.Dot1x_User -match $Rx) { $Reasons += "dot1x user $($C.Dot1x_User)" }
+            if ((Get-AgentKnown $C.PortDesc) -and [string]$C.PortDesc -match $Rx) { $Reasons += "port desc $($C.PortDesc)" }
+            if ($PrinterMode) {
+                if ($Vi.printerVendor) { $Reasons += "printer vendor $($Vi.vendor)" }
+                if ($C.VLAN_Name -and [string]$C.VLAN_Name -match $script:AgentPrinterTextRx) { $Reasons += "printer VLAN $($C.VLAN_Name)" }
+                if ((Get-AgentKnown $C.PortDesc) -and [string]$C.PortDesc -match $script:AgentPrinterTextRx) { $Reasons += "printer port desc $($C.PortDesc)" }
+            }
+            if ($Reasons.Count -gt 0) {
+                [ordered]@{ device = $Dev.Name; port = (Get-AgentPortBase ([string]$C.Port)); kind = 'client'; matched = (@($Reasons | Select-Object -Unique) -join '; '); mac = (ConvertTo-AgentMac $C.MAC); ip = (Get-AgentKnown $C.IP); vlan = $C.VLAN_Name; vendor = $Vi.vendor; vendorCategory = $Vi.category; DevId = $Dev.Id }
+            }
+        }
+        foreach ($M in @(ConvertTo-AgentList $N.MedNeighbors)) {
+            $Text = "$($M.Hostname) $($M.Description) $($M.Manufacturer) $($M.ModelName) $($M.Class)"
+            if (($Text -match $Rx) -or ($PrinterMode -and $Text -match $script:AgentPrinterTextRx)) {
+                [ordered]@{ device = $Dev.Name; port = (Get-AgentPortBase ([string]$M.LocalPort)); kind = 'lldp-med'; matched = $Text.Trim(); mac = (ConvertTo-AgentMac $M.MacAddress); ip = $M.ManagementIP; DevId = $Dev.Id }
+            }
+        }
+        foreach ($M in @(ConvertTo-AgentList $N.Neighbors)) {
+            $Text = "$($M.Hostname) $($M.Description)"
+            if (($Text -match $Rx) -or ($PrinterMode -and $Text -match $script:AgentPrinterTextRx)) {
+                [ordered]@{ device = $Dev.Name; port = (Get-AgentPortBase ([string]$M.LocalPort)); kind = 'lldp'; matched = $Text.Trim(); mac = (ConvertTo-AgentMac $M.MacAddress); ip = $M.ManagementIP; DevId = $Dev.Id }
+            }
+        }
+        # Endpoints that are in the MAC table but not in Clients (e.g. a silent printer): vendor match.
+        $ClientKeys = @{}
+        foreach ($C in @(ConvertTo-AgentList $N.Clients)) { $ClientKeys[[string](Get-AgentMacFieldKey $C.MAC)] = $true }
+        foreach ($R in @(ConvertTo-AgentList $N.MacTable)) {
+            $P = if ($R.PhysicalPort) { [string]$R.PhysicalPort } else { Get-AgentPortBase ([string]$R.Interface) }
+            if (-not $P -or $Dev.UplinkPorts.Contains($P)) { continue }
+            $K = Get-AgentMacFieldKey $R.MacAddress
+            if ($null -eq $K -or $ClientKeys.ContainsKey($K)) { continue }
+            if (-not $VendorCache.ContainsKey($K)) { $VendorCache[$K] = Get-AgentVendorInfo $R.MacAddress }
+            $Vi = $VendorCache[$K]
+            if (($Vi.vendor -and $Vi.vendor -match $Rx) -or ($PrinterMode -and $Vi.printerVendor)) {
+                [ordered]@{ device = $Dev.Name; port = $P; kind = 'mac-table'; matched = "vendor $($Vi.vendor)"; mac = (ConvertTo-AgentMac $K); vlan = $R.VlanName; vendor = $Vi.vendor; vendorCategory = $Vi.category; DevId = $Dev.Id }
+            }
+        }
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Device detail (the per-device section of a dump)
+# ------------------------------------------------------------------------------------------------
+
+function Get-AgentDeviceSummaryRow {
+    param($Index, $Dev)
+    $N = $Dev.Node
+    $Phys = @($Dev.Ifaces | Where-Object { [string]$_.Port -match '^(fe|ge|xe|et|mge|ce)-' })
+    $Up = @($Phys | Where-Object { $_.Link -eq 'up' }).Count
+    return [ordered]@{
+        name = $Dev.Name; ip = $Dev.IP; model = $Dev.Model; members = $Dev.MemberCount; junos = (Get-AgentKnown $N.JunosVersion)
+        scanStatus = $N.ScanStatus; location = (Format-AgentLocation $Dev.Location)
+        portsUp = $(if ($Phys.Count -gt 0) { $Up } else { $null }); portsTotal = $(if ($Phys.Count -gt 0) { $Phys.Count } else { $null })
+        clients = @(ConvertTo-AgentList $N.Clients).Count; alarms = @(ConvertTo-AgentList $N.Alarms).Count
+    }
+}
+
+function Get-AgentDeviceDetail {
+    param(
+        $Index, $Dev,
+        [string]$Role = 'selected',
+        $PortFilter,      # HashSet or $null (= all ports)
+        $FocusPorts,      # HashSet - ports shown with every interface field
+        $VlanFilter,      # HashSet of VLAN names or $null
+        $MacFilter,       # HashSet of MAC keys or $null
+        [ValidateSet('Auto', 'Summary', 'Full')][string]$Detail = 'Auto',
+        [ValidateSet('None', 'Relevant', 'Full')][string]$Config = 'Relevant',
+        [int]$MaxRows = 400
+    )
+    $N = $Dev.Node
+    $Out = [ordered]@{}
+    $Out.role = $Role
+    $Out.summary = [ordered]@{
+        name = $Dev.Name; ip = $Dev.IP; model = $Dev.Model; junos = (Get-AgentKnown $N.JunosVersion)
+        scanStatus = $N.ScanStatus; scanError = $N.ScanError; captureTimestamp = $N.CaptureTimestamp
+        uptime = (Get-AgentKnown $N.Uptime); uptimeSeconds = $N.UptimeSeconds
+        lastConfigured = (Get-AgentKnown $N.LastConfigured); lastConfiguredBy = (Get-AgentKnown $N.LastConfiguredBy)
+        cpu = (Get-AgentKnown $N.MasterCpuUtilization); memory = (Get-AgentKnown $N.MasterMemoryUtilization)
+        location = $Dev.Location
+    }
+    $Out.stackMembers = @(foreach ($M in @(ConvertTo-AgentList $N.StackMembers)) { [ordered]@{ fpc = $M.FPC; model = $M.Model; serial = $M.Serial; role = $M.Role; status = $M.Status; isMaster = $M.IsMaster; masterPriority = $M.MasterPriority } })
+    $Out.alarms = @(ConvertTo-AgentList $N.Alarms)
+    $Attempted = @(ConvertTo-AgentList $N.SectionsAttempted)
+    $Out.sections = [ordered]@{
+        captured = @(ConvertTo-AgentList $N.SectionsCaptured)
+        attemptedButNotCaptured = @($Attempted | Where-Object { -not $Dev.Captured.Contains([string]$_) })
+        errors = $N.SectionErrors
+    }
+    $Out.routing = [ordered]@{
+        gateway = $N.Gateway; defaultRoute = $N.DefaultRoute
+        l3Units = @(foreach ($U in @(ConvertTo-AgentList $N.LogicalUnits)) { if ($U.Family -match '^inet' -or ($PortFilter -and $PortFilter.Contains([string]$U.Parent))) { $U } })
+    }
+    $Out.stpBridge = @(ConvertTo-AgentList $N.StpBridge)
+
+    # Interfaces
+    $Rows = New-Object System.Collections.Generic.List[object]
+    $Full = New-Object System.Collections.Generic.List[object]
+    $Idle = New-Object System.Collections.Generic.List[string]
+    foreach ($I in $Dev.Ifaces) {
+        $P = [string]$I.Port
+        $InFilter = ($null -eq $PortFilter) -or $PortFilter.Contains($P) -or ($Role -eq 'selected' -and $Dev.UplinkPorts.Contains($P) -and [string]$P -notmatch '\.')
+        if (-not $InFilter) { continue }
+        $IsFocus = $FocusPorts -and $FocusPorts.Contains($P)
+        if ($Detail -eq 'Full' -or ($Detail -eq 'Auto' -and $IsFocus)) { $Full.Add($I) }
+        if ($Detail -eq 'Full') { continue }
+        $Row = Get-AgentPortSummary -Dev $Dev -Iface $I
+        # An unused access port (up/down, nothing learned, nothing configured to notice) is a name, not a row.
+        if (-not $IsFocus -and $null -eq $PortFilter -and $Row.admin -eq 'up' -and $Row.link -eq 'down' -and -not $Row.desc -and -not $Row.uplink -and
+            $Row.clients -eq 0 -and ($null -eq $Row.macs -or $Row.macs -eq 0) -and -not $Row.dot1x -and -not $Row.lldp -and -not $Row.med -and
+            (Test-AgentNoneish $Row.bpduError) -and (Test-AgentNoneish $Row.loopDetectError) -and ([string]$Row.poeOper -notmatch '(?i)fault|denied|overload|error')) {
+            $Idle.Add($P)
+            continue
+        }
+        $Rows.Add($Row)
+    }
+    $Out.interfaces = [ordered]@{
+        note = $(if ($null -eq $PortFilter) { 'All ports: summary rows, except idleDownPorts.' } else { 'Selected ports plus this device''s uplinks (summary rows).' }) + ' Ports in "full" carry every captured field.'
+        idleDownPorts = $(if ($Idle.Count -gt 0) { $Idle -join ' ' } else { $null })
+        idleDownPortsNote = 'Admin-up, link-down ports with no description, clients, MACs, LLDP, 802.1X or error flags - listed by name only. Ask for -Port <name> to see one in full.'
+        summary = $Rows.ToArray()
+        full = $Full.ToArray()
+    }
+
+    $PortOk = { param($Port) ($null -eq $PortFilter) -or $PortFilter.Contains((Get-AgentPortBase ([string]$Port))) }
+
+    $Clients = New-Object System.Collections.Generic.List[object]
+    foreach ($C in @(ConvertTo-AgentList $N.Clients)) {
+        $K = Get-AgentMacFieldKey $C.MAC
+        $Keep = (& $PortOk $C.Port) -or ($MacFilter -and $K -and $MacFilter.Contains($K)) -or ($VlanFilter -and $C.VLAN_Name -and $VlanFilter.Contains([string]$C.VLAN_Name) -and $null -ne $PortFilter -and $Role -eq 'selected')
+        if (-not $Keep) { continue }
+        $Vi = Get-AgentVendorInfo $C.MAC
+        $Clients.Add([ordered]@{
+            mac = (ConvertTo-AgentMac $C.MAC); ip = (Get-AgentKnown $C.IP); port = (Get-AgentPortBase ([string]$C.Port)); portDesc = (Get-AgentKnown $C.PortDesc)
+            vlan = $C.VLAN_Name; vlanTag = $C.VLAN_Tag; type = $C.Type; dot1xUser = (Get-AgentKnown $C.Dot1x_User); dot1xState = (Get-AgentKnown $C.Dot1x_State)
+            vendor = $Vi.vendor; vendorCategory = $Vi.category; printerVendor = $Vi.printerVendor
+        })
+    }
+    $Out.clients = $Clients.ToArray()
+
+    $Out.medNeighbors = @(foreach ($M in @(ConvertTo-AgentList $N.MedNeighbors)) {
+        if (-not (& $PortOk $M.LocalPort)) { continue }
+        [ordered]@{ localPort = $M.LocalPort; hostname = $M.Hostname; mac = $M.MacAddress; ip = $M.ManagementIP; description = $M.Description; class = $M.Class; manufacturer = $M.Manufacturer; model = $M.ModelName; software = $M.SoftwareRevision; reachable = $M.Reachable; ageSeconds = $M.AgeSeconds; orgInfo = (@(foreach ($O in @(ConvertTo-AgentList $M.OrgInfo)) { "$($O.Subtype): $($O.Info)" }) -join ' | ') }
+    })
+
+    # LLDP both directions: what this device sees, and what the far device says about the same link.
+    $Lldp = New-Object System.Collections.Generic.List[object]
+    foreach ($Nb in @(ConvertTo-AgentList $N.Neighbors)) {
+        $LP = Get-AgentPortBase ([string]$Nb.LocalPort)
+        if (-not (& $PortOk $LP) -and -not ($Role -eq 'selected' -and $Dev.UplinkPorts.Contains($LP))) { continue }
+        $Far = Resolve-AgentNeighborDevice -Index $Index -Neighbor $Nb
+        $FarView = $null
+        if ($Far) {
+            $Back = $null
+            foreach ($FN in @(ConvertTo-AgentList $Far.Node.Neighbors)) {
+                $FDev = Resolve-AgentNeighborDevice -Index $Index -Neighbor $FN
+                if ($FDev -and $FDev.Id -eq $Dev.Id -and ((Get-AgentPortBase ([string]$FN.RemotePort)) -eq $LP -or (Get-AgentPortBase ([string]$FN.LocalPort)) -eq (Get-AgentPortBase ([string]$Nb.RemotePort)))) { $Back = $FN; break }
+            }
+            $FarPort = Get-AgentPortBase ([string]$Nb.RemotePort)
+            $FarIface = Get-AgentInterface -Dev $Far -Port $FarPort
+            $FarView = [ordered]@{
+                device = $Far.Name
+                reportsThisLink = ($null -ne $Back)
+                farLocalPort = $(if ($Back) { $Back.LocalPort } else { $null }); farSeesRemotePort = $(if ($Back) { $Back.RemotePort } else { $null })
+                farPort = $(if ($FarIface) { Get-AgentPortSummary -Dev $Far -Iface $FarIface } else { $null })
+            }
+        }
+        $Lldp.Add([ordered]@{
+            localPort = $LP; remoteHost = $Nb.Hostname; remotePort = $Nb.RemotePort; managementIp = $Nb.ManagementIP; mac = $Nb.MacAddress
+            description = $Nb.Description; reachable = $Nb.Reachable; ageSeconds = $Nb.AgeSeconds; scannedDevice = ($null -ne $Far); farEnd = $FarView
+        })
+    }
+    $Out.lldpNeighbors = $Lldp.ToArray()
+
+    # VLANs
+    $Vl = New-Object System.Collections.Generic.List[object]
+    foreach ($V in @(ConvertTo-AgentList $N.Vlans)) {
+        $Relevant = ($null -eq $VlanFilter -and $null -eq $PortFilter) -or ($VlanFilter -and $VlanFilter.Contains([string]$V.Name))
+        $Members = @(ConvertTo-AgentList $V.Interfaces)
+        if (-not $Relevant -and $null -ne $PortFilter) { foreach ($M in $Members) { if ($PortFilter.Contains([string]$M.Port)) { $Relevant = $true } } }
+        if ($Relevant) {
+            $Vl.Add([ordered]@{ name = $V.Name; tag = $V.Tag; instance = $V.RoutingInstance; ports = (@(foreach ($M in $Members) { "$($M.Port)($(if ($M.Tagged -eq $true) { 'T' } elseif ($M.Tagged -eq $false) { 'U' } else { '?' }),$($M.Mode)$(if ($M.Active -eq $false) { ',inactive' } else { '' }))" }) -join ' ') })
+        } else {
+            $Vl.Add([ordered]@{ name = $V.Name; tag = $V.Tag; instance = $V.RoutingInstance; ports = $null; memberCount = $Members.Count })
+        }
+    }
+    $Out.vlans = $Vl.ToArray()
+
+    # MAC table / ARP, filtered
+    $MacRows = New-Object System.Collections.Generic.List[object]
+    $MacTotal = 0; $MacSkippedUplink = 0
+    foreach ($R in @(ConvertTo-AgentList $N.MacTable)) {
+        $P = if ($R.PhysicalPort) { [string]$R.PhysicalPort } else { Get-AgentPortBase ([string]$R.Interface) }
+        $K = Get-AgentMacFieldKey $R.MacAddress
+        $ByMac = $MacFilter -and $K -and $MacFilter.Contains($K)
+        $ByVlan = $VlanFilter -and $R.VlanName -and $VlanFilter.Contains([string]$R.VlanName)
+        $ByPort = $null -ne $PortFilter -and $PortFilter.Contains($P)
+        $Keep = $ByMac -or $ByPort -or ($ByVlan -and $Role -eq 'selected')
+        if ($null -eq $PortFilter -and $null -eq $MacFilter -and $null -eq $VlanFilter) {
+            if ($Dev.UplinkPorts.Contains($P)) { $MacSkippedUplink++; continue }
+            $Keep = $true
+        }
+        if (-not $Keep) { continue }
+        $MacTotal++
+        if ($MacRows.Count -ge $MaxRows) { continue }
+        $Vi = Get-AgentVendorInfo $R.MacAddress
+        $MacRows.Add([ordered]@{ vlan = $R.VlanName; mac = $R.MacAddress; port = $P; interface = $R.Interface; flags = $R.Flags; age = $R.Age; vendor = $Vi.vendor; vendorCategory = $Vi.category })
+    }
+    $Out.macTable = [ordered]@{
+        captured = $Dev.Captured.Contains('MAC_TABLE'); matchingRows = $MacTotal; shownRows = $MacRows.Count; uplinkRowsOmitted = $MacSkippedUplink
+        rows = $MacRows.ToArray()
+    }
+    $ArpRows = New-Object System.Collections.Generic.List[object]
+    foreach ($R in @(ConvertTo-AgentList $N.ArpEntries)) {
+        $K = Get-AgentMacFieldKey $R.MAC
+        $Keep = ($null -eq $MacFilter -and $null -eq $PortFilter) -or ($MacFilter -and $K -and $MacFilter.Contains($K))
+        if (-not $Keep) { continue }
+        if ($ArpRows.Count -ge $MaxRows) { break }
+        $ArpRows.Add($R)
+    }
+    $Out.arp = [ordered]@{ captured = $Dev.Captured.Contains('ARP_TABLE'); rows = $ArpRows.ToArray() }
+
+    # Config: the ports in view (plus their bundle parents/members) and the VLANs they carry.
+    $CfgPorts = $null
+    $CfgVlans = $VlanFilter
+    if ($null -ne $PortFilter) {
+        $CfgPorts = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $CfgVlansSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        if ($VlanFilter) { foreach ($V in $VlanFilter) { [void]$CfgVlansSet.Add($V) } }
+        foreach ($P in $PortFilter) {
+            [void]$CfgPorts.Add($P)
+            $I = $Dev.IfMap[$P]
+            if ($I) {
+                if ($I.Bundle) { [void]$CfgPorts.Add([string]$I.Bundle) }
+                foreach ($Mb in @(ConvertTo-AgentList $I.BundleMembers)) { [void]$CfgPorts.Add([string]$Mb) }
+                foreach ($V in @(ConvertTo-AgentList $I.Vlans)) { if ($V.Name) { [void]$CfgVlansSet.Add([string]$V.Name) } }
+            }
+        }
+        $CfgVlans = $CfgVlansSet
+    }
+    $Out.config = Get-AgentRelevantConfig -Text ([string]$N.Configuration) -Mode $Config -Ports $CfgPorts -VlanNames $CfgVlans
+    return $Out
+}
+
+# ------------------------------------------------------------------------------------------------
+# Path hop view
+# ------------------------------------------------------------------------------------------------
+
+function Test-AgentVlanCarried {
+    param($Dev, $Iface, $Vlan)
+    if (-not $Dev.Captured.Contains('VLANS')) { return $null }
+    if ($null -eq $Iface) { return $null }
+    foreach ($V in @(ConvertTo-AgentList $Iface.Vlans)) {
+        if (($Vlan.Name -and $V.Name -eq $Vlan.Name) -or ($null -ne $Vlan.Tag -and $null -ne $V.Tag -and [string]$V.Tag -eq [string]$Vlan.Tag)) { return $true }
+    }
+    return $false
+}
+
+function Get-AgentHopView {
+    param($Index, $Step, [int]$Number, $QueryVlans)
+    $FD = $Step.From; $TD = $Step.To
+    $FL = Get-AgentLogicalPort -Dev $FD -Port $Step.FromPort
+    $TL = if ($Step.ToPort) { Get-AgentLogicalPort -Dev $TD -Port $Step.ToPort } else { $null }
+    $FI = Get-AgentInterface -Dev $FD -Port $Step.FromPort
+    $TI = Get-AgentInterface -Dev $TD -Port $Step.ToPort
+    $FLI = Get-AgentInterface -Dev $FD -Port $FL
+    $TLI = if ($TL) { Get-AgentInterface -Dev $TD -Port $TL } else { $null }
+    $Seen = if ($Step.Link.FromA -and $Step.Link.FromB) { 'both' } elseif ($Step.Link.FromA) { $Step.Link.A.Name } else { $Step.Link.B.Name }
+    $Carry = @(foreach ($V in @($QueryVlans)) {
+        if (-not $V) { continue }
+        $DefinedF = $null; $DefinedT = $null
+        if ($FD.Captured.Contains('VLANS')) { $DefinedF = [bool](@(ConvertTo-AgentList $FD.Node.Vlans) | Where-Object { $_.Name -eq $V.Name -or ($null -ne $V.Tag -and [string]$_.Tag -eq [string]$V.Tag) }) }
+        if ($TD.Captured.Contains('VLANS')) { $DefinedT = [bool](@(ConvertTo-AgentList $TD.Node.Vlans) | Where-Object { $_.Name -eq $V.Name -or ($null -ne $V.Tag -and [string]$_.Tag -eq [string]$V.Tag) }) }
+        [ordered]@{ vlan = "$($V.Name)($($V.Tag))"; carriedOnFromPort = (Test-AgentVlanCarried -Dev $FD -Iface $FLI -Vlan $V); carriedOnToPort = (Test-AgentVlanCarried -Dev $TD -Iface $TLI -Vlan $V); definedOnFromDevice = $DefinedF; definedOnToDevice = $DefinedT }
+    })
+    return [ordered]@{
+        hop = $Number
+        from = $FD.Name; fromPort = $Step.FromPort; fromLogicalPort = $FL
+        to = $TD.Name; toPort = $Step.ToPort; toLogicalPort = $TL
+        lldpSeenFrom = $Seen
+        stpBlocking = (Test-AgentLinkBlocked $Step.Link)
+        queriedVlans = $Carry
+        fromPortSummary = $(if ($FI) { Get-AgentPortSummary -Dev $FD -Iface $FI } else { $null })
+        fromLogicalPortSummary = $(if ($FLI -and $FL -ne (Get-AgentPortBase $Step.FromPort)) { Get-AgentPortSummary -Dev $FD -Iface $FLI } else { $null })
+        toPortSummary = $(if ($TI) { Get-AgentPortSummary -Dev $TD -Iface $TI } else { $null })
+        toLogicalPortSummary = $(if ($TLI -and $TL -ne (Get-AgentPortBase $Step.ToPort)) { Get-AgentPortSummary -Dev $TD -Iface $TLI } else { $null })
+        fromStp = $(if ($FLI) { $FLI.StpDetail } else { $null })
+        toStp = $(if ($TLI) { $TLI.StpDetail } else { $null })
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# History (older snapshots, one at a time)
+# ------------------------------------------------------------------------------------------------
+
+function Get-AgentPortHistorySlice {
+    param($Node, [string]$Port)
+    $I = $null
+    foreach ($X in @(ConvertTo-AgentList $Node.Interfaces)) { if ([string]$X.Port -eq $Port) { $I = $X; break } }
+    if ($null -eq $I) { return [ordered]@{ present = $false } }
+    $MacCount = $null
+    if (@(ConvertTo-AgentList $Node.SectionsCaptured) -contains 'MAC_TABLE') {
+        $MacCount = @(ConvertTo-AgentList $Node.MacTable | Where-Object { ($(if ($_.PhysicalPort) { [string]$_.PhysicalPort } else { Get-AgentPortBase ([string]$_.Interface) })) -eq $Port }).Count
+    }
+    $Crc = $null
+    if ($I.MacStatistics -and $I.MacStatistics.'CRC/Align errors') { $Crc = $I.MacStatistics.'CRC/Align errors'.Receive }
+    return [ordered]@{
+        present = $true; admin = $I.Admin; link = $I.Link
+        speed = (Get-AgentFirstValue @($I.SpeedNegotiated, $I.SpeedConfigured)); duplex = (Get-AgentFirstValue @($I.DuplexNegotiated, $I.Duplex))
+        stp = $I.STP; vlans = (@(Format-AgentVlanMembership $I) -join ' ')
+        poeOper = $I.PoeOperStatus; poeUsed = $I.PoePowerConsumption
+        macs = $MacCount; clients = @(ConvertTo-AgentList $Node.Clients | Where-Object { (Get-AgentPortBase ([string]$_.Port)) -eq $Port }).Count
+        lastFlappedSeconds = $I.LastFlappedSeconds; carrierTransitions = $I.CarrierTransitions
+        inErrors = $(if ($I.InputErrors) { $I.InputErrors.Errors } else { $null }); crcErrors = $Crc
+        outErrors = $(if ($I.OutputErrors) { $I.OutputErrors.Errors } else { $null }); outDrops = $(if ($I.OutputErrors) { $I.OutputErrors.Drops } else { $null })
+        dot1x = (@(foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) { if ($D.User -or $D.MacAddress -or ($D.State -and $D.State -notmatch '^(?i)initiali[sz]e$')) { "$($D.State) $($D.User) $($D.MacAddress)".Trim() } }) -join ' | ')
+        bpduError = $I.BpduError; loopDetectError = $I.LoopDetectPduError
+    }
+}
+
+function Get-AgentDeviceHistorySlice {
+    param($Node)
+    return [ordered]@{
+        present = $true; scanStatus = $Node.ScanStatus; uptimeSeconds = $Node.UptimeSeconds; uptime = (Get-AgentKnown $Node.Uptime)
+        lastConfigured = (Get-AgentKnown $Node.LastConfigured); lastConfiguredBy = (Get-AgentKnown $Node.LastConfiguredBy)
+        alarms = @(foreach ($A in @(ConvertTo-AgentList $Node.Alarms)) { "[$($A.Class)] $($A.Description)" })
+        presentMembers = @(ConvertTo-AgentList $Node.StackMembers | Where-Object { $_.Status -eq 'Prsnt' }).Count
+        clients = @(ConvertTo-AgentList $Node.Clients).Count
+    }
+}
+
+# -Targets: list of @{ Ip; Name; Ports = string[] }. -Snapshots: list of @{ Label; ScanTimestamp;
+# Topology } providers, newest first, via -ReadSnapshot { param($File) } so only one is in memory.
+function Get-AgentHistory {
+    param($Targets, $Files, [scriptblock]$ReadSnapshot, $Current)
+    $DevHist = [ordered]@{}
+    $PortHist = [ordered]@{}
+    $Labels = New-Object System.Collections.Generic.List[object]
+    $Sources = New-Object System.Collections.Generic.List[object]
+    $Sources.Add(@{ Label = $Current.Label; Loaded = $Current })
+    foreach ($F in $Files) { $Sources.Add(@{ Label = $F.Name; File = $F }) }
+    foreach ($Src in $Sources) {
+        $Snap = $Src.Loaded
+        if (-not $Snap) {
+            try { $Snap = & $ReadSnapshot $Src.File }
+            catch { $Labels.Add([ordered]@{ snapshot = $Src.Label; error = "$_" }); continue }
+        }
+        $Labels.Add([ordered]@{ snapshot = $Src.Label; scanTimestamp = $Snap.ScanTimestamp })
+        $ByIp = @{}; $ByName = @{}
+        foreach ($Nd in $Snap.Topology) {
+            if ($Nd.DeviceIP -and -not $ByIp.ContainsKey([string]$Nd.DeviceIP)) { $ByIp[[string]$Nd.DeviceIP] = $Nd }
+            if ($Nd.Hostname -and -not $ByName.ContainsKey([string]$Nd.Hostname)) { $ByName[[string]$Nd.Hostname] = $Nd }
+        }
+        foreach ($T in $Targets) {
+            $Node = $null
+            if ($T.Ip -and $ByIp.ContainsKey($T.Ip)) { $Node = $ByIp[$T.Ip] } elseif ($T.Name -and $ByName.ContainsKey($T.Name)) { $Node = $ByName[$T.Name] }
+            if (-not $DevHist.Contains($T.Name)) { $DevHist[$T.Name] = New-Object System.Collections.Generic.List[object] }
+            $Row = if ($Node) { Get-AgentDeviceHistorySlice $Node } else { [ordered]@{ present = $false } }
+            $Row.Insert(0, 'snapshot', $Src.Label)
+            $DevHist[$T.Name].Add($Row)
+            foreach ($P in $T.Ports) {
+                $Key = "$($T.Name) $P"
+                if (-not $PortHist.Contains($Key)) { $PortHist[$Key] = New-Object System.Collections.Generic.List[object] }
+                $PRow = if ($Node) { Get-AgentPortHistorySlice -Node $Node -Port $P } else { [ordered]@{ present = $false } }
+                $PRow.Insert(0, 'snapshot', $Src.Label)
+                $PortHist[$Key].Add($PRow)
+            }
+        }
+        if (-not $Src.Loaded) { $Snap = $null; [System.GC]::Collect() }
+    }
+    # Changes between consecutive snapshots (newest first in each list).
+    $Findings = New-Object System.Collections.Generic.List[object]
+    foreach ($Name in $DevHist.Keys) {
+        $Rows = $DevHist[$Name]
+        for ($X = 0; $X -lt $Rows.Count - 1; $X++) {
+            $New = $Rows[$X]; $Old = $Rows[$X + 1]
+            if ($New.present -and $Old.present -and $null -ne $New.uptimeSeconds -and $null -ne $Old.uptimeSeconds -and $New.uptimeSeconds -lt $Old.uptimeSeconds) {
+                $Findings.Add((New-AgentFinding 'medium' 'history-reboot' $Name $null "Uptime went down between $($Old.snapshot) and $($New.snapshot) ($($Old.uptimeSeconds)s -> $($New.uptimeSeconds)s): the device rebooted." $null))
+            }
+            if ($New.present -and $Old.present -and $New.presentMembers -lt $Old.presentMembers) {
+                $Findings.Add((New-AgentFinding 'high' 'history-member-lost' $Name $null "Present VC members dropped from $($Old.presentMembers) to $($New.presentMembers) between $($Old.snapshot) and $($New.snapshot)." $null))
+            }
+            if ($New.present -and $Old.present -and $New.lastConfigured -ne $Old.lastConfigured -and $New.lastConfigured) {
+                $Findings.Add((New-AgentFinding 'info' 'history-config-changed' $Name $null "Configuration committed between $($Old.snapshot) and $($New.snapshot) (last: $($New.lastConfigured) by $($New.lastConfiguredBy))." $null))
+            }
+        }
+    }
+    foreach ($Key in $PortHist.Keys) {
+        $Rows = $PortHist[$Key]
+        $DevName = $Key.Substring(0, $Key.LastIndexOf(' ')); $PortName = $Key.Substring($Key.LastIndexOf(' ') + 1)
+        for ($X = 0; $X -lt $Rows.Count - 1; $X++) {
+            $New = $Rows[$X]; $Old = $Rows[$X + 1]
+            if (-not ($New.present -and $Old.present)) { continue }
+            if ($New.link -ne $Old.link) { $Findings.Add((New-AgentFinding 'medium' 'history-link-changed' $DevName $PortName "Link went $($Old.link) -> $($New.link) between $($Old.snapshot) and $($New.snapshot)." $null)) }
+            if ($New.vlans -ne $Old.vlans) { $Findings.Add((New-AgentFinding 'medium' 'history-vlans-changed' $DevName $PortName "VLAN membership changed between $($Old.snapshot) and $($New.snapshot): [$($Old.vlans)] -> [$($New.vlans)]." $null)) }
+            if ($New.stp -ne $Old.stp) { $Findings.Add((New-AgentFinding 'medium' 'history-stp-changed' $DevName $PortName "STP state $($Old.stp) -> $($New.stp) between $($Old.snapshot) and $($New.snapshot)." $null)) }
+            if ($null -ne $New.carrierTransitions -and $null -ne $Old.carrierTransitions -and $New.carrierTransitions -gt $Old.carrierTransitions) { $Findings.Add((New-AgentFinding 'medium' 'history-flapped' $DevName $PortName "Carrier transitions rose $($Old.carrierTransitions) -> $($New.carrierTransitions) between $($Old.snapshot) and $($New.snapshot) (the port flapped)." $null)) }
+            foreach ($F in @('inErrors', 'crcErrors', 'outErrors')) {
+                if ($null -ne $New[$F] -and $null -ne $Old[$F] -and $New[$F] -gt $Old[$F]) { $Findings.Add((New-AgentFinding 'medium' 'history-errors-rising' $DevName $PortName "$F rose $($Old[$F]) -> $($New[$F]) between $($Old.snapshot) and $($New.snapshot) - errors are current, not historical." $null)) }
+            }
+            if ($New.poeOper -ne $Old.poeOper) { $Findings.Add((New-AgentFinding 'info' 'history-poe-changed' $DevName $PortName "PoE status $($Old.poeOper) -> $($New.poeOper) between $($Old.snapshot) and $($New.snapshot)." $null)) }
+            if ($New.dot1x -ne $Old.dot1x) { $Findings.Add((New-AgentFinding 'info' 'history-dot1x-changed' $DevName $PortName "802.1X changed between $($Old.snapshot) and $($New.snapshot): [$($Old.dot1x)] -> [$($New.dot1x)]." $null)) }
+        }
+    }
+    return @{ Snapshots = $Labels.ToArray(); Devices = $DevHist; Ports = $PortHist; Findings = $Findings.ToArray() }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Documentation shared by the context file and the dump readme
+# ------------------------------------------------------------------------------------------------
+
+function Get-AgentInterpretationTraps {
+    @(
+        'null means NOT MEASURED (section not captured, field not parsed, or not applicable). It is never zero. Do not read a null counter as "no errors".',
+        'Output Drops are queue/congestion drops (the mechanism of congestion), not physical errors. Physical problems show as input errors, CRC/align, framing, FEC/PCS errors.',
+        'A DOWN copper port normally reports Half-duplex and Negotiation "Incomplete"; ignore duplex/autoneg on down ports. A LINK alarm/defect on a down port is noise. These matter only when Link is up.',
+        'Uptime is a boot TIMESTAMP ("System booted: ..."), not a duration; UptimeSeconds is the duration at capture time. LastFlappedSeconds is seconds before capture.',
+        'SectionsCaptured lists which CLI sections the scan got. A missing/empty field (MacTable, Vlans, ArpEntries, PoE...) whose section is NOT in SectionsCaptured means "not collected", not "absent on the switch". SectionErrors says why (e.g. PoE unsupported on the platform).',
+        'ScanStatus AuthFailed means the device WAS reachable (SSH answered) but login failed - not a network outage. Timeout/Unreachable/Aborted mean no or partial data for that device.',
+        'Snapshot JSON quirks: an empty list can be serialized as null and a single item as a bare object instead of a one-element array; treat both as lists.',
+        'Counters (errors, carrier transitions, bytes) are cumulative since StatisticsLastCleared/boot; compare snapshots in "history" to see whether they are still rising.',
+        'STP BLK on a redundant uplink (role ALT/BKUP) is normal. BLK on an edge/access port with a client is not.',
+        'Client MACs starting with a locally administered octet (2nd hex digit 2, 6, A or E) are randomized/virtual and have no vendor.',
+        'Client "IP" comes from fleet ARP correlation and can be "Unknown"/null for silent or L2-only devices; Clients lists edge-learned endpoints, MacTable lists every learned MAC including uplink-learned ones.',
+        'Findings are PowerShell-side HEURISTICS to point you at evidence. Verify each against the raw fields before concluding.'
+    )
+}
+
+function Get-AgentCliReference {
+    @'
+.\Export-NetworkDiagnostics.ps1 [selectors] [options]     (run from the PS_NetworkMapper folder)
+
+Selectors - combine freely; each narrows or adds to what the dump contains:
+  -Device <name|IP|serial>[,...]  Switch(es) to dump in full. Exact name/IP/serial, short name, substring, or wildcard (uw-cse-*).
+  -Port <port>[,...]              Limit the selected device(s) to these ports (ge-0/0/12, ge-0/0/12.0, *0/0/1*, or 0/0/12). Uplinks are always added.
+  -Mac <mac>[,...]                Locate a client by MAC (aa:bb:cc:dd:ee:ff, AA-BB-.., aabb.ccdd.eeff, aabbccddeeff, or a 6-10 digit prefix/OUI).
+  -IP <ipv4>[,...]                Locate a client/device by IP (clients, ARP, LLDP, routed subnets).
+  -Vlan <name|tag>[,...]          Focus a VLAN: membership, MAC rows, and whether each path hop carries it.
+  -Find <text>[,...]              Text search: port descriptions, VLAN names, LLDP/LLDP-MED names/models, OUI vendor, 802.1X users.
+                                  "-Find printer" also matches printer vendors (HP, Brother, Canon, Epson, Lexmark, Xerox, Kyocera,
+                                  Ricoh, Konica, Sharp, Zebra, Toshiba TEC, OKI) and printer-ish VLAN/port names. Scoped to -Device if given.
+  -From <device|MAC|IP> -To <device|MAC|IP>   L2 path over LLDP links (forwarding links preferred) with both ends of every hop.
+  -Gateway                        Trace from the selected device/client (or -From) toward its default gateway (the device owning the
+                                  default-route next hop, else the STP root bridge) and check the queried VLANs along the way.
+Options:
+  -Snapshots <N>                  Snapshots to compare for history (default 3 = latest + 2 older; 1 disables history).
+  -Snapshot <file>                Use a specific snapshot instead of the newest (name in Network_Maps or a path).
+  -Detail Auto|Summary|Full       Auto (default): summary rows for all ports, every field for selected/implicated ports. Full: every field for every port.
+  -Config None|Relevant|Full      Switch config to include (default Relevant: interfaces/vlans/protocols/poe/switching/routing stanzas for the
+                                  selected ports and VLANs). Secrets are always redacted.
+  -OutFile <path>                 Dump path (default AgentDumps\dump_<timestamp>.json). The path is printed at the end.
+  -Context [-ContextPath <path>]  (Re)write this context file from the selected snapshot.
+  -SnapshotDir <dir> -ConfigFile <path>   Override the Network_Maps folder / Configuration.json(.enc) used for locations.
+If snapshots are encrypted the command prompts once for the encryption password. With no selectors it writes a fleet overview
+(every device's summary plus fleet-wide high/medium findings).
+'@
+}
+
+# ------------------------------------------------------------------------------------------------
+# The context file
+# ------------------------------------------------------------------------------------------------
+
+function ConvertTo-AgentMdCell {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    return ([string]$Value).Replace('|', '/').Replace("`r", ' ').Replace("`n", ' ')
+}
+
+function New-AgentContextMarkdown {
+    param($Topology, [string]$SnapshotFile, $ScanTimestamp, $Locations, [string[]]$SnapshotNames)
+    $Index = New-AgentFleetIndex -Topology $Topology -Locations $Locations
+    $Sb = New-Object System.Text.StringBuilder
+    $Nl = "`n"
+    $Counts = @{}
+    foreach ($D in $Index.Devices) { $S = [string]$D.Node.ScanStatus; if (-not $S) { $S = 'Unknown' }; if ($Counts.ContainsKey($S)) { $Counts[$S]++ } else { $Counts[$S] = 1 } }
+    $CountText = (@($Counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')
+    $Dn = { param($D) Get-AgentDisplayName -Index $Index -Dev $D }
+
+    [void]$Sb.Append("# PS_NetworkMapper - AI agent context$Nl$Nl")
+    [void]$Sb.Append("- Generated: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC$Nl")
+    [void]$Sb.Append("- Snapshot: $(Split-Path -Leaf $SnapshotFile) (scan time $(Format-AgentDate $ScanTimestamp))$Nl")
+    [void]$Sb.Append("- Devices: $($Index.Devices.Count) ($CountText); LLDP links between scanned devices: $($Index.Links.Count)$Nl")
+    if ($Index.DomainSuffix) { [void]$Sb.Append("- Host names below omit the common suffix ``$($Index.DomainSuffix)``; the CLI accepts short or full names.$Nl") }
+    [void]$Sb.Append("- This file has no per-port data. It exists so you can pick the right diagnostics command.$Nl$Nl")
+
+    # Example values drawn from this fleet so the examples are runnable as written.
+    $Access = @($Index.Devices | Where-Object { $_.Node.ScanStatus -eq 'Ok' } | Sort-Object -Property @{ Expression = { @(ConvertTo-AgentList $_.Node.Clients).Count }; Descending = $true })
+    $Ex1 = if ($Access.Count -gt 0) { & $Dn $Access[0] } else { '<switch>' }
+    $Ex2 = if ($Access.Count -gt 1) { & $Dn $Access[1] } else { '<other-switch>' }
+    $ExMac = 'aa:bb:cc:dd:ee:ff'; $ExIp = '10.0.0.50'; $ExPort = 'ge-0/0/12'
+    if ($Access.Count -gt 0) { $FirstClient = @(ConvertTo-AgentList $Access[0].Node.Clients) | Where-Object { $_.Port } | Select-Object -First 1; if ($FirstClient) { $ExPort = Get-AgentPortBase ([string]$FirstClient.Port) } }
+    foreach ($D in $Access) {
+        foreach ($C in @(ConvertTo-AgentList $D.Node.Clients)) {
+            if ($ExMac -eq 'aa:bb:cc:dd:ee:ff' -and $C.MAC) { $ExMac = ConvertTo-AgentMac $C.MAC }
+            if ($ExIp -eq '10.0.0.50' -and (Test-AgentIPv4 ([string]$C.IP))) { $ExIp = [string]$C.IP }
+        }
+    }
+    $VlanCount = @{}
+    foreach ($D in $Index.Devices) { foreach ($V in @(ConvertTo-AgentList $D.Node.Vlans)) { $K = "$($V.Name)"; if ($VlanCount.ContainsKey($K)) { $VlanCount[$K]++ } else { $VlanCount[$K] = 1 } } }
+    $ExVlan = 'VLAN_NAME'
+    $PrinterVlan = $VlanCount.Keys | Where-Object { $_ -match '(?i)print' } | Select-Object -First 1
+    if ($VlanCount.Count -gt 0) { $ExVlan = ($VlanCount.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key }
+    $ExPrinterVlan = if ($PrinterVlan) { $PrinterVlan } else { $ExVlan }
+
+    [void]$Sb.Append("## Instructions for the AI agent$Nl$Nl")
+    [void]$Sb.Append("You are helping an operator debug a Juniper EX/QFX campus network crawled by PS_NetworkMapper. Workflow:$Nl$Nl")
+    [void]$Sb.Append("1. From the user's question and the tables below, identify the switch(es), port, VLAN, and client MAC/IP involved.$Nl")
+    [void]$Sb.Append("2. Give the user exactly ONE PowerShell command (reference below) to run in the PS_NetworkMapper folder. Prefer one combined command over several. It reads the newest snapshot (prompting for the encryption password if snapshots are encrypted), writes a JSON dump, and prints the dump's path.$Nl")
+    [void]$Sb.Append("3. Ask the user to attach that dump file. Diagnose from it: start with ``findings`` (heuristic hints, verify them), then confirm in ``devices``, ``paths``, ``matches`` and ``history``. The dump's ``readme`` explains every section.$Nl")
+    [void]$Sb.Append("4. If something is missing, give one narrower follow-up command (e.g. add -Port, -Mac, -Detail Full, -Config Full, -Snapshots 6).$Nl")
+    [void]$Sb.Append("5. Snapshots are point-in-time; if the problem started after the scan time above, ask the user to run a new scan first.$Nl$Nl")
+    [void]$Sb.Append("### Command reference$Nl$Nl``````text$Nl$(Get-AgentCliReference)$Nl``````$Nl$Nl")
+    [void]$Sb.Append("### Example commands$Nl$Nl")
+    [void]$Sb.Append("| User says | Command |$Nl|---|---|$Nl")
+    $Examples = @(
+        @("Printers on $Ex1 are not working", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Find printer -Gateway"),
+        @("A computer on $Ex1 can't reach the gateway (MAC known)", ".\Export-NetworkDiagnostics.ps1 -Mac $ExMac -Gateway"),
+        @("A computer on $Ex1 can't reach the gateway (port known)", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Port $ExPort -Gateway"),
+        @("Host $ExIp can't reach a server/printer on $Ex2", ".\Export-NetworkDiagnostics.ps1 -From $ExIp -To $Ex2 -Vlan $ExPrinterVlan"),
+        @("Users on $Ex1 can't reach things on $Ex2 in VLAN $ExVlan", ".\Export-NetworkDiagnostics.ps1 -From $Ex1 -To $Ex2 -Vlan $ExVlan"),
+        @("Where is MAC $ExMac / what is on that port", ".\Export-NetworkDiagnostics.ps1 -Mac $ExMac"),
+        @("Where is $ExIp", ".\Export-NetworkDiagnostics.ps1 -IP $ExIp"),
+        @("Find the device called/printer model X", ".\Export-NetworkDiagnostics.ps1 -Find ""X"""),
+        @("Port $ExPort on $Ex1 keeps dropping / flapping", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Port $ExPort -Snapshots 6 -Detail Full"),
+        @("Phone/AP/camera on $Ex1 has no power", ".\Export-NetworkDiagnostics.ps1 -Device $Ex1 -Find phone"),
+        @("802.1X login fails for user jdoe / on a port", ".\Export-NetworkDiagnostics.ps1 -Find jdoe   (or -Device $Ex1 -Port $ExPort)"),
+        @("Everything in VLAN $ExVlan is broken", ".\Export-NetworkDiagnostics.ps1 -Vlan $ExVlan -Device $Ex1 -Gateway"),
+        @("What is wrong anywhere?", ".\Export-NetworkDiagnostics.ps1")
+    )
+    foreach ($E in $Examples) { [void]$Sb.Append("| $(ConvertTo-AgentMdCell $E[0]) | ``$($E[1])`` |$Nl") }
+    [void]$Sb.Append("$Nl### Interpretation traps$Nl$Nl")
+    foreach ($T in (Get-AgentInterpretationTraps)) { [void]$Sb.Append("- $T$Nl") }
+
+    # Device table
+    [void]$Sb.Append("$Nl## Devices$Nl$Nl")
+    [void]$Sb.Append("| Host | IP | Model | Junos | Scan | Location | Up/Ports | Clients | Alarms |$Nl|---|---|---|---|---|---|---|---|---|$Nl")
+    foreach ($D in ($Index.Devices | Sort-Object -Property Name)) {
+        $R = Get-AgentDeviceSummaryRow -Index $Index -Dev $D
+        $Model = $R.model
+        if ($D.MemberCount -gt 1) { $Model = "$Model x$($D.PresentMembers)/$($D.MemberCount)" }
+        $Ports = if ($null -ne $R.portsTotal) { "$($R.portsUp)/$($R.portsTotal)" } else { '' }
+        [void]$Sb.Append("| $(ConvertTo-AgentMdCell (& $Dn $D)) | $($R.ip) | $(ConvertTo-AgentMdCell $Model) | $(ConvertTo-AgentMdCell $R.junos) | $(ConvertTo-AgentMdCell $R.scanStatus) | $(ConvertTo-AgentMdCell $R.location) | $Ports | $($R.clients) | $($R.alarms) |$Nl")
+    }
+
+    # VLAN catalog
+    [void]$Sb.Append("$Nl## VLAN catalog$Nl$Nl")
+    $VlanMap = @{}
+    foreach ($D in $Index.Devices) {
+        foreach ($V in @(ConvertTo-AgentList $D.Node.Vlans)) {
+            $K = "$($V.Name)|$($V.Tag)"
+            if (-not $VlanMap.ContainsKey($K)) { $VlanMap[$K] = New-Object System.Collections.Generic.List[string] }
+            if (-not $VlanMap[$K].Contains((& $Dn $D))) { $VlanMap[$K].Add((& $Dn $D)) }
+        }
+    }
+    $WithVlans = @($Index.Devices | Where-Object { $_.Captured.Contains('VLANS') } | ForEach-Object { & $Dn $_ })
+    if ($VlanMap.Count -eq 0) { [void]$Sb.Append("No VLAN data captured.$Nl") }
+    else {
+        [void]$Sb.Append("| VLAN (tag) | Switches |$Nl|---|---|$Nl")
+        foreach ($K in ($VlanMap.Keys | Sort-Object { $P = $_.Split('|'); $N = 0; [void][int]::TryParse($P[1], [ref]$N); $N }, { $_ })) {
+            $P = $K.Split('|')
+            $List = $VlanMap[$K]
+            if ($WithVlans.Count -ge 6 -and $List.Count -gt ($WithVlans.Count / 2)) {
+                $Missing = @($WithVlans | Where-Object { -not $List.Contains($_) } | Sort-Object)
+                $Text = if ($Missing.Count -eq 0) { "all $($List.Count) switches with VLAN data" } else { "$($List.Count) switches: all except $($Missing -join ', ')" }
+            } else { $Text = (@($List | Sort-Object) -join ', ') }
+            [void]$Sb.Append("| $(ConvertTo-AgentMdCell $P[0]) ($($P[1])) | $Text |$Nl")
+        }
+    }
+
+    # LLDP adjacency
+    [void]$Sb.Append("$Nl## LLDP adjacency (scanned devices)$Nl$Nl")
+    [void]$Sb.Append("Format: ``switchA:port <-> switchB:port``; flags: [1-sided] = seen from one end only, [BLK] = STP blocking or link down on an end.$Nl$Nl")
+    $LinkLines = foreach ($L in $Index.Links) {
+        $Flags = @()
+        if ($null -eq $L.FromA -or $null -eq $L.FromB) { $Flags += '1-sided' }
+        if (Test-AgentLinkBlocked $L) { $Flags += 'BLK' }
+        $FlagText = if ($Flags.Count -gt 0) { " [$($Flags -join ',')]" } else { '' }
+        $AP = Get-AgentLogicalPort -Dev $L.A -Port $L.APort
+        $BP = if ($L.BPort) { Get-AgentLogicalPort -Dev $L.B -Port $L.BPort } else { '?' }
+        $AText = if ($AP -ne $L.APort) { "$($L.APort)($AP)" } else { $L.APort }
+        $BText = if ($L.BPort -and $BP -ne $L.BPort) { "$($L.BPort)($BP)" } else { $BP }
+        "- $(& $Dn $L.A):$AText <-> $(& $Dn $L.B):$BText$FlagText"
+    }
+    foreach ($Line in ($LinkLines | Sort-Object)) { [void]$Sb.Append("$Line$Nl") }
+    $Ext = foreach ($D in $Index.Devices) { foreach ($N in $D.ExternalNeighbors) { if ($N.ManagementIP -or ([string]$N.Description -match '(?i)juniper|cisco|arista|aruba|switch|router')) { "- $(& $Dn $D):$(Get-AgentPortBase ([string]$N.LocalPort)) -> $(Get-AgentFirstValue @($N.Hostname, $N.Description, 'unnamed') -SkipUnknown) ($(Get-AgentFirstValue @($N.ManagementIP, 'no mgmt IP') -SkipUnknown)) not scanned" } } }
+    if ($Ext) {
+        [void]$Sb.Append("$Nl Unscanned infrastructure neighbors:$Nl$Nl")
+        foreach ($Line in ($Ext | Sort-Object | Select-Object -First 60)) { [void]$Sb.Append("$Line$Nl") }
+    }
+
+    # Gateways / L3
+    [void]$Sb.Append("$Nl## Gateways and L3 interfaces$Nl$Nl")
+    $L3Lines = foreach ($D in $Index.Devices) {
+        foreach ($U in $D.L3Units) {
+            if ($U.Parent -match '^(vme|me0|em0|fxp0)$' -and ([string]$U.LocalAddress).Split('/')[0] -eq $D.IP) { continue }
+            "- $(& $Dn $D): $($U.Parent).$($U.Unit) $($U.LocalAddress) (admin $($U.Admin), link $($U.Link))"
+        }
+    }
+    if ($L3Lines) { [void]$Sb.Append("Routed (non-management) interfaces:$Nl$Nl"); foreach ($Line in $L3Lines) { [void]$Sb.Append("$Line$Nl") }; [void]$Sb.Append($Nl) }
+    else { [void]$Sb.Append("No scanned switch has a routed irb/vlan interface beyond its management address: gateways for client VLANs live on a router/firewall outside the scan, so -Gateway traces toward the STP root bridge.$Nl$Nl") }
+    $ByHop = @{}
+    foreach ($D in $Index.Devices) {
+        $R = $D.Node.DefaultRoute
+        $Hop = $null
+        if ($R) { $Hop = Get-AgentKnown $R.NextHop }
+        if (-not $Hop) { $Hop = '(none parsed)' }
+        $Own = ''
+        if ($Hop -ne '(none parsed)') {
+            if ($Index.ByIp.ContainsKey([string]$Hop)) { $Own = " = $(& $Dn $Index.ByIp[[string]$Hop])" } else { $Own = ' (not a scanned device)' }
+        }
+        $K = "$Hop$Own"
+        if (-not $ByHop.ContainsKey($K)) { $ByHop[$K] = New-Object System.Collections.Generic.List[string] }
+        $ByHop[$K].Add((& $Dn $D))
+    }
+    [void]$Sb.Append("Default-route next hop -> switches using it:$Nl$Nl")
+    foreach ($K in ($ByHop.Keys | Sort-Object)) { [void]$Sb.Append("- $K <- $(@($ByHop[$K] | Sort-Object) -join ', ')$Nl") }
+    $Roots = @{}
+    foreach ($D in $Index.Devices) { foreach ($B in @(ConvertTo-AgentList $D.Node.StpBridge)) { if ($B.RootId) { $K = "$($B.Scope) root $($B.RootId)"; if ($Roots.ContainsKey($K)) { $Roots[$K]++ } else { $Roots[$K] = 1 } } } }
+    if ($Roots.Count -gt 0) {
+        [void]$Sb.Append("$Nl STP roots seen (scope, root bridge id, switches agreeing):$Nl$Nl")
+        foreach ($K in ($Roots.Keys | Sort-Object)) {
+            $Mac = ($K -replace '^.* root \d+\.', '')
+            $Owner = $Index.Devices | Where-Object { @(ConvertTo-AgentList $_.Node.StpBridge) | Where-Object { $_.BridgeId -and (([string]$_.BridgeId -replace '^\d+\.', '') -eq $Mac) } } | Select-Object -First 1
+            $OwnerText = if ($Owner) { " = $(& $Dn $Owner)" } else { '' }
+            [void]$Sb.Append("- $K$OwnerText ($($Roots[$K]))$Nl")
+        }
+    }
+
+    if ($SnapshotNames) {
+        [void]$Sb.Append("$Nl## Snapshots available (newest first)$Nl$Nl")
+        foreach ($S in ($SnapshotNames | Select-Object -First 8)) { [void]$Sb.Append("- $S$Nl") }
+    }
+    return $Sb.ToString()
+}
+
+# Never throws to its caller's caller in the crawl path - FleetCrawl wraps it too.
+function Write-AgentContextFile {
+    param($Topology, [string]$SnapshotFile, $ScanTimestamp, $Locations, [Parameter(Mandatory = $true)][string]$Path, [string]$SnapshotDir)
+    $Names = @()
+    if ($SnapshotDir) { $Names = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir | ForEach-Object { $_.Name }) }
+    $Md = New-AgentContextMarkdown -Topology $Topology -SnapshotFile $SnapshotFile -ScanTimestamp $ScanTimestamp -Locations @(ConvertTo-AgentLocationList $Locations) -SnapshotNames $Names
+    $Dir = Split-Path -Parent $Path
+    if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    Set-FileContentAtomic -DestinationPath $Path -Content $Md -Encoding utf8
+    return $Path
+}
+
+# ------------------------------------------------------------------------------------------------
+# The dump
+# ------------------------------------------------------------------------------------------------
+
+function Get-AgentDumpReadme {
+    return [ordered]@{
+        purpose = 'Diagnostics dump from PS_NetworkMapper for an AI agent. Built from a crawl snapshot (and optionally older snapshots) by Export-NetworkDiagnostics.ps1. Credentials are never included; config secrets are redacted.'
+        howToRead = @(
+            'Start with findings.items (sorted high -> medium -> info). They are heuristics: each names a device/port; confirm in devices[].interfaces / paths / history.',
+            'query shows the parameters used and how each was resolved (resolved devices, ports, MACs, VLANs) plus warnings (e.g. a name that matched nothing).',
+            'matches holds where a -Mac/-IP was seen (edge = access port where the endpoint plugs in; uplink sightings are transit) and -Find hits.',
+            'paths[] lists hop-by-hop L2 paths over LLDP links: both ends of every hop (port summary, STP per scope, VLANs) and whether each queried VLAN is carried on each end.',
+            'devices[] (role selected = full view; role path = only the hop ports) holds summary, stackMembers, alarms, sections, routing, stpBridge, interfaces (summary rows + full rows), clients (with OUI vendor), medNeighbors, lldpNeighbors (with the far end''s view of the same link), vlans, macTable, arp, config.',
+            'history compares the same device/ports across snapshots (newest first) - use it to tell current problems from old counters.'
+        )
+        portSummaryFields = 'port admin link desc speed duplex autoneg negotiation mtu media stp stpRole vlans("NAME(tag,T|U,mode)") bundle bundleMembers uplink lastFlappedSeconds carrierTransitions inErrors inDrops framingErrors crcErrors fecUncorrected outErrors outDrops inBps outBps alarms defects remoteFault bpduError loopDetectError poe poeAdmin poeOper poeMax poeUsed poeClass dot1x("state user mac") clients macs lldp med'
+        traps = @(Get-AgentInterpretationTraps)
+    }
+}
+
+# Builds the whole dump object. Returns @{ Dump; HistoryTargets } - history is attached by the caller.
+function New-AgentDiagnosticsDump {
+    param(
+        $Index,
+        [hashtable]$SnapshotInfo,
+        [string[]]$Device, [string[]]$Port, [string[]]$Mac, [string[]]$IP, [string[]]$Vlan,
+        [string]$From, [string]$To, [switch]$Gateway, [string[]]$Find,
+        [ValidateSet('Auto', 'Summary', 'Full')][string]$Detail = 'Auto',
+        [ValidateSet('None', 'Relevant', 'Full')][string]$Config = 'Relevant',
+        [hashtable]$QueryEcho
+    )
+    $Warnings = New-Object System.Collections.Generic.List[string]
+    $Findings = New-Object System.Collections.Generic.List[object]
+    $NewSet = { New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    # Selection: DevId -> @{ Dev; Role; Ports (HashSet or $null = all); Focus (HashSet); Reasons }
+    $Sel = [ordered]@{}
+    $AddSel = {
+        param($Dev, [string]$Role, [string]$PortName, [string]$Reason, [switch]$WholeDevice, [switch]$Focus)
+        $Key = [string]$Dev.Id
+        if (-not $Sel.Contains($Key)) {
+            $Sel[$Key] = @{ Dev = $Dev; Role = $Role; Ports = (& $NewSet); Focus = (& $NewSet); Whole = $false; Reasons = (New-Object System.Collections.Generic.List[string]) }
+        }
+        $E = $Sel[$Key]
+        if ($Role -eq 'selected') { $E.Role = 'selected' }
+        if ($WholeDevice) { $E.Whole = $true }
+        if ($PortName) {
+            $Base = Get-AgentPortBase $PortName
+            [void]$E.Ports.Add($Base)
+            $Lg = Get-AgentLogicalPort -Dev $Dev -Port $Base
+            [void]$E.Ports.Add($Lg)
+            if ($Focus) { [void]$E.Focus.Add($Base) }
+        }
+        if ($Reason -and -not $E.Reasons.Contains($Reason)) { $E.Reasons.Add($Reason) }
+    }
+    $QueryVlans = New-Object System.Collections.Generic.List[object]
+    $AddVlan = {
+        param($Name, $Tag)
+        foreach ($Q in $QueryVlans) { if (($Name -and $Q.Name -eq $Name) -or ($null -ne $Tag -and [string]$Q.Tag -eq [string]$Tag)) { return } }
+        $QueryVlans.Add(@{ Name = $Name; Tag = $Tag })
+    }
+    $MacFilter = & $NewSet
+    $Matches_ = [ordered]@{}
+
+    # --- -Device
+    $SelectedDevs = New-Object System.Collections.Generic.List[object]
+    foreach ($Q in @($Device | Where-Object { $_ })) {
+        $Found = @(Find-AgentDevice -Index $Index -Query $Q)
+        if ($Found.Count -eq 0) {
+            $Close = @($Index.Devices | Where-Object { $_.Short -and $Q.Length -ge 3 -and $_.Short.ToLowerInvariant().Contains($Q.Substring(0, [math]::Min(4, $Q.Length)).ToLowerInvariant()) } | Select-Object -First 8 | ForEach-Object { $_.Name })
+            $Warnings.Add("-Device '$Q' matched no device. Similar: $($Close -join ', ')")
+            continue
+        }
+        if ($Found.Count -gt 10) { $Warnings.Add("-Device '$Q' matched $($Found.Count) devices; only the first 10 are dumped. Narrow the pattern."); $Found = $Found[0..9] }
+        foreach ($D in $Found) { if (-not ($SelectedDevs | Where-Object { $_.Id -eq $D.Id })) { $SelectedDevs.Add($D) } }
+    }
+
+    # --- -Vlan
+    foreach ($Q in @($Vlan | Where-Object { $_ })) {
+        $Hit = $false
+        foreach ($D in $Index.Devices) {
+            foreach ($V in @(ConvertTo-AgentList $D.Node.Vlans)) {
+                if ([string]$V.Name -eq $Q -or [string]$V.Tag -eq $Q) { & $AddVlan ([string]$V.Name) $V.Tag; $Hit = $true }
+            }
+        }
+        if (-not $Hit) {
+            if ($Q -match '^\d+$') { & $AddVlan $null ([int]$Q) } else { & $AddVlan $Q $null }
+            $Warnings.Add("-Vlan '$Q' is not defined on any scanned device.")
+        }
+    }
+
+    # --- -Port (applies to the -Device selection)
+    $PortQueries = @($Port | Where-Object { $_ })
+    foreach ($D in $SelectedDevs) {
+        if ($PortQueries.Count -eq 0) { & $AddSel $D 'selected' $null 'matched -Device' -WholeDevice; continue }
+        foreach ($PQ in $PortQueries) {
+            $Base = Get-AgentPortBase $PQ
+            $Hits = @()
+            if ($D.IfMap.ContainsKey($Base)) { $Hits = @($Base) }
+            elseif ($Base -match '[\*\?]') { $Hits = @($D.Ifaces | Where-Object { [string]$_.Port -like $Base } | ForEach-Object { [string]$_.Port }) }
+            else { $Hits = @($D.Ifaces | Where-Object { ([string]$_.Port).EndsWith("-$Base") } | ForEach-Object { [string]$_.Port }) }
+            if ($Hits.Count -eq 0) { $Warnings.Add("-Port '$PQ' not found on $($D.Name)."); & $AddSel $D 'selected' $null 'matched -Device' }
+            foreach ($H in $Hits) { & $AddSel $D 'selected' $H "port $H requested" -Focus }
+        }
+    }
+    if ($PortQueries.Count -gt 0 -and $SelectedDevs.Count -eq 0 -and -not $Mac -and -not $IP) { $Warnings.Add('-Port needs -Device (or -Mac/-IP) to know which switch.') }
+
+    # --- -Mac
+    $MacResults = New-Object System.Collections.Generic.List[object]
+    $Endpoints = New-Object System.Collections.Generic.List[object]   # @{ Dev; Port; Label }
+    foreach ($Q in @($Mac | Where-Object { $_ })) {
+        $Key = ConvertTo-AgentMacKey $Q
+        if ($null -eq $Key) { $Warnings.Add("-Mac '$Q' is not a MAC address or prefix."); continue }
+        [void]$MacFilter.Add($Key)
+        $S = @(Find-AgentMacSightings -Index $Index -MacKey $Key)
+        $Edge = @(Select-AgentEdgeSightings $S)
+        $Vi = Get-AgentVendorInfo $Key
+        $MacResults.Add([ordered]@{ query = $Q; mac = (ConvertTo-AgentMac $Key); vendor = $Vi.vendor; vendorCategory = $Vi.category; edgeSightings = @($Edge | ForEach-Object { $X = [ordered]@{}; foreach ($K in $_.Keys) { if ($K -ne 'DevId') { $X[$K] = $_[$K] } }; $X }); allSightings = @($S | Select-Object -First 200 | ForEach-Object { $X = [ordered]@{}; foreach ($K in $_.Keys) { if ($K -ne 'DevId') { $X[$K] = $_[$K] } }; $X }) })
+        if ($S.Count -eq 0) { $Warnings.Add("-Mac '$Q' was not seen anywhere in this snapshot (not in Clients, MAC tables, ARP, or LLDP).") }
+        $EdgeDevs = @($Edge | ForEach-Object { $_.DevId } | Select-Object -Unique)
+        if ($EdgeDevs.Count -gt 1 -and $Key.Length -eq 12) { $Findings.Add((New-AgentFinding 'high' 'mac-on-multiple-edge-ports' $Edge[0].device $Edge[0].port "MAC $(ConvertTo-AgentMac $Key) is learned on access ports of $($EdgeDevs.Count) different switches - duplicate/cloned MAC, a loop, or a bridged device." @{ edges = @($Edge | ForEach-Object { "$($_.device):$($_.port)" }) })) }
+        foreach ($E in ($Edge | Select-Object -First 5)) {
+            $D = $Index.Devices[[int]$E.DevId]
+            & $AddSel $D 'selected' $E.port "MAC $(ConvertTo-AgentMac $Key) at $($E.port)" -Focus
+            if ($E.vlan) { & $AddVlan ([string]$E.vlan) $E.vlanTag }
+            if ($Key.Length -eq 12) { $Endpoints.Add(@{ Dev = $D; Port = $E.port; Label = "MAC $(ConvertTo-AgentMac $Key)" }) }
+        }
+        if ($Edge.Count -eq 0) {
+            foreach ($E in ($S | Where-Object { $_.source -in @('Clients', 'MacTable') } | Select-Object -First 3)) {
+                & $AddSel $Index.Devices[[int]$E.DevId] 'selected' $E.port "MAC seen (uplink) at $($E.port)" -Focus
+            }
+        }
+    }
+    if ($MacResults.Count -gt 0) { $Matches_.mac = $MacResults.ToArray() }
+
+    # --- -IP
+    $IpResults = New-Object System.Collections.Generic.List[object]
+    foreach ($Q in @($IP | Where-Object { $_ })) {
+        if (-not (Test-AgentIPv4 $Q)) { $Warnings.Add("-IP '$Q' is not an IPv4 address."); continue }
+        $S = @(Find-AgentIpSightings -Index $Index -Ip $Q)
+        $Macs = @($S | Where-Object { $_.mac } | ForEach-Object { ConvertTo-AgentMacKey $_.mac } | Select-Object -Unique)
+        $Entry = [ordered]@{ query = $Q; sightings = @($S | ForEach-Object { $X = [ordered]@{}; foreach ($K in $_.Keys) { if ($K -ne 'DevId') { $X[$K] = $_[$K] } }; $X }); macs = @($Macs | ForEach-Object { ConvertTo-AgentMac $_ }); edgeSightings = @() }
+        $DevHit = $S | Where-Object { $_.source -eq 'DeviceAddress' } | Select-Object -First 1
+        if ($DevHit) {
+            $D = $Index.Devices[[int]$DevHit.DevId]
+            & $AddSel $D 'selected' $null "IP $Q is this device" -WholeDevice
+            $Endpoints.Add(@{ Dev = $D; Port = $null; Label = "device $Q" })
+        }
+        if ($Macs.Count -gt 1) { $Findings.Add((New-AgentFinding 'high' 'ip-on-multiple-macs' $(if ($S.Count -gt 0) { $S[0].device } else { $null }) $null "IP $Q is claimed by $($Macs.Count) different MACs ($(@($Macs | ForEach-Object { ConvertTo-AgentMac $_ }) -join ', ')) - duplicate IP / IP conflict." $null)) }
+        $EdgeAll = New-Object System.Collections.Generic.List[object]
+        foreach ($K in $Macs) {
+            [void]$MacFilter.Add($K)
+            $Edge = @(Select-AgentEdgeSightings @(Find-AgentMacSightings -Index $Index -MacKey $K))
+            foreach ($E in ($Edge | Select-Object -First 3)) {
+                $EdgeAll.Add($E)
+                $D = $Index.Devices[[int]$E.DevId]
+                & $AddSel $D 'selected' $E.port "IP $Q (MAC $(ConvertTo-AgentMac $K)) at $($E.port)" -Focus
+                if ($E.vlan) { & $AddVlan ([string]$E.vlan) $E.vlanTag }
+                $Endpoints.Add(@{ Dev = $D; Port = $E.port; Label = "IP $Q" })
+            }
+        }
+        $Entry.edgeSightings = @($EdgeAll | ForEach-Object { $X = [ordered]@{}; foreach ($K in $_.Keys) { if ($K -ne 'DevId') { $X[$K] = $_[$K] } }; $X })
+        $Off = $S | Where-Object { $_.source -eq 'RoutedSubnet' }
+        foreach ($O in $Off) { $Entry["routedBy"] = "$($O.device) $($O.port) $($O.subnet)" }
+        if ($S.Count -eq 0) { $Warnings.Add("-IP '$Q' was not seen anywhere in this snapshot (no client, ARP, LLDP or device address).") }
+        $IpResults.Add($Entry)
+    }
+    if ($IpResults.Count -gt 0) { $Matches_.ip = $IpResults.ToArray() }
+
+    # --- -Find
+    $FindResults = New-Object System.Collections.Generic.List[object]
+    foreach ($Q in @($Find | Where-Object { $_ })) {
+        $Scope = if ($SelectedDevs.Count -gt 0) { $SelectedDevs } else { $Index.Devices }
+        $Hits = @(Find-AgentText -Index $Index -Devices $Scope -Term $Q)
+        $HitDevs = @($Hits | ForEach-Object { $_.DevId } | Select-Object -Unique)
+        $FindResults.Add([ordered]@{ query = $Q; scope = $(if ($SelectedDevs.Count -gt 0) { 'selected devices' } else { 'whole fleet' }); hitCount = $Hits.Count; devicesWithHits = $HitDevs.Count; hits = @($Hits | Select-Object -First 300 | ForEach-Object { $X = [ordered]@{}; foreach ($K in $_.Keys) { if ($K -ne 'DevId') { $X[$K] = $_[$K] } }; $X }) })
+        if ($Hits.Count -eq 0) { $Warnings.Add("-Find '$Q' matched nothing in the $(if ($SelectedDevs.Count -gt 0) { 'selected devices' } else { 'fleet' }).") }
+        foreach ($H in $Hits) { if ($H.kind -eq 'vlan') { & $AddVlan ([string]$H.vlan) $H.vlanTag } elseif ($H.vlan -and $Q -match '^(?i)printers?$' -and [string]$H.vlan -match $script:AgentPrinterTextRx) { & $AddVlan ([string]$H.vlan) $null } }
+        $Expand = ($SelectedDevs.Count -gt 0) -or ($HitDevs.Count -le 5)
+        if (-not $Expand) { $Warnings.Add("-Find '$Q' hit $($HitDevs.Count) devices; only the hit list is included. Add -Device to dump a switch in full.") }
+        foreach ($H in $Hits) {
+            if (-not $Expand -or -not $H.port) { continue }
+            $D = $Index.Devices[[int]$H.DevId]
+            & $AddSel $D 'selected' $H.port "-Find '$Q' hit on $($H.port)" -Focus
+            if ($H.mac) { $K = ConvertTo-AgentMacKey $H.mac; if ($K) { [void]$MacFilter.Add($K) } }
+        }
+    }
+    if ($FindResults.Count -gt 0) { $Matches_.find = $FindResults.ToArray() }
+
+    # Endpoint for -From/-To
+    $ResolveEndpoint = {
+        param([string]$Text)
+        if (-not $Text) { return $null }
+        $K = ConvertTo-AgentMacKey $Text
+        if ($K -and $K.Length -eq 12 -and $Text -match '[:\-\.]|^[0-9A-Fa-f]{12}$') {
+            [void]$MacFilter.Add($K)
+            $Edge = @(Select-AgentEdgeSightings @(Find-AgentMacSightings -Index $Index -MacKey $K))
+            if ($Edge.Count -gt 0) { if ($Edge[0].vlan) { & $AddVlan ([string]$Edge[0].vlan) $Edge[0].vlanTag }; return @{ Dev = $Index.Devices[[int]$Edge[0].DevId]; Port = $Edge[0].port; Label = "MAC $(ConvertTo-AgentMac $K)" } }
+            $Warnings.Add("Endpoint '$Text' (MAC) not found on any access port."); return $null
+        }
+        if (Test-AgentIPv4 $Text) {
+            if ($Index.ByIp.ContainsKey($Text)) { return @{ Dev = $Index.ByIp[$Text]; Port = $null; Label = "device $Text" } }
+            $S = @(Find-AgentIpSightings -Index $Index -Ip $Text)
+            foreach ($Mk in @($S | Where-Object { $_.mac } | ForEach-Object { ConvertTo-AgentMacKey $_.mac } | Select-Object -Unique)) {
+                [void]$MacFilter.Add($Mk)
+                $Edge = @(Select-AgentEdgeSightings @(Find-AgentMacSightings -Index $Index -MacKey $Mk))
+                if ($Edge.Count -gt 0) { if ($Edge[0].vlan) { & $AddVlan ([string]$Edge[0].vlan) $Edge[0].vlanTag }; return @{ Dev = $Index.Devices[[int]$Edge[0].DevId]; Port = $Edge[0].port; Label = "IP $Text" } }
+            }
+            $Warnings.Add("Endpoint '$Text' (IP) not located on any access port."); return $null
+        }
+        $D = @(Find-AgentDevice -Index $Index -Query $Text)
+        if ($D.Count -eq 0) { $Warnings.Add("Endpoint '$Text' matched no device."); return $null }
+        if ($D.Count -gt 1) { $Warnings.Add("Endpoint '$Text' matched $($D.Count) devices; using $($D[0].Name).") }
+        return @{ Dev = $D[0]; Port = $null; Label = $D[0].Name }
+    }
+
+    $PathJobs = New-Object System.Collections.Generic.List[object]
+    $FromEp = $null
+    if ($From) { $FromEp = & $ResolveEndpoint $From; if ($FromEp) { & $AddSel $FromEp.Dev 'selected' $FromEp.Port "-From endpoint" -Focus } }
+    if ($To) {
+        $ToEp = & $ResolveEndpoint $To
+        if ($ToEp) { & $AddSel $ToEp.Dev 'selected' $ToEp.Port "-To endpoint" -Focus }
+        $Starts = @()
+        if ($FromEp) { $Starts = @($FromEp) } elseif ($Endpoints.Count -gt 0) { $Starts = @($Endpoints[0]) } elseif ($SelectedDevs.Count -gt 0) { $Starts = @(@{ Dev = $SelectedDevs[0]; Port = $null; Label = $SelectedDevs[0].Name }) }
+        if ($Starts.Count -eq 0) { $Warnings.Add('-To needs a start: give -From, -Device, -Mac or -IP.') }
+        foreach ($S in $Starts) { if ($ToEp) { $PathJobs.Add(@{ From = $S; To = $ToEp; Kind = 'to' }) } }
+    }
+    if ($Gateway) {
+        $Starts = New-Object System.Collections.Generic.List[object]
+        if ($FromEp) { $Starts.Add($FromEp) }
+        foreach ($E in $Endpoints) { if ($Starts.Count -lt 3) { $Starts.Add($E) } }
+        if ($Starts.Count -eq 0) { foreach ($D in ($SelectedDevs | Select-Object -First 3)) { $Starts.Add(@{ Dev = $D; Port = $null; Label = $D.Name }) } }
+        if ($Starts.Count -eq 0) { $Warnings.Add('-Gateway needs a start: give -Device, -Mac, -IP or -From.') }
+        $Done = @{}
+        foreach ($S in $Starts) {
+            if ($Done.ContainsKey([string]$S.Dev.Id)) { continue }
+            $Done[[string]$S.Dev.Id] = $true
+            $G = Resolve-AgentGatewayTarget -Index $Index -Dev $S.Dev
+            $PathJobs.Add(@{ From = $S; To = $(if ($G.Target) { @{ Dev = $G.Target; Port = $null; Label = $G.Target.Name } } else { $null }); Kind = 'gateway'; Gateway = $G })
+        }
+    }
+
+    # Paths
+    $Paths = New-Object System.Collections.Generic.List[object]
+    $LinksChecked = @{}
+    $QV = $QueryVlans.ToArray()
+    foreach ($J in $PathJobs) {
+        $PathOut = [ordered]@{ kind = $J.Kind; from = $J.From.Label; fromDevice = $J.From.Dev.Name; fromPort = $J.From.Port }
+        if ($J.Kind -eq 'gateway') {
+            $G = $J.Gateway
+            $PathOut.gateway = [ordered]@{ method = $G.Method; nextHop = $G.NextHop; target = $(if ($G.Target) { $G.Target.Name } else { $null }); note = $G.Note }
+            # The next hop's MAC, and where each switch on the way learned it, pinpoints the egress port.
+            if ($G.NextHop) {
+                $GwMacs = @(foreach ($D in $Index.Devices) { foreach ($A in @(ConvertTo-AgentList $D.Node.ArpEntries)) { if ([string]$A.IP -eq [string]$G.NextHop) { Get-AgentMacFieldKey $A.MAC } } }) | Select-Object -Unique
+                $PathOut.gateway.nextHopMacs = @($GwMacs | ForEach-Object { ConvertTo-AgentMac $_ })
+                $PathOut.gateway.nextHopMacSightings = @(foreach ($K in $GwMacs) { Find-AgentMacSightings -Index $Index -MacKey $K | Where-Object { $_.source -eq 'MacTable' } | Select-Object -First 30 | ForEach-Object { "$($_.device):$($_.port) vlan $($_.vlan)" } })
+            }
+        }
+        $PathOut.to = $(if ($J.To) { $J.To.Label } else { $null })
+        $PathOut.toDevice = $(if ($J.To) { $J.To.Dev.Name } else { $null })
+        $PathOut.toPort = $(if ($J.To) { $J.To.Port } else { $null })
+        $PathOut.queriedVlans = @($QV | ForEach-Object { "$($_.Name)($($_.Tag))" })
+        if (-not $J.To) { $PathOut.found = $false; $PathOut.hops = @(); $Paths.Add($PathOut); continue }
+        $R = Find-AgentPath -Index $Index -FromDev $J.From.Dev -ToDev $J.To.Dev
+        $PathOut.found = $R.Found
+        $PathOut.usedBlockedLinks = $R.UsedBlockedLinks
+        if ($R.UsedBlockedLinks) { $Findings.Add((New-AgentFinding 'high' 'path-only-via-blocked-links' $J.From.Dev.Name $null "The only LLDP path from $($J.From.Dev.Name) to $($J.To.Dev.Name) crosses a link that is STP-blocking or down - L2 traffic between them has no forwarding path." $null)) }
+        if (-not $R.Found) { $Findings.Add((New-AgentFinding 'high' 'no-lldp-path' $J.From.Dev.Name $null "No LLDP path from $($J.From.Dev.Name) to $($J.To.Dev.Name) among scanned devices (a device in between is unscanned, LLDP is off on a link, or they are really disconnected)." $null)) }
+        $Hops = New-Object System.Collections.Generic.List[object]
+        $N = 0
+        foreach ($Step in $R.Steps) {
+            $N++
+            $Hops.Add((Get-AgentHopView -Index $Index -Step $Step -Number $N -QueryVlans $QV))
+            & $AddSel $Step.From 'path' $Step.FromPort "path hop $N" -Focus
+            if ($Step.ToPort) { & $AddSel $Step.To 'path' $Step.ToPort "path hop $N" -Focus } else { & $AddSel $Step.To 'path' $null "path hop $N" }
+            $LKey = "$($Step.Link.A.Id)|$($Step.Link.APort)|$($Step.Link.B.Id)|$($Step.Link.BPort)"
+            if (-not $LinksChecked.ContainsKey($LKey)) {
+                $LinksChecked[$LKey] = $true
+                foreach ($F in @(Get-AgentLinkFindings -Index $Index -Link $Step.Link -QueryVlans $QV)) { $Findings.Add($F) }
+            }
+            foreach ($V in $QV) {
+                $FL = Get-AgentInterface -Dev $Step.From -Port (Get-AgentLogicalPort -Dev $Step.From -Port $Step.FromPort)
+                $TL = if ($Step.ToPort) { Get-AgentInterface -Dev $Step.To -Port (Get-AgentLogicalPort -Dev $Step.To -Port $Step.ToPort) } else { $null }
+                $CF = Test-AgentVlanCarried -Dev $Step.From -Iface $FL -Vlan $V
+                $CT = Test-AgentVlanCarried -Dev $Step.To -Iface $TL -Vlan $V
+                if ($CF -eq $false -or $CT -eq $false) {
+                    $Findings.Add((New-AgentFinding 'high' 'queried-vlan-not-carried' $Step.From.Name $Step.FromPort "VLAN $($V.Name)($($V.Tag)) is NOT carried on path hop $N ($($Step.From.Name):$($Step.FromPort) carries=$CF, $($Step.To.Name):$($Step.ToPort) carries=$CT). Traffic in that VLAN stops here." @{ hop = $N; fromCarries = $CF; toCarries = $CT }))
+                }
+            }
+        }
+        # The endpoint's own access port must carry the VLAN too.
+        foreach ($Ep in @($J.From, $J.To)) {
+            if (-not $Ep -or -not $Ep.Port) { continue }
+            foreach ($V in $QV) {
+                $EI = Get-AgentInterface -Dev $Ep.Dev -Port (Get-AgentLogicalPort -Dev $Ep.Dev -Port $Ep.Port)
+                if ((Test-AgentVlanCarried -Dev $Ep.Dev -Iface $EI -Vlan $V) -eq $false -and $QV.Count -eq 1) {
+                    $Findings.Add((New-AgentFinding 'medium' 'endpoint-port-lacks-vlan' $Ep.Dev.Name $Ep.Port "Endpoint port $($Ep.Dev.Name):$($Ep.Port) is not a member of queried VLAN $($V.Name)($($V.Tag)) (it carries: $(@(Format-AgentVlanMembership $EI) -join ' '))." $null))
+                }
+            }
+        }
+        $PathOut.hops = $Hops.ToArray()
+        $Paths.Add($PathOut)
+    }
+
+    # VLAN-only query with no device: list where the VLAN lives.
+    $VlanCatalog = $null
+    if ($QueryVlans.Count -gt 0) {
+        $VlanCatalog = @(foreach ($V in $QueryVlans) {
+            $Where = @(foreach ($D in $Index.Devices) {
+                foreach ($DV in @(ConvertTo-AgentList $D.Node.Vlans)) {
+                    if (($V.Name -and $DV.Name -eq $V.Name) -or ($null -ne $V.Tag -and [string]$DV.Tag -eq [string]$V.Tag)) {
+                        "$($D.Name): $(@(ConvertTo-AgentList $DV.Interfaces).Count) ports"
+                    }
+                }
+            })
+            [ordered]@{ vlan = "$($V.Name)($($V.Tag))"; definedOn = $Where }
+        })
+    }
+
+    $VlanNameFilter = $null
+    if ($QueryVlans.Count -gt 0) { $VlanNameFilter = & $NewSet; foreach ($V in $QueryVlans) { if ($V.Name) { [void]$VlanNameFilter.Add([string]$V.Name) } } }
+    $MacArg = if ($MacFilter.Count -gt 0) { $MacFilter } else { $null }
+
+    # Device sections + device/interface/link findings
+    $DevOut = New-Object System.Collections.Generic.List[object]
+    $HistoryTargets = New-Object System.Collections.Generic.List[object]
+    $Overview = $Sel.Count -eq 0 -and $Paths.Count -eq 0 -and -not $Find
+    foreach ($Key in $Sel.Keys) {
+        $E = $Sel[$Key]
+        $D = $E.Dev
+        $PortFilter = if ($E.Whole) { $null } else { $E.Ports }
+        $DevFindings = New-Object System.Collections.Generic.List[object]
+        foreach ($F in @(Get-AgentDeviceFindings -Index $Index -Dev $D)) { $DevFindings.Add($F) }
+        foreach ($I in $D.Ifaces) {
+            $P = [string]$I.Port
+            $IsSel = $E.Ports.Contains($P) -or $E.Focus.Contains($P)
+            if ($E.Role -eq 'path' -and -not $IsSel) { continue }
+            # A port-scoped selection reports its own ports and the uplinks, not the whole switch.
+            if ($null -ne $PortFilter -and -not $IsSel -and -not $D.UplinkPorts.Contains($P)) { continue }
+            foreach ($F in @(Get-AgentInterfaceFindings -Dev $D -Iface $I -Selected:$IsSel)) { $DevFindings.Add($F) }
+        }
+        if ($E.Role -eq 'selected') {
+            foreach ($L in $D.Links) {
+                $Mine = if ($L.A.Id -eq $D.Id) { $L.APort } else { $L.BPort }
+                if ($null -ne $PortFilter -and -not $PortFilter.Contains([string]$Mine) -and -not $D.UplinkPorts.Contains([string]$Mine)) { continue }
+                $LKey = "$($L.A.Id)|$($L.APort)|$($L.B.Id)|$($L.BPort)"
+                if ($LinksChecked.ContainsKey($LKey)) { continue }
+                $LinksChecked[$LKey] = $true
+                foreach ($F in @(Get-AgentLinkFindings -Index $Index -Link $L -QueryVlans $QV)) { $DevFindings.Add($F) }
+            }
+        }
+        # Ports named in findings get the full field view too.
+        $Sorted = @($DevFindings | Sort-Object -Property @{ Expression = { Get-AgentSeverityRank $_.severity } }, @{ Expression = { [string]$_.port } })
+        $Cap = 80
+        if ($Sorted.Count -gt $Cap) { $Warnings.Add("$($D.Name): $($Sorted.Count) findings, only the top $Cap kept."); $Sorted = $Sorted[0..($Cap - 1)] }
+        foreach ($F in $Sorted) {
+            $Findings.Add($F)
+            if ($F.port -and $F.severity -ne 'info' -and $E.Focus.Count -lt 40 -and $D.IfMap.ContainsKey([string]$F.port) -and $F.device -eq $D.Name -and ($null -eq $PortFilter -or $PortFilter.Contains([string]$F.port))) { [void]$E.Focus.Add([string]$F.port) }
+        }
+        $Detail_ = Get-AgentDeviceDetail -Index $Index -Dev $D -Role $E.Role -PortFilter $PortFilter -FocusPorts $E.Focus -VlanFilter $VlanNameFilter -MacFilter $MacArg -Detail $Detail -Config $(if ($E.Role -eq 'path' -and $Config -eq 'Full') { 'Relevant' } else { $Config })
+        $Detail_.Insert(1, 'selectedBecause', $E.Reasons.ToArray())
+        $DevOut.Add($Detail_)
+        $HPorts = @($E.Focus | Select-Object -First 40)
+        $HistoryTargets.Add(@{ Ip = $D.IP; Name = $D.Name; Ports = $HPorts })
+    }
+    if ($Overview) {
+        foreach ($D in $Index.Devices) {
+            foreach ($F in @(Get-AgentDeviceFindings -Index $Index -Dev $D)) { if ($F.severity -ne 'info') { $Findings.Add($F) } }
+            foreach ($I in $D.Ifaces) { foreach ($F in @(Get-AgentInterfaceFindings -Dev $D -Iface $I)) { if ($F.severity -ne 'info') { $Findings.Add($F) } } }
+        }
+        foreach ($L in $Index.Links) { foreach ($F in @(Get-AgentLinkFindings -Index $Index -Link $L -QueryVlans @())) { if ($F.severity -ne 'info') { $Findings.Add($F) } } }
+        foreach ($F in @(Get-AgentFleetDuplicateFindings -Index $Index)) { $Findings.Add($F) }
+    }
+
+    # Dedupe and sort findings.
+    $SeenF = @{}
+    $FinalF = New-Object System.Collections.Generic.List[object]
+    foreach ($F in ($Findings | Sort-Object -Property @{ Expression = { Get-AgentSeverityRank $_.severity } }, @{ Expression = { [string]$_.device } }, @{ Expression = { [string]$_.port } })) {
+        $K = "$($F.code)|$($F.device)|$($F.port)|$($F.message)"
+        if ($SeenF.ContainsKey($K)) { continue }
+        $SeenF[$K] = $true
+        $FinalF.Add($F)
+    }
+    $MaxF = if ($Overview) { 400 } else { 300 }
+    $Truncated = 0
+    if ($FinalF.Count -gt $MaxF) { $Truncated = $FinalF.Count - $MaxF; $FinalF = [System.Collections.Generic.List[object]]@($FinalF | Select-Object -First $MaxF) }
+
+    $Dump = [ordered]@{}
+    $Dump.readme = Get-AgentDumpReadme
+    $Dump.schemaVersion = $script:AgentExportSchemaVersion
+    $Dump.generated = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $Dump.query = [ordered]@{
+        parameters = $QueryEcho
+        mode = $(if ($Overview) { 'fleet-overview' } else { 'targeted' })
+        resolved = [ordered]@{
+            devices = @(foreach ($K in $Sel.Keys) {
+                $PortList = [object[]]@($Sel[$K].Ports | Sort-Object)
+                if ($Sel[$K].Whole) { $PortList = 'all' }
+                [ordered]@{ device = $Sel[$K].Dev.Name; role = $Sel[$K].Role; ports = $PortList; because = $Sel[$K].Reasons.ToArray() }
+            })
+            vlans = @($QueryVlans | ForEach-Object { "$($_.Name)($($_.Tag))" })
+            macs = @($MacFilter | ForEach-Object { ConvertTo-AgentMac $_ })
+        }
+        warnings = $Warnings.ToArray()
+    }
+    $Dump.snapshot = $SnapshotInfo
+    $Dump.findings = [ordered]@{
+        note = 'HEURISTIC hints computed by PowerShell from the snapshot - not conclusions. Each names the evidence; verify it in devices/paths/history. Severity: high = likely service-affecting, medium = worth checking, info = context.'
+        counts = [ordered]@{ high = @($FinalF | Where-Object { $_.severity -eq 'high' }).Count; medium = @($FinalF | Where-Object { $_.severity -eq 'medium' }).Count; info = @($FinalF | Where-Object { $_.severity -eq 'info' }).Count; truncated = $Truncated }
+        items = $FinalF.ToArray()
+    }
+    $Dump.matches = $Matches_
+    if ($VlanCatalog) { $Dump.vlans = $VlanCatalog }
+    $Dump.paths = $Paths.ToArray()
+    if ($Overview) { $Dump.fleet = @(foreach ($D in $Index.Devices) { Get-AgentDeviceSummaryRow -Index $Index -Dev $D }) }
+    $Dump.devices = $DevOut.ToArray()
+    $Dump.history = $null
+    return @{ Dump = $Dump; HistoryTargets = $HistoryTargets.ToArray() }
+}
+
+# Appends history findings into an existing dump.
+function Add-AgentHistoryToDump {
+    param($Dump, $History)
+    $Dump.history = [ordered]@{
+        note = 'Same device/ports across snapshots, newest first. present=false means the device/port was not in that snapshot. Counters are cumulative and reset on reboot/clear.'
+        snapshots = $History.Snapshots
+        devices = $History.Devices
+        ports = $History.Ports
+    }
+    if ($History.Findings.Count -gt 0) {
+        $Items = New-Object System.Collections.Generic.List[object]
+        foreach ($F in $Dump.findings.items) { $Items.Add($F) }
+        foreach ($F in $History.Findings) { $Items.Add($F) }
+        $Dump.findings.items = @($Items | Sort-Object -Property @{ Expression = { Get-AgentSeverityRank $_.severity } }, @{ Expression = { [string]$_.device } }, @{ Expression = { [string]$_.port } })
+        $Dump.findings.counts.high = @($Dump.findings.items | Where-Object { $_.severity -eq 'high' }).Count
+        $Dump.findings.counts.medium = @($Dump.findings.items | Where-Object { $_.severity -eq 'medium' }).Count
+        $Dump.findings.counts.info = @($Dump.findings.items | Where-Object { $_.severity -eq 'info' }).Count
+    }
+}

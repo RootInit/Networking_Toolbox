@@ -114,6 +114,39 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-Log` | off | Save raw device payloads to `.\RawDumps\` for debugging (configs are redacted from these). |
 | `-NoEncryption` | off | No password prompt; snapshots/config written as plain `.json` (uses `Configuration.json`). |
 | `-WebPort` | `8787` | Local port for the viewer/API server (bound to localhost only). |
+| `-AgentContext` | off | After each successful crawl, also write `AgentContext.md` for an AI assistant (see below). |
+| `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file. |
+
+### Debugging with an AI assistant
+
+A two-step loop where the assistant never touches the network itself:
+
+1. Crawl with `-AgentContext` (or run `.\Export-NetworkDiagnostics.ps1 -Context` against existing
+   snapshots). `AgentContext.md` lists every switch (name, IP, model, location, health), the VLANs,
+   known problems, and the reference for the CLI below. Give it to the assistant with your question,
+   e.g. *"why are printers on uw-mor-acc01 not working?"*
+2. The assistant answers with **one** `Export-NetworkDiagnostics.ps1` command. Run it; it writes a
+   JSON dump to `.\AgentDumps\` (path printed at the end). Hand the dump back and the assistant
+   diagnoses from it: findings, per-port detail, paths with per-hop VLAN carriage, history across
+   recent snapshots, and the relevant (redacted) config.
+
+```powershell
+.\Export-NetworkDiagnostics.ps1 -Context                                   # (re)write AgentContext.md
+.\Export-NetworkDiagnostics.ps1 -Device uw-mor-acc01 -Find printer -Gateway # printers on one switch
+.\Export-NetworkDiagnostics.ps1 -From uw-lan-acc01 -To uw-mor-acc01 -Vlan 400 # can A reach B on a VLAN
+.\Export-NetworkDiagnostics.ps1 -Mac aa:bb:cc:00:11:22 -Snapshots 5        # where is this host, over time
+.\Export-NetworkDiagnostics.ps1 -IP 10.4.20.31 -Gateway                    # host to its gateway
+.\Export-NetworkDiagnostics.ps1                                            # fleet overview of problems
+```
+
+Other options: `-Port`, `-Snapshot <file>`, `-Detail Auto|Summary|Full`, `-Config None|Relevant|Full`,
+`-SnapshotDir`, `-ConfigFile`, `-OutFile`. Encrypted snapshots prompt once for the password
+(`Read-Host -AsSecureString`); there is no plaintext password parameter. Credentials from
+`Configuration.json` are never written, and secrets in config text (`secret`, `encrypted-password`,
+`authentication-key`, `community`, `pre-shared-key`, `$9$`/`$1$`/`$5$`/`$6$` hashes, ...) are
+redacted. The context file and dumps are still **plaintext internal topology** — treat them like
+`Network_Maps/` (both are git-ignored), and only share them with an assistant you are allowed to
+share that data with. A failure to write the context file is logged and never fails the crawl.
 
 ---
 
@@ -431,6 +464,7 @@ plan — is the entire reason this exists.
 ## Layout
 
 - `Start-NetworkMapper.ps1` — entry point.
+- `Export-NetworkDiagnostics.ps1` — AI-assistant dump CLI (logic in `lib/AgentExport.ps1`).
 - `lib/` — crawl engine, SSH/Junos helpers, encryption, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild

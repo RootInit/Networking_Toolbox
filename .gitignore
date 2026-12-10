@@ -43,5 +43,10 @@ PS_NetworkMapper/**/RawDumps/
 # Protect-MapperFile.ps1's derived decrypt output - plaintext credentials.
 PS_NetworkMapper/**/*.decrypted.json
 
+# AI-agent export (Export-NetworkDiagnostics.ps1 / -AgentContext): plaintext topology, MACs, IPs,
+# switch names and (redacted) config excerpts - same sensitivity as Network_Maps/.
+PS_NetworkMapper/**/AgentDumps/
+PS_NetworkMapper/**/AgentContext.md
+
 # Test-run ledger: per-host run records, not source. Run-AllTests.ps1 appends to it.
 PS_NetworkMapper/test-results/
