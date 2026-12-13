@@ -4307,6 +4307,473 @@ Test-Case ".gitignore keeps ChangeLog/ out of git" {
 }
 Remove-Item -LiteralPath $ChTmp -Recurse -Force -ErrorAction SilentlyContinue
 
+# ================================================================================================
+# Log anonymization for sharing (LogAnonymizer.ps1, the console's anonymize command,
+# Export-AnonymizedLogs.ps1) and the logging-time scrub (Protect-JunosLogLine).
+Write-Host "`n--- 24. Log anonymization (LogAnonymizer.ps1 / anonymize / Export-AnonymizedLogs.ps1) ---" -ForegroundColor Cyan
+. (Join-Path $LibDir 'LogAnonymizer.ps1')
+
+# A small synthetic fleet with real-looking private values.
+$LaConfig = @'
+set system host-name uw-mor-acc01
+set system domain-name acme-campus.edu
+set system login user jsmith class super-user authentication encrypted-password "$6$saltsalt$hashhashhash"
+set snmp location "Morrison Hall, room B12"
+set snmp contact "noc-team@acme-campus.edu"
+set snmp community "S3cretComm" authorization read-only
+set interfaces ge-0/0/5 description "Dean office printer"
+set vlans PRN vlan-id 400
+'@
+$LaTopology = @(
+    [ordered]@{
+        DeviceIP = '10.40.1.10'; Hostname = 'uw-mor-acc01.acme-campus.edu'; Gateway = '10.40.1.1'; JunosVersion = '21.4R3-S5.4'
+        StackMembers = @(@{ FPC = '0'; Serial = 'PE3714100218'; Role = 'Master'; Model = 'EX4300-48P' })
+        ChassisInventory = @(@{ Item = 'FPC 0'; Serial = 'SYN77701'; Description = 'EX4300-48P' }, @{ Item = 'PIC 0'; Serial = 'BUILTIN'; Description = '48x10/100/1000 Base-T' })
+        Neighbors = @(@{ LocalPort = 'xe-0/1/0'; Hostname = 'uw-mor-dist01.acme-campus.edu'; ManagementIP = '10.40.0.2'; MacAddress = '28:8a:1c:11:22:33'; Description = 'Juniper Networks, Inc. ex4650-48y' })
+        MedNeighbors = @(@{ LocalPort = 'ge-0/0/9'; Hostname = 'AP-MOR-2F-07'; ManagementIP = '10.40.30.17'; MacAddress = 'b4:5d:50:aa:bb:07'; Description = 'Fabrikam wireless AP' })
+        Clients = @(@{ IP = '10.40.20.31'; MAC = 'f8:0d:ac:11:22:33'; Port = 'ge-0/0/5.0'; PortDesc = 'Dean office printer'; VLAN_Name = 'PRN'; VLAN_Tag = 400; Dot1x_User = 'CAMPUS\jsmith' })
+        Interfaces = @(@{ Port = 'ge-0/0/5'; Desc = 'Dean office printer'; MacAddress = '28:8a:1c:aa:00:05' }, @{ Port = 'xe-0/1/0'; Desc = 'Uplink to uw-mor-dist01'; MacAddress = '28:8a:1c:aa:00:30' })
+        Vlans = @(@{ Name = 'PRN'; Tag = 400 }, @{ Name = 'STAFF'; Tag = 20 })
+        LastConfiguredBy = 'mkowalski'
+        Configuration = $LaConfig
+    },
+    [ordered]@{
+        DeviceIP = '10.40.2.10'; Hostname = 'uw-lan-acc02'; Gateway = '10.40.2.1'
+        StackMembers = @(@{ FPC = '0'; Serial = 'WS3718350048'; Role = 'Standalone' })
+        Interfaces = @(@{ Port = 'ge-0/0/1'; Desc = 'Reception desk phone'; MacAddress = '3c:61:04:00:00:01' })
+        Vlans = @(@{ Name = 'STAFF'; Tag = 20 })
+    }
+)
+$LaSnapJson = @{ Topology = $LaTopology; ScanTimestamp = '2026-12-01T00:00:00Z' } | ConvertTo-Json -Depth 20
+$LaLocations = @(@{ key = 'PE3714100218'; keyType = 'serial'; building = 'Morrison Hall'; room = 'B12 closet'; notes = 'Key from facilities desk'; lat = 47.65; lng = -122.3 })
+
+function New-LaSeededMap {
+    param([hashtable]$Options = @{})
+    $M = New-LogPseudonymMap
+    Register-LogAnonymizerSeed -Map $M -Topology $LaTopology -SnapshotJson $LaSnapJson -Locations $LaLocations -Usernames @('netops-svc') -Options $Options
+    return $M
+}
+$LaMap = New-LaSeededMap
+function Invoke-La { param([string]$Text, [hashtable]$Options = @{}) ConvertTo-AnonymizedText -Text $Text -Map $LaMap -Options $Options }
+
+# --- IPv4
+$LaIp = Invoke-La 'gw 10.40.1.1 sw 10.40.1.10 host 10.40.1.77 other 10.40.2.10 net 10.40.1.0/24'
+Test-Case "IPv4: mapped into 198.18.0.0/15, the host octet kept, one fake /24 per real /24" {
+    $M = [regex]::Matches($LaIp, '198\.1[89]\.\d+\.\d+')
+    $P = @($M | ForEach-Object { $_.Value.Substring(0, $_.Value.LastIndexOf('.')) })
+    $M.Count -eq 5 -and $LaIp -notmatch '10\.40\.' -and $P[0] -eq $P[1] -and $P[1] -eq $P[2] -and $P[3] -ne $P[0] -and $P[4] -eq $P[0] -and
+        $LaIp -match '198\.1[89]\.\d+\.1 ' -and $LaIp -match '198\.1[89]\.\d+\.77 ' -and $LaIp -match '\.0/24$'
+}
+Test-Case "IPv4: 0.0.0.0, 127.x, 255.255.255.255, netmasks, multicast and link-local are kept" {
+    $In = 'route 0.0.0.0/0 lo 127.0.0.1 bc 255.255.255.255 mask 255.255.255.0 wc 0.0.0.255 ospf 224.0.0.5 ll 169.254.10.1 m 128.0.0.0'
+    (Invoke-La $In) -ceq $In
+}
+Test-Case "IPv4: OIDs, 4-part versions and Junos releases are not addresses" {
+    $In = 'oid 1.3.6.1.4.1.2636.3.1 ver 1.2.3.4.5 junos 21.4R3-S5.4 build 20.4R3.8'
+    (Invoke-La $In) -ceq $In
+}
+Test-Case "IPv4: an address inside a file name (Raw_<ip>.txt) is caught" {
+    (Invoke-La 'saved RawDumps\Raw_10.40.1.10.txt') -match 'Raw_198\.1[89]\.\d+\.10\.txt'
+}
+
+# --- IPv6
+$LaV6 = Invoke-La 'g 2001:470:1f0b:12::50 g2 2001:470:1f0b:12::51 ll fe80::2a8a:1cff:fe11:2233 lo ::1 any :: mc ff02::1 [Math]::Round(1) at 10:22:33'
+Test-Case "IPv6: global -> 2001:db8:<n>::<m> (same /64 same n), link-local -> fe80::<m>; ::1, ::, ff02::1 kept" {
+    $G = [regex]::Matches($LaV6, '2001:db8:([0-9a-f]+)::[0-9a-f]+')
+    $G.Count -eq 2 -and $G[0].Groups[1].Value -eq $G[1].Groups[1].Value -and $LaV6 -notmatch '2001:470' -and $LaV6 -match 'll fe80::[0-9a-f]+ ' -and
+        $LaV6 -notmatch '2a8a:1cff' -and $LaV6 -match 'lo ::1 any :: mc ff02::1 '
+}
+Test-Case "IPv6: PowerShell [Type]::Member and hh:mm:ss times are not addresses" {
+    $LaV6 -match '\[Math\]::Round\(1\) at 10:22:33$'
+}
+
+# --- MAC
+$LaMac = Invoke-La 'colon 28:8a:1c:11:22:33 dash 28-8A-1C-11-22-33 dot 288a.1c11.2233 bare mac 288a1c112233 bc ff:ff:ff:ff:ff:ff stp 01:80:c2:00:00:00'
+Test-Case "MAC: colon, dash (upper case), Cisco dot and bare-after-'mac' notations kept, OUI kept, all four the same fake" {
+    $C = [regex]::Match($LaMac, 'colon (\S+)').Groups[1].Value
+    $D = [regex]::Match($LaMac, 'dash (\S+)').Groups[1].Value
+    $O = [regex]::Match($LaMac, 'dot (\S+)').Groups[1].Value
+    $B = [regex]::Match($LaMac, 'mac (\S+)').Groups[1].Value
+    $Norm = { param($X) ($X -replace '[^0-9A-Fa-f]', '').ToLowerInvariant() }
+    $C -match '^28:8a:1c:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}$' -and $C -ne '28:8a:1c:11:22:33' -and $D -cmatch '^28-8A-1C-[0-9A-F]{2}-' -and
+        $O -match '^288a\.1c[0-9a-f]{2}\.[0-9a-f]{4}$' -and $B -match '^288a1c[0-9a-f]{6}$' -and
+        (& $Norm $C) -eq (& $Norm $D) -and (& $Norm $C) -eq (& $Norm $O) -and (& $Norm $C) -eq (& $Norm $B)
+}
+Test-Case "MAC: broadcast and STP multicast are kept" {
+    $LaMac -match 'bc ff:ff:ff:ff:ff:ff stp 01:80:c2:00:00:00$'
+}
+Test-Case "MAC: -DropOui (KeepOui = false) replaces the vendor prefix with 02:00:00" {
+    $M2 = New-LogPseudonymMap
+    $Out = ConvertTo-AnonymizedText -Text 'aa 28:8a:1c:11:22:33 bb f8:0d:ac:11:22:33' -Map $M2 -Options @{ KeepOui = $false }
+    $Out -match '^aa 02:00:00:[0-9a-f:]{8} bb 02:00:00:[0-9a-f:]{8}$' -and $Out -notmatch '28:8a:1c|f8:0d:ac'
+}
+
+# --- host names, domains, e-mail, users, paths
+Test-Case "seeding: switches in the snapshot are sw-NNNN, the FQDN keeps the shape <host>.domN.example" {
+    $Out = Invoke-La 'core uw-mor-acc01.acme-campus.edu short uw-mor-acc01 lan uw-lan-acc02'
+    $Out -match '^core sw-0001\.dom\d+\.example short sw-0001 lan sw-0002$'
+}
+Test-Case "seeding: a bare switch name in free text with no pattern around it is caught" {
+    (Invoke-La 'Rebooting uw-lan-acc02 now; uw-mor-acc01 waits') -eq 'Rebooting sw-0002 now; sw-0001 waits'
+}
+Test-Case "seeding: an LLDP/MED neighbor name, a free-text description and a location seen only in the snapshot are caught" {
+    $Out = Invoke-La 'AP AP-MOR-2F-07 flapped; port says Dean office printer; closet Morrison Hall'
+    $Out -notmatch 'AP-MOR|Dean office|Morrison' -and $Out -match 'host-\d{4} flapped; port says DESC-\d{4}; closet LOC-\d{4}'
+}
+Test-Case "seeding: a serial in a chassis table column and the Junos login name are caught" {
+    $Out = Invoke-La "FPC 0  REV 19  650-059857  SYN77701  EX4300-48P`nuser netops-svc logged in"
+    $Out -notmatch 'SYN77701|netops-svc' -and $Out -match 'SERIAL-\d{4}  EX4300-48P' -and $Out -match '650-059857'
+}
+Test-Case "FQDN: an unknown host under a common TLD -> host-NNNN.domN.example; e-mail -> USER-NNNN@domN.example" {
+    $Out = Invoke-La 'ntp ntp1.other-school.org mail jane.roe@acme-campus.edu'
+    $Out -match '^ntp host-\d{4}\.dom\d+\.example mail USER-\d{4}@dom\d+\.example$'
+}
+Test-Case "FQDN: .NET type names, script files and public vendor domains are left alone" {
+    $In = 'System.Net.Http failed in WebServer.ps1 and app.js; see www.juniper.net'
+    (Invoke-La $In) -ceq $In
+}
+Test-Case "paths: C:\Users\<name> (also JSON-escaped) and /home/<name> -> USER-NNNN, the rest of the path kept" {
+    $Out = Invoke-La 'at C:\Users\jsmith\Tools\lib\WebServer.ps1: line 12 and "C:\\Users\\jsmith\\x" and /home/jsmith/x'
+    $T = [regex]::Match($Out, 'C:\\Users\\(USER-\d{4})\\Tools').Groups[1].Value
+    $T -and $Out -match ('"C:\\\\Users\\\\' + $T + '\\\\x"') -and $Out -match ('/home/' + $T + '/x') -and $Out -notmatch 'jsmith'
+}
+$LaUsers = Invoke-La @'
+## Last commit: 2026-12-01 10:00:00 UTC by mkowalski
+Last configured: 2026-12-01 10:00:00 UTC (1w2d 03:04 ago) by mkowalski
+set system login user jsmith class super-user
+ssh.exe -o ConnectTimeout=5 -l bwayne 10.40.1.10
+bwayne@10.40.1.10: Permission denied (password).
+admin@uw-mor-acc01> show version
+Supplicant: CAMPUS\jsmith, f8:0d:ac:11:22:33
+Failed password for invalid user tstark from 10.40.9.9
+Invalid Junos username: must start with a letter
+{"Dot1x_User": "CAMPUS\\jsmith", "LastConfiguredBy": "mkowalski", "operator": "CORP\\bwayne"}
+'@
+Test-Case "users: commit 'by', login user, ssh -l, user@host, Supplicant, sshd 'invalid user' and JSON fields; admin kept" {
+    $LaUsers -notmatch 'mkowalski|jsmith|bwayne|tstark' -and $LaUsers -match 'UTC by USER-\d{4}' -and $LaUsers -match 'login user USER-\d{4} class' -and
+        $LaUsers -match '-l USER-\d{4} 198\.' -and $LaUsers -match 'USER-\d{4}@198\.1[89]\.\d+\.10: Permission' -and $LaUsers -match 'admin@sw-0001> show version' -and
+        $LaUsers -match 'invalid user USER-\d{4} from'
+}
+Test-Case "users: the same person is the same token everywhere (bare, DOMAIN\user, JSON-escaped), the NetBIOS domain is NTDOM-NN" {
+    $L = [regex]::Match($LaUsers, '-l (USER-\d{4})').Groups[1].Value
+    $J = [regex]::Match($LaUsers, 'login user (USER-\d{4})').Groups[1].Value
+    $L -ne $J -and $LaUsers -match ('Supplicant: NTDOM-\d{2}\\' + $J + ',') -and $LaUsers -match ('"operator": "NTDOM-\d{2}\\\\' + $L + '"') -and
+        $LaUsers -match ('"Dot1x_User": "NTDOM-\d{2}\\\\' + $J + '"')
+}
+Test-Case "users: English after 'username:' is not taken for an account" {
+    $LaUsers -match 'Invalid Junos username: must start with a letter'
+}
+
+# --- serials, descriptions, locations
+Test-Case "serials: Juniper pattern, 'Serial number:' context and JSON Serial fields; BUILTIN kept" {
+    $Out = Invoke-La 'chassis JN11D3C5EAFA vc PE3714100299 Serial number: ABC12345 {"Serial": "XYZ9876", "SerialNumber": "BUILTIN"}'
+    $Out -notmatch 'JN11D3C5EAFA|PE3714100299|ABC12345|XYZ9876' -and @([regex]::Matches($Out, 'SERIAL-\d{4}')).Count -eq 4 -and $Out -match '"SerialNumber": "BUILTIN"'
+}
+$LaDesc = Invoke-La @'
+set interfaces ge-0/0/7 description "Lab bench 3 analyzer"
+set interfaces ge-0/0/8 description Spare-port-Room214
+admin@uw-mor-acc01> show interfaces descriptions
+Interface       Admin Link Description
+ge-0/0/7        up    up   Lab bench 3 analyzer
+ae0             up    down Uplink to uw-mor-dist01
+admin@uw-mor-acc01> show interfaces terse
+ge-0/0/7.0              up    up   eth-switch
+irb.400                 up    up   inet     10.40.20.1/24
+  System name      : uw-mor-dist01.acme-campus.edu
+  System Description : Juniper Networks, Inc. ex4650-48y
+  Port description : xe-0/1/0
+  Description: Lab bench 3 analyzer
+{"Desc": "Lab bench 3 analyzer", "PortDesc": "Reception desk phone", "Description": "EX4300-48P"}
+set snmp location "Science Annex, 2nd floor"
+{"building": "Morrison Hall", "room": "B12 closet", "notes": "Key from facilities desk", "lat": 47.65, "lng": -122.3}
+'@
+Test-Case "descriptions: config (quoted and bare), the descriptions table, extensive 'Description:' and JSON Desc/PortDesc -> one DESC token per value" {
+    $T = @([regex]::Matches($LaDesc, 'DESC-\d{4}') | ForEach-Object { $_.Value })
+    $Bench = [regex]::Match($LaDesc, 'ge-0/0/7 description "(DESC-\d{4})"').Groups[1].Value
+    $LaDesc -notmatch 'Lab bench|Spare-port|Reception desk' -and $Bench -and @($T | Where-Object { $_ -eq $Bench }).Count -eq 4 -and
+        $LaDesc -match 'ge-0/0/8 description DESC-\d{4}' -and $LaDesc -match '"PortDesc": "DESC-\d{4}"'
+}
+Test-Case "descriptions: interface names, 'show interfaces terse' columns, hardware and LLDP vendor descriptions are kept" {
+    $LaDesc -match 'ge-0/0/7\.0              up    up   eth-switch' -and $LaDesc -match 'irb\.400                 up    up   inet     198\.' -and
+        $LaDesc -match 'System Description : Juniper Networks, Inc\. ex4650-48y' -and $LaDesc -match 'Port description : xe-0/1/0' -and
+        $LaDesc -match '"Description": "EX4300-48P"' -and $LaDesc -match 'System name      : sw-\d{4}\.dom\d+\.example|System name      : host-\d{4}\.dom\d+\.example'
+}
+Test-Case "locations: SNMP location/contact, building, room, notes -> LOC tokens, lat/lng -> 0" {
+    $LaDesc -match 'set snmp location "LOC-\d{4}"' -and $LaDesc -match '"building": "LOC-\d{4}", "room": "LOC-\d{4}", "notes": "LOC-\d{4}", "lat": 0, "lng": 0' -and
+        $LaDesc -notmatch 'Science Annex|Morrison|B12|facilities|47\.65'
+}
+
+# --- secrets
+$LaSecretIn = @'
+set system root-authentication encrypted-password "$1$abc$defdefdef"
+set snmp community "S3cretComm" authorization read-only
+set system radius-server 10.40.0.20 secret "$9$Hqf5z6ABCDEF"
+set protocols ospf area 0 interface irb.10 authentication md5 1 key "0spfKey!"
+{"credentials": {"username": "netops-svc", "password": "Hunter2Pass!"}, "salt": "c2FsdHNhbHRzYWx0c2FsdA==", "iv": "aXZpdml2aXZpdml2aXZpdg==", "mac": "bWFjbWFjbWFjbWFjbWFjbWFjbWFjbWFj", "ciphertext": "Y2lwaGVy"}
+{"line": "set snmp community \"Pub1icRO\" authorization read-only", "MAC": "28:8a:1c:11:22:33"}
+Authorization: Basic YWRtaW46c2VjcmV0
+SSH_ASKPASS=C:\Users\jsmith\AppData\Local\Temp\ssh_askpass_4242_ab12cd34.bat
+@type "C:\Users\jsmith\AppData\Local\Temp\ssh_pass_4242_ef56ab78.txt"
+the session password SessionPw-7731 appeared in a stack trace
+'@
+$LaSecret = Invoke-La $LaSecretIn @{ SecretValues = @('SessionPw-7731') }
+Test-Case "secrets: hashes, community, RADIUS secret, OSPF md5 key, JSON password/envelope fields, Authorization, askpass and a known secret value are removed" {
+    $LaSecret -notmatch '\$1\$|\$9\$|S3cretComm|0spfKey|Hunter2Pass|c2FsdHNh|aXZpdml2|bWFjbWFj|Y2lwaGVy|Pub1icRO|YWRtaW46|ssh_askpass_4242|ssh_pass_4242|SessionPw-7731' -and
+        $LaSecret -match 'community "<REDACTED>" authorization' -and $LaSecret -match '"password": "<REDACTED>"' -and $LaSecret -match 'Authorization: Basic <REDACTED>' -and
+        $LaSecret -match 'session password <REDACTED> appeared'
+}
+Test-Case "secrets: JSON stays valid JSON (escaped config line, a real MAC field is not mistaken for the envelope 'mac')" {
+    $Lines = @($LaSecret -split "`r?`n" | Where-Object { $_.StartsWith('{') })
+    $Ok = $true
+    foreach ($L in $Lines) { try { $null = $L | ConvertFrom-Json } catch { $Ok = $false } }
+    $Ok -and $Lines.Count -eq 2 -and $Lines[1] -match '"line": "set snmp community \\"<REDACTED>\\" authorization read-only"' -and $Lines[1] -match '"MAC": "28:8a:1c:[0-9a-f:]+"'
+}
+
+# --- no over-replacement
+$LaKeepIn = @'
+[2026-12-12 10:22:33] [INFO] ORCHESTRATOR: interface ge-0/0/1, xe-0/1/0:2, et-0/0/48, ae0.0, irb.100, vlan.20, vcp-255/1/0, me0 on Junos 21.4R3-S5.4 / 23.2R2-S1.5
+set vlans PRN vlan-id 400
+set interfaces ge-0/0/5 unit 0 family ethernet-switching vlan members [ PRN STAFF ]
+set protocols rstp interface all
+At line:1 char:1 + CategoryInfo : InvalidOperation: (:) [], RuntimeException + FullyQualifiedErrorId : NullArray
+at Invoke-FleetCrawl, <No file>: line 42 at System.Management.Automation.ScriptBlock.InvokeWithPipe
+RESCAN [ge-0/0/1] Scan failed: Exception calling "Parse" with "1" argument(s): "String was not recognized as a valid DateTime."
+'@
+Test-Case "no over-replacement: interface names, versions, timestamps, VLAN names, Junos keywords and stack traces untouched" {
+    (Invoke-La $LaKeepIn) -ceq $LaKeepIn
+}
+Test-Case "-AnonymizeVlanNames: VLAN names from the snapshot and config become VLANNAME tokens (IDs kept)" {
+    $M3 = New-LaSeededMap -Options @{ AnonymizeVlanNames = $true }
+    $Out = ConvertTo-AnonymizedText -Text "set vlans PRN vlan-id 400`nvlan members [ PRN STAFF ]`n{""VLAN_Name"": ""STAFF""}" -Map $M3 -Options @{ AnonymizeVlanNames = $true }
+    $Out -notmatch '\bPRN\b|\bSTAFF\b' -and $Out -match 'set vlans VLANNAME-\d{4} vlan-id 400' -and $Out -match '"VLAN_Name": "VLANNAME-\d{4}"'
+}
+
+# --- consistency
+Test-Case "consistency: one map gives the same tokens across separate texts (files)" {
+    $A = Invoke-La 'client f8:0d:ac:11:22:33 at 10.40.20.31 on uw-mor-acc01'
+    $B = Invoke-La '{"MAC": "f8:0d:ac:11:22:33", "IP": "10.40.20.31", "Hostname": "uw-mor-acc01"}'
+    $Ma = [regex]::Match($A, 'client (\S+) at (\S+) on (\S+)')
+    $B -match ('"MAC": "' + [regex]::Escape($Ma.Groups[1].Value) + '", "IP": "' + [regex]::Escape($Ma.Groups[2].Value) + '", "Hostname": "' + $Ma.Groups[3].Value + '"')
+}
+Test-Case "consistency: a fresh map seeded from the same snapshot assigns the same tokens (deterministic)" {
+    $M4 = New-LaSeededMap
+    (ConvertTo-AnonymizedText -Text 'uw-lan-acc02 10.40.2.10 PE3714100218' -Map $M4) -ceq (Invoke-La 'uw-lan-acc02 10.40.2.10 PE3714100218')
+}
+Test-Case "idempotent: anonymizing anonymized text changes nothing" {
+    $Once = Invoke-La $LaUsers
+    (Invoke-La $Once) -ceq $Once
+}
+
+# --- leak check
+Test-Case "leak check: clean output has no findings" {
+    (Test-AnonymizedOutput -Map $LaMap -Texts @{ a = $LaUsers; b = $LaDesc; c = $LaSecret } -SecretValues @('SessionPw-7731')).Total -eq 0
+}
+$LaPlanted = Test-AnonymizedOutput -Map $LaMap -Texts @{ 'x.log' = "$LaUsers`nplanted uw-lan-acc02-old 10.99.1.2 aa:bb:cc:dd:ee:01 `$9`$abcdef SessionPw-7731 Dean office printer" } -SecretValues @('SessionPw-7731')
+Test-Case "leak check: a planted known name, raw IP, raw MAC, Junos hash, secret value and description are all found, with file and line" {
+    $C = $LaPlanted.ByCategory
+    $C['known-value'] -ge 2 -and $C['ipv4'] -eq 1 -and $C['mac'] -eq 1 -and $C['secret-hash'] -eq 1 -and $C['secret-value'] -eq 1 -and
+        @($LaPlanted.Findings | Where-Object { $_.File -eq 'x.log' -and $_.Line -eq 11 }).Count -eq $LaPlanted.Total
+}
+Test-Case "leak check: findings show a masked hint, never the value itself" {
+    @($LaPlanted.Findings | Where-Object { $_.Hint -match 'uw-lan|10\.99\.1\.2|SessionPw|Dean office' }).Count -eq 0
+}
+
+# --- the export: zip, README, map, leak gate
+$LaRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("anontest_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $LaRoot 'Network_Maps'), (Join-Path $LaRoot 'RawDumps'), (Join-Path $LaRoot 'ChangeLog'), (Join-Path $LaRoot 'AgentDumps') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $LaRoot 'Network_Maps/NetworkMap_2026-12-01_000000.json') -Value $LaSnapJson -Encoding utf8
+# A realistic RawDump: the worker's capture shape (New-TestJunosCapture, section 22), config already
+# blanked the way Save-RawDump does it.
+$LaRawBodies = [ordered]@{
+    'show version' = "Hostname: uw-mor-acc01`nModel: ex4300-48p`nJunos: 21.4R3-S5.4"
+    'show virtual-chassis' = "Member ID  Status   Serial No    Model          prio  Role`n0 (FPC 0)  Prsnt    PE3714100218 ex4300-48p     128   Master*"
+    'show interfaces descriptions' = "Interface       Admin Link Description`nge-0/0/5        up    up   Dean office printer`nxe-0/1/0        up    up   Uplink to uw-mor-dist01"
+    'show lldp neighbors detail' = "Local Interface    : xe-0/1/0`nChassis ID         : 28:8a:1c:11:22:33`n  System name      : uw-mor-dist01.acme-campus.edu`n  Management address : 10.40.0.2"
+    'show ethernet-switching table' = "   PRN          f8:0d:ac:11:22:33   D   -   ge-0/0/5.0"
+    'show arp no-resolve expiration-time' = "f8:0d:ac:11:22:33 10.40.20.31      irb.400  none 1180"
+    'show dot1x interface detail' = "ge-0/0/5.0`n  Supplicant: CAMPUS\jsmith, f8:0d:ac:11:22:33"
+    'show system uptime' = "Last configured: 2026-12-01 10:00:00 UTC (1w2d 03:04 ago) by mkowalski"
+    'show configuration | display set' = '[CONFIGURATION REDACTED - not written to RawDumps by design; see the Configuration field in NetworkMap output]'
+}
+$LaRaw = New-TestJunosCapture -Bodies $LaRawBodies -Prompt 'netops-svc@uw-mor-acc01>'
+Set-Content -LiteralPath (Join-Path $LaRoot 'RawDumps/Raw_10.40.1.10.txt') -Value $LaRaw -Encoding utf8
+$LaDebug = @"
+[2026-12-10 08:00:00] SERVER START listening on http://localhost:8787/ (PID 4242)
+[2026-12-12 09:00:01] [10.40.1.10] Raw payload saved to C:\Users\jsmith\PSNM\RawDumps\Raw_10.40.1.10.txt (configuration output redacted)
+[2026-12-12 09:00:02] [10.40.2.10] CRITICAL: Switch returned empty payload. ssh stderr: [exit=255 elapsed=5.2s timedOut=False] netops-svc@10.40.2.10: Permission denied (password).
+[2026-12-12 09:00:03] RESCAN ERROR STREAM [10.40.1.10] Cannot index into a null array. at ConvertFrom-JunosCapture, C:\Users\jsmith\PSNM\lib\JunosParsers.ps1: line 812
+[2026-12-12 09:00:04] CLIENT ERROR [status] Port ge-0/0/5 on uw-mor-acc01 not found (at http://localhost:8787/)
+[2026-12-12 09:00:05] Duplicate client f8:0d:ac:11:22:33 seen on uw-mor-acc01 ge-0/0/5.0 (user CAMPUS\jsmith)
+"@
+Set-Content -LiteralPath (Join-Path $LaRoot 'Mapper_Debug.log') -Value $LaDebug -Encoding utf8
+$LaChange = '{"timestamp": "2026-12-12T09:10:00", "changeId": "psnm 0001", "operator": "CORP\\bwayne", "device": {"name": "uw-mor-acc01", "ip": "10.40.1.10", "location": "Morrison Hall / B12 closet"}, "entries": [{"commands": ["set interfaces ge-0/0/5 description \"Dean office printer v2\""]}], "compare": "-   description \"Dean office printer\";\n+   description \"Dean office printer v2\";", "status": "applied-confirmed"}'
+Set-Content -LiteralPath (Join-Path $LaRoot 'ChangeLog/changes.jsonl') -Value $LaChange -Encoding utf8
+Set-Content -LiteralPath (Join-Path $LaRoot 'AgentDumps/dump_20261201_000000.json') -Value '{"old": "10.40.1.10"}' -Encoding utf8
+Start-Sleep -Milliseconds 50
+Set-Content -LiteralPath (Join-Path $LaRoot 'AgentDumps/dump_20261212_000000.json') -Value '{"devices": [{"summary": {"name": "uw-mor-acc01", "serial": "PE3714100218"}}]}' -Encoding utf8
+$LaZip = Join-Path $LaRoot 'out/share.zip'
+$LaMapPath = Join-Path $LaRoot 'maps/map_test.json'
+$LaReal = 'uw-mor-acc01|uw-lan-acc02|uw-mor-dist01|acme-campus|10\.40\.|f8:0d:ac:11|28:8a:1c:11|PE3714100218|jsmith|bwayne|netops-svc|mkowalski|Dean office|Morrison|B12 closet|Pub1icRO'
+$LaZipEntries = @{}
+try {
+    $LaExportOut = & { $script:LaExport = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -OutFile $LaZip -MapFile $LaMapPath -Password 'MapPassw0rd!' -Usernames @('netops-svc') -NoPrompt } 6>&1 | Out-String
+    if ($LaExport.Ok) {
+        Add-Type -AssemblyName System.IO.Compression
+        $Fs = [System.IO.File]::OpenRead($LaZip)
+        $Za = [System.IO.Compression.ZipArchive]::new($Fs, [System.IO.Compression.ZipArchiveMode]::Read)
+        foreach ($E in $Za.Entries) { $R = [System.IO.StreamReader]::new($E.Open()); $LaZipEntries[$E.FullName] = $R.ReadToEnd(); $R.Dispose() }
+        $Za.Dispose(); $Fs.Dispose()
+    }
+} catch { Write-Host "export setup failed: $_" -ForegroundColor Red }
+Test-Case "export: the standard logs (debug log, RawDumps, ChangeLog, only the NEWEST AgentDumps file) are zipped with README.txt" {
+    $N = @($LaZipEntries.Keys | Sort-Object)
+    $LaExport.Ok -and $N.Count -eq 5 -and $N -contains 'README.txt' -and $N -contains 'Mapper_Debug.log' -and $N -contains 'ChangeLog/changes.jsonl' -and
+        $N -contains 'AgentDumps/dump_20261212_000000.json' -and @($N | Where-Object { $_ -match '^RawDumps/Raw_198\.1[89]\.\d+\.10\.txt$' }).Count -eq 1
+}
+Test-Case "export: no real value survives in any file or file name (realistic RawDump + Mapper_Debug.log end to end)" {
+    $All = ($LaZipEntries.Keys -join "`n") + "`n" + ($LaZipEntries.Values -join "`n")
+    $All -notmatch $LaReal -and $LaExport.Leaks.Total -eq 0
+}
+Test-Case "export: the RawDump stays readable (commands, interfaces, versions, prompt shape, consistent tokens)" {
+    $Raw = @($LaZipEntries.GetEnumerator() | Where-Object { $_.Key -like 'RawDumps/*' })[0].Value
+    $Dbg = $LaZipEntries['Mapper_Debug.log']
+    $Raw -match 'USER-\d{4}@sw-0001> show interfaces descriptions' -and $Raw -match 'Junos: 21\.4R3-S5\.4' -and $Raw -match 'ge-0/0/5        up    up   DESC-\d{4}' -and
+        $Raw -match 'Prsnt    SERIAL-\d{4} ex4300-48p' -and $Raw -match 'CONFIGURATION REDACTED' -and $Dbg -match 'Port ge-0/0/5 on sw-0001 not found' -and
+        $Dbg -match 'C:\\Users\\USER-\d{4}\\PSNM\\lib\\JunosParsers\.ps1: line 812'
+}
+Test-Case "export: JSON files stay valid JSON" {
+    $Ok = $true
+    try { $null = $LaZipEntries['ChangeLog/changes.jsonl'].Trim() | ConvertFrom-Json; $null = $LaZipEntries['AgentDumps/dump_20261212_000000.json'] | ConvertFrom-Json } catch { $Ok = $false }
+    $Ok
+}
+Test-Case "export: README.txt says what was replaced, the leak-check result, and that the map is not included" {
+    $R = $LaZipEntries['README.txt']
+    $R -match 'What was replaced' -and $R -match '198\.18' -and $R -match 'Leak check .*no findings' -and $R -match 'mapping is NOT in this archive' -and $R -match 'not mean public' -and $R -notmatch $LaReal
+}
+Test-Case "map file: written separately, never in the zip, encrypted with the session password and decryptable" {
+    $Env = Get-Content -LiteralPath $LaExport.MapPath -Raw | ConvertFrom-Json
+    $Plain = Unprotect-TopologyPayload -Envelope $Env -Password 'MapPassw0rd!' -ExpectedFormats @('PSNetworkMapper-EncryptedAnonMap')
+    $Doc = $Plain | ConvertFrom-Json
+    $LaExport.MapPath -like '*maps*map_test.json.enc' -and @($LaZipEntries.Keys | Where-Object { $_ -match '(^|/)map_' }).Count -eq 0 -and
+        $Env.format -eq 'PSNetworkMapper-EncryptedAnonMap' -and $Doc.warning -match 'DO NOT UPLOAD' -and
+        @($Doc.entries | Where-Object { $_.real -eq 'uw-mor-acc01' -and $_.pseudonym -eq 'sw-0001' }).Count -eq 1 -and
+        ($LaExport.Leaks.Total -eq 0) -and $LaExportOut -match 'DO NOT UPLOAD'
+}
+Test-Case "map file: without a password it is plaintext JSON next to (not inside) a folder export" {
+    $OutDir = Join-Path $LaRoot 'AnonymizedLogs'
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir -NoPrompt } 6>$null
+    $R.Ok -and (Test-Path (Join-Path $OutDir 'Mapper_Debug.log')) -and (Test-Path (Join-Path $OutDir 'README.txt')) -and
+        (Split-Path -Parent $R.MapPath) -eq $LaRoot -and $R.MapPath -like '*map_*.json' -and @(Get-ChildItem $OutDir -Recurse -Filter 'map_*').Count -eq 0
+}
+Test-Case "export: -Since keeps only newer log lines; -Last keeps the newest N files of a folder" {
+    $Z = Join-Path $LaRoot 'out/since.zip'
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log'), (Join-Path $LaRoot 'AgentDumps') -Last 1 -Since '2026-12-11' -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m2.json') -NoPrompt } 6>$null
+    $Fs = [System.IO.File]::OpenRead($Z); $Za = [System.IO.Compression.ZipArchive]::new($Fs, [System.IO.Compression.ZipArchiveMode]::Read)
+    $Names = @($Za.Entries | ForEach-Object { $_.FullName })
+    $Log = [System.IO.StreamReader]::new(($Za.Entries | Where-Object { $_.FullName -eq 'Mapper_Debug.log' }).Open()).ReadToEnd()
+    $Za.Dispose(); $Fs.Dispose()
+    $R.Ok -and $Log -notmatch 'SERVER START' -and $Log -match '2026-12-12 09:00:01' -and $Names -contains 'AgentDumps/dump_20261212_000000.json' -and
+        -not ($Names -contains 'AgentDumps/dump_20261201_000000.json')
+}
+Test-Case "consistency across files: a user named only in one file ('Supplicant:') is replaced bare in another (two passes)" {
+    $D1 = Join-Path $LaRoot 'two'; New-Item -ItemType Directory -Path $D1 -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $D1 'a.log') -Value 'note: ask pparker about it' -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $D1 'b.log') -Value 'Supplicant: pparker, f8:0d:ac:11:22:33' -Encoding utf8
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D1 -OutFile (Join-Path $LaRoot 'twoout') -NoSeed -NoPrompt } 6>$null
+    $A = Get-Content (Join-Path $LaRoot 'twoout/two/a.log') -Raw
+    $B = Get-Content (Join-Path $LaRoot 'twoout/two/b.log') -Raw
+    $T = [regex]::Match($B, 'Supplicant: (USER-\d{4})').Groups[1].Value
+    $R.Ok -and $T -and $A -match "ask $T about" -and ($A + $B) -notmatch 'pparker'
+}
+Test-Case "leak gate: a leak the anonymizer cannot fix stops the export - nothing is written - and -Force writes it with a warning" {
+    $D2 = Join-Path $LaRoot 'leaky'; New-Item -ItemType Directory -Path $D2 -Force | Out-Null
+    # 'uw-lan-acc02-old' is a seeded name glued to more text: the replacement's word boundary skips it,
+    # the leak check's looser one does not.
+    Set-Content -LiteralPath (Join-Path $D2 'x.log') -Value 'renamed from uw-lan-acc02-old yesterday' -Encoding utf8
+    $Z = Join-Path $LaRoot 'out/leaky.zip'
+    $Out1 = & { $script:LaLeak1 = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D2 -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m3.json') -NoPrompt } 6>&1 | Out-String
+    $Written1 = Test-Path $Z
+    $MapWritten1 = Test-Path (Join-Path $LaRoot 'maps/m3.json')
+    $R2 = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D2 -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m3.json') -NoPrompt -Force } 6>$null
+    -not $LaLeak1.Ok -and $LaLeak1.Error -match 'nothing was written' -and -not $Written1 -and -not $MapWritten1 -and
+        $Out1 -match 'LEAK CHECK: 1 possible' -and $Out1 -match 'x\.log line 1: known-value' -and $Out1 -notmatch 'uw-lan-acc02' -and
+        $R2.Ok -and (Test-Path $Z) -and $R2.Leaks.Total -eq 1
+}
+Test-Case "standalone Export-AnonymizedLogs.ps1 runs with explicit paths (no server)" {
+    $Z = Join-Path $LaRoot 'out/standalone.zip'
+    $null = & (Join-Path $LibDir 'Export-AnonymizedLogs.ps1') -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m4.json') -SnapshotDir (Join-Path $LaRoot 'Network_Maps') -NoPrompt -DropOui 6>$null
+    (Test-Path $Z) -and (Test-Path (Join-Path $LaRoot 'maps/m4.json'))
+}
+
+# --- the console command
+Test-Case "console: 'anonymize' parses with its parameters (-KeepOui:false, comma -Path lists); -Last 0 is refused" {
+    $P1 = ConvertFrom-AgentConsoleLine -Line "anonymize -Path 'a b.log',RawDumps -Since 24h -Last 3 -KeepOui:false -AnonymizeVlanNames -OutFile x.zip"
+    $P2 = ConvertFrom-AgentConsoleLine -Line 'anonymize -Last 0'
+    $P1.Command -eq 'anonymize' -and -not $P1.Error -and $P1.Parameters.Path.Count -eq 2 -and $P1.Parameters.KeepOui -eq $false -and $P1.Parameters.Last -eq 3 -and
+        $P1.Parameters.AnonymizeVlanNames -and $P2.Error -match 'between 1 and'
+}
+Test-Case "console: 'anonymize' dispatches with the session (snapshot seeding, session password encrypts the map, Junos password removed)" {
+    $Session = @{ SnapshotDir = (Join-Path $LaRoot 'Network_Maps'); DebugLogPath = (Join-Path $LaRoot 'Mapper_Debug.log'); Password = 'SessPw-1234'; JunosUsername = 'netops-svc'; JunosPassword = 'JunosPw-5678'; NoPrompt = $true; Locations = $LaLocations }
+    Add-Content -LiteralPath (Join-Path $LaRoot 'Mapper_Debug.log') -Value '[2026-12-12 09:30:00] oops JunosPw-5678 in a trace' -Encoding utf8
+    $R = Invoke-AgentConsoleCommand -Line "anonymize -Path Mapper_Debug.log -OutFile '$(Join-Path $LaRoot 'out/console.zip')'" -Session $Session 6>$null
+    $Fs = [System.IO.File]::OpenRead($R.Anonymize.OutPath); $Za = [System.IO.Compression.ZipArchive]::new($Fs, [System.IO.Compression.ZipArchiveMode]::Read)
+    $Log = [System.IO.StreamReader]::new(($Za.Entries | Where-Object { $_.FullName -eq 'Mapper_Debug.log' }).Open()).ReadToEnd()
+    $Za.Dispose(); $Fs.Dispose()
+    $R.Command -eq 'anonymize' -and $R.Ok -and $R.Anonymize.Seeded -and $R.Anonymize.MapPath -like '*AnonymizedLogs*map_*.json.enc' -and
+        $Log -match 'oops <REDACTED> in a trace' -and $Log -notmatch $LaReal
+}
+Test-Case "console: a refused export reports the error and keeps the result" {
+    $R = Invoke-AgentConsoleCommand -Line "anonymize -Path '$(Join-Path $LaRoot 'leaky')' -OutFile '$(Join-Path $LaRoot 'out/c2.zip')'" -Session @{ SnapshotDir = (Join-Path $LaRoot 'Network_Maps'); NoPrompt = $true } 6>$null
+    -not $R.Ok -and $R.Error -match 'Leak check found' -and $R.Anonymize.Leaks.Total -eq 1
+}
+Test-Case "console help lists anonymize and warns about the map" {
+    $H = Get-AgentConsoleHelp
+    $H -match 'anonymize \[options\]' -and $H -match 'never upload the map' -and $H -match '-AnonymizeVlanNames'
+}
+Remove-Item -LiteralPath $LaRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+# --- logging-time hygiene
+Test-Case "Protect-JunosLogLine: removes the passwords, the login in user@host form and askpass/credential temp paths" {
+    $L = Protect-JunosLogLine -Text 'err pw=Sw1tchPass! enc EncPass99 jdoe@10.1.1.1: denied, askpass C:\Users\x\AppData\Local\Temp\ssh_askpass_1_ab.bat, cred C:\T\junos_cred_2_cd.json' -Secrets @('Sw1tchPass!', 'EncPass99', 'abc') -Username 'jdoe'
+    $L -notmatch 'Sw1tchPass|EncPass99|jdoe@|ssh_askpass_1|junos_cred_2' -and $L -match '<junos-user>@10\.1\.1\.1' -and $L -match 'askpass <temp-credential-file>,'
+}
+Test-Case "Protect-JunosLogLine: a secret shorter than 4 characters is not searched for (it would shred the text)" {
+    (Protect-JunosLogLine -Text 'abc abc' -Secrets @('abc')) -eq 'abc abc'
+}
+$SavedDebugLogPath2 = $script:DebugLogPath
+$SavedJunosPw = $script:JunosPassword; $SavedJunosUser = $script:JunosUsername; $SavedLogSecrets = $script:MapperLogSecrets
+$HygLog = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_hyg_" + [guid]::NewGuid().Guid.Substring(0, 8) + ".log")
+try {
+    $script:DebugLogPath = $HygLog
+    $script:JunosPassword = 'LiveJunosPw1'; $script:JunosUsername = 'svc-net'; $script:MapperLogSecrets = @('EncryptPw22')
+    Write-MapperDebugLog "SAVE-CONFIG ERROR failed with LiveJunosPw1 / EncryptPw22 for svc-net@10.2.2.2"
+    $script:ClientErrorRateLimitCount = 0
+    Invoke-ClientErrorAction -Response (New-MockResponse) -Body (@{ message = 'boom'; source = 'x'; url = 'http://localhost:8787/view?token=abc123#device=sw1' } | ConvertTo-Json -Compress)
+    $HygText = Get-Content -LiteralPath $HygLog -Raw
+    Test-Case "Mapper_Debug.log: the session's passwords and the switch login never reach the file" {
+        $HygText -match 'failed with <REDACTED> / <REDACTED> for <junos-user>@10\.2\.2\.2' -and $HygText -notmatch 'LiveJunosPw1|EncryptPw22|svc-net'
+    }
+    Test-Case "client-error endpoint: the page URL is logged without its query string and fragment" {
+        $HygText -match 'CLIENT ERROR \[x\] boom \(at http://localhost:8787/view\)' -and $HygText -notmatch 'token=abc123|device=sw1'
+    }
+} finally {
+    Remove-Item -LiteralPath $HygLog -Force -ErrorAction SilentlyContinue
+    $script:DebugLogPath = $SavedDebugLogPath2
+    $script:JunosPassword = $SavedJunosPw; $script:JunosUsername = $SavedJunosUser; $script:MapperLogSecrets = $SavedLogSecrets
+}
+Test-Case "worker and crawl logs scrub through Protect-JunosLogLine (Get-JunosNodeData.ps1 Write-LogMsg, FleetCrawl.ps1 Write-DebugLogLocal)" {
+    $W = Get-Content (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
+    $F = Get-Content (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
+    $W -match 'Protect-JunosLogLine -Text "\[\$TargetIP\] \$msg" -Secrets @\(\$Password\) -Username \$Username' -and
+        $F -match 'function Write-DebugLogLocal \{[^}]*Protect-JunosLogLine -Text \$Message -Secrets @\(\$Password\) -Username \$Username'
+}
+Test-Case "Protect-MapperFile.ps1 -Decrypt accepts the encrypted map format" {
+    (Get-Content (Join-Path $LibDir 'Protect-MapperFile.ps1') -Raw) -match "'PSNetworkMapper-EncryptedAnonMap'"
+}
+Test-Case ".gitignore keeps AnonymizedLogs/ (exports and the map) out of git" {
+    (Get-Content (Join-Path (Split-Path -Parent $ProjectRoot) '.gitignore') -Raw) -match '(?m)^PS_NetworkMapper/\*\*/AnonymizedLogs/'
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

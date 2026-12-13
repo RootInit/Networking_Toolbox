@@ -56,6 +56,9 @@ function Write-MapperDebugLog {
     param([string[]]$Message)
     if (-not $script:DebugLogPath) { return }
     if ($null -eq $Message -or $Message.Count -eq 0) { return }
+    # The session's passwords, the switch login in user@host form and askpass paths never reach the log.
+    $LogSecrets = @($script:MapperLogSecrets) + @($script:JunosPassword, $script:MapperConsoleSnapshotPassword, $script:MapperConsoleConfigPassword)
+    $Message = @(foreach ($Line in $Message) { Protect-JunosLogLine -Text $Line -Secrets $LogSecrets -Username $script:JunosUsername })
     # Best-effort: a full disk or a concurrent truncation must not take down the caller.
     # -Encoding utf8 explicit, or a mixed-encoding file causes CJK mojibake in text editors.
     try {
@@ -119,6 +122,9 @@ function Invoke-ClientErrorAction {
     $MessageText = ConvertTo-SafeLogField $MessageText
     $SourceText = ConvertTo-SafeLogField $SourceText
     $UrlText = ConvertTo-SafeLogField $UrlText
+    # The page URL's query and fragment are UI state, not needed to place the error, and could hold
+    # anything; the path is enough.
+    $UrlText = $UrlText -replace '[?#].*$', ''
 
     $HeaderLine = "CLIENT ERROR [$SourceText] $MessageText"
     if ($UrlText) { $HeaderLine += " (at $UrlText)" }
@@ -1056,6 +1062,9 @@ function Get-MapperConsoleSession {
         JunosPassword  = $script:JunosPassword
         AllowedScopes  = @($script:AllowedScopes)
         CrawlBusy      = (Get-MapperCrawlBusy)
+        # For 'anonymize': where the default logs live.
+        ProjectRoot    = $(if ($script:DebugLogPath) { Split-Path -Parent $script:DebugLogPath } else { $null })
+        DebugLogPath   = $script:DebugLogPath
     }
 }
 
@@ -1265,6 +1274,8 @@ function Start-MapperWebServer {
 
     # Must precede anything that can fail: Write-MapperDebugLog is a no-op until this is set.
     $script:DebugLogPath = $DebugLogPath
+    $script:MapperLogSecrets = @($JunosPassword, $EncryptionPassword, $SnapshotPassword) | Where-Object { $_ }
+    $script:JunosUsername = $JunosUsername
 
     $Listener = [System.Net.HttpListener]::new()
     $Prefix = "http://localhost:$Port/"

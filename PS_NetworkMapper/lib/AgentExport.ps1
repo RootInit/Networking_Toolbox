@@ -21,6 +21,9 @@
 . (Join-Path $PSScriptRoot "JunosChange.ps1")
 
 $script:AgentExportLibDir = $PSScriptRoot
+# The console's `anonymize` command (log anonymization for sharing). After AgentExportLibDir is set:
+# LogAnonymizer.ps1 dot-sources this file when loaded on its own, and that guard stops the loop.
+. (Join-Path $PSScriptRoot "LogAnonymizer.ps1")
 $script:AgentOuiCache = $null
 $script:AgentExportSchemaVersion = 1
 
@@ -2650,6 +2653,13 @@ function Get-AgentConsoleCommandSpecs {
         discard   = [ordered]@{}
         apply     = [ordered]@{}
         changes   = [ordered]@{ Count = @{ Type = 'int'; Min = 1; Max = 500 } }
+        # Log anonymization for sharing (lib\LogAnonymizer.ps1).
+        anonymize = [ordered]@{
+            Path = @{ Type = 'list' }; Since = @{ Type = 'string' }; Last = @{ Type = 'int'; Min = 1; Max = 100000 }
+            OutFile = @{ Type = 'string' }; KeepOui = @{ Type = 'switch' }; DropOui = @{ Type = 'switch' }
+            AnonymizeVlanNames = @{ Type = 'switch' }; NoSeed = @{ Type = 'switch' }; Force = @{ Type = 'switch' }
+            MapFile = @{ Type = 'string' }; SnapshotDir = @{ Type = 'string' }
+        }
         help      = [ordered]@{}
     }
 }
@@ -2815,6 +2825,7 @@ Diagnostics commands (type at this console while the server runs; the web viewer
   context [-ContextPath <path>]     Rewrite AgentContext.md from the newest snapshot (or -Snapshot <file>).
   snapshots [-Count <N>]            List the newest snapshots (default 10).
   change / plan / discard / apply / changes   Stage, review and apply switch changes (see below).
+  anonymize [options]               Zip anonymized copies of the logs for sharing (an AI, a forum); see below.
   help                              This text.
 
 Values are literal: quote text with spaces ('my printer'), separate lists with commas (-Vlan 400,401).
@@ -2824,6 +2835,15 @@ The session's encryption password is used for encrypted snapshots; you are not a
 $Ref
 
 $(Get-JunosChangeHelp)
+
+Sharing logs safely:
+  anonymize                         Mapper_Debug.log, RawDumps, ChangeLog and the newest AgentDumps file ->
+                                    AnonymizedLogs\anon_<time>.zip (+ README.txt). Host names, IPs, MACs,
+                                    serials, users, descriptions and locations become consistent pseudonyms;
+                                    secrets are removed. The pseudonym map goes to AnonymizedLogs\map_<time>.json
+                                    (encrypted with the session password) - never upload the map.
+  anonymize -Path <file|folder>[,...] -Since <24h|7d|date> -Last <N files per folder> -OutFile <zip|folder>
+            -DropOui (or -KeepOui:false) -AnonymizeVlanNames -NoSeed -Force (export despite leak-check findings)
 "@
 }
 
@@ -2835,7 +2855,7 @@ $(Get-JunosChangeHelp)
 # and the caller must now ask for a typed yes (lib\WebServer.ps1 does).
 function Invoke-AgentConsoleCommand {
     param([AllowNull()][AllowEmptyString()][string]$Line, [hashtable]$Session = @{})
-    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null }
+    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null; Anonymize = $null }
     try {
         $Parsed = ConvertFrom-AgentConsoleLine -Line $Line
         $Res.Command = $Parsed.Command
@@ -2846,6 +2866,14 @@ function Invoke-AgentConsoleCommand {
             $C = Invoke-JunosChangeConsoleCommand -Command $Parsed.Command -Parameters $P -Session $Session
             $Res.Change = $C
             $Res.ApprovalRequest = $C.ApprovalRequest
+            $Res.Ok = $true
+            return $Res
+        }
+        if ($Parsed.Command -eq 'anonymize') {
+            Write-Host 'Working... (the web viewer waits until this finishes)' -ForegroundColor DarkGray
+            $A = Invoke-LogAnonymizerConsoleCommand -Parameters $P -Session $Session
+            $Res.Anonymize = $A
+            if (-not $A.Ok) { throw $A.Error }
             $Res.Ok = $true
             return $Res
         }

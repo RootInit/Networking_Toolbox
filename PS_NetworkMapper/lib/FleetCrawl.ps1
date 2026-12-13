@@ -119,6 +119,8 @@ function Invoke-FleetCrawl {
     function Write-DebugLogLocal {
         param([string]$Message)
         if ($DebugLogPath) {
+            # Worker error/warning streams are relayed verbatim, so scrub the credentials here.
+            $Message = Protect-JunosLogLine -Text $Message -Secrets @($Password) -Username $Username
             try { "[$(Get-Date -Format 'HH:mm:ss')] $Message" | Out-File -FilePath $DebugLogPath -Append -Encoding utf8 } catch {}
         }
     }

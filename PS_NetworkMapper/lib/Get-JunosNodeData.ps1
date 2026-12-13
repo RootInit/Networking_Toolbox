@@ -70,7 +70,8 @@ if ($DebugLogPath) {
 
 function Write-LogMsg {
     param([string]$msg)
-    $Line = "[$TargetIP] $msg"
+    # Scrubbed before it reaches $Logs or the file: an exception text can carry anything.
+    $Line = Protect-JunosLogLine -Text "[$TargetIP] $msg" -Secrets @($Password) -Username $Username
     $Logs.Add($Line)
     if ($DebugLogPath) {
         # Out-File -Append takes an exclusive handle and many workers share this log: under 8-way

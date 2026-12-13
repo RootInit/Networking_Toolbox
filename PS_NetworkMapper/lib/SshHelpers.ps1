@@ -87,6 +87,26 @@ function Remove-JunosAskPass {
     Remove-Item -Path $AskPassContext.AskPassPath, $AskPassContext.AskPassText -Force -ErrorAction SilentlyContinue
 }
 
+# Last line of defence for Mapper_Debug.log, the crawl log and crash text: removes the given secret
+# values (switch password, encryption password), the switch login name in its user@host form, and
+# askpass/credential temp-file paths before a line is written. A secret shorter than 4 characters is
+# not searched for - replacing it everywhere would shred ordinary text.
+function Protect-JunosLogLine {
+    param([AllowNull()][AllowEmptyString()][string]$Text, [string[]]$Secrets, [string]$Username)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $Out = $Text
+    foreach ($Secret in @($Secrets | Sort-Object -Property Length -Descending)) {
+        if ($Secret -and $Secret.Length -ge 4 -and $Out.Contains($Secret)) { $Out = $Out.Replace($Secret, '<REDACTED>') }
+    }
+    if ($Out.IndexOf('ssh_pass_') -ge 0 -or $Out.IndexOf('ssh_askpass_') -ge 0 -or $Out.IndexOf('junos_cred_') -ge 0) {
+        $Out = [regex]::Replace($Out, '[^\s"''<>|]*(?:ssh_pass_|ssh_askpass_|junos_cred_)[\w-]+\.(?:txt|bat|json)', '<temp-credential-file>')
+    }
+    if ($Username -and $Out.IndexOf("$Username@") -ge 0) {
+        $Out = [regex]::Replace($Out, '(?<![\w.-])' + [regex]::Escape($Username) + '@', '<junos-user>@')
+    }
+    return $Out
+}
+
 # Plaintext password files are normally removed in a `finally`, which a hard kill skips - so sweep
 # at the start of each session. Age-gated so a concurrent session's in-use files survive.
 function Clear-StaleJunosTempFiles {

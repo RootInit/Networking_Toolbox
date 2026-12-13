@@ -54,3 +54,8 @@ PS_NetworkMapper/test-results/
 # Switch-change audit log (the server console's change/apply commands, -EnableChanges): device names,
 # IPs and the (redacted) Junos lines and output of every change - same sensitivity as AgentDumps/.
 PS_NetworkMapper/**/ChangeLog/
+
+# Anonymized log exports (the server console's anonymize command, lib/Export-AnonymizedLogs.ps1). The
+# zips are meant to be shared but are still internal-ish; map_*.json(.enc) maps every pseudonym back to
+# the real hostname/IP/MAC/user - same sensitivity as Network_Maps/.
+PS_NetworkMapper/**/AnonymizedLogs/

@@ -1,0 +1,1495 @@
+# Log anonymization for sharing PS_NetworkMapper logs outside the organization (an AI assistant, a
+# forum, a vendor ticket). Dot-source it. Used by the server console's `anonymize` command
+# (lib\AgentExport.ps1) and by the standalone lib\Export-AnonymizedLogs.ps1.
+#
+#   $Map = New-LogPseudonymMap
+#   Register-LogAnonymizerSeed -Map $Map -Topology $Nodes -SnapshotJson $RawJson -Locations $Loc
+#   $Safe = ConvertTo-AnonymizedText -Text $LogText -Map $Map -Options @{ KeepOui = $true }
+#   $Leaks = Test-AnonymizedOutput -Map $Map -Texts @{ 'Mapper_Debug.log' = $Safe }
+#
+# Pseudonyms are CONSISTENT: one map object gives the same real value the same token in every call,
+# so an export of several files can still be correlated ("host-0003 lost LLDP to sw-0001 ge-0/0/1").
+# The map (pseudonym -> real) is the only way back, and is written separately from the export.
+#
+# Address scheme (documented in README.md "Sharing logs safely"):
+#   IPv4  each real /24 gets its own fake /24 from 198.18.0.0/15 (RFC 2544 benchmarking range, never
+#         routed), the host octet is kept: 10.20.30.1 and 10.20.30.77 become 198.18.4.1 and
+#         198.18.4.77, so "same subnet" and ".1 is the gateway" survive. After 512 subnets the fake
+#         /24s continue in 240.0.0.0/4 (reserved). Kept as-is: 0.x.x.x (incl. 0.0.0.0 and wildcard
+#         masks), 127/8, 169.254/16, 224/3 (multicast, reserved, 255.255.255.255 and netmasks),
+#         other netmasks, and the RFC 5737 documentation ranges. Prefix lengths (/24) are untouched.
+#   IPv6  each real /64 gets 2001:db8:<n>::/64 (RFC 3849 documentation prefix), each address its own
+#         interface id; link-local stays fe80::<n>. ::, ::1, ff00::/8 and 2001:db8::/32 are kept.
+#   MAC   the OUI (vendor) is kept by default, the NIC half becomes a counter; -DropOui / KeepOui =
+#         $false uses 02:00:00 (locally administered) instead. The original notation is kept
+#         (aa:bb:.., AA-BB-.., aabb.ccdd.eeff, bare 12 hex after "mac"). Broadcast/multicast kept.
+#   Text  sw-0001 (a switch in the snapshot), host-0001 (any other host name), dom1.example (domain
+#         suffix), USER-0001, SERIAL-0001, DESC-0001 (port/LLDP/interface descriptions), LOC-0001
+#         (SNMP location/contact, building/room/notes), VLANNAME-0001 (only with AnonymizeVlanNames).
+#         lat/lng numbers become 0. Secrets become <REDACTED> (never mapped - there is no way back).
+#
+# Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&.
+
+if (-not $script:AgentExportLibDir) { . (Join-Path $PSScriptRoot 'AgentExport.ps1') }
+
+$script:LogAnonState = $null
+$script:LogAnonCurrentCategory = $null
+
+# ------------------------------------------------------------------------------------------------
+# Patterns and word lists
+# ------------------------------------------------------------------------------------------------
+
+$script:LogAnonOct = '(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+$script:LogAnonIPv4Core = "$($script:LogAnonOct)(?:\.$($script:LogAnonOct)){3}"
+# Not inside a longer dotted number (OIDs, 4-part versions): no digit or "digit." before, no digit or
+# ".digit" after. A letter or "_" before is fine, so Raw_10.1.2.3.txt is caught.
+$script:LogAnonIPv4Rx = [regex]::new("(?<![0-9])(?<![0-9]\.)$($script:LogAnonIPv4Core)(?![0-9])(?!\.[0-9])", 'CultureInvariant')
+$script:LogAnonIPv4ExactRx = [regex]::new("^$($script:LogAnonIPv4Core)$", 'CultureInvariant')
+$script:LogAnonMacColonRx = [regex]::new('(?<![0-9A-Za-z:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![0-9A-Za-z]|[:-][0-9A-Fa-f])', 'CultureInvariant')
+$script:LogAnonMacDotRx = [regex]::new('(?<![0-9A-Za-z.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Za-z]|\.[0-9A-Fa-f])', 'CultureInvariant')
+# A bare 12-hex string is a MAC only right after a "mac"/"mac address" label.
+$script:LogAnonMacBareRx = [regex]::new('(?<p>\bmac(?:[ _-]?(?:address|addr))?["'']?\s*[:=]?\s*["'']?)(?<v>[0-9a-f]{12})(?![0-9a-z])', 'IgnoreCase, CultureInvariant')
+$script:LogAnonMacExactRx = [regex]::new('^(?:[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})$', 'CultureInvariant')
+# Candidates only; Get-LogAnonIPv6Token validates (8 groups or '::', at least two non-empty groups),
+# so times (10:22:33), MACs and PowerShell's [Type]::Member are never taken for addresses.
+$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:])', 'CultureInvariant')
+# Juniper chassis/FPC serials: two letters + 4 digits + 6 alphanumerics (PE3714100218, WS3718350048),
+# and JN + 10 hex (MX chassis). Anything else is caught by context ("Serial", JSON Serial fields) or
+# by seeding from the snapshot.
+$script:LogAnonSerialRx = [regex]::new('(?<![A-Za-z0-9-])(?:[A-Z]{2}[0-9]{4}[A-Z0-9]{6}|JN[0-9A-F]{10})(?![A-Za-z0-9-])', 'CultureInvariant')
+$script:LogAnonInterfaceRx = [regex]::new('^(?:ge|xe|et|mge|fe|so|gr|ip|lt|vt|fxp|em|me|vme|lo|ae|irb|vlan|reth|st|vcp|bme|jsrv|pp|ppd|ppe|sp|pfe|pfh|cbp|esi|dsc|lsi|mtun|pimd|pime|tap|gre|ipip|vtep|fab|swfab)(?:-[0-9]+(?:/[0-9]+){0,2}(?::[0-9]+)?)?[0-9]*(?:\.[0-9]+)?\*?$', 'IgnoreCase, CultureInvariant')
+# Hardware/OS descriptions (chassis inventory, LLDP system descriptions of Juniper gear) are kept:
+# they name models and releases, which is what a debugger needs, not anything about the site.
+$script:LogAnonTechnicalRx = [regex]::new('\b(?:ex|qfx|srx|mx|acx|ptx|nfx|ocx|vsrx|vmx)[0-9]{2,}[\w-]*|\b(?:juniper networks|junos|base-?[tx]|sfp\+?|sfp28|qsfp[0-9]*\+?|xcvr|routing engine|power supply|fan tray|virtual chassis|builtin|ethernet switch|[0-9]+x[0-9]+(?:/[0-9]+)*\s*(?:g|base|sfp)\w*|[0-9]+gbase\S*|1000base\S*)\b', 'IgnoreCase, CultureInvariant')
+
+$script:LogAnonSafeWords = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    'unknown', 'none', 'null', 'n/a', 'na', '-', '--', 'default', 'true', 'false', 'yes', 'no', 'up', 'down',
+    'localhost', 'not available', 'builtin', 'empty', 'any', 'all', 'auto', 'enabled', 'disabled', 'www'
+), [System.StringComparer]::OrdinalIgnoreCase)
+# Generic account names: replacing them gains nothing and makes Junos output harder to read.
+$script:LogAnonSafeUsers = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    'root', 'admin', 'administrator', 'operator', 'nobody', 'system', 'super-user', 'read-only', 'unknown', 'none', 'n/a'
+), [System.StringComparer]::OrdinalIgnoreCase)
+# A word after "user:" / "for user" that is English, not an account ("Invalid Junos username: must ...").
+$script:LogAnonUserStopWords = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    'must', 'is', 'was', 'the', 'a', 'an', 'not', 'none', 'null', 'required', 'cannot', 'can', 'missing', 'empty',
+    'invalid', 'from', 'to', 'and', 'or', 'in', 'on', 'of', 'for', 'with', 'name', 'names', 'password', 'account',
+    'session', 'interface', 'class', 'authentication', 'has', 'had', 'will', 'should', 'unknown', 'given', 'set'
+), [System.StringComparer]::OrdinalIgnoreCase)
+# Words that must never become literal seeds, whatever field they came from.
+$script:LogAnonKeywords = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    'set', 'show', 'delete', 'interfaces', 'interface', 'vlans', 'vlan', 'protocols', 'system', 'snmp', 'lldp', 'rstp', 'mstp',
+    'stp', 'dot1x', 'poe', 'unit', 'family', 'ethernet-switching', 'inet', 'inet6', 'trunk', 'access', 'uplink', 'downlink',
+    'members', 'native-vlan-id', 'description', 'disable', 'master', 'backup', 'linecard', 'standalone', 'switch', 'router',
+    'printer', 'phone', 'camera', 'server', 'client', 'guest', 'spare', 'unused', 'reserved', 'test', 'core', 'edge', 'dist',
+    'distribution', 'management', 'mgmt', 'voice', 'data', 'wifi', 'wireless', 'staff', 'student', 'printers', 'error', 'warning',
+    'info', 'debug', 'fatal', 'partial', 'success', 'failed', 'timeout', 'authenticated', 'dynamic', 'static', 'learn', 'local'
+), [System.StringComparer]::OrdinalIgnoreCase)
+# Public vendor/tool domains: anonymizing them hides nothing about the site.
+$script:LogAnonSafeDomains = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    'juniper.net', 'microsoft.com', 'github.com', 'githubusercontent.com', 'powershellgallery.com', 'openssh.com',
+    'example.com', 'example.net', 'example.org', 'ietf.org', 'iana.org', 'ieee.org', 'anthropic.com', 'claude.ai'
+), [System.StringComparer]::OrdinalIgnoreCase)
+# Lowercase only: hostnames are lowercase in practice and .NET namespaces (System.Net) are not.
+$script:LogAnonTlds = 'com|net|org|edu|gov|mil|int|local|lan|corp|internal|intranet|intra|home|arpa|io|biz|info|us|uk|de|fr|nl|ca|au|ch|se|no|dk|fi|eu|jp|cn|it|es|be|at|nz|ie'
+
+# A quoted or bare config value, including a JSON-escaped \"...\" one (changes.jsonl command lines).
+$script:LogAnonQv = '\\"(?:[^"\\]|\\[^"])*?\\"|"(?:[^"\\\r\n]|\\.)*"|[^\s;"''\\]+'
+
+# Category -> pseudonym format.
+$script:LogAnonTokenFormats = @{
+    switch = 'sw-{0:D4}'; host = 'host-{0:D4}'; user = 'USER-{0:D4}'; serial = 'SERIAL-{0:D4}'; desc = 'DESC-{0:D4}'
+    location = 'LOC-{0:D4}'; vlan = 'VLANNAME-{0:D4}'; domain = 'dom{0}.example'; ntdomain = 'NTDOM-{0:D2}'
+}
+
+# JSON keys whose string value is anonymized by category (case-insensitive).
+$script:LogAnonJsonKeyCategory = @{
+    desc = 'desc'; description = 'desc'; portdesc = 'desc'; portdescription = 'desc'; systemdescription = 'desc'; sysdescr = 'desc'
+    hostname = 'host'; systemname = 'host'; sysname = 'host'
+    serial = 'serial'; serialnumber = 'serial'; 'serial-number' = 'serial'
+    dot1x_user = 'user'; lastconfiguredby = 'user'; operator = 'user'; user = 'user'; username = 'user'; login = 'user'
+    building = 'location'; room = 'location'; notes = 'location'; location = 'location'; contact = 'location'
+    snmplocation = 'location'; snmpcontact = 'location'
+    vlan_name = 'vlan'; vlanname = 'vlan'
+    domain = 'domain'; domainname = 'domain'
+}
+
+# ------------------------------------------------------------------------------------------------
+# The pseudonym map
+# ------------------------------------------------------------------------------------------------
+
+function New-LogPseudonymMap {
+    $Cmp = [System.StringComparer]::OrdinalIgnoreCase
+    return [PSCustomObject]@{
+        Format         = 'PSNetworkMapper-AnonymizationMap'
+        # Kind-prefixed real value (ip4:/ip6:/mac:/txt:) -> pseudonym.
+        Forward        = [System.Collections.Generic.Dictionary[string, string]]::new($Cmp)
+        # Every pseudonym handed out: a value already in here is never anonymized twice.
+        Issued         = [System.Collections.Generic.HashSet[string]]::new($Cmp)
+        Entries        = [System.Collections.Generic.List[object]]::new()
+        Counters       = @{}
+        Counts         = @{}
+        Subnets        = [System.Collections.Generic.Dictionary[string, string]]::new($Cmp)
+        RealSubnets    = [System.Collections.Generic.HashSet[string]]::new($Cmp)
+        SubnetCount    = 0
+        V6Prefixes     = [System.Collections.Generic.Dictionary[string, int]]::new($Cmp)
+        V6HostCount    = 0
+        MacCount       = 0
+        DomainList     = [System.Collections.Generic.List[string]]::new()
+        DomainVersion  = 0
+        FqdnRx         = $null
+        FqdnRxVersion  = -1
+        # Real text -> pseudonym, matched anywhere in free text (longest first, word-bounded).
+        Literals       = [System.Collections.Generic.Dictionary[string, string]]::new($Cmp)
+        LiteralVersion = 0
+        LiteralRx      = $null
+        LiteralRxVersion = -1
+        VlanNames      = [System.Collections.Generic.HashSet[string]]::new($Cmp)
+        # Evaluator caches (raw match -> output); case-sensitive, since the output keeps the case.
+        FieldCache     = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        MacCache       = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    }
+}
+
+function Get-LogAnonOptions {
+    param([hashtable]$Options)
+    $O = @{ KeepOui = $true; AnonymizeVlanNames = $false; SecretValues = @(); RegisterOnly = $false; Json = $false }
+    if ($Options) { foreach ($K in $Options.Keys) { $O[$K] = $Options[$K] } }
+    if ($O.ContainsKey('DropOui') -and $O.DropOui) { $O.KeepOui = $false }
+    return $O
+}
+
+function Add-LogAnonCount {
+    param($Map, [string]$Category)
+    if ($Map.Counts.ContainsKey($Category)) { $Map.Counts[$Category]++ } else { $Map.Counts[$Category] = 1 }
+}
+
+function Add-LogAnonEntry {
+    param($Map, [string]$Category, [string]$Real, [string]$Pseudonym, [string]$Key)
+    $Map.Forward[$Key] = $Pseudonym
+    [void]$Map.Issued.Add($Pseudonym)
+    $Map.Entries.Add([ordered]@{ category = $Category; pseudonym = $Pseudonym; real = $Real })
+}
+
+function Test-LogAnonSafeWord {
+    param([string]$Value)
+    return $script:LogAnonSafeWords.Contains($Value.Trim())
+}
+
+function Test-LogAnonInterfaceName {
+    param([string]$Value)
+    return $script:LogAnonInterfaceRx.IsMatch($Value.Trim())
+}
+
+function Test-LogAnonTechnicalText {
+    param([string]$Value)
+    return $script:LogAnonTechnicalRx.IsMatch($Value)
+}
+
+# Whether a registered text value is also replaced wherever it appears in free text. Short, generic
+# or keyword-like values are not: replacing every "uplink" or "core" would wreck readability.
+function Test-LogAnonLiteralOk {
+    param($Map, [string]$Category, [string]$Value)
+    $V = $Value.Trim()
+    if ($V.Length -lt 3 -or $Category -eq 'ntdomain') { return $false }
+    if ($V -match '^[0-9.:/ -]+$') { return $false }
+    if ($script:LogAnonSafeWords.Contains($V)) { return $false }
+    # A VLAN named STAFF or VOICE is replaced everywhere once the operator asked for VLAN names to go.
+    if ($Category -ne 'vlan' -and $script:LogAnonKeywords.Contains($V)) { return $false }
+    if ($Category -eq 'user' -and $script:LogAnonSafeUsers.Contains($V)) { return $false }
+    if (Test-LogAnonInterfaceName $V) { return $false }
+    if ($Category -ne 'vlan' -and $Map.VlanNames.Contains($V)) { return $false }
+    if ($V -match '^[0-9]+\.[0-9]+[A-Z][0-9]') { return $false }   # a Junos release (21.4R3-S5)
+    # A single plain word in a description/location is too likely to be ordinary English.
+    if (($Category -eq 'desc' -or $Category -eq 'location') -and $V -match '^[A-Za-z]+$' -and $V.Length -lt 8) { return $false }
+    return $true
+}
+
+function ConvertTo-LogAnonJsonEscaped {
+    param([string]$Value)
+    $Sb = [System.Text.StringBuilder]::new()
+    foreach ($C in $Value.ToCharArray()) {
+        switch ($C) {
+            '\' { [void]$Sb.Append('\\') }
+            '"' { [void]$Sb.Append('\"') }
+            "`n" { [void]$Sb.Append('\n') }
+            "`r" { [void]$Sb.Append('\r') }
+            "`t" { [void]$Sb.Append('\t') }
+            default {
+                if ([int]$C -lt 32) { [void]$Sb.Append(('\u{0:x4}' -f [int]$C)) } else { [void]$Sb.Append($C) }
+            }
+        }
+    }
+    return $Sb.ToString()
+}
+
+$script:LogAnonJsonUnescapeEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $E = $M.Value.Substring(1)
+    switch -CaseSensitive ($E[0]) {
+        'n' { return "`n" }
+        'r' { return "`r" }
+        't' { return "`t" }
+        'b' { return [string][char]8 }
+        'f' { return [string][char]12 }
+        'u' { return [string][char][Convert]::ToInt32($E.Substring(1), 16) }
+        default { return [string]$E[0] }
+    }
+}
+$script:LogAnonJsonEscapeRx = [regex]::new('\\(?:u[0-9A-Fa-f]{4}|.)', 'CultureInvariant')
+
+function ConvertFrom-LogAnonJsonString {
+    param([string]$Value)
+    if ($Value.IndexOf('\') -lt 0) { return $Value }
+    return $script:LogAnonJsonEscapeRx.Replace($Value, $script:LogAnonJsonUnescapeEval)
+}
+
+function Add-LogAnonLiteral {
+    param($Map, [string]$Category, [string]$Value, [string]$Token)
+    if (-not (Test-LogAnonLiteralOk -Map $Map -Category $Category -Value $Value)) { return }
+    $V = $Value.Trim()
+    if (-not $Map.Literals.ContainsKey($V)) { $Map.Literals[$V] = $Token; $Map.LiteralVersion++ }
+    # The same value inside a JSON file has its backslashes and quotes escaped (lab\\user581).
+    $Esc = ConvertTo-LogAnonJsonEscaped $V
+    if ($Esc -cne $V -and -not $Map.Literals.ContainsKey($Esc)) {
+        $EscToken = ConvertTo-LogAnonJsonEscaped $Token
+        $Map.Literals[$Esc] = $EscToken
+        [void]$Map.Issued.Add($EscToken)
+        $Map.LiteralVersion++
+    }
+}
+
+# Text categories share one namespace, so "AP-1108" seen as an LLDP host name and later as a port
+# description gets the same token.
+function Get-LogAnonTextToken {
+    param($Map, [string]$Category, [string]$Value)
+    $V = $Value.Trim()
+    if (-not $V) { return $Value }
+    if ($Map.Issued.Contains($V)) { return $V }
+    $Key = 'txt:' + $V
+    $T = $null
+    if ($Map.Forward.TryGetValue($Key, [ref]$T)) { Add-LogAnonCount $Map $Category; return $T }
+    $N = 1
+    if ($Map.Counters.ContainsKey($Category)) { $N = $Map.Counters[$Category] + 1 }
+    $Map.Counters[$Category] = $N
+    $Fmt = $script:LogAnonTokenFormats[$Category]
+    if (-not $Fmt) { $Fmt = ($Category.ToUpperInvariant() + '-{0:D4}') }
+    $T = $Fmt -f $N
+    Add-LogAnonEntry -Map $Map -Category $Category -Real $V -Pseudonym $T -Key $Key
+    Add-LogAnonLiteral -Map $Map -Category $Category -Value $V -Token $T
+    Add-LogAnonCount $Map $Category
+    return $T
+}
+
+function Get-LogAnonDomainToken {
+    param($Map, [string]$Domain)
+    $D = $Domain.Trim().TrimEnd('.')
+    if (-not $D -or $Map.Issued.Contains($D)) { return $Domain }
+    if ($script:LogAnonSafeDomains.Contains($D)) { return $Domain }
+    $Known = $Map.Forward.ContainsKey('txt:' + $D)
+    $T = Get-LogAnonTextToken -Map $Map -Category 'domain' -Value $D
+    if (-not $Known) {
+        $Lower = $D.ToLowerInvariant()
+        if (-not $Map.DomainList.Contains($Lower)) {
+            $Map.DomainList.Add($Lower)
+            $Sorted = @($Map.DomainList | Sort-Object -Property Length -Descending)
+            $Map.DomainList.Clear()
+            foreach ($S in $Sorted) { $Map.DomainList.Add($S) }
+            $Map.DomainVersion++
+        }
+    }
+    return $T
+}
+
+# host.domain -> <host token>.<domain token>. The domain is the longest known suffix, else the last
+# two labels (three for co.uk-style names).
+function Get-LogAnonFqdnToken {
+    param($Map, [string]$Fqdn, [string]$HostCategory = 'host')
+    $F = $Fqdn.Trim().TrimEnd('.')
+    if (-not $F -or $Map.Issued.Contains($F)) { return $Fqdn }
+    $T = $null
+    if ($Map.Forward.TryGetValue('txt:' + $F, [ref]$T)) { Add-LogAnonCount $Map $HostCategory; return $T }
+    $Lower = $F.ToLowerInvariant()
+    $Suffix = $null
+    foreach ($D in $Map.DomainList) {
+        if ($Lower -eq $D) { return (Get-LogAnonDomainToken -Map $Map -Domain $F) }
+        if ($Lower.EndsWith('.' + $D)) { $Suffix = $D; break }
+    }
+    $Labels = $F.Split('.')
+    if (-not $Suffix) {
+        if ($Labels.Count -lt 2) { return (Get-LogAnonTextToken -Map $Map -Category $HostCategory -Value $F) }
+        $Take = 2
+        if ($Labels.Count -ge 3 -and $Labels[-1].Length -eq 2 -and $Labels[-2] -match '^(?i:co|com|ac|org|net|gov|edu)$') { $Take = 3 }
+        $Suffix = ($Labels[($Labels.Count - $Take)..($Labels.Count - 1)] -join '.').ToLowerInvariant()
+        if ($Labels.Count -le $Take) { return (Get-LogAnonDomainToken -Map $Map -Domain $F) }
+    }
+    if ($script:LogAnonSafeDomains.Contains($Suffix)) { return $Fqdn }
+    $HostPart = $F.Substring(0, $F.Length - $Suffix.Length - 1)
+    $RealSuffix = $F.Substring($F.Length - $Suffix.Length)
+    $H = $HostPart
+    if (-not $Map.Issued.Contains($HostPart) -and -not (Test-LogAnonSafeWord $HostPart)) {
+        $H = Get-LogAnonTextToken -Map $Map -Category $HostCategory -Value $HostPart
+    }
+    $DTok = Get-LogAnonDomainToken -Map $Map -Domain $RealSuffix
+    $T = "$H.$DTok"
+    Add-LogAnonEntry -Map $Map -Category 'fqdn' -Real $F -Pseudonym $T -Key ('txt:' + $F)
+    Add-LogAnonLiteral -Map $Map -Category 'host' -Value $F -Token $T
+    return $T
+}
+
+function Test-LogAnonSafeIPv4 {
+    param([string]$Ip)
+    $O = $Ip.Split('.')
+    $A = [int]$O[0]; $B = [int]$O[1]; $C = [int]$O[2]
+    if ($A -eq 0 -or $A -eq 127 -or $A -ge 224) { return $true }
+    if ($A -eq 169 -and $B -eq 254) { return $true }
+    if (($A -eq 192 -and $B -eq 0 -and $C -eq 2) -or ($A -eq 198 -and $B -eq 51 -and $C -eq 100) -or ($A -eq 203 -and $B -eq 0 -and $C -eq 113)) { return $true }
+    # A contiguous netmask (128.0.0.0, 192.0.0.0) not already covered above.
+    $Bits = (([long]$A -shl 24) -bor ([long]$B -shl 16) -bor ([long]$C -shl 8) -bor [long]$O[3])
+    $Inv = (-bnot $Bits) -band 0xFFFFFFFFL
+    if ($A -ge 128 -and (($Inv + 1) -band $Inv) -eq 0) { return $true }
+    return $false
+}
+
+function Get-LogAnonFakeSubnet {
+    param($Map)
+    while ($true) {
+        $I = $Map.SubnetCount
+        $Map.SubnetCount++
+        if ($I -lt 512) { $Cand = '198.{0}.{1}' -f (18 + [math]::Floor($I / 256)), ($I % 256) }
+        else { $J = $I - 512; $Cand = '{0}.{1}.{2}' -f (240 + [math]::Floor($J / 65536) % 16), ([math]::Floor($J / 256) % 256), ($J % 256) }
+        if (-not $Map.RealSubnets.Contains($Cand)) { return $Cand }
+    }
+}
+
+function Get-LogAnonIPv4Token {
+    param($Map, [string]$Ip)
+    if ($Map.Issued.Contains($Ip) -or (Test-LogAnonSafeIPv4 $Ip)) { return $Ip }
+    $T = $null
+    if ($Map.Forward.TryGetValue('ip4:' + $Ip, [ref]$T)) { Add-LogAnonCount $Map 'ip'; return $T }
+    $Dot = $Ip.LastIndexOf('.')
+    $Prefix = $Ip.Substring(0, $Dot)
+    [void]$Map.RealSubnets.Add($Prefix)
+    $Fake = $null
+    if (-not $Map.Subnets.TryGetValue($Prefix, [ref]$Fake)) {
+        $Fake = Get-LogAnonFakeSubnet $Map
+        $Map.Subnets[$Prefix] = $Fake
+    }
+    $T = $Fake + $Ip.Substring($Dot)
+    Add-LogAnonEntry -Map $Map -Category 'ip' -Real $Ip -Pseudonym $T -Key ('ip4:' + $Ip)
+    Add-LogAnonCount $Map 'ip'
+    return $T
+}
+
+function Get-LogAnonIPv6Token {
+    param($Map, [string]$Text)
+    if ($Map.Issued.Contains($Text)) { return $Text }
+    $Groups = $Text.Split(':')
+    $NonEmpty = @($Groups | Where-Object { $_ -ne '' }).Count
+    if ($NonEmpty -lt 2) { return $Text }
+    if ($Text.IndexOf('::') -lt 0 -and $Groups.Count -ne 8) { return $Text }
+    $Addr = $null
+    if (-not [System.Net.IPAddress]::TryParse($Text, [ref]$Addr)) { return $Text }
+    if ($Addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { return $Text }
+    $Canon = $Addr.ToString().ToLowerInvariant()
+    if ($Canon -eq '::' -or $Canon -eq '::1' -or $Canon.StartsWith('ff') -or $Canon.StartsWith('2001:db8:')) { return $Text }
+    $T = $null
+    if ($Map.Forward.TryGetValue('ip6:' + $Canon, [ref]$T)) { Add-LogAnonCount $Map 'ip6'; return $T }
+    $Bytes = $Addr.GetAddressBytes()
+    $Map.V6HostCount++
+    if ($Bytes[0] -eq 0xfe -and ($Bytes[1] -band 0xc0) -eq 0x80) {
+        $T = 'fe80::{0:x}' -f $Map.V6HostCount
+    } else {
+        $PrefixKey = (($Bytes[0..7] | ForEach-Object { '{0:x2}' -f $_ }) -join '')
+        $Idx = 0
+        if (-not $Map.V6Prefixes.TryGetValue($PrefixKey, [ref]$Idx)) { $Idx = $Map.V6Prefixes.Count + 1; $Map.V6Prefixes[$PrefixKey] = $Idx }
+        $T = '2001:db8:{0:x}::{1:x}' -f $Idx, $Map.V6HostCount
+    }
+    Add-LogAnonEntry -Map $Map -Category 'ip6' -Real $Canon -Pseudonym $T -Key ('ip6:' + $Canon)
+    Add-LogAnonCount $Map 'ip6'
+    return $T
+}
+
+function Get-LogAnonMacToken {
+    param($Map, [string]$Text, [bool]$KeepOui = $true)
+    if ($Map.Issued.Contains($Text)) { return $Text }
+    $Hex = ($Text -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+    if ($Hex.Length -ne 12) { return $Text }
+    if ($Hex -eq '000000000000' -or $Hex -eq 'ffffffffffff' -or $Hex.StartsWith('0180c2') -or $Hex.StartsWith('01005e') -or $Hex.StartsWith('3333')) { return $Text }
+    $FakeHex = $null
+    if (-not $Map.Forward.TryGetValue('mac:' + $Hex, [ref]$FakeHex)) {
+        $Oui = '020000'
+        if ($KeepOui) { $Oui = $Hex.Substring(0, 6) }
+        do {
+            $Map.MacCount++
+            $FakeHex = $Oui + ('{0:x6}' -f ($Map.MacCount % 0x1000000))
+        } while ($Map.Forward.ContainsKey('mac:' + $FakeHex))
+        $Canon = ($FakeHex -replace '(..)(?!$)', '$1:')
+        $Map.Forward['mac:' + $Hex] = $FakeHex
+        $Map.Entries.Add([ordered]@{ category = 'mac'; pseudonym = $Canon; real = ($Hex -replace '(..)(?!$)', '$1:') })
+    }
+    # Same notation and case as the original.
+    $Out = $null
+    if ($Text -match '^[0-9A-Fa-f]{4}\.') { $Out = $FakeHex.Substring(0, 4) + '.' + $FakeHex.Substring(4, 4) + '.' + $FakeHex.Substring(8, 4) }
+    elseif ($Text -match '^[0-9A-Fa-f]{2}([:-])') { $Out = ($FakeHex -replace '(..)(?!$)', ('$1' + $Matches[1])) }
+    else { $Out = $FakeHex }
+    if ($Text -cmatch '[A-F]' -and $Text -cnotmatch '[a-f]') { $Out = $Out.ToUpperInvariant() }
+    [void]$Map.Issued.Add($Out)
+    Add-LogAnonCount $Map 'mac'
+    return $Out
+}
+
+# Anonymizes one field value by category; values that are an address are mapped as addresses.
+function Get-LogAnonFieldToken {
+    param([string]$Category, [string]$Value)
+    $S = $script:LogAnonState
+    $Map = $S.Map
+    $V = $Value.Trim()
+    if (-not $V) { return $Value }
+    if ($Map.Issued.Contains($V) -or (Test-LogAnonSafeWord $V)) { return $Value }
+    if ($script:LogAnonIPv4ExactRx.IsMatch($V)) { return (Get-LogAnonIPv4Token -Map $Map -Ip $V) }
+    if ($script:LogAnonMacExactRx.IsMatch($V)) { return (Get-LogAnonMacToken -Map $Map -Text $V -KeepOui ([bool]$S.Opt.KeepOui)) }
+    switch ($Category) {
+        'desc' {
+            if ((Test-LogAnonInterfaceName $V) -or (Test-LogAnonTechnicalText $V)) { return $Value }
+            if ($Map.VlanNames.Contains($V) -and -not $S.Opt.AnonymizeVlanNames) { return $Value }
+        }
+        'host' {
+            if (Test-LogAnonInterfaceName $V) { return $Value }
+            if ($V -match '\.' -and $V -match '[A-Za-z]' -and $V -notmatch '\s') { return (Get-LogAnonFqdnToken -Map $Map -Fqdn $V) }
+            if ($V -match '\s') { $Category = 'desc' }
+        }
+        'switch' {
+            if ($V -match '\.' -and $V -match '[A-Za-z]') { return (Get-LogAnonFqdnToken -Map $Map -Fqdn $V -HostCategory 'switch') }
+        }
+        'user' {
+            if ($script:LogAnonSafeUsers.Contains($V) -or $script:LogAnonUserStopWords.Contains($V)) { return $Value }
+            # DOMAIN\user (the Windows operator, a dot1x identity): the user keeps the token it has
+            # everywhere else; the NetBIOS domain gets its own (never matched as a bare word).
+            if ($V -match '^([^\\\s]+)\\([^\\\s]+)$') {
+                $Known = $null
+                if ($Map.Forward.TryGetValue('txt:' + $V, [ref]$Known)) { Add-LogAnonCount $Map 'user'; return $Known }
+                $D = Get-LogAnonTextToken -Map $Map -Category 'ntdomain' -Value $Matches[1]
+                $U = $Matches[2]
+                if (-not $script:LogAnonSafeUsers.Contains($U)) { $U = Get-LogAnonTextToken -Map $Map -Category 'user' -Value $U }
+                $T = "$D\$U"
+                Add-LogAnonEntry -Map $Map -Category 'user' -Real $V -Pseudonym $T -Key ('txt:' + $V)
+                Add-LogAnonLiteral -Map $Map -Category 'user' -Value $V -Token $T
+                return $T
+            }
+        }
+        'serial' {
+            if ($V -notmatch '[0-9]') { return $Value }
+        }
+        'vlan' {
+            if (-not $S.Opt.AnonymizeVlanNames -or $V -match '^[0-9]+$') { return $Value }
+        }
+        'domain' {
+            return (Get-LogAnonDomainToken -Map $Map -Domain $V)
+        }
+    }
+    return (Get-LogAnonTextToken -Map $Map -Category $Category -Value $V)
+}
+
+# ------------------------------------------------------------------------------------------------
+# Passes
+# ------------------------------------------------------------------------------------------------
+
+function Split-LogAnonQuoted {
+    param([string]$Value)
+    if ($Value.Length -ge 4 -and $Value.StartsWith('\"') -and $Value.EndsWith('\"')) { return @('\"', $Value.Substring(2, $Value.Length - 4)) }
+    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) { return @('"', $Value.Substring(1, $Value.Length - 2)) }
+    return @('', $Value)
+}
+
+# Replaces group 'v' of each match with its token, keeping the quoting and everything around it.
+$script:LogAnonContextEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $G = $M.Groups['v']
+    $Parts = Split-LogAnonQuoted $G.Value
+    $Inner = $Parts[1]
+    if ($Parts[0] -eq '\"') { $Inner = ConvertFrom-LogAnonJsonString $Inner }
+    $New = Get-LogAnonFieldToken -Category $script:LogAnonCurrentCategory -Value $Inner
+    if ($New -ceq $Inner) { return $M.Value }
+    $Rel = $G.Index - $M.Index
+    return $M.Value.Substring(0, $Rel) + $Parts[0] + $New + $Parts[0] + $M.Value.Substring($Rel + $G.Length)
+}
+
+# "Key": "value" in JSON (snapshots, dumps, changes.jsonl).
+# The key list is part of the pattern: on a snapshot-sized file, an evaluator call per JSON field
+# would dominate the run time.
+$script:LogAnonJsonFieldRx = [regex]::new('"(?<k>' + (@($script:LogAnonJsonKeyCategory.Keys | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')"\s*:\s*"(?<v>(?:[^"\\]|\\.)*)"', 'IgnoreCase, CultureInvariant')
+$script:LogAnonJsonFieldEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $Cat = $script:LogAnonJsonKeyCategory[$M.Groups['k'].Value.ToLowerInvariant()]
+    if (-not $Cat) { return $M.Value }
+    $G = $M.Groups['v']
+    if ($G.Length -eq 0) { return $M.Value }
+    $Map = $script:LogAnonState.Map
+    $CacheKey = $Cat + '|' + $G.Value
+    $Esc = $null
+    if ($Map.FieldCache.TryGetValue($CacheKey, [ref]$Esc)) {
+        if ($Esc -ceq $G.Value) { return $M.Value }
+        Add-LogAnonCount $Map $Cat
+    } else {
+        $Inner = ConvertFrom-LogAnonJsonString $G.Value
+        $New = Get-LogAnonFieldToken -Category $Cat -Value $Inner
+        $Esc = $G.Value
+        if ($New -cne $Inner) { $Esc = ConvertTo-LogAnonJsonEscaped $New }
+        $Map.FieldCache[$CacheKey] = $Esc
+        if ($Esc -ceq $G.Value) { return $M.Value }
+    }
+    $Rel = $G.Index - $M.Index
+    return $M.Value.Substring(0, $Rel) + $Esc + $M.Value.Substring($Rel + $G.Length)
+}
+$script:LogAnonLatLngRx = [regex]::new('(?<p>"(?:lat|lng|lon|latitude|longitude)"\s*:\s*)(?<v>"?-?[0-9]+(?:\.[0-9]+)?"?)', 'IgnoreCase, CultureInvariant')
+
+$Qv = $script:LogAnonQv
+# Free-text contexts: @(regex, category). Order matters only where two could see the same text.
+$script:LogAnonContextRules = @(
+    # Junos config, in set form (also inside a JSON string or a console 'change' line) and in braces.
+    @([regex]::new("(?<p>(?:^|[""'\s])(?:set|delete|deactivate|activate)\s[^\r\n""']*?\bdescription\s+)(?<v>$Qv)", 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
+    @([regex]::new('(?<p>^\s*description\s+)(?<v>"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)(?=\s*;)', 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
+    @([regex]::new("(?<p>\bsnmp\s+(?:location|contact)\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'location'),
+    @([regex]::new("(?<p>\bsystem\s+location\s+(?:building|floor|rack|country-code|postal-code|lata|npa-nxx|vendor-name|altitude|latitude|longitude|hcoord|vcoord)\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'location'),
+    @([regex]::new('(?<p>^\s*(?:location|contact)\s+)(?<v>"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)(?=\s*;)', 'IgnoreCase, Multiline, CultureInvariant'), 'location'),
+    @([regex]::new("(?<p>\bhost-name\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'host'),
+    @([regex]::new("(?<p>\bdomain-(?:name|search)\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'domain'),
+    @([regex]::new("(?<p>\blogin\s+user\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'user'),
+    # Junos operational output.
+    @([regex]::new('(?<p>^[ \t]*Hostname:[ \t]*)(?<v>\S+)', 'IgnoreCase, Multiline, CultureInvariant'), 'host'),
+    @([regex]::new('(?<p>^[ \t]*System name[ \t]*:[ \t]*)(?<v>\S[^\r\n]*?)(?=[ \t]*\r?$)', 'IgnoreCase, Multiline, CultureInvariant'), 'host'),
+    @([regex]::new('(?<p>^[ \t]*System Description[ \t]*:[ \t]*)(?<v>\S[^\r\n]*?)(?=[ \t]*\r?$)', 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
+    @([regex]::new('(?<p>^[ \t]*Port (?:ID )?description[ \t]*:[ \t]*)(?<v>\S[^\r\n]*?)(?=[ \t]*\r?$)', 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
+    @([regex]::new('(?<p>^[ \t]*Description[ \t]*:[ \t]*)(?<v>\S[^\r\n]*?)(?=[ \t]*\r?$)', 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
+    @([regex]::new('(?<p>\bserial(?:[ _-]?(?:number|no\.?|num|#))?[ \t]*[:=#]?[ \t]*)(?<v>(?=[A-Za-z-]*[0-9])[A-Za-z0-9][A-Za-z0-9-]{3,})(?![\w-])', 'IgnoreCase, CultureInvariant'), 'serial'),
+    # Accounts.
+    @([regex]::new('(?<p>\b(?:user[ _-]?name|user|login(?:[ _-]?name)?|supplicant|LastConfiguredBy|Last[ _]configured[ _]by|operator)[ \t]*[:=][ \t]*)(?<v>[A-Za-z0-9][\w.\\@-]{0,63})', 'IgnoreCase, CultureInvariant'), 'user'),
+    @([regex]::new('(?<p>\b(?:commit(?:ted)?|configured|changed|modified|updated|edited)\b[^\r\n]{0,64}?\bby[ \t]+)(?<v>[A-Za-z0-9][\w.\\@-]{0,63})', 'IgnoreCase, CultureInvariant'), 'user'),
+    @([regex]::new('(?<p>\b(?:invalid[ \t]+user|for[ \t]+(?:invalid[ \t]+)?user|authenticated[ \t]+user|(?:Failed|Accepted)[ \t]+(?:password|publickey|keyboard-interactive(?:/pam)?)[ \t]+for(?:[ \t]+invalid[ \t]+user)?)[ \t]+)(?<v>[A-Za-z0-9][\w.\\@-]{0,63})', 'IgnoreCase, CultureInvariant'), 'user'),
+    @([regex]::new('(?<p>\bssh(?:\.exe)?\b[^\r\n]{0,200}?\s-l[ \t]+)(?<v>[A-Za-z0-9][\w.-]{0,31})', 'IgnoreCase, CultureInvariant'), 'user')
+)
+$script:LogAnonVlanRules = @(
+    @([regex]::new('(?<p>(?:^|["''\s])(?:set|delete)\s+vlans\s+)(?<v>[A-Za-z_][\w.-]*)', 'IgnoreCase, Multiline, CultureInvariant'), 'vlan'),
+    @([regex]::new('(?<p>\bvlan\s+members\s+)(?<v>[A-Za-z_][\w.-]*)', 'IgnoreCase, CultureInvariant'), 'vlan')
+)
+Remove-Variable -Name Qv
+
+# The value column of 'show interfaces descriptions' (only inside that command's output).
+$script:LogAnonDescSectionRx = [regex]::new('(?<h>^[^\r\n]*>[ \t]*show interfaces descriptions[^\r\n]*\r?\n)(?<b>.*?)(?=^[^\s@]+@[^\s>#]+[>#]|\z)', 'IgnoreCase, Multiline, Singleline, CultureInvariant')
+$script:LogAnonDescLineRx = [regex]::new('(?<p>^\S+[ \t]+(?:up|down)[ \t]+(?:up|down)[ \t]+)(?<v>\S[^\r\n]*?)(?=[ \t]*\r?$)', 'IgnoreCase, Multiline, CultureInvariant')
+$script:LogAnonDescSectionEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $script:LogAnonCurrentCategory = 'desc'
+    $Body = $script:LogAnonDescLineRx.Replace($M.Groups['b'].Value, $script:LogAnonContextEval)
+    return $M.Groups['h'].Value + $Body
+}
+
+function Invoke-LogAnonContextPasses {
+    param([string]$Text)
+    $S = $script:LogAnonState
+    $T = $script:LogAnonJsonFieldRx.Replace($Text, $script:LogAnonJsonFieldEval)
+    $T = $script:LogAnonLatLngRx.Replace($T, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($M)
+        Add-LogAnonCount $script:LogAnonState.Map 'location'
+        $Q = ''
+        if ($M.Groups['v'].Value.StartsWith('"')) { $Q = '"' }
+        return $M.Groups['p'].Value + $Q + '0' + $Q
+    })
+    $T = $script:LogAnonDescSectionRx.Replace($T, $script:LogAnonDescSectionEval)
+    $Rules = $script:LogAnonContextRules
+    if ($S.Opt.AnonymizeVlanNames) { $Rules = @($Rules) + @($script:LogAnonVlanRules) }
+    foreach ($R in $Rules) {
+        $script:LogAnonCurrentCategory = $R[1]
+        $T = $R[0].Replace($T, $script:LogAnonContextEval)
+    }
+    return $T
+}
+
+# Builds one regex from a set of literals as a trie: each position costs at most the length of the
+# longest common prefix, not one comparison per literal (.NET Framework does not factor alternations).
+# Greedy optional groups make the longest literal win; the boundary lookahead backtracks to a shorter
+# one. Iterative (reverse pre-order), so a long literal cannot hit the call-depth limit.
+function ConvertTo-LogAnonTriePattern {
+    param([string[]]$Words)
+    $Root = @{ C = [System.Collections.Generic.SortedDictionary[char, object]]::new(); E = $false; P = '' }
+    foreach ($W in $Words) {
+        if (-not $W) { continue }
+        $Node = $Root
+        foreach ($Ch in $W.ToLowerInvariant().ToCharArray()) {
+            $Next = $null
+            if (-not $Node.C.TryGetValue($Ch, [ref]$Next)) {
+                $Next = @{ C = [System.Collections.Generic.SortedDictionary[char, object]]::new(); E = $false; P = '' }
+                $Node.C[$Ch] = $Next
+            }
+            $Node = $Next
+        }
+        $Node.E = $true
+    }
+    $Order = [System.Collections.Generic.List[object]]::new()
+    $Stack = [System.Collections.Generic.Stack[object]]::new()
+    $Stack.Push($Root)
+    while ($Stack.Count -gt 0) {
+        $N = $Stack.Pop()
+        $Order.Add($N)
+        foreach ($Child in $N.C.Values) { $Stack.Push($Child) }
+    }
+    for ($I = $Order.Count - 1; $I -ge 0; $I--) {
+        $N = $Order[$I]
+        $Parts = [System.Collections.Generic.List[string]]::new()
+        foreach ($Kv in $N.C.GetEnumerator()) { $Parts.Add([regex]::Escape([string]$Kv.Key) + $Kv.Value.P) }
+        if ($Parts.Count -eq 0) { $N.P = ''; continue }
+        $Inner = $Parts[0]
+        if ($Parts.Count -gt 1) { $Inner = '(?:' + ($Parts -join '|') + ')' }
+        if ($N.E) { $N.P = '(?:' + $Inner + ')?' } else { $N.P = $Inner }
+    }
+    return $Root.P
+}
+
+function Get-LogAnonLiteralRegex {
+    param($Map)
+    if ($Map.LiteralRxVersion -eq $Map.LiteralVersion) { return $Map.LiteralRx }
+    $Map.LiteralRx = $null
+    if ($Map.Literals.Count -gt 0) {
+        $P = ConvertTo-LogAnonTriePattern -Words @($Map.Literals.Keys)
+        $Map.LiteralRx = [regex]::new("(?<![A-Za-z0-9-])(?:$P)(?![A-Za-z0-9-])", 'IgnoreCase, CultureInvariant')
+    }
+    $Map.LiteralRxVersion = $Map.LiteralVersion
+    return $Map.LiteralRx
+}
+
+$script:LogAnonLiteralEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $Map = $script:LogAnonState.Map
+    $T = $null
+    if ($Map.Literals.TryGetValue($M.Value, [ref]$T)) { Add-LogAnonCount $Map 'literal'; return $T }
+    return $M.Value
+}
+
+function Get-LogAnonFqdnRegex {
+    param($Map)
+    if ($Map.FqdnRxVersion -eq $Map.DomainVersion) { return $Map.FqdnRx }
+    $Known = ''
+    if ($Map.DomainList.Count -gt 0) { $Known = '(?i:' + (@($Map.DomainList | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')|' }
+    $Map.FqdnRx = [regex]::new("(?<![\w.@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:$Known(?:$($script:LogAnonTlds)))(?![\w-]|\.[A-Za-z0-9])", 'CultureInvariant')
+    $Map.FqdnRxVersion = $Map.DomainVersion
+    return $Map.FqdnRx
+}
+
+$script:LogAnonAtRx = [regex]::new('(?<![\w.+%-])(?<u>[A-Za-z0-9][\w.+%-]{0,63})@(?<h>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)', 'CultureInvariant')
+$script:LogAnonAtEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $S = $script:LogAnonState
+    $Map = $S.Map
+    $U = $M.Groups['u'].Value
+    $H = $M.Groups['h'].Value
+    # A version (pwsh@7.4.6) is not a host.
+    if ($H -match '^[0-9.]+$' -and -not $script:LogAnonIPv4ExactRx.IsMatch($H)) { return $M.Value }
+    $NewU = $U
+    if (-not $Map.Issued.Contains($U) -and -not $script:LogAnonSafeUsers.Contains($U)) { $NewU = Get-LogAnonTextToken -Map $Map -Category 'user' -Value $U }
+    $NewH = $H
+    if ($Map.Issued.Contains($H)) { $NewH = $H }
+    elseif ($script:LogAnonIPv4ExactRx.IsMatch($H)) { $NewH = Get-LogAnonIPv4Token -Map $Map -Ip $H }
+    elseif ($H -match '\.') { $NewH = Get-LogAnonFqdnToken -Map $Map -Fqdn $H }
+    else { $NewH = Get-LogAnonFieldToken -Category 'host' -Value $H }
+    return "$NewU@$NewH"
+}
+
+$script:LogAnonPathRules = @(
+    @([regex]::new('(?<p>\b[A-Za-z]:(?:\\\\|\\|/)(?:Users|Documents and Settings)(?:\\\\|\\|/))(?<v>[^\\/\s"''<>|:*?]+)', 'IgnoreCase, CultureInvariant'), 'user'),
+    @([regex]::new('(?<p>(?<![\w.])/(?:home|Users)/)(?<v>[^/\s"''<>|:*?]+)', 'CultureInvariant'), 'user'),
+    @([regex]::new('(?<p>(?<![\w\\:])\\\\)(?<v>[A-Za-z0-9][\w.-]*)(?=\\)', 'CultureInvariant'), 'host')
+)
+$script:LogAnonPathEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $V = $M.Groups['v'].Value
+    if ($V -match '^(?i:Public|Default|All Users|Default User|USER-[0-9]+)$') { return $M.Value }
+    $Map = $script:LogAnonState.Map
+    $New = $null
+    if ($script:LogAnonCurrentCategory -eq 'host') { $New = Get-LogAnonFieldToken -Category 'host' -Value $V }
+    elseif ($Map.Issued.Contains($V)) { $New = $V }
+    else { $New = Get-LogAnonTextToken -Map $Map -Category 'user' -Value $V }
+    return $M.Groups['p'].Value + $New
+}
+
+$script:LogAnonMacEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $Map = $script:LogAnonState.Map
+    $Out = $null
+    if ($Map.MacCache.TryGetValue($M.Value, [ref]$Out)) { if ($Out -cne $M.Value) { Add-LogAnonCount $Map 'mac' }; return $Out }
+    $Out = Get-LogAnonMacToken -Map $Map -Text $M.Value -KeepOui ([bool]$script:LogAnonState.Opt.KeepOui)
+    $Map.MacCache[$M.Value] = $Out
+    return $Out
+}
+$script:LogAnonMacBareEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    return $M.Groups['p'].Value + (Get-LogAnonMacToken -Map $script:LogAnonState.Map -Text $M.Groups['v'].Value -KeepOui ([bool]$script:LogAnonState.Opt.KeepOui))
+}
+$script:LogAnonSerialEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    return (Get-LogAnonTextToken -Map $script:LogAnonState.Map -Category 'serial' -Value $M.Value)
+}
+$script:LogAnonIPv6Eval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    return (Get-LogAnonIPv6Token -Map $script:LogAnonState.Map -Text $M.Value)
+}
+$script:LogAnonIPv4Eval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    return (Get-LogAnonIPv4Token -Map $script:LogAnonState.Map -Ip $M.Value)
+}
+$script:LogAnonFqdnEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    return (Get-LogAnonFqdnToken -Map $script:LogAnonState.Map -Fqdn $M.Value)
+}
+
+# ------------------------------------------------------------------------------------------------
+# Secrets: always removed, never mapped
+# ------------------------------------------------------------------------------------------------
+
+$script:LogAnonHashRx = [regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s";\\<]*', 'CultureInvariant')
+$script:LogAnonPrivateKeyRx = [regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', 'Singleline, CultureInvariant')
+$script:LogAnonJsonSecretRx = [regex]::new('(?<p>"(?:password|passwd|secret|community|passphrase|token|apiKey|api_key|privateKey|authKey|sharedSecret|preSharedKey|ciphertext|salt|iv|hmac|EncryptionPassword|JunosPassword|SnapshotPassword|ConfigPassword|Authorization)"\s*:\s*")(?<v>(?:[^"\\]|\\.)+)"', 'IgnoreCase, CultureInvariant')
+$script:LogAnonJsonMacSecretRx = [regex]::new('(?<p>"mac"\s*:\s*")(?<v>[A-Za-z0-9+/]{16,}={0,2})"', 'CultureInvariant')
+$script:LogAnonAuthRx = [regex]::new('(?<p>\b(?:Proxy-)?Authorization[ \t]*[:=][ \t]*(?:(?:Basic|Bearer|Digest|NTLM|Negotiate|Token)[ \t]+)?)(?<v>[^\s"'',;]+)', 'IgnoreCase, CultureInvariant')
+$script:LogAnonAskPassRx = [regex]::new('(?<p>\bSSH_ASKPASS[ \t]*[=:][ \t]*)(?<v>"[^"\r\n]*"|\S+)', 'IgnoreCase, CultureInvariant')
+$script:LogAnonAtTypeRx = [regex]::new('(?<p>@type[ \t]+)(?<v>"[^"\r\n]*"|\S+)', 'IgnoreCase, CultureInvariant')
+$script:LogAnonTempCredRx = [regex]::new('[^\s"''<>|]*(?:ssh_pass_|ssh_askpass_|junos_cred_)[\w-]+\.(?:txt|bat|json)', 'IgnoreCase, CultureInvariant')
+$script:LogAnonKvSecretRx = [regex]::new('(?<p>\b(?:password|passwd|pwd|secret|community|passphrase|api[_-]?key|token)\b[ \t]*[:=][ \t]*)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;"''}\]]+)', 'IgnoreCase, CultureInvariant')
+$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?:^|\s)-(?:Password|JunosPassword|EncryptionPassword|SnapshotPassword|ConfigPassword|SessionPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
+$script:LogAnonBase64Rx = [regex]::new('(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])', 'CultureInvariant')
+# Lines that look like Junos configuration get the shared config redaction (Protect-AgentConfigText).
+# A JSON line ({..} or "key": ..) is left to the JSON-string pass, which keeps the escaping valid.
+$script:LogAnonConfigLineRx = [regex]::new('^(?![ \t]*[{"])(?![ \t]*\[[ \t]*[{"\]])[^\r\n]*(?:(?:^|["''\s])(?:set|delete|deactivate|activate)\s+[a-z][^\r\n]*|;[ \t]*(?:##[^\r\n]*)?)(?=\r?$)', 'Multiline, CultureInvariant')
+# JSON strings that hold Junos configuration (a config field, a change-log command line).
+$script:LogAnonJsonConfigStringRx = [regex]::new('"(?=(?:set|delete|deactivate|activate)\s|(?:[^"\\]|\\.)*?\\n\s*(?:set|delete|deactivate|activate)\s)(?<v>(?:[^"\\]|\\.)*)"', 'CultureInvariant')
+
+$script:LogAnonRedactValueEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $V = $M.Groups['v'].Value
+    if ($V -match '^\\?"?<REDACTED') { return $M.Value }
+    Add-LogAnonCount $script:LogAnonState.Map 'secret'
+    $Rel = $M.Groups['v'].Index - $M.Index
+    $Q = ''
+    if ($V.StartsWith('"')) { $Q = '"' } elseif ($V.StartsWith("'")) { $Q = "'" }
+    return $M.Value.Substring(0, $Rel) + $Q + '<REDACTED>' + $Q + $M.Value.Substring($Rel + $M.Groups['v'].Length)
+}
+
+function Protect-LogAnonConfigLines {
+    param([string]$Text)
+    $Out = $script:LogAnonConfigLineRx.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($M)
+        $R = Protect-AgentConfigText $M.Value
+        if ($R -cne $M.Value) { Add-LogAnonCount $script:LogAnonState.Map 'secret' }
+        return $R
+    })
+    return $Out
+}
+
+function Protect-LogAnonSecrets {
+    param([string]$Text, [hashtable]$Opt)
+    $T = $Text
+    # Known secret values (the session's passwords) first, anywhere, also in their JSON-escaped form.
+    $Secrets = @($Opt.SecretValues | Where-Object { $_ -and ([string]$_).Length -ge 4 } | ForEach-Object { [string]$_ } | Sort-Object -Property Length -Descending)
+    foreach ($Sec in $Secrets) {
+        foreach ($Form in @($Sec, (ConvertTo-LogAnonJsonEscaped $Sec)) | Select-Object -Unique) {
+            if ($T.Contains($Form)) { Add-LogAnonCount $script:LogAnonState.Map 'secret'; $T = $T.Replace($Form, '<REDACTED>') }
+        }
+    }
+    $T = $script:LogAnonPrivateKeyRx.Replace($T, '<REDACTED PRIVATE KEY>')
+    $T = $script:LogAnonJsonConfigStringRx.Replace($T, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($M)
+        $Plain = ConvertFrom-LogAnonJsonString $M.Groups['v'].Value
+        $Safe = Protect-LogAnonConfigLines $Plain
+        if ($Safe -ceq $Plain) { return $M.Value }
+        return '"' + (ConvertTo-LogAnonJsonEscaped $Safe) + '"'
+    })
+    $T = Protect-LogAnonConfigLines $T
+    $T = $script:LogAnonHashRx.Replace($T, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($M)
+        Add-LogAnonCount $script:LogAnonState.Map 'secret'
+        return '<REDACTED>'
+    })
+    foreach ($Rx in @($script:LogAnonJsonSecretRx, $script:LogAnonJsonMacSecretRx, $script:LogAnonAuthRx, $script:LogAnonAskPassRx, $script:LogAnonAtTypeRx, $script:LogAnonKvSecretRx, $script:LogAnonCliSecretRx)) {
+        $T = $Rx.Replace($T, $script:LogAnonRedactValueEval)
+    }
+    # Prefiltered: the pattern has to start at every path-like run, which is slow on a big file.
+    if ($T.IndexOf('ssh_pass_', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $T.IndexOf('ssh_askpass_', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $T.IndexOf('junos_cred_', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $T = $script:LogAnonTempCredRx.Replace($T, '<temp-credential-file>')
+    }
+    $T = $script:LogAnonBase64Rx.Replace($T, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($M)
+        $V = $M.Value
+        # Needs mixed case and digits: a long run of letters is a word or an identifier, not a blob.
+        if ($V -cmatch '[a-z]' -and $V -cmatch '[A-Z]' -and $V -match '[0-9]') { Add-LogAnonCount $script:LogAnonState.Map 'secret'; return '<REDACTED-BASE64>' }
+        return $V
+    })
+    return $T
+}
+
+# ------------------------------------------------------------------------------------------------
+# Public: anonymize one text
+# ------------------------------------------------------------------------------------------------
+
+# -Options: KeepOui ($true; DropOui = $true is the same as KeepOui = $false), AnonymizeVlanNames
+# ($false), SecretValues (strings removed wherever they appear), RegisterOnly (seeding: register
+# what is found, skip the free-text literal pass; the return value is then not meant for output).
+# Use the same options for every file of one export.
+function ConvertTo-AnonymizedText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)]$Map,
+        [hashtable]$Options = @{}
+    )
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $Opt = Get-LogAnonOptions $Options
+    $Prev = $script:LogAnonState
+    $PrevCat = $script:LogAnonCurrentCategory
+    $script:LogAnonState = @{ Map = $Map; Opt = $Opt }
+    try {
+        $T = Protect-LogAnonSecrets -Text $Text -Opt $Opt
+        $T = Invoke-LogAnonContextPasses -Text $T
+        if (-not $Opt.RegisterOnly) {
+            $Rx = Get-LogAnonLiteralRegex $Map
+            if ($Rx) { $T = $Rx.Replace($T, $script:LogAnonLiteralEval) }
+        }
+        $T = $script:LogAnonAtRx.Replace($T, $script:LogAnonAtEval)
+        foreach ($R in $script:LogAnonPathRules) {
+            $script:LogAnonCurrentCategory = $R[1]
+            $T = $R[0].Replace($T, $script:LogAnonPathEval)
+        }
+        $T = $script:LogAnonMacColonRx.Replace($T, $script:LogAnonMacEval)
+        $T = $script:LogAnonMacDotRx.Replace($T, $script:LogAnonMacEval)
+        $T = $script:LogAnonMacBareRx.Replace($T, $script:LogAnonMacBareEval)
+        $T = $script:LogAnonSerialRx.Replace($T, $script:LogAnonSerialEval)
+        $T = $script:LogAnonIPv6Rx.Replace($T, $script:LogAnonIPv6Eval)
+        $T = $script:LogAnonIPv4Rx.Replace($T, $script:LogAnonIPv4Eval)
+        $T = (Get-LogAnonFqdnRegex $Map).Replace($T, $script:LogAnonFqdnEval)
+        return $T
+    } finally {
+        $script:LogAnonState = $Prev
+        $script:LogAnonCurrentCategory = $PrevCat
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Seeding from the snapshot
+# ------------------------------------------------------------------------------------------------
+
+# Pre-registers every hostname, IP, MAC, serial, user and description the topology knows, so free-text
+# mentions are replaced even where no pattern would recognize them (a bare "uw-mor-acc01" in an error
+# message, a serial in a chassis table). -Topology: parsed nodes (any of the snapshot shapes).
+# -SnapshotJson: the snapshot's plaintext JSON (optional; scanned with the JSON field rules, which
+# reach every nested Desc/Hostname/Serial/... without walking objects in PowerShell). -Locations:
+# Configuration.json "devices" entries. -Usernames / -Hostnames: extra values (the Junos login, the
+# Windows user and computer name).
+function Register-LogAnonymizerSeed {
+    param(
+        [Parameter(Mandatory = $true)]$Map,
+        $Topology,
+        [AllowNull()][AllowEmptyString()][string]$SnapshotJson,
+        $Locations,
+        [string[]]$Usernames,
+        [string[]]$Hostnames,
+        [hashtable]$Options = @{}
+    )
+    $Opt = Get-LogAnonOptions $Options
+    $RegOpt = @{}
+    foreach ($K in $Opt.Keys) { $RegOpt[$K] = $Opt[$K] }
+    $RegOpt.RegisterOnly = $true
+    $Nodes = @()
+    if ($null -ne $Topology) { $Nodes = @(ConvertTo-AgentList $Topology) }
+
+    # Real /24s first, so no fake /24 is ever one the site really uses.
+    $AllText = [System.Text.StringBuilder]::new()
+    if ($SnapshotJson) { [void]$AllText.Append($SnapshotJson) }
+    foreach ($N in $Nodes) { [void]$AllText.Append(' ' + [string]$N.DeviceIP + ' ' + [string]$N.Gateway) }
+    foreach ($M in $script:LogAnonIPv4Rx.Matches($AllText.ToString())) {
+        $V = $M.Value
+        [void]$Map.RealSubnets.Add($V.Substring(0, $V.LastIndexOf('.')))
+    }
+    $AllText = $null
+
+    foreach ($N in $Nodes) {
+        foreach ($V in @(ConvertTo-AgentList $N.Vlans)) { if ($V.Name) { [void]$Map.VlanNames.Add([string]$V.Name) } }
+    }
+
+    $script:LogAnonPrevStateSeed = $script:LogAnonState
+    $script:LogAnonState = @{ Map = $Map; Opt = $RegOpt }
+    try {
+        # Switches first, so they get sw-0001.. in topology order.
+        foreach ($N in $Nodes) {
+            $H = [string]$N.Hostname
+            if ($H -and -not (Test-LogAnonSafeWord $H)) { [void](Get-LogAnonFieldToken -Category 'switch' -Value $H) }
+            if ($N.DeviceIP) { [void](Get-LogAnonIPv4Token -Map $Map -Ip ([string]$N.DeviceIP)) }
+        }
+        foreach ($N in $Nodes) {
+            foreach ($M in @(ConvertTo-AgentList $N.StackMembers)) { if ($M.Serial) { [void](Get-LogAnonFieldToken -Category 'serial' -Value ([string]$M.Serial)) } }
+            foreach ($C in @(ConvertTo-AgentList $N.ChassisInventory)) { if ($C.Serial) { [void](Get-LogAnonFieldToken -Category 'serial' -Value ([string]$C.Serial)) } }
+            if ($Opt.AnonymizeVlanNames) {
+                foreach ($V in @(ConvertTo-AgentList $N.Vlans)) { if ($V.Name) { [void](Get-LogAnonFieldToken -Category 'vlan' -Value ([string]$V.Name)) } }
+            }
+        }
+        foreach ($L in @(ConvertTo-AgentList $Locations)) {
+            foreach ($F in @('building', 'room', 'notes')) { if ($L.$F) { [void](Get-LogAnonFieldToken -Category 'location' -Value ([string]$L.$F)) } }
+            if ($L.key) {
+                $Kt = [string]$L.keyType
+                $Cat = 'host'
+                if ($Kt -eq 'serial') { $Cat = 'serial' }
+                [void](Get-LogAnonFieldToken -Category $Cat -Value ([string]$L.key))
+            }
+        }
+        foreach ($U in @($Usernames | Where-Object { $_ })) { [void](Get-LogAnonFieldToken -Category 'user' -Value ([string]$U)) }
+        foreach ($H in @($Hostnames | Where-Object { $_ })) { [void](Get-LogAnonFieldToken -Category 'host' -Value ([string]$H)) }
+    } finally {
+        $script:LogAnonState = $script:LogAnonPrevStateSeed
+    }
+
+    # Config text (descriptions, SNMP location, login users, domain-name) and the whole snapshot JSON.
+    foreach ($N in $Nodes) {
+        if ($N.Configuration) { [void](ConvertTo-AnonymizedText -Text ([string]$N.Configuration) -Map $Map -Options $RegOpt) }
+    }
+    if ($SnapshotJson) { [void](ConvertTo-AnonymizedText -Text $SnapshotJson -Map $Map -Options $RegOpt) }
+    # A snapshot is noise in the replacement counts of the export itself.
+    $Map.Counts.Clear()
+}
+
+# ------------------------------------------------------------------------------------------------
+# Leak check
+# ------------------------------------------------------------------------------------------------
+
+# Scans anonymized output for anything that should not be there: a real value the map knows (every
+# value that was promised to be replaced in free text), an IPv4/IPv6/MAC-shaped string that is neither
+# a pseudonym nor in the kept set, a known secret value, or a secret pattern. -Texts: name -> text.
+# Returns @{ Total; ByCategory (hashtable); Findings (list of @{ File; Line; Category; Hint }) }.
+# A finding's Hint is masked (first and last character) so the report itself leaks little.
+function Test-AnonymizedOutput {
+    param([Parameter(Mandatory = $true)]$Map, [Parameter(Mandatory = $true)][hashtable]$Texts, [string[]]$SecretValues, [int]$MaxFindings = 200)
+    $Findings = [System.Collections.Generic.List[object]]::new()
+    $ByCat = @{}
+    $Long = @($Map.Literals.Keys | Where-Object { $_.Length -ge 6 })
+    $Short = @($Map.Literals.Keys | Where-Object { $_.Length -lt 6 })
+    $LongRx = $null; $ShortRx = $null
+    if ($Long.Count -gt 0) { $LongRx = [regex]::new('(?<![A-Za-z0-9])(?:' + (ConvertTo-LogAnonTriePattern -Words $Long) + ')(?![A-Za-z0-9])', 'IgnoreCase, CultureInvariant') }
+    if ($Short.Count -gt 0) { $ShortRx = [regex]::new('(?<![A-Za-z0-9-])(?:' + (ConvertTo-LogAnonTriePattern -Words $Short) + ')(?![A-Za-z0-9-])', 'IgnoreCase, CultureInvariant') }
+    $SecretRx = @(
+        @([regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s"<]', 'CultureInvariant'), 'secret-hash'),
+        @([regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY', 'CultureInvariant'), 'secret-key'),
+        @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|EncryptionPassword|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
+        @([regex]::new('(?:^|["''\s])set\s[^\r\n]*?\b(?:secret|encrypted-password|authentication-key|community|pre-shared-key|simple-password|key-string)\s+(?!\\?"<REDACTED)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
+        @([regex]::new('\bAuthorization[ \t]*[:=][ \t]*(?:Basic|Bearer)[ \t]+(?!<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-header')
+    )
+    $SecretList = @($SecretValues | Where-Object { $_ -and ([string]$_).Length -ge 4 } | ForEach-Object { [string]$_ })
+
+    $Add = {
+        param($File, $Text, $Index, $Category, $Value)
+        if ($ByCat.ContainsKey($Category)) { $ByCat[$Category]++ } else { $ByCat[$Category] = 1 }
+        if ($Findings.Count -ge $MaxFindings) { return }
+        $Line = [regex]::Matches($Text.Substring(0, $Index), "`n").Count + 1
+        $Hint = '*'
+        if ($Value.Length -ge 3) { $Hint = $Value.Substring(0, 1) + ('*' * [math]::Min(8, $Value.Length - 2)) + $Value.Substring($Value.Length - 1) }
+        $Findings.Add([ordered]@{ File = $File; Line = $Line; Category = $Category; Hint = $Hint })
+    }
+
+    foreach ($Name in @($Texts.Keys)) {
+        $Text = [string]$Texts[$Name]
+        if (-not $Text) { continue }
+        foreach ($Rx in @($LongRx, $ShortRx)) {
+            if (-not $Rx) { continue }
+            foreach ($M in $Rx.Matches($Text)) { if (-not $Map.Issued.Contains($M.Value)) { & $Add $Name $Text $M.Index 'known-value' $M.Value } }
+        }
+        foreach ($M in $script:LogAnonIPv4Rx.Matches($Text)) {
+            if (-not $Map.Issued.Contains($M.Value) -and -not (Test-LogAnonSafeIPv4 $M.Value)) { & $Add $Name $Text $M.Index 'ipv4' $M.Value }
+        }
+        foreach ($Rx in @($script:LogAnonMacColonRx, $script:LogAnonMacDotRx)) {
+            foreach ($M in $Rx.Matches($Text)) {
+                if ($Map.Issued.Contains($M.Value)) { continue }
+                $Hex = ($M.Value -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+                if ($Hex -eq '000000000000' -or $Hex -eq 'ffffffffffff' -or $Hex.StartsWith('0180c2') -or $Hex.StartsWith('01005e') -or $Hex.StartsWith('3333')) { continue }
+                & $Add $Name $Text $M.Index 'mac' $M.Value
+            }
+        }
+        foreach ($M in $script:LogAnonIPv6Rx.Matches($Text)) {
+            if ($Map.Issued.Contains($M.Value)) { continue }
+            $Probe = New-LogPseudonymMap
+            if ((Get-LogAnonIPv6Token -Map $Probe -Text $M.Value) -cne $M.Value) { & $Add $Name $Text $M.Index 'ipv6' $M.Value }
+        }
+        foreach ($R in $SecretRx) {
+            foreach ($M in $R[0].Matches($Text)) { & $Add $Name $Text $M.Index $R[1] $M.Value }
+        }
+        foreach ($Sec in $SecretList) {
+            $I = $Text.IndexOf($Sec)
+            while ($I -ge 0) { & $Add $Name $Text $I 'secret-value' $Sec; $I = $Text.IndexOf($Sec, $I + 1) }
+        }
+    }
+    $Total = 0
+    foreach ($K in $ByCat.Keys) { $Total += $ByCat[$K] }
+    return @{ Total = $Total; ByCategory = $ByCat; Findings = $Findings }
+}
+
+# ------------------------------------------------------------------------------------------------
+# The map file
+# ------------------------------------------------------------------------------------------------
+
+# Writes pseudonym -> real as JSON, encrypted with -Password when one is given (TopologyCrypto
+# envelope, format PSNetworkMapper-EncryptedAnonMap; lib\Protect-MapperFile.ps1 -Decrypt opens it).
+# Returns the path written (".enc" appended when encrypted).
+function Save-LogPseudonymMap {
+    param([Parameter(Mandatory = $true)]$Map, [Parameter(Mandatory = $true)][string]$Path, [AllowNull()][AllowEmptyString()][string]$Password, [hashtable]$Info = @{})
+    $Doc = [ordered]@{
+        format  = $Map.Format
+        version = 1
+        warning = 'DO NOT UPLOAD OR SHARE THIS FILE. It maps every pseudonym in the anonymized export back to the real hostname, IP, MAC, serial, user name and description.'
+        created = (Get-Date).ToUniversalTime().ToString('o')
+        info    = $Info
+        entries = @($Map.Entries)
+    }
+    $Json = ConvertTo-AgentJson $Doc
+    $Dir = Split-Path -Parent $Path
+    if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    if ($Password) {
+        $Salt = New-Object byte[] 16
+        $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        $Rng.GetBytes($Salt)
+        $Rng.Dispose()
+        $Iter = Get-TopologyPbkdf2Iterations
+        $Keys = Get-TopologyKeyMaterial -Password $Password -Salt $Salt -Iterations $Iter
+        $Env = Protect-TopologyPayload -PlainJson $Json -EncKey $Keys.EncKey -MacKey $Keys.MacKey -Salt $Salt -Iterations $Iter -Format 'PSNetworkMapper-EncryptedAnonMap'
+        if (-not $Path.EndsWith('.enc')) { $Path = $Path + '.enc' }
+        Set-FileContentAtomic -DestinationPath $Path -Content (ConvertTo-AgentJson $Env) -Encoding utf8
+    } else {
+        Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
+    }
+    return $Path
+}
+
+# ------------------------------------------------------------------------------------------------
+# The export: collect logs, anonymize, leak-check, zip + README, map file
+# ------------------------------------------------------------------------------------------------
+
+$script:LogAnonTextExtensions = @('.log', '.txt', '.json', '.jsonl', '.md', '.csv', '.xml', '.cfg', '.conf')
+
+# "24h", "7d", "90m", or a date/time ("2026-12-01", "2026-12-01 14:00").
+function ConvertTo-LogAnonSince {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $T = $Text.Trim()
+    if ($T -match '^([0-9]+)\s*([mhd])$') {
+        $N = [int]$Matches[1]
+        switch ($Matches[2]) { 'm' { return (Get-Date).AddMinutes(-$N) } 'h' { return (Get-Date).AddHours(-$N) } 'd' { return (Get-Date).AddDays(-$N) } }
+    }
+    $D = [datetime]::MinValue
+    if ([datetime]::TryParse($T, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$D)) { return $D }
+    if ([datetime]::TryParse($T, [ref]$D)) { return $D }
+    throw "-Since '$Text' is not a date (2026-12-01, '2026-12-01 14:00') or an age (90m, 24h, 7d)."
+}
+
+# Shared read: the server may be appending to Mapper_Debug.log while it is copied.
+function Read-LogAnonFile {
+    param([string]$Path)
+    $Fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $Sr = [System.IO.StreamReader]::new($Fs, [System.Text.Encoding]::UTF8, $true)
+        try { return $Sr.ReadToEnd() } finally { $Sr.Dispose() }
+    } finally { $Fs.Dispose() }
+}
+
+# Drops the lines of a timestamped log ("[yyyy-MM-dd HH:mm:ss] ...") older than -Since. A log with no
+# full-date stamps is returned whole.
+function Select-LogAnonLinesSince {
+    param([string]$Text, [datetime]$Since)
+    $Stamps = [regex]::Matches($Text, '(?m)^\[([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})\]')
+    if ($Stamps.Count -eq 0) { return $Text }
+    foreach ($M in $Stamps) {
+        $D = [datetime]::MinValue
+        if ([datetime]::TryParseExact($M.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$D) -and $D -ge $Since) {
+            return $Text.Substring($M.Index)
+        }
+    }
+    return ''
+}
+
+# Returns a list of @{ Path; Entry; Note } - Entry is the (not yet anonymized) path inside the export.
+function Get-LogAnonInputFiles {
+    param(
+        [string[]]$Path, [int]$Last, $Since, [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [string]$DebugLogPath, [string]$SnapshotDir, [string]$ChangeLogDir, [string]$DumpDir,
+        [System.Collections.Generic.List[string]]$Notes
+    )
+    $Out = [System.Collections.Generic.List[object]]::new()
+    $Sources = [System.Collections.Generic.List[object]]::new()
+    $Root = (Resolve-AgentUserPath $ProjectRoot).TrimEnd('\', '/')
+    if ($Path -and $Path.Count -gt 0) {
+        foreach ($P in $Path) {
+            # A relative path means the project folder (RawDumps, Mapper_Debug.log) when it exists
+            # there, whatever folder the server was started from; else the current folder.
+            $Full = Resolve-AgentUserPath $P
+            if (-not [System.IO.Path]::IsPathRooted($P) -and (Test-Path -LiteralPath (Join-Path $Root $P))) { $Full = Join-Path $Root $P }
+            if (-not (Test-Path -LiteralPath $Full)) { $Notes.Add("Not found: $P"); continue }
+            $Item = Get-Item -LiteralPath $Full
+            if ($Item.PSIsContainer) { $Sources.Add(@{ Dir = $Item.FullName; Prefix = $Item.Name; Newest = $Last }) }
+            else { $Sources.Add(@{ File = $Item.FullName; Entry = $Item.Name }) }
+        }
+    } else {
+        if (-not $SnapshotDir) { $SnapshotDir = Join-Path $Root 'Network_Maps' }
+        if (-not $DebugLogPath) { $DebugLogPath = Join-Path $Root 'Mapper_Debug.log' }
+        if (-not $ChangeLogDir) { $ChangeLogDir = Join-Path $Root 'ChangeLog' }
+        if (-not $DumpDir) { $DumpDir = Join-Path $Root 'AgentDumps' }
+        $Sources.Add(@{ File = $DebugLogPath; Entry = 'Mapper_Debug.log'; Optional = $true })
+        $Sources.Add(@{ File = (Join-Path $SnapshotDir 'ScanNetwork_Debug.log'); Entry = 'Network_Maps/ScanNetwork_Debug.log'; Optional = $true })
+        $Sources.Add(@{ Dir = (Join-Path $Root 'RawDumps'); Prefix = 'RawDumps'; Newest = $Last; Optional = $true })
+        $Sources.Add(@{ Dir = (Join-Path $SnapshotDir 'RawDumps'); Prefix = 'Network_Maps/RawDumps'; Newest = $Last; Optional = $true })
+        $Sources.Add(@{ Dir = $ChangeLogDir; Prefix = 'ChangeLog'; Newest = $Last; Optional = $true })
+        # Only the newest dump: older ones are usually superseded, and each can be megabytes.
+        $Sources.Add(@{ Dir = $DumpDir; Prefix = 'AgentDumps'; Newest = 1; Optional = $true })
+    }
+    foreach ($S in $Sources) {
+        $Files = @()
+        if ($S.File) {
+            if (-not (Test-Path -LiteralPath $S.File -PathType Leaf)) { if (-not $S.Optional) { $Notes.Add("Not found: $($S.File)") }; continue }
+            $Files = @(@{ Item = (Get-Item -LiteralPath $S.File); Entry = $S.Entry })
+        } else {
+            if (-not (Test-Path -LiteralPath $S.Dir -PathType Container)) { continue }
+            $All = @(Get-ChildItem -LiteralPath $S.Dir -File -Recurse | Sort-Object -Property LastWriteTime -Descending)
+            if ($S.Newest -gt 0) { $All = @($All | Select-Object -First $S.Newest) }
+            $Base = (Get-Item -LiteralPath $S.Dir).FullName.TrimEnd('\', '/')
+            $Files = foreach ($F in $All) { @{ Item = $F; Entry = ($S.Prefix + '/' + $F.FullName.Substring($Base.Length + 1).Replace('\', '/')) } }
+        }
+        foreach ($F in @($Files)) {
+            $I = $F.Item
+            $Ext = $I.Extension.ToLowerInvariant()
+            if ($I.Name -match '^map_.*\.json(\.enc)?$' -or $I.FullName -match '[\\/]AnonymizedLogs[\\/]') { $Notes.Add("Skipped (an anonymization output): $($F.Entry)"); continue }
+            if ($script:LogAnonTextExtensions -notcontains $Ext) { $Notes.Add("Skipped (not a text log): $($F.Entry)"); continue }
+            if ($I.Length -gt 200MB) { $Notes.Add("Skipped (over 200 MB): $($F.Entry)"); continue }
+            if ($null -ne $Since -and $I.LastWriteTime -lt $Since) { continue }
+            $Out.Add(@{ Path = $I.FullName; Entry = $F.Entry })
+        }
+    }
+    return , $Out
+}
+
+# Reads the newest snapshot as (plaintext JSON, parsed topology). -GetPassword: scriptblock, called
+# only for an encrypted snapshot.
+function Read-LogAnonSnapshotSeed {
+    param([Parameter(Mandatory = $true)][string]$SnapshotDir, [scriptblock]$GetPassword)
+    $Files = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)
+    if ($Files.Count -eq 0) { return $null }
+    $F = $Files[0]
+    $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $F.FullName), [System.Text.Encoding]::UTF8)
+    $Parsed = ConvertFrom-AgentJsonText -Text $Text
+    if ($Parsed.format -is [string] -and $Parsed.format -match '^PSNetworkMapper-Encrypted') {
+        if (-not $GetPassword) { throw "$($F.Name) is encrypted and no password is available." }
+        $Text = Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
+        $Parsed = ConvertFrom-AgentJsonText -Text $Text
+    }
+    $Topology = $Parsed.Topology
+    if ($null -eq $Topology -and ($Parsed -is [System.Collections.IEnumerable]) -and -not ($Parsed -is [System.Collections.IDictionary])) { $Topology = $Parsed }
+    return @{ Name = $F.Name; Json = $Text; Topology = @(ConvertTo-AgentList $Topology) }
+}
+
+# Configuration.json(.enc): locations, the Junos login name and password (the latter only to be
+# removed from the logs and checked for afterwards).
+function Read-LogAnonConfigSeed {
+    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
+    $Parsed = ConvertFrom-AgentJsonText -Text $Text
+    if ($Parsed.format -is [string] -and $Parsed.format -match '^PSNetworkMapper-Encrypted') {
+        if (-not $GetPassword) { throw "$Path is encrypted and no password is available." }
+        $Parsed = ConvertFrom-AgentJsonText -Text (Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedConfig'))
+    }
+    return @{ Locations = @(ConvertTo-AgentLocationList $Parsed.devices); Username = [string]$Parsed.credentials.username; Password = [string]$Parsed.credentials.password }
+}
+
+function Get-LogAnonReadme {
+    param($Map, [hashtable]$Info, $Entries, $Leaks, [hashtable]$Counts)
+    $Lines = [System.Collections.Generic.List[string]]::new()
+    $Lines.Add('PS_NetworkMapper - anonymized log export')
+    $Lines.Add('========================================')
+    $Lines.Add("Created (UTC): $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'))")
+    $Lines.Add("Files: $(@($Entries).Count)   Seeded from snapshot: $($Info.Seeded)   MAC vendor (OUI) kept: $($Info.KeepOui)   VLAN names anonymized: $($Info.AnonymizeVlanNames)")
+    $Lines.Add('')
+    $Lines.Add('Pseudonyms are consistent: the same real value is the same token in every file of this export,')
+    $Lines.Add('so "sw-0003" in one file is the same switch as "sw-0003" in another.')
+    $Lines.Add('')
+    $Lines.Add('What was replaced:')
+    $Lines.Add('  IPv4 addresses   -> 198.18.x.y (RFC 2544 range). Each real /24 has its own fake /24 and the last')
+    $Lines.Add('                      octet is kept, so same-subnet and ".1 gateway" relationships survive.')
+    $Lines.Add('                      Kept as-is: 0.0.0.0, 127.x, 169.254.x, multicast, 255.255.255.255, netmasks.')
+    $Lines.Add('  IPv6 addresses   -> 2001:db8:<n>::<m> (one fake /64 per real /64); link-local -> fe80::<m>.')
+    $Lines.Add('  MAC addresses    -> same notation; vendor prefix (OUI) kept unless -DropOui, rest is a counter.')
+    $Lines.Add('  Host names       -> sw-NNNN (switches in the crawl snapshot), host-NNNN (anything else),')
+    $Lines.Add('                      domain suffixes -> domN.example; e-mail addresses -> USER-NNNN@domN.example.')
+    $Lines.Add('  User names       -> USER-NNNN (dot1x users, LastConfiguredBy, commit "by", login user, ssh')
+    $Lines.Add('                      user@host and -l, Windows profile paths C:\Users\USER-NNNN). root/admin are kept.')
+    $Lines.Add('  Serial numbers   -> SERIAL-NNNN.')
+    $Lines.Add('  Descriptions     -> DESC-NNNN (port/interface/LLDP descriptions). Hardware/model descriptions are kept.')
+    $Lines.Add('  Locations        -> LOC-NNNN (SNMP location/contact, building, room, notes); lat/lng -> 0.')
+    $Lines.Add('  Secrets          -> <REDACTED>: $9$/$1$/$5$/$6$/$8$ hashes, secret/community/key/password values,')
+    $Lines.Add('                      encryption envelope fields, Authorization headers, askpass/credential temp files.')
+    $Lines.Add('Kept on purpose: interface names (ge-0/0/1, ae0, irb.100), VLAN IDs, Junos versions, models, timestamps,')
+    $Lines.Add('error messages and stack traces' + $(if ($Info.AnonymizeVlanNames) { '.' } else { ', VLAN names.' }))
+    $Lines.Add('')
+    $CountText = (@($Counts.Keys | Sort-Object | ForEach-Object { "$_=$($Counts[$_])" }) -join ', ')
+    if (-not $CountText) { $CountText = '(nothing)' }
+    $Lines.Add("Replacements made in this export: $CountText")
+    $LeakText = 'no findings'
+    if ($Leaks.Total -gt 0) { $LeakText = "$($Leaks.Total) finding(s) - EXPORTED ANYWAY WITH -Force: " + (@($Leaks.ByCategory.Keys | Sort-Object | ForEach-Object { "$_=$($Leaks.ByCategory[$_])" }) -join ', ') }
+    $Lines.Add("Leak check (known real values, unmapped IP/MAC-shaped strings, secret patterns): $LeakText")
+    $Lines.Add('')
+    $Lines.Add('The pseudonym-to-real mapping is NOT in this archive; it stays with the person who made the export.')
+    $Lines.Add('Anonymized does not mean public: the topology shape, device counts, models, versions, timings and')
+    $Lines.Add('error text remain. Share it where you would share internal technical data, not more widely.')
+    $Lines.Add('')
+    $Lines.Add('Files:')
+    foreach ($E in $Entries) { $Lines.Add("  $($E.Name)  ($([math]::Max(1, [math]::Round($E.Bytes / 1KB))) KB)") }
+    return ($Lines -join "`r`n") + "`r`n"
+}
+
+function Write-LogAnonZip {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Entries)
+    Add-Type -AssemblyName System.IO.Compression
+    $Tmp = $Path + '.tmp'
+    $Fs = [System.IO.File]::Open($Tmp, [System.IO.FileMode]::Create)
+    try {
+        $Za = [System.IO.Compression.ZipArchive]::new($Fs, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($E in $Entries) {
+                $Z = $Za.CreateEntry($E.Name, [System.IO.Compression.CompressionLevel]::Optimal)
+                $W = [System.IO.StreamWriter]::new($Z.Open(), [System.Text.UTF8Encoding]::new($false))
+                try { $W.Write($E.Text) } finally { $W.Dispose() }
+            }
+        } finally { $Za.Dispose() }
+    } finally { $Fs.Dispose() }
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    Move-Item -LiteralPath $Tmp -Destination $Path
+}
+
+# Anonymizes logs into a zip (or a folder) plus README.txt, writes the map separately and refuses to
+# write anything when the leak check finds something (unless -Force). Returns @{ Ok; Error; OutPath;
+# MapPath; Files; Counts; Leaks; Seeded; Notes }. Progress goes to Write-Host; passwords are never
+# printed. -Password reads an encrypted snapshot/config and encrypts the map; -SecretValues are
+# removed wherever they appear (the session's passwords) and checked for afterwards.
+function Invoke-LogAnonymizerExport {
+    [CmdletBinding()]
+    param(
+        [string[]]$Path,
+        [string]$Since,
+        [int]$Last = 0,
+        [string]$OutFile,
+        [bool]$KeepOui = $true,
+        [switch]$AnonymizeVlanNames,
+        [switch]$NoSeed,
+        [switch]$Force,
+        [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [string]$DebugLogPath,
+        [string]$SnapshotDir,
+        [string]$ChangeLogDir,
+        [string]$DumpDir,
+        [string]$ConfigFile,
+        $Locations,
+        [string[]]$Usernames,
+        [string[]]$Hostnames,
+        [string[]]$SecretValues,
+        [AllowNull()][AllowEmptyString()][string]$Password,
+        [AllowNull()][AllowEmptyString()][string]$ConfigPassword,
+        [string]$MapFile,
+        [switch]$NoPrompt
+    )
+    $Res = @{ Ok = $false; Error = $null; OutPath = $null; MapPath = $null; Files = @(); Counts = @{}; Leaks = $null; Seeded = $false; Notes = @() }
+    $Notes = [System.Collections.Generic.List[string]]::new()
+    $PwState = @{ Value = $Password; NoPrompt = [bool]$NoPrompt }
+    $GetPassword = {
+        if ([string]::IsNullOrEmpty($PwState.Value)) {
+            if ($PwState.NoPrompt) { throw 'it is encrypted and no encryption password is available in this session' }
+            $Secure = Read-Host -Prompt 'Enter encryption password (to read the snapshot for seeding; Enter to skip)' -AsSecureString
+            $Plain = [System.Net.NetworkCredential]::new('', $Secure).Password
+            if ([string]::IsNullOrEmpty($Plain)) { $PwState.NoPrompt = $true; throw 'no password given' }
+            $PwState.Value = $Plain
+        }
+        return $PwState.Value
+    }
+    $GetConfigPassword = { if (-not [string]::IsNullOrEmpty($ConfigPassword)) { return $ConfigPassword }; return (& $GetPassword) }
+
+    $ProjectRoot = Resolve-AgentUserPath $ProjectRoot
+    if (-not $SnapshotDir) { $SnapshotDir = Join-Path $ProjectRoot 'Network_Maps' }
+    $SnapshotDir = Resolve-AgentUserPath $SnapshotDir
+    $SinceDate = ConvertTo-LogAnonSince $Since
+    $Opt = @{ KeepOui = $KeepOui; AnonymizeVlanNames = [bool]$AnonymizeVlanNames; SecretValues = @() }
+    $Secrets = [System.Collections.Generic.List[string]]::new()
+    foreach ($S in @($SecretValues) + @($Password, $ConfigPassword)) { if ($S -and -not $Secrets.Contains([string]$S)) { $Secrets.Add([string]$S) } }
+
+    $Inputs = Get-LogAnonInputFiles -Path $Path -Last $Last -Since $SinceDate -ProjectRoot $ProjectRoot -DebugLogPath $DebugLogPath -SnapshotDir $SnapshotDir -ChangeLogDir $ChangeLogDir -DumpDir $DumpDir -Notes $Notes
+    foreach ($N in $Notes) { Write-Host "  $N" -ForegroundColor DarkGray }
+    if ($Inputs.Count -eq 0) { $Res.Error = 'Nothing to export: no log files found (Mapper_Debug.log, RawDumps, ChangeLog, AgentDumps). Pass -Path to choose files.'; $Res.Notes = @($Notes); return $Res }
+
+    $Map = New-LogPseudonymMap
+    $UserSeeds = [System.Collections.Generic.List[string]]::new()
+    foreach ($U in @($Usernames) + @([Environment]::UserName)) { if ($U) { $UserSeeds.Add([string]$U) } }
+    $HostSeeds = [System.Collections.Generic.List[string]]::new()
+    foreach ($H in @($Hostnames) + @($env:COMPUTERNAME, $env:USERDOMAIN)) { if ($H) { $HostSeeds.Add([string]$H) } }
+    $LocationList = @()
+    if ($null -ne $Locations) { $LocationList = @(ConvertTo-AgentLocationList $Locations) }
+    $SnapName = $null
+    if (-not $NoSeed) {
+        if ($ConfigFile) {
+            try {
+                $Cfg = Read-LogAnonConfigSeed -Path (Resolve-AgentUserPath $ConfigFile) -GetPassword $GetConfigPassword
+                if ($Cfg.Locations.Count -gt 0) { $LocationList = $Cfg.Locations }
+                if ($Cfg.Username) { $UserSeeds.Add($Cfg.Username) }
+                if ($Cfg.Password -and -not $Secrets.Contains($Cfg.Password)) { $Secrets.Add($Cfg.Password) }
+            } catch { Write-Warning "Configuration not used for seeding ($ConfigFile): $_" }
+        }
+        try {
+            Write-Host 'Reading the newest snapshot to seed known names ...' -ForegroundColor Cyan
+            $Snap = Read-LogAnonSnapshotSeed -SnapshotDir $SnapshotDir -GetPassword $GetPassword
+            if ($Snap) {
+                Register-LogAnonymizerSeed -Map $Map -Topology $Snap.Topology -SnapshotJson $Snap.Json -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+                $SnapName = $Snap.Name
+                $Res.Seeded = $true
+                $Snap = $null
+            } else {
+                Write-Warning "No snapshot in $SnapshotDir - names that no pattern recognizes (a bare switch name in free text) may be missed. The leak check still runs."
+                Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+            }
+        } catch {
+            Write-Warning "Snapshot not used for seeding: $_. Names that no pattern recognizes may be missed; the leak check still runs."
+            Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+        }
+    } else {
+        Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+    }
+    $Opt.SecretValues = @($Secrets)
+
+    # Pass 1 registers what each file reveals (a user named after "user:" in one file is then caught
+    # bare in another); pass 2 writes. Without it the result would depend on the file order.
+    Write-Host "Anonymizing $($Inputs.Count) file(s) ..." -ForegroundColor Cyan
+    $Texts = [System.Collections.Generic.List[object]]::new()
+    foreach ($In in $Inputs) {
+        $Raw = Read-LogAnonFile -Path $In.Path
+        if ($null -ne $SinceDate -and $In.Entry -match '\.log$') { $Raw = Select-LogAnonLinesSince -Text $Raw -Since $SinceDate }
+        if ([string]::IsNullOrEmpty($Raw)) { continue }
+        $Texts.Add(@{ Entry = $In.Entry; Raw = $Raw })
+    }
+    if ($Texts.Count -eq 0) { $Res.Error = 'Nothing to export: every selected file is empty (or older than -Since).'; $Res.Notes = @($Notes); return $Res }
+    $RegOpt = @{}; foreach ($K in $Opt.Keys) { $RegOpt[$K] = $Opt[$K] }; $RegOpt.RegisterOnly = $true
+    foreach ($X in $Texts) { [void](ConvertTo-AnonymizedText -Text $X.Raw -Map $Map -Options $RegOpt); [void](ConvertTo-AnonymizedText -Text $X.Entry -Map $Map -Options $RegOpt) }
+    $Map.Counts.Clear()
+    $Entries = [System.Collections.Generic.List[object]]::new()
+    $Names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $CheckTexts = @{}
+    foreach ($X in $Texts) {
+        $Safe = ConvertTo-AnonymizedText -Text $X.Raw -Map $Map -Options $Opt
+        $Name = (ConvertTo-AnonymizedText -Text $X.Entry -Map $Map -Options $Opt) -replace '[<>:"|?*]', '_'
+        $Base = $Name; $N = 2
+        while (-not $Names.Add($Name)) { $Name = $Base + "_$N"; $N++ }
+        $Entries.Add(@{ Name = $Name; Text = $Safe; Bytes = [System.Text.Encoding]::UTF8.GetByteCount($Safe) })
+        $CheckTexts[$Name] = $Safe
+        $X.Raw = $null
+    }
+    $CheckTexts['(file names)'] = (@($Entries | ForEach-Object { $_.Name }) -join "`n")
+    $Counts = @{}; foreach ($K in $Map.Counts.Keys) { $Counts[$K] = $Map.Counts[$K] }
+    $Res.Counts = $Counts
+
+    Write-Host 'Leak check ...' -ForegroundColor Cyan
+    $Leaks = Test-AnonymizedOutput -Map $Map -Texts $CheckTexts -SecretValues @($Secrets)
+    $Res.Leaks = $Leaks
+    $Res.Files = @($Entries | ForEach-Object { $_.Name })
+    $Res.Notes = @($Notes)
+    if ($Leaks.Total -gt 0) {
+        Write-Host "LEAK CHECK: $($Leaks.Total) possible leak(s) in the anonymized output:" -ForegroundColor Red
+        foreach ($F in ($Leaks.Findings | Select-Object -First 25)) { Write-Host ("  {0} line {1}: {2} ({3})" -f $F.File, $F.Line, $F.Category, $F.Hint) -ForegroundColor Red }
+        if (-not $Force) {
+            $Res.Error = "Leak check found $($Leaks.Total) possible leak(s); nothing was written. Review the lines above (or run again with -Force to export anyway and review the output yourself before sharing)."
+            return $Res
+        }
+        Write-Host 'Exporting anyway (-Force). REVIEW THE OUTPUT BEFORE SHARING IT.' -ForegroundColor Red
+    }
+
+    $Stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $OutDir = Join-Path $ProjectRoot 'AnonymizedLogs'
+    $AsZip = $true
+    if ($OutFile) {
+        $OutFile = Resolve-AgentUserPath $OutFile
+        if (-not $OutFile.EndsWith('.zip', [System.StringComparison]::OrdinalIgnoreCase)) { $AsZip = $false }
+    } else {
+        $OutFile = Join-Path $OutDir "anon_$Stamp.zip"
+    }
+    if (-not $MapFile) {
+        $MapDir = $OutDir
+        if (-not $AsZip) {
+            # Never inside the folder that is about to be shared.
+            $Full = [System.IO.Path]::GetFullPath($OutFile).TrimEnd('\', '/')
+            $MapFull = [System.IO.Path]::GetFullPath($MapDir).TrimEnd('\', '/')
+            if ($MapFull -eq $Full -or $MapFull.StartsWith($Full + [System.IO.Path]::DirectorySeparatorChar)) { $MapDir = Split-Path -Parent $Full }
+        }
+        $MapFile = Join-Path $MapDir "map_$Stamp.json"
+    } else { $MapFile = Resolve-AgentUserPath $MapFile }
+
+    $Info = @{ Seeded = [bool]$Res.Seeded; KeepOui = [bool]$KeepOui; AnonymizeVlanNames = [bool]$AnonymizeVlanNames }
+    $Readme = Get-LogAnonReadme -Map $Map -Info $Info -Entries $Entries -Leaks $Leaks -Counts $Counts
+    $All = @($Entries) + @(@{ Name = 'README.txt'; Text = $Readme; Bytes = $Readme.Length })
+    if ($AsZip) {
+        $Dir = Split-Path -Parent $OutFile
+        if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+        Write-LogAnonZip -Path $OutFile -Entries $All
+    } else {
+        foreach ($E in $All) {
+            $Target = Join-Path $OutFile ($E.Name -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+            $TDir = Split-Path -Parent $Target
+            if (-not (Test-Path -LiteralPath $TDir)) { New-Item -ItemType Directory -Path $TDir -Force | Out-Null }
+            [System.IO.File]::WriteAllText($Target, $E.Text, [System.Text.UTF8Encoding]::new($false))
+        }
+    }
+    $MapPw = $PwState.Value
+    if (-not $MapPw) { $MapPw = $ConfigPassword }
+    $MapInfo = [ordered]@{ export = [System.IO.Path]::GetFileName($OutFile); snapshot = $SnapName; keepOui = [bool]$KeepOui; anonymizeVlanNames = [bool]$AnonymizeVlanNames }
+    $MapFile = Save-LogPseudonymMap -Map $Map -Path $MapFile -Password $MapPw -Info $MapInfo
+    $Res.OutPath = (Resolve-Path -LiteralPath $OutFile).ProviderPath
+    $Res.MapPath = (Resolve-Path -LiteralPath $MapFile).ProviderPath
+    $Res.Ok = $true
+
+    $CountText = (@($Counts.Keys | Sort-Object | ForEach-Object { "$_=$($Counts[$_])" }) -join ', ')
+    if (-not $CountText) { $CountText = '(nothing)' }
+    Write-Host "Replaced: $CountText" -ForegroundColor White
+    if ($Leaks.Total -eq 0) { Write-Host 'Leak check: no findings.' -ForegroundColor Green }
+    Write-Host "Anonymized export ($($Entries.Count) file(s) + README.txt):" -ForegroundColor Green
+    Write-Host $Res.OutPath
+    $Enc = 'plaintext'
+    if ($MapPw) { $Enc = 'encrypted with the session password' }
+    Write-Host "Pseudonym map ($Enc) - DO NOT UPLOAD OR SHARE IT, it turns every pseudonym back into the real value:" -ForegroundColor Yellow
+    Write-Host $Res.MapPath
+    Write-Host 'Anonymized is not public: topology shape, models, versions and error text remain. Skim the export before you share it.' -ForegroundColor DarkGray
+    return $Res
+}
+
+# The console's `anonymize` command. -Session as for Invoke-AgentConsoleCommand (ProjectRoot,
+# DebugLogPath, SnapshotDir, DumpDir, ChangeLogDir, Locations, Password, ConfigPassword,
+# JunosUsername, JunosPassword, NoPrompt).
+function Invoke-LogAnonymizerConsoleCommand {
+    param([hashtable]$Parameters = @{}, [hashtable]$Session = @{})
+    $P = $Parameters
+    $Root = [string]$Session.ProjectRoot
+    if (-not $Root -and $Session.SnapshotDir) { $Root = Split-Path -Parent (Resolve-AgentUserPath ([string]$Session.SnapshotDir)) }
+    if (-not $Root -and $Session.DebugLogPath) { $Root = Split-Path -Parent ([string]$Session.DebugLogPath) }
+    if (-not $Root) { $Root = (Get-Location).ProviderPath }
+    $A = @{ ProjectRoot = $Root; NoPrompt = [bool]$Session.NoPrompt }
+    foreach ($K in @('Path', 'Since', 'Last', 'OutFile', 'MapFile', 'SnapshotDir')) { if ($P.ContainsKey($K)) { $A[$K] = $P[$K] } }
+    if (-not $A.ContainsKey('SnapshotDir') -and $Session.SnapshotDir) { $A.SnapshotDir = [string]$Session.SnapshotDir }
+    $Keep = $true
+    if ($P.ContainsKey('KeepOui')) { $Keep = [bool]$P.KeepOui }
+    if ($P.ContainsKey('DropOui') -and $P.DropOui) { $Keep = $false }
+    $A.KeepOui = $Keep
+    foreach ($K in @('AnonymizeVlanNames', 'NoSeed', 'Force')) { if ($P.ContainsKey($K) -and $P[$K]) { $A[$K] = $true } }
+    if ($Session.DebugLogPath) { $A.DebugLogPath = [string]$Session.DebugLogPath }
+    if ($Session.ChangeLogDir) { $A.ChangeLogDir = [string]$Session.ChangeLogDir }
+    if ($Session.DumpDir) { $A.DumpDir = [string]$Session.DumpDir }
+    if ($null -ne $Session.Locations) { $A.Locations = @($Session.Locations) }
+    if ($Session.ConfigFile) { $A.ConfigFile = [string]$Session.ConfigFile }
+    if ($Session.Password) { $A.Password = [string]$Session.Password }
+    if ($Session.ConfigPassword) { $A.ConfigPassword = [string]$Session.ConfigPassword }
+    if ($Session.JunosUsername) { $A.Usernames = @([string]$Session.JunosUsername) }
+    $Sec = @()
+    if ($Session.JunosPassword) { $Sec += [string]$Session.JunosPassword }
+    $A.SecretValues = $Sec
+    return (Invoke-LogAnonymizerExport @A)
+}

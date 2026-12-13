@@ -65,9 +65,9 @@ if ($Decrypt) {
         throw "$ResolvedInput does not look like an encrypted PS_NetworkMapper file (no 'format' field) - nothing to decrypt."
     }
 
-    # Either known format decrypts fine here - no downstream logic cares which kind it was.
+    # Any known format decrypts fine here - no downstream logic cares which kind it was.
     try {
-        $PlainJson = Unprotect-TopologyPayload -Envelope $Envelope -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology', 'PSNetworkMapper-EncryptedConfig')
+        $PlainJson = Unprotect-TopologyPayload -Envelope $Envelope -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology', 'PSNetworkMapper-EncryptedConfig', 'PSNetworkMapper-EncryptedAnonMap')
     } catch {
         throw "Failed to decrypt $ResolvedInput - $_"
     }

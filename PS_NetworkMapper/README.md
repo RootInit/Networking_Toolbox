@@ -120,7 +120,8 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
-`snapshots`, `help`) — no extra parameter is needed. The switch-change commands (`change`, `plan`,
+`snapshots`, `help`) and `anonymize` ([Sharing logs safely](#sharing-logs-safely)) — no extra parameter
+is needed. The switch-change commands (`change`, `plan`,
 `discard`, `apply`, `changes`) need `-EnableChanges`.
 
 ### Debugging with an AI assistant
@@ -306,6 +307,72 @@ the same secret redaction as `diag`. Every commit carries the `psnm <id>` commen
 - The exact Junos behaviour of `configure exclusive` combined with `commit confirmed`, the confirming
   commit from a second session, and prompt detection without a pty has been tested against a simulated
   CLI only. Try a harmless change, such as a port description, on a lab or low-impact switch first.
+
+### Sharing logs safely
+
+When you need help from an AI assistant, a forum or a vendor, share an **anonymized** copy of the logs,
+never the originals. Type `anonymize` in the server console (or, with the server stopped, run
+`lib\Export-AnonymizedLogs.ps1`):
+
+```text
+anonymize                                   # the standard logs -> AnonymizedLogs\anon_<time>.zip
+anonymize -Since 24h                        # only what was written in the last 24 hours (or 7d, 90m, a date)
+anonymize -Path RawDumps -Last 5            # the 5 newest raw dumps
+anonymize -Path Mapper_Debug.log,ChangeLog -OutFile C:\Temp\share.zip
+anonymize -DropOui -AnonymizeVlanNames      # also hide MAC vendors and VLAN names
+```
+
+```powershell
+cd PS_NetworkMapper\lib
+.\Export-AnonymizedLogs.ps1 -Since 24h      # same parameters; asks for the encryption password to seed
+```
+
+Parameters: `-Path <file|folder>[,...]` (default: `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`,
+`RawDumps\`, `Network_Maps\RawDumps\`, `ChangeLog\` and the newest `AgentDumps\` file), `-Since`, `-Last
+<N files per folder>`, `-OutFile <zip|folder>`, `-KeepOui` (default; `-DropOui` or `-KeepOui:false`
+replaces the vendor prefix too), `-AnonymizeVlanNames`, `-NoSeed`, `-Force`, `-MapFile`.
+
+**What is replaced.** Every value gets a consistent pseudonym, the same in every file of one export,
+so the logs still line up for debugging:
+
+| Real value | Becomes |
+|---|---|
+| IPv4 address | `198.18.x.y` (RFC 2544 range, never routed). Each real /24 gets its own fake /24 and the last octet is kept, so "same subnet" and ".1 is the gateway" survive. 0.0.0.0, 127.x, 169.254.x, multicast, 255.255.255.255 and netmasks are kept. |
+| IPv6 address | `2001:db8:<n>::<m>` (one fake /64 per real /64); link-local `fe80::<m>` |
+| MAC address | same notation (`aa:bb:..`, `AA-BB-..`, `aabb.ccdd.eeff`); the vendor prefix (OUI) is kept unless `-DropOui`, the rest is a counter |
+| Switch / host name, FQDN | `sw-0001` (a switch in the snapshot), `host-0001` (anything else), domain suffix `dom1.example`; e-mail `USER-0001@dom1.example` |
+| User name | `USER-0001`: dot1x users, `LastConfiguredBy`, commit "by", `login user`, `user@host` and `ssh -l`, the change log's operator (`NTDOM-01\USER-0001`), Windows profile paths (`C:\Users\USER-0001\...`). `root`/`admin` are kept. |
+| Serial number | `SERIAL-0001` (Juniper serial patterns, anything after "Serial", JSON serial fields) |
+| Description | `DESC-0001`: port/interface descriptions (config, `show interfaces descriptions`, JSON `Desc`), LLDP system/port descriptions. Hardware and model descriptions (`EX4100-48P`, `Juniper Networks, Inc. ex4650-48y`) are kept. |
+| Location | `LOC-0001`: SNMP location/contact, building, room, notes; lat/lng become 0 |
+| Secret | `<REDACTED>`, never mapped: `$9$`/`$1$`/`$5$`/`$6$`/`$8$` hashes, secret/community/key/password values, the session's passwords wherever they appear, encrypted-envelope fields, `Authorization` headers, askpass and credential temp files |
+
+Interface names (`ge-0/0/1`, `ae0`, `irb.100`), VLAN IDs, VLAN names (unless `-AnonymizeVlanNames`),
+Junos keywords and versions (`21.4R3-S5.4`), models, timestamps, error messages and stack traces stay
+readable. Before anything is replaced, the newest snapshot (and the configuration's locations) is read
+and every hostname, IP, MAC, serial, user and description it knows is registered, so a bare switch name
+in an error message is caught even where no pattern would recognize it.
+
+**The map file.** The pseudonym-to-real mapping is written to `AnonymizedLogs\map_<time>.json`, never into
+the zip, and encrypted with the session password when encryption is on (`map_<time>.json.enc`; open it
+with `lib\Protect-MapperFile.ps1 -InputFile ... -Decrypt`). Keep it to translate the answer you get back
+(`sw-0003 ge-0/0/12`) into the real switch. **Never upload the map.**
+
+**The leak check.** After anonymizing, the output is scanned for every real value that was registered,
+for IP/MAC-shaped strings that are neither pseudonyms nor in the kept set, for the session's passwords
+and for secret patterns. With any finding nothing is written: the file and line of each finding are
+printed (the value itself is masked) so you can check it, and `-Force` exports anyway. The README.txt in
+the zip lists what was replaced and the leak-check result.
+
+**Anonymized is not public.** The topology's shape, device counts, models, versions, timings and error
+text remain, and a value that no pattern, field or snapshot entry identifies (say, a person's name typed
+into a free-text note in a log line) can still get through. Skim the export before you share it, and
+share it where you would share internal technical data, not more widely. `AnonymizedLogs/` is
+git-ignored.
+
+Independently of the export, the session's passwords, the switch login in its `user@host` form and the
+askpass/credential temp-file paths are scrubbed from `Mapper_Debug.log` and the crawl log as they are
+written, and a browser error report is logged without the page URL's query string and fragment.
 
 ---
 
@@ -635,6 +702,8 @@ plan — is the entire reason this exists.
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
   commands (`-EnableChanges`) and the prompt-driven SSH session they use.
 - `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
+- `lib/LogAnonymizer.ps1`, `lib/Export-AnonymizedLogs.ps1` — the console's `anonymize` command and its
+  standalone twin: anonymized log exports for sharing, written to `AnonymizedLogs/`.
 - `lib/` — crawl engine, SSH/Junos helpers, encryption, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
