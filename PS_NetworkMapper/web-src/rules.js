@@ -81,12 +81,10 @@ var FIELD_SECTION = {
     ActiveAlarms: 'INTERFACES_EXT', ActiveDefects: 'INTERFACES_EXT',
     StatisticsLastCleared: 'INTERFACES_EXT', InputPackets: 'INTERFACES_EXT', OutputPackets: 'INTERFACES_EXT',
     RemoteFault: 'INTERFACES_EXT', InterfaceFlags: 'INTERFACES_EXT', DeviceFlags: 'INTERFACES_EXT',
-    // PARSER FOLLOW-UP, deliberately NOT declared here yet: the detected remote-fault values ("Link
-    // partner: ... Remote fault: OK" and "Local resolution: ... Remote fault: Link OK", as
-    // RemoteFaultPartner/RemoteFaultLocal) and the resolved speed ("Local resolution: ... Local link
-    // Speed", as SpeedResolved). The worker does not store them, so the fixture cannot carry them either
-    // (its rows mirror the worker's initializer). The rules reading them check INTERFACES_EXT
-    // themselves; when the parser emits them they move in here beside RemoteFault.
+    // The detected remote-fault values ("Link partner: ... Remote fault: OK" and "Local resolution: ...
+    // Remote fault: Link OK") and the resolved speed ("Local resolution: ... Local link Speed"), from
+    // the autonegotiation stanzas of the same extensive block. Null on optics, aggregates and down ports.
+    RemoteFaultPartner: 'INTERFACES_EXT', RemoteFaultLocal: 'INTERFACES_EXT', SpeedResolved: 'INTERFACES_EXT',
     BpduError: 'INTERFACES_EXT', LoopDetectPduError: 'INTERFACES_EXT',
     EthernetSwitchingError: 'INTERFACES_EXT', MacRewriteError: 'INTERFACES_EXT',
     MacStatistics: 'INTERFACES_EXT', PcsStatistics: 'INTERFACES_EXT', FecStatistics: 'INTERFACES_EXT',
@@ -473,9 +471,10 @@ function shortHostname(name) {
 }
 
 // VLAN tag -> the IRB prefixes routing it, fleet-wide (client-outside-vlan-subnet, routed-unit-down).
-// The snapshot does not carry the VLAN -> l3-interface binding directly (PARSER FOLLOW-UP: "show vlans
-// extensive" names it on some releases); an explicit Vlans[].L3Interface is used when present, and is
-// otherwise inferred from the gateway's own tables: an ARP entry learned on irb.N names a MAC, and the
+// The VLAN -> l3-interface binding is Vlans[].L3Interface, which the worker reads from "show vlans
+// extensive" ("Layer 3 interface: irb.N") or, where that did not print it, from the configuration's
+// "set vlans X l3-interface irb.N". It is used when present, and is otherwise (older snapshots, or a
+// VLANS/CONFIG pair that did not carry it) inferred from the gateway's own tables: an ARP entry learned on irb.N names a MAC, and the
 // same device's MAC table says which VLAN that MAC is in. The majority VLAN per unit wins.
 function irbVlanMap(devices, factsByIp) {
     var unitTag = new Map();       // ip|irb.N -> tag
@@ -784,9 +783,9 @@ var poeCapable = function (ctx) { return reports(ctx, 'PoeOperStatus'); };
 var dot1xConfigured = function (ctx) { return !hasSection(ctx, 'DOT1X') || asList(ctx.row.Dot1x).length > 0; };
 var neighborsHere = function (ctx) { return asList(ctx.facts.neighborsByPort.get(ctx.port)); };
 
-// The capabilities an LLDP neighbour has ENABLED ("Enabled : Bridge, Router"). PARSER FOLLOW-UP: the
-// worker computes $IsSwitchOrRouter from exactly this line and does not store it; once it stores the list
-// as Neighbors[].Capabilities, the rules below read it. Until then null, and the fallback applies.
+// The capabilities an LLDP neighbour has ENABLED ("Enabled : Bridge Router"), stored by the worker as
+// Neighbors[].Capabilities (an array of names). Null on a neighbour that printed no Enabled line and on
+// snapshots older than the field, and then the fallback below applies.
 function neighborCapabilities(neighbor) {
     var caps = neighbor ? (neighbor.Capabilities !== undefined ? neighbor.Capabilities : neighbor.EnabledCapabilities) : null;
     if (caps === null || caps === undefined) return null;
@@ -1784,7 +1783,7 @@ function lagMembers(ctx) {
 }
 
 // The speed a live port is actually running at, and where that came from (switch-link-below-gigabit).
-// In order of authority: the local resolution (a PARSER FOLLOW-UP, absent today), a fixed configured
+// In order of authority: the local resolution (SpeedResolved; not printed on every release), a fixed configured
 // rate, then the link partner's advertised speed. The partner's figure is what it offers rather than what
 // the wire resolved to, so a partner offering less than a gigabit caps the link there, and one offering
 // a gigabit or more is read as the link's speed - a gigabit switch port cannot resolve faster.
@@ -1958,9 +1957,9 @@ var RULES = [
     {
         // The DETECTED remote fault, from the autonegotiation exchange: "Link partner: ... Remote fault:
         // OK" and "Local resolution: ... Remote fault: Link OK". The Link-level line's "Remote fault:
-        // Online" this used to read is the CONFIGURED option, not a detection. The worker does not
-        // store the detected pair yet (PARSER FOLLOW-UP), so until it does every copper port with a
-        // partner stanza reports NOT_EVALUATED here rather than a clean bill it never measured.
+        // Online" this used to read is the CONFIGURED option, not a detection. A copper port whose
+        // partner stanza printed neither value (or a snapshot older than the two fields) reports
+        // NOT_EVALUATED here rather than a clean bill it never measured.
         id: 'remote-fault', layer: 'L1', severity: 'error', scope: 'port',
         title: 'The link partner or the local resolution reports a remote fault',
         only: function (ctx) { return live(ctx) && reports(ctx, 'DuplexNegotiated'); },
@@ -2237,7 +2236,7 @@ var RULES = [
     {
         // A wire between two switches running at 10 or 100 Mbps: on an access port that is a printer;
         // between switches it is two working pairs out of four. What is compared is the RESOLVED speed:
-        // "Local resolution ... Local link Speed" (SpeedResolved, a PARSER FOLLOW-UP), or the configured
+        // "Local resolution ... Local link Speed" (SpeedResolved), or the configured
         // rate when the port is forced. "Link partner Speed" is only what the partner advertised, so it
         // can prove a slow link (resolution never exceeds it) but cannot prove a fast one - a 4-pair to
         // 2-pair downshift advertises 1000 and resolves 100 - and a fast advertisement with nothing else

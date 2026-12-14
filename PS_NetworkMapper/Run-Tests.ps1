@@ -6242,6 +6242,242 @@ Test-Case "Run-AllTests: the stale-build check includes web-src/index.html and t
     $Ra -match "Join-Path \`$WebSrcDir 'index.html'" -and $Ra -match '\$Inlined \+= @\(Get-Item -LiteralPath \$IndexHtml\)'
 }
 
+Write-Host "`n--- 28. Parser follow-ups the diagnostics rules read (Capabilities, RemoteFault*, SpeedResolved, L3Interface) ---" -ForegroundColor Cyan
+
+# "show interfaces extensive" autonegotiation stanzas in the shape EX prints them: the partner's fields
+# wrap onto a second line, and the local resolution carries the speed the wire actually resolved to.
+# A 4-pair to 2-pair downshift: the partner advertises 1000 Mbps, the resolution is 100 Mbps.
+$FollowExt = @"
+Physical interface: ge-0/0/3, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: Auto, BPDU Error: None, Loop Detect PDU Error: None, Ethernet-Switching Error: None, MAC-REWRITE Error: None, Loopback: Disabled, Source filtering: Disabled, Flow control: Enabled, Auto-negotiation: Enabled, Remote fault: Online, Media type: Copper
+  Autonegotiation information:
+    Negotiation status: Complete
+    Link partner:
+        Link mode: Full-duplex, Flow control: Symmetric/Asymmetric, Remote fault: Offline,
+        Link partner Speed: 1000 Mbps
+    Local resolution:
+        Flow control: Symmetric, Remote fault: Link OK, Local link Speed: 100 Mbps,
+        Link mode: Full-duplex
+  Packet Forwarding Engine configuration:
+    Destination slot: 0 (0x00)
+
+Physical interface: ge-0/0/4, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: Auto, Auto-negotiation: Enabled, Remote fault: Online, Media type: Copper
+  Autonegotiation information:
+    Negotiation status: Complete
+    Link partner:
+        Link mode: Full-duplex, Flow control: None, Remote fault: OK, Link partner Speed: 1000 Mbps
+    Local resolution:
+        Flow control: None, Remote fault: Link OK
+  Active alarms  : None
+
+Physical interface: xe-0/1/0, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 9216, LAN-PHY mode, Speed: 10Gbps, BPDU Error: None, Loopback: None, Source filtering: Disabled, Flow control: Enabled
+  Active alarms  : None
+
+Physical interface: ge-0/0/5, Enabled, Physical link is Down
+  Link-level type: Ethernet, MTU: 1514, Link-mode: Half-duplex, Speed: Auto, Auto-negotiation: Enabled, Remote fault: Online, Media type: Copper
+  Autonegotiation information:
+    Negotiation status: Incomplete
+  Active alarms  : LINK
+"@
+$FollowByPort = ConvertFrom-JunosInterfaceExtensive -Text $FollowExt
+
+Test-Case "follow-up: the partner's detected remote fault comes from its own stanza, across a wrapped line" {
+    $FollowByPort['ge-0/0/3'].RemoteFaultPartner -eq 'Offline' -and $FollowByPort['ge-0/0/4'].RemoteFaultPartner -eq 'OK'
+}
+Test-Case "follow-up: the local resolution's remote fault is kept apart from the partner's" {
+    $FollowByPort['ge-0/0/3'].RemoteFaultLocal -eq 'Link OK' -and $FollowByPort['ge-0/0/4'].RemoteFaultLocal -eq 'Link OK'
+}
+Test-Case "follow-up: the configured Remote fault on the Link-level line is unchanged by the detected pair" {
+    $FollowByPort['ge-0/0/3'].RemoteFault -eq 'Online'
+}
+Test-Case "follow-up: SpeedResolved is the local link speed, not the partner's advertisement" {
+    $FollowByPort['ge-0/0/3'].SpeedResolved -eq '100 Mbps' -and $FollowByPort['ge-0/0/3'].SpeedNegotiated -eq '1000 Mbps'
+}
+Test-Case "follow-up: the partner's wrapped Link mode still reads after the stanza change" {
+    $FollowByPort['ge-0/0/3'].DuplexNegotiated -eq 'Full-duplex'
+}
+Test-Case "follow-up: a local resolution that prints no speed leaves SpeedResolved null, not the partner's" {
+    $null -eq $FollowByPort['ge-0/0/4'].SpeedResolved
+}
+Test-Case "follow-up: an optic with no autonegotiation stanza leaves all three null" {
+    $I = $FollowByPort['xe-0/1/0']
+    $null -eq $I.RemoteFaultPartner -and $null -eq $I.RemoteFaultLocal -and $null -eq $I.SpeedResolved
+}
+Test-Case "follow-up: a down copper port with an incomplete negotiation and no partner leaves all three null" {
+    $I = $FollowByPort['ge-0/0/5']
+    $null -eq $I.RemoteFaultPartner -and $null -eq $I.RemoteFaultLocal -and $null -eq $I.SpeedResolved
+}
+Test-Case "follow-up: the stanza reader stops at the next sibling label and at a shallower line" {
+    $Partner = Get-JunosIndentedStanza -Block $FollowExt.Substring(0, $FollowExt.IndexOf('Physical interface: ge-0/0/4')) -Label 'Link partner'
+    $Partner -match 'Link partner Speed: 1000 Mbps' -and $Partner -notmatch 'Local link Speed' -and
+        $null -eq (Get-JunosIndentedStanza -Block 'Physical interface: xe-0/1/0' -Label 'Local resolution')
+}
+
+# LLDP "System capabilities": the Enabled line, as a list. Same shapes as section 17's sample.
+Test-Case "follow-up: LLDP Enabled capabilities parse into a list of names" {
+    $C = ConvertFrom-JunosLldpCapabilities -Block "System capabilities`n        Supported : Bridge Router`n        Enabled   : Bridge Router`n"
+    $C -is [array] -and $C.Count -eq 2 -and $C[0] -eq 'Bridge' -and $C[1] -eq 'Router'
+}
+Test-Case "follow-up: a multi-word capability stays one name, and commas separate as well as spaces" {
+    $C = ConvertFrom-JunosLldpCapabilities -Block "        Enabled   : Bridge, WLAN Access Point`n"
+    $C.Count -eq 2 -and $C[0] -eq 'Bridge' -and $C[1] -eq 'WLAN Access Point'
+}
+Test-Case "follow-up: no Enabled line is null (unmeasured); an empty one is an empty list" {
+    $None = ConvertFrom-JunosLldpCapabilities -Block "Chassis ID : aa:bb:cc:00:11:22`n        Info     : Autonegotiation [supported, enabled (0x3)]`n"
+    $Empty = ConvertFrom-JunosLldpCapabilities -Block "        Enabled   :`n"
+    $null -eq $None -and $null -ne $Empty -and $Empty.Count -eq 0
+}
+
+# End to end, so the list lands on Neighbors[] and MedNeighbors[] and the VLAN binding on Vlans[].
+$FollowBodies = [ordered]@{}
+foreach ($Key in $VcBodies.Keys) { $FollowBodies[$Key] = $VcBodies[$Key] }
+$FollowBodies['show lldp neighbors detail'] = $LldpDetailText + @"
+
+Local Interface    : ge-1/0/2.0
+Parent Interface   : -
+Local Port ID      : 520
+Ageout Count       : 0
+Chassis type       : Mac address
+Chassis ID         : aa:bb:cc:00:77:88
+Port type          : Mac address
+Port ID            : aa:bb:cc:00:77:88
+System name        : fileserver-01
+System Description : Linux 6.1.0 x86_64
+Management Address
+        Address : 198.51.100.40
+Index: 10 Time to live: 120 Time mark: Tue Sep  1 09:15:10 2026 Age: 1 secs
+"@
+# The table form, which never prints the binding, so the configuration has to supply it. DATA is also
+# bound in a second routing instance, which must not leak onto the default-switch VLAN of that name.
+$FollowBodies['show vlans extensive'] = @'
+Routing instance        VLAN name             Tag          Interfaces
+default-switch          DATA                  10
+                                                           ge-0/0/1.0*
+                                                           xe-0/0/48:1.0*
+default-switch          VOICE                 20
+                                                           ge-1/0/2.0*
+LAB-VS                  DATA                  30
+                                                           ge-0/0/1.0
+'@
+$FollowBodies['show configuration | display set'] = @'
+set system host-name SW1
+set interfaces irb unit 10 family inet address 10.10.0.1/24
+set vlans DATA vlan-id 10
+set vlans DATA l3-interface irb.10
+set vlans VOICE vlan-id 20
+set routing-instances LAB-VS vlans DATA vlan-id 30
+set routing-instances LAB-VS vlans DATA l3-interface irb.30
+'@
+$FollowBodies['show interfaces extensive'] = @'
+Physical interface: ge-0/0/1, Enabled, Physical link is Up
+  Description: Desk-101
+  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: Auto, Auto-negotiation: Enabled, Remote fault: Online, Media type: Copper
+  Last flapped   : 2026-08-20 18:50:00 UTC (1w0d 14:25 ago)
+  Autonegotiation information:
+    Negotiation status: Complete
+    Link partner:
+        Link mode: Full-duplex, Flow control: None, Remote fault: OK, Link partner Speed: 1000 Mbps
+    Local resolution:
+        Flow control: None, Remote fault: Link OK, Local link Speed: 1000 Mbps, Link mode: Full-duplex
+
+Physical interface: xe-0/0/48:1, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 9216, Speed: 10Gbps
+  Last flapped   : Never
+'@
+$FollowNode = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $FollowBodies -Marker '{master:1}') -TargetIP '10.10.0.1' -ExitCode 0
+
+Test-Case "follow-up E2E: a switch neighbour carries its Enabled capability list" {
+    $N = @($FollowNode.Neighbors | Where-Object { $_.ManagementIP -eq '198.51.100.7' })[0]
+    $N -and (@($N.Capabilities) -join ',') -eq 'Bridge,Router'
+}
+Test-Case "follow-up E2E: an address-less bridge (R5) carries Bridge alone" {
+    $N = @($FollowNode.Neighbors | Where-Object { $_.LocalPort -eq 'ge-0/0/12.0' })[0]
+    $N -and (@($N.Capabilities) -join ',') -eq 'Bridge'
+}
+Test-Case "follow-up E2E: an LLDP-MED phone keeps its list on MedNeighbors" {
+    $N = @($FollowNode.MedNeighbors | Where-Object { $_.LocalPort -eq 'ge-0/0/5.0' })[0]
+    $N -and (@($N.Capabilities) -join ',') -eq 'Bridge,Telephone'
+}
+Test-Case "follow-up E2E: a neighbour that printed no capabilities has null, not an empty list" {
+    $N = @($FollowNode.Neighbors | Where-Object { $_.ManagementIP -eq '198.51.100.40' })[0]
+    $N -and $null -eq $N.Capabilities
+}
+Test-Case "follow-up E2E: a one-name capability list still serializes as a JSON array" {
+    $N = @($FollowNode.Neighbors | Where-Object { $_.LocalPort -eq 'ge-0/0/12.0' })[0]
+    ($N | ConvertTo-Json -Depth 5 -Compress) -match '"Capabilities":\["Bridge"\]'
+}
+Test-Case "follow-up E2E: RemoteFaultPartner/Local and SpeedResolved reach the interface row" {
+    $I = @($FollowNode.Interfaces | Where-Object { $_.Port -eq 'ge-0/0/1' })[0]
+    $I.RemoteFaultPartner -eq 'OK' -and $I.RemoteFaultLocal -eq 'Link OK' -and $I.SpeedResolved -eq '1000 Mbps'
+}
+Test-Case "follow-up E2E: a row with no autonegotiation stanza carries the three keys as null" {
+    $I = @($FollowNode.Interfaces | Where-Object { $_.Port -eq 'xe-0/0/48:1' })[0]
+    $Names = @($I.PSObject.Properties.Name)
+    ('RemoteFaultPartner' -in $Names) -and ('RemoteFaultLocal' -in $Names) -and ('SpeedResolved' -in $Names) -and
+        $null -eq $I.RemoteFaultPartner -and $null -eq $I.SpeedResolved
+}
+Test-Case "follow-up E2E: the configuration binds a table-form VLAN to its irb" {
+    $V = @($FollowNode.Vlans | Where-Object { $_.Name -eq 'DATA' -and $_.RoutingInstance -eq 'default-switch' })[0]
+    $V.L3Interface -eq 'irb.10'
+}
+Test-Case "follow-up E2E: a VLAN of the same name in another routing instance takes that instance's binding" {
+    $V = @($FollowNode.Vlans | Where-Object { $_.RoutingInstance -eq 'LAB-VS' })[0]
+    $V.L3Interface -eq 'irb.30'
+}
+Test-Case "follow-up E2E: a VLAN the configuration routes nowhere is null" {
+    $V = @($FollowNode.Vlans | Where-Object { $_.Name -eq 'VOICE' })[0]
+    $V -and $null -eq $V.L3Interface -and ('L3Interface' -in @($V.PSObject.Properties.Name))
+}
+
+# "show vlans extensive" prints the binding itself on both generations.
+Test-Case "follow-up: ELS 'Layer 3 interface: irb.N' is read from the VLAN stanza" {
+    $V = @(ConvertFrom-JunosVlanTable -Text @'
+Routing instance: default-switch
+VLAN Name: USERS                          State: Active
+Tag: 20
+Internal index: 5, Generation Index: 5, Origin: Static
+MAC aging time: 300 seconds
+Layer 3 interface: irb.20
+VXLAN Enabled : No
+Interfaces:
+    ge-0/0/1.0*,untagged,access
+Number of interfaces: Tagged 0    , Untagged 1
+Total MAC count: 3
+
+Routing instance: default-switch
+VLAN Name: PRINTERS                       State: Active
+Tag: 30
+Layer 3 interface: None
+Interfaces:
+    ge-0/0/2.0*,untagged,access
+'@)
+    $V.Count -eq 2 -and $V[0].L3Interface -eq 'irb.20' -and $null -eq $V[1].L3Interface -and @($V[0].Interfaces).Count -eq 1
+}
+Test-Case "follow-up: pre-ELS 'Layer 3 interface: vlan.N (UP)' is read without its state" {
+    $V = @(ConvertFrom-JunosVlanTable -Text @'
+VLAN: COM1, Created at: Tue May 11 18:16:05 2010
+802.1Q Tag: 100, Internal index: 3, Admin State: Enabled, Origin: Static
+Protocol: Port Mode, Mac aging time: 300 seconds
+Layer 3 interface: vlan.100 (UP)
+Number of interfaces: Tagged 1 (Active = 1), Untagged 1 (Active = 1)
+      ge-0/0/20.0*, tagged, trunk
+      ge-0/0/7.0*, untagged, access
+'@)
+    $V.Count -eq 1 -and $V[0].L3Interface -eq 'vlan.100' -and @($V[0].Interfaces).Count -eq 2
+}
+Test-Case "follow-up: a binding printed by 'show vlans' is not overridden by the configuration" {
+    $V = @([PSCustomObject]@{ RoutingInstance = 'default-switch'; Name = 'USERS'; Tag = 20; L3Interface = 'irb.20'; Interfaces = @() })
+    Set-JunosVlanL3FromConfig -Vlans $V -ConfigText 'set vlans USERS l3-interface irb.99'
+    $V[0].L3Interface -eq 'irb.20'
+}
+Test-Case "follow-up: a pre-ELS vlan.N binding in the configuration is read, and brace-form text yields nothing" {
+    $Map = ConvertFrom-JunosVlanL3Config -Text "set vlans COM1 vlan-id 100`nset vlans COM1 l3-interface vlan.100"
+    $Brace = ConvertFrom-JunosVlanL3Config -Text "vlans {`n    COM1 {`n        l3-interface vlan.100;`n    }`n}"
+    $Map['|COM1'] -eq 'vlan.100' -and $Brace.Count -eq 0
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

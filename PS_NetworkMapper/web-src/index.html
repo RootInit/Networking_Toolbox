@@ -149,6 +149,9 @@
         #password-modal-box .drawer-header h2 { font-size: 1.05rem; }
         #password-modal-body { padding: 18px; }
         #password-modal-body p { margin: 0 0 12px; font-size: 0.85rem; color: var(--text-muted); }
+        /* utils.js showSessionEndedBanner: the server restarted and this tab's launch token is gone. */
+        #session-ended-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 10000; background: var(--danger-bg); color: var(--danger-text); border-bottom: 2px solid var(--danger-border); padding: 10px 16px; font-size: 0.9rem; text-align: center; }
+        #session-ended-banner .session-ended-detail { display: block; font-size: 0.78rem; opacity: 0.85; margin-top: 2px; }
         #password-error { display: none; background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); border-radius: 4px; padding: 8px 10px; font-size: 0.8rem; margin-bottom: 12px; }
         #password-modal-actions { display: flex; gap: 10px; margin-top: 4px; }
         #password-modal-actions button { flex: 1; width: auto; margin-bottom: 0; }

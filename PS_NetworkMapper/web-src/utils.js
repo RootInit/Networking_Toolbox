@@ -68,6 +68,95 @@ window.describeServerError = function(err) {
            "\"Web UI listening on\" address matches this tab's.";
 };
 
+// ---- API error text and the ended-session banner.
+//
+// The server (WebServer.ps1) answers every refused /api/ call with a JSON body carrying `error`, and
+// every call site used to print "HTTP 403" instead. The one 403 an operator actually meets is the
+// per-launch token: the mapper was restarted, the token changed, and this tab still holds the old
+// cookie. Nothing in the tab can fix that - only the link the console prints can - so it gets a
+// banner of its own rather than a status line that the next poll overwrites.
+window.SESSION_ENDED_MESSAGE = "This tab's session ended - reopen the viewer from the link printed in the PS_NetworkMapper console.";
+
+// True for the token refusal, read from the server's own words ("Session token missing or stale ...
+// reopen the viewer from the link printed in the PowerShell window"), so a 403 for another reason
+// (a non-loopback client, a bad Host header) keeps its own message.
+window.isSessionEndedError = function(status, errorText) {
+    return Number(status) === 403 && /\btoken\b|launch link|reopen the viewer/i.test(String(errorText || ''));
+};
+
+// The server's text for a failed API response, given the body the caller already parsed (an object,
+// a JSON string, or nothing). `reason` is what the job-status endpoints use. Falls back to the status
+// code only when the server said nothing readable. An ended session also raises the banner, and the
+// caller gets the banner's sentence, so every surface says the same thing.
+window.apiErrorText = function(resp, body) {
+    var status = resp && typeof resp.status === 'number' ? resp.status : null;
+    var parsed = body;
+    if (typeof parsed === 'string') {
+        try { parsed = JSON.parse(parsed); } catch (e) { parsed = { error: parsed.length <= 300 ? parsed : '' }; }
+    }
+    var text = '';
+    if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.error === 'string' && parsed.error.trim()) text = parsed.error.trim();
+        else if (typeof parsed.reason === 'string' && parsed.reason.trim()) text = parsed.reason.trim();
+    }
+    if (window.isSessionEndedError(status, text)) {
+        window.showSessionEndedBanner(text);
+        return window.SESSION_ENDED_MESSAGE;
+    }
+    if (text) return text;
+    return status === null ? 'no response' : 'HTTP ' + status;
+};
+
+// Reads a failed response's body itself, for call sites that had not; never throws.
+window.readApiError = async function(resp) {
+    var body = null;
+    try { body = await resp.text(); } catch (e) { body = null; }
+    return window.apiErrorText(resp, body);
+};
+
+// One banner per tab, built once and kept: the session does not come back without a reload. The
+// server's own sentence goes under ours, escaped, since it is text from outside this page.
+window.showSessionEndedBanner = function(serverText) {
+    if (typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return null;
+    var el = document.getElementById ? document.getElementById('session-ended-banner') : null;
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'session-ended-banner';
+        el.setAttribute('role', 'alert');
+        var parent = document.body || document.documentElement;
+        if (!parent) return null;
+        parent.appendChild(el);
+    }
+    var detail = serverText && serverText !== window.SESSION_ENDED_MESSAGE
+        ? '<span class="session-ended-detail">Server: ' + window.esc(serverText) + '</span>' : '';
+    el.innerHTML = '<strong>' + window.esc(window.SESSION_ENDED_MESSAGE) + '</strong>' + detail;
+    return el;
+};
+
+// Every /api/ call goes through here, including the polls and best-effort loads that drop a failed
+// response without reading it (the snapshot autoload, the session password, a status poll's 403).
+// A 403 is inspected on a clone, so the caller's own read of the body is untouched.
+(function installApiFetchWatch() {
+    var nativeFetch = window.fetch;
+    if (typeof nativeFetch !== 'function' || nativeFetch.psnmWatched) return;
+    var isApi = function(input) {
+        var url = typeof input === 'string' ? input : (input && input.url) || '';
+        return /^(?:https?:\/\/[^/]+)?\/api\//i.test(String(url));
+    };
+    var watched = function(input, init) {
+        return nativeFetch.call(window, input, init).then(function(resp) {
+            if (resp && resp.status === 403 && isApi(input) && typeof resp.clone === 'function') {
+                try {
+                    resp.clone().text().then(function(text) { window.apiErrorText(resp, text); }, function() {});
+                } catch (e) { /* a body that cannot be cloned is left to the caller */ }
+            }
+            return resp;
+        });
+    };
+    watched.psnmWatched = true;
+    window.fetch = watched;
+})();
+
 // Mirrors a client-side error into Mapper_Debug.log, since the console alone is easy to lose.
 // Fire-and-forget: failed POSTs are swallowed so error reporting can't raise a second error.
 var reportedClientErrors = new Set();

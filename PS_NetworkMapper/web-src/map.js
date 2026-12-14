@@ -107,7 +107,7 @@ window.loadMapConfiguration = async function(opts) {
         return;
     }
     if (!resp.ok) {
-        note('Failed to load Configuration.json.enc: HTTP ' + resp.status + '. Click Map again to retry.');
+        note('Failed to load Configuration.json.enc: ' + await window.readApiError(resp) + '. Click Map again to retry.');
         mapConfigEntries = [];
         loadedCredentials = null;
         loadedSettings = {};
@@ -630,14 +630,7 @@ window.saveConfiguration = async function() {
     }
     if (!resp.ok) {
         // The server returns a JSON {error} body naming the actual validation failure.
-        var serverMessage = null;
-        try {
-            var errBody = await resp.json();
-            if (errBody && typeof errBody.error === 'string' && errBody.error) {
-                serverMessage = errBody.error;
-            }
-        } catch (parseErr) {}
-        window.showMapStatus('Save failed: ' + (serverMessage || ('HTTP ' + resp.status)));
+        window.showMapStatus('Save failed: ' + await window.readApiError(resp));
         return false;
     }
     mapConfigEntries = devices;

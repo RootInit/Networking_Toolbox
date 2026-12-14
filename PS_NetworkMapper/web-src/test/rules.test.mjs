@@ -624,6 +624,37 @@ test('a client is judged against the subnets routed for its VLAN, not against th
     assert.equal(only(blind.records).missing, 'section:MAC_TABLE');
 });
 
+// Vlans[].L3Interface, from "Layer 3 interface: irb.N" or the config's l3-interface: the binding stated
+// rather than inferred, so a VLAN whose irb has learned no ARP entry is still a routed VLAN.
+test('client-outside-vlan-subnet reads the VLAN-to-irb binding from Vlans[].L3Interface', () => {
+    const rules = ['client-outside-vlan-subnet'];
+    // No ARP entry on the irb: nothing to infer the binding from.
+    const bound = (clientIp, l3) => irbSwitch(clientIp, {
+        ArpEntries: [],
+        Vlans: [{ RoutingInstance: 'default-switch', Name: 'VLAN_STAFF', Tag: 20, L3Interface: l3,
+            Interfaces: [{ Port: 'ge-0/0/4', Unit: 'ge-0/0/4.0', Active: true }] }],
+    });
+    const finding = only(evaluate(bound('192.0.2.7', 'irb.20'), { rules }).findings);
+    assert.deepEqual(finding.evidence.clients[0].vlanPrefixes, ['10.20.0.1/24']);
+    assert.equal(only(evaluate(bound('10.20.0.77', 'irb.20'), { rules }).records).outcome, OUTCOME.PASSED);
+    // Without the binding, and without ARP to infer it from, no VLAN is known to be routed: no subject.
+    assert.deepEqual(evaluate(bound('192.0.2.7', null), { rules }).records, []);
+    // The stated binding wins over a contrary ARP inference: irb.20 is bound to VLAN 20 even when the
+    // MAC its ARP entry names sits in another VLAN.
+    const contrary = irbSwitch('192.0.2.7', {
+        Vlans: [
+            { RoutingInstance: 'default-switch', Name: 'VLAN_STAFF', Tag: 20, L3Interface: 'irb.20',
+                Interfaces: [{ Port: 'ge-0/0/4', Unit: 'ge-0/0/4.0', Active: true }] },
+            { RoutingInstance: 'default-switch', Name: 'VLAN_GUEST', Tag: 30, L3Interface: null, Interfaces: [] },
+        ],
+        MacTable: [
+            { RoutingInstance: 'default-switch', VlanName: 'VLAN_GUEST', MacAddress: 'AA:BB:00:00:00:01', Flags: 'D', Age: null, Interface: 'ge-0/0/4.0', PhysicalPort: 'ge-0/0/4' },
+            { RoutingInstance: 'default-switch', VlanName: 'VLAN_STAFF', MacAddress: 'AA:BB:00:00:00:09', Flags: 'D', Age: null, Interface: 'ge-0/0/4.0', PhysicalPort: 'ge-0/0/4' },
+        ],
+    });
+    assert.deepEqual(only(evaluate(contrary, { rules }).findings).evidence.clients.map(c => c.vlanTag), [20]);
+});
+
 test('one-sided LLDP is a finding between two live switches and a missing section on a truncated one', () => {
     // The rule has no subject filter on ScanStatus, deliberately: the guards and G-NOSCAN are what
     // answer for an end that could not speak, and a filter would turn those answers back into silence.
@@ -895,7 +926,7 @@ test('a speed the parser cannot read is NOT_EVALUATED, and only a switch link is
 
     const id = 'switch-link-below-gigabit';
     // The far end was not scanned, so what makes it a switch is its own system description (the
-    // fallback while the parser does not store the LLDP capability list).
+    // fallback for a neighbour that printed no LLDP capability list).
     const neighbor = { LocalPort: 'ge-0/0/0', ManagementIP: '10.30.9.11', RemotePort: 'ge-0/0/1', Reachable: true,
         Description: 'Juniper Networks, Inc. ex2300-24p Ethernet Switch, kernel JUNOS 21.4R3' };
     const on = (speed, extra = {}) => ruleOn([detailRow('ge-0/0/0', { SpeedNegotiated: speed })], id, { Neighbors: [neighbor], ...extra });
@@ -914,6 +945,76 @@ test('a speed the parser cannot read is NOT_EVALUATED, and only a switch link is
     // A configured 100 Mbps is the measurement when the partner prints nothing.
     const configured = ruleOn([detailRow('ge-0/0/0', { SpeedNegotiated: null, SpeedConfigured: '100m' })], id, { Neighbors: [neighbor] });
     assert.equal(configured.record.outcome, OUTCOME.FIRED);
+});
+
+// The parser now stores "Local resolution: ... Local link Speed" as SpeedResolved. It outranks the
+// partner's advertisement, which is the only way a 4-pair to 2-pair downshift is visible at all: the
+// partner still advertises 1000 Mbps and the wire resolved to 100.
+test('the resolved link speed decides switch-link-below-gigabit over the partner advertisement', () => {
+    const id = 'switch-link-below-gigabit';
+    // Not scanned and not describing itself as Junos: the stored capability list is what makes it a switch.
+    const neighbor = { LocalPort: 'ge-0/0/0', ManagementIP: '10.30.9.11', RemotePort: 'ge-0/0/1', Reachable: true,
+        Description: 'Campus distribution', Capabilities: ['Bridge', 'Router'] };
+    const on = (row) => ruleOn([detailRow('ge-0/0/0', row)], id, { Neighbors: [neighbor] });
+    const downshift = on({ SpeedNegotiated: '1000 Mbps', SpeedResolved: '100 Mbps' });
+    assert.equal(downshift.record.outcome, OUTCOME.FIRED);
+    assert.equal(downshift.finding.evidence.source, 'resolved');
+    assert.equal(downshift.finding.evidence.resolved, '100 Mbps');
+    assert.equal(downshift.finding.evidence.mbps, 100);
+    assert.equal(on({ SpeedNegotiated: '1000 Mbps', SpeedResolved: '1000 Mbps' }).record.outcome, OUTCOME.PASSED);
+    // A release that prints no resolved speed falls back to the partner's figure, as before.
+    const fallback = on({ SpeedNegotiated: '100 Mbps', SpeedResolved: null });
+    assert.equal(fallback.finding.evidence.source, 'link-partner');
+    // The same downshift behind an LLDP speaker that enables neither Bridge nor Router is not a switch
+    // link, whatever its description or address say.
+    const host = { ...neighbor, Description: 'Juniper Networks, Inc. ex2300-24p', Capabilities: ['Station Only'] };
+    assert.equal(ruleOn([detailRow('ge-0/0/0', { SpeedResolved: '100 Mbps' })], id, { Neighbors: [host] }).record, null);
+    // An empty Enabled list is a measurement too: nothing enabled, so not a switch.
+    assert.equal(ruleOn([detailRow('ge-0/0/0', { SpeedResolved: '100 Mbps' })], id,
+        { Neighbors: [{ ...neighbor, Capabilities: [] }] }).record, null);
+});
+
+// remote-fault reads what the autonegotiation exchange DETECTED, now that the parser stores it.
+test('remote-fault evaluates the detected pair: a partner or local fault fires, OK and Link OK pass', () => {
+    const id = 'remote-fault';
+    const on = (extra) => ruleOn([detailRow('ge-0/0/0', extra)], id).record;
+    assert.equal(on({ RemoteFaultPartner: 'OK', RemoteFaultLocal: 'Link OK' }).outcome, OUTCOME.PASSED);
+    assert.equal(on({ RemoteFaultPartner: 'Link failure', RemoteFaultLocal: 'Link OK' }).outcome, OUTCOME.FIRED);
+    assert.equal(on({ RemoteFaultPartner: 'OK', RemoteFaultLocal: 'Offline' }).outcome, OUTCOME.FIRED);
+    // One half printed is enough to judge that half; neither printed is unmeasured, never a pass.
+    assert.equal(on({ RemoteFaultPartner: 'OK', RemoteFaultLocal: null }).outcome, OUTCOME.PASSED);
+    const unmeasured = on({ RemoteFaultPartner: null, RemoteFaultLocal: null });
+    assert.equal(unmeasured.outcome, OUTCOME.NOT_EVALUATED);
+    assert.equal(unmeasured.missing, 'Interfaces[].RemoteFaultPartner');
+    // The configured "Remote fault: Online" on the Link-level line is not read at all.
+    assert.equal(on({ RemoteFault: 'Offline', RemoteFaultPartner: 'OK', RemoteFaultLocal: 'Link OK' }).outcome, OUTCOME.PASSED);
+});
+
+test('the clean fleet carries the parser follow-ups, so remote-fault is evaluated rather than NOT_EVALUATED', () => {
+    const snap = clean.snapshots[0];
+    const result = evaluate(snap, { rules: ['remote-fault', 'switch-link-below-gigabit'], ...FLEET });
+    const stats = result.stats['remote-fault'];
+    assert.ok(stats.passed > 100, `remote-fault passed ${stats.passed}`);
+    assert.equal(stats.fired, 0);
+    // What is left unevaluated is truncation, not a field the parser does not store.
+    assert.deepEqual(Object.keys(stats.missing).filter(k => k !== 'section:INTERFACES_EXT'), []);
+    assert.ok(result.stats['switch-link-below-gigabit'].evaluated > 50);
+    // The resolved speed is printed on most negotiating ports; a slice of devices (their release)
+    // prints none, so the partner fallback stays exercised.
+    const stanzas = snap.Topology.flatMap(d => d.Interfaces || []).filter(r => r.DuplexNegotiated !== null);
+    const resolved = stanzas.filter(r => r.SpeedResolved !== null).length;
+    assert.ok(resolved > stanzas.length / 2 && resolved < stanzas.length, `${resolved} of ${stanzas.length}`);
+    for (const d of snap.Topology) {
+        for (const n of [...(d.Neighbors || []), ...(d.MedNeighbors || [])]) {
+            assert.ok(Array.isArray(n.Capabilities) && n.Capabilities.length > 0, `${d.DeviceIP} ${n.LocalPort}`);
+        }
+        for (const v of d.Vlans || []) assert.ok('L3Interface' in v, `${d.DeviceIP} VLAN ${v.Name}`);
+        for (const r of d.Interfaces || []) {
+            for (const f of ['RemoteFaultPartner', 'RemoteFaultLocal', 'SpeedResolved']) assert.ok(f in r, `${d.DeviceIP} ${r.Port} ${f}`);
+            // Printed exactly where the partner stanza is.
+            assert.equal(r.RemoteFaultPartner === null, r.DuplexNegotiated === null, `${d.DeviceIP} ${r.Port}`);
+        }
+    }
 });
 
 test('output with no input is reported; an unmeasured counter is neither a finding nor a pass', () => {
@@ -1017,9 +1118,8 @@ const located = (finding) => `${finding.ruleId} ${finding.deviceIp} ${finding.po
 // real aggregate for the fault to land on. `trunk-carries-unused-vlans` has none because it is not a
 // fault: it is what every frame-to-closet uplink in the clean fleet looks like, and the test after this
 // one holds it to that.
-// `remote-fault` has none since it moved to the DETECTED remote-fault values, which the parser does not
-// store yet (a PARSER FOLLOW-UP): the fixture mirrors the parser, so there is no field to set.
-const NO_INJECTOR = ['trunk-carries-unused-vlans', 'remote-fault'];
+// (`remote-fault` had none while the parser did not store the detected values; it has one again.)
+const NO_INJECTOR = ['trunk-carries-unused-vlans'];
 
 test('one injector per rule, and the manifest says which rule each fault is for', () => {
     const promised = new Set(faulted.faults.flatMap(m => m.Faults)

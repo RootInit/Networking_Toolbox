@@ -129,6 +129,9 @@ function ConvertFrom-JunosVlanTable {
             Name            = $Name
             # "None" is the switch saying this VLAN has no 802.1Q tag, not a tag whose value is zero.
             Tag             = if ($Tag -and $Tag -ne 'None') { [int]$Tag } else { $null }
+            # The table does not print the bound irb/vlan unit; ConvertFrom-JunosCapture fills it from
+            # the configuration when that section is present (ConvertFrom-JunosVlanL3Config).
+            L3Interface     = $null
             Interfaces      = (New-JunosList)
         }
         $Vlans.Add($Current)
@@ -137,6 +140,42 @@ function ConvertFrom-JunosVlanTable {
 
     foreach ($Vlan in $Vlans) { $Vlan.Interfaces = $Vlan.Interfaces.ToArray() }
     return $Vlans.ToArray()
+}
+
+# VLAN -> routed unit from "show configuration | display set", for a VLANS section that did not print the
+# binding (the "show vlans" table never does). Keyed "<routing-instance>|<vlan>", with an empty instance
+# for the top-level [vlans] hierarchy, which is what "default-switch" is on a single-instance box:
+#
+#   set vlans USERS l3-interface irb.20                        (ELS)
+#   set vlans USERS l3-interface vlan.20                       (pre-ELS)
+#   set routing-instances LAB-VS vlans LAB l3-interface irb.30
+#
+# Brace-form ("show configuration" without "| display set") is not read: it yields an empty table.
+function ConvertFrom-JunosVlanL3Config {
+    param([AllowNull()][string]$Text)
+    $Map = @{}
+    if ([string]::IsNullOrWhiteSpace($Text) -or $Text -eq 'Unknown') { return $Map }
+    $Pattern = '(?im)^[ \t]*set\s+(?:routing-instances\s+"?(?<inst>[^"\s]+)"?\s+)?vlans\s+"?(?<name>[^"\s]+)"?\s+l3-interface\s+"?(?<unit>(?:irb|vlan)\.\d+)"?\s*$'
+    foreach ($M in [regex]::Matches($Text, $Pattern)) {
+        $Inst = if ($M.Groups['inst'].Success) { $M.Groups['inst'].Value } else { '' }
+        $Map["$Inst|$($M.Groups['name'].Value)"] = $M.Groups['unit'].Value.ToLower()
+    }
+    return $Map
+}
+
+# Fills Vlans[].L3Interface from the configuration where "show vlans" did not print it. A value the
+# VLANS section printed stands; the config only fills a gap.
+function Set-JunosVlanL3FromConfig {
+    param([AllowNull()]$Vlans, [AllowNull()][string]$ConfigText)
+    $Map = ConvertFrom-JunosVlanL3Config -Text $ConfigText
+    if ($Map.Count -eq 0 -or $null -eq $Vlans) { return }
+    foreach ($Vlan in $Vlans) {
+        if ($null -eq $Vlan -or -not [string]::IsNullOrEmpty([string]$Vlan.L3Interface)) { continue }
+        $Inst = [string]$Vlan.RoutingInstance
+        if ($Inst -eq 'default-switch') { $Inst = '' }
+        $Key = "$Inst|$($Vlan.Name)"
+        if ($Map.ContainsKey($Key)) { $Vlan.L3Interface = $Map[$Key] }
+    }
 }
 
 function ConvertFrom-JunosVlanExtensive {
@@ -153,8 +192,12 @@ function ConvertFrom-JunosVlanExtensive {
       State: Active                           Protocol: Port Mode, Mac aging time: 300 seconds
       Tag: 20                                 Number of interfaces: Tagged 3 (Active = 3), Untagged 1
       MAC aging time: 300 seconds                   ge-0/0/20.0*, tagged, trunk
-      Interfaces: ge-0/0/0.0*,tagged,trunk          ge-0/0/7.0*, untagged, access
+      Layer 3 interface: irb.20                     ge-0/0/7.0*, untagged, access
+      Interfaces: ge-0/0/0.0*,tagged,trunk          Layer 3 interface: vlan.100 (UP)
                  ge-1/0/0.0*,tagged,trunk
+
+    The "Layer 3 interface" line is read wherever it falls in the stanza: its position differs between
+    releases, and a VLAN with no routed unit prints "None" or omits the line.
 
     The member lines are the reason for the upgrade: they carry tagged/untagged and the port mode, which
     is the only place a NATIVE VLAN is visible - an untagged member of a tagged VLAN on a trunk port. The
@@ -227,6 +270,7 @@ function ConvertFrom-JunosVlanExtensive {
                 RoutingInstance = $PendingInstance
                 Name            = $Matches.name
                 Tag             = $null
+                L3Interface     = $null
                 Interfaces      = (New-JunosList)
             }
             $Vlans.Add($Current)
@@ -244,6 +288,7 @@ function ConvertFrom-JunosVlanExtensive {
                 RoutingInstance = $PendingInstance
                 Name            = $Name
                 Tag             = $Tag
+                L3Interface     = $null
                 Interfaces      = (New-JunosList)
             }
             $Vlans.Add($Current)
@@ -255,6 +300,13 @@ function ConvertFrom-JunosVlanExtensive {
         # are the switch saying this VLAN carries no 802.1Q tag, which is not a tag whose value is zero.
         if ($null -eq $Current.Tag -and $Line -match '(?i)^\s*(?:802\.1Q\s+)?Tag\s*:\s*(?<tag>\d+)\b') {
             $Current.Tag = [int]$Matches.tag
+            continue
+        }
+        # The routed unit bound to this VLAN: "Layer 3 interface: irb.20" (ELS) and "Layer 3 interface:
+        # vlan.100 (UP)" (pre-ELS, with the unit's state after it). "None", or a VLAN with no such line,
+        # leaves it $null; anything that is not an irb/vlan unit is not taken as one.
+        if ($Line -match '(?i)^\s*(?:Layer 3 interface|L3[ -]interface)\s*:\s*(?<rest>.*)$') {
+            if ($Matches.rest -match '(?i)^(?<unit>(?:irb|vlan)\.\d+)\b') { $Current.L3Interface = $Matches.unit.ToLower() }
             continue
         }
         if ($Line -match '(?i)^\s*Interfaces\s*:\s*(?<rest>.*)$') {
@@ -387,6 +439,43 @@ function ConvertFrom-JunosErrorCounters {
     return $Counters
 }
 
+# The body of one "Label:" stanza in an extensive block: the text after the label on its own line plus
+# every following line indented deeper than the label, so a field that wrapped onto a second line is
+# kept and the next sibling ("Local resolution:" after "Link partner:") or the next section ("Packet
+# Forwarding Engine configuration:", "Active alarms") ends it. $null when the label is not printed.
+#
+#   Autonegotiation information:
+#     Negotiation status: Complete
+#     Link partner:
+#         Link mode: Full-duplex, Flow control: Symmetric/Asymmetric, Remote fault: OK,
+#         Link partner Speed: 1000 Mbps
+#     Local resolution:
+#         Flow control: Symmetric, Remote fault: Link OK, Local link Speed: 1000 Mbps, Link mode: Full-duplex
+function Get-JunosIndentedStanza {
+    param([AllowNull()][string]$Block, [string]$Label)
+    if ([string]::IsNullOrEmpty($Block)) { return $null }
+    $Lines = $Block -split "`n"
+    $Body = New-Object System.Text.StringBuilder
+    $Indent = -1
+    foreach ($RawLine in $Lines) {
+        $Line = $RawLine -replace "`r", ""
+        if ($Indent -lt 0) {
+            $M = [regex]::Match($Line, '^(?<ws>[ \t]*)' + [regex]::Escape($Label) + '\s*:(?<rest>.*)$', 'IgnoreCase')
+            if ($M.Success) {
+                $Indent = $M.Groups['ws'].Value.Length
+                [void]$Body.AppendLine($M.Groups['rest'].Value.Trim())
+            }
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace($Line)) { break }
+        $LineIndent = $Line.Length - $Line.TrimStart().Length
+        if ($LineIndent -le $Indent) { break }
+        [void]$Body.AppendLine($Line.Trim())
+    }
+    if ($Indent -lt 0) { return $null }
+    return $Body.ToString()
+}
+
 function ConvertFrom-JunosInterfaceExtensive {
     <#
     .SYNOPSIS
@@ -441,6 +530,12 @@ function ConvertFrom-JunosInterfaceExtensive {
             InputPackets           = $null
             OutputPackets          = $null
             RemoteFault            = $null
+            # The DETECTED remote-fault pair and the resolved speed, from the autonegotiation stanzas
+            # (see Get-JunosIndentedStanza). $null where the stanza or the label is not printed - an
+            # optic, a down port, an aggregate - never a guessed "OK".
+            RemoteFaultPartner     = $null
+            RemoteFaultLocal       = $null
+            SpeedResolved          = $null
             InterfaceFlags         = $null
             DeviceFlags            = $null
             BpduError              = $null
@@ -469,10 +564,22 @@ function ConvertFrom-JunosInterfaceExtensive {
 
         # Scoped to the "Link partner:" stanza: "Local resolution:" below it repeats both labels with
         # this end's values, which is exactly the comparison a mismatch check needs kept apart.
-        if ($Block -match '(?is)Link partner:(?<lp>.*?)(?:Local resolution:|Packet Forwarding Engine|\z)') {
-            $Partner = $Matches.lp
+        $Partner = Get-JunosIndentedStanza -Block $Block -Label 'Link partner'
+        if ($null -ne $Partner) {
             if ($Partner -match '(?i)Link partner Speed:\s*(?<v>[^,\r\n]+)') { $Detail.SpeedNegotiated = $Matches.v.Trim() }
             if ($Partner -match '(?i)Link mode:\s*(?<v>[^,\r\n]+)')          { $Detail.DuplexNegotiated = $Matches.v.Trim() }
+            # "Remote fault: OK" here is what the PARTNER signalled about its receive side; the
+            # Link-level line's "Remote fault: Online" is the configured option and stays RemoteFault.
+            if ($Partner -match '(?i)\bRemote fault:\s*(?<v>[^,\r\n]+)')     { $Detail.RemoteFaultPartner = $Matches.v.Trim() }
+        }
+        # This end's resolution of the exchange: "Remote fault: Link OK" and, on releases that print it,
+        # "Local link Speed: 100 Mbps" - the speed the wire actually came up at. A 4-pair to 2-pair
+        # downshift advertises 1000 Mbps as the partner speed and resolves 100 here. Only this label
+        # fills SpeedResolved: the partner's advertised speed is SpeedNegotiated and is not a resolution.
+        $Local = Get-JunosIndentedStanza -Block $Block -Label 'Local resolution'
+        if ($null -ne $Local) {
+            if ($Local -match '(?i)\bRemote fault:\s*(?<v>[^,\r\n]+)')      { $Detail.RemoteFaultLocal = $Matches.v.Trim() }
+            if ($Local -match '(?i)Local link Speed:\s*(?<v>[^,\r\n]+)')     { $Detail.SpeedResolved = $Matches.v.Trim() }
         }
 
         # Bounded to the physical counters: "IPv6 transit statistics" repeats the same four labels.
@@ -1475,6 +1582,28 @@ function ConvertFrom-JunosLldpOrgInfo {
 # R2b. LLDP timing: Ageout Count from the block header, and Time to live / Time mark / Age from the
 # "Local Information" line. Age is seconds since this neighbour was last heard from, which is the
 # closest thing to a per-port last-seen the scan collects - see port-last-used-spec.md section 1.3.
+# The "Enabled" half of the LLDP system-capabilities TLV in "show lldp neighbors interface <if> detail",
+# as an array of names, in the order printed:
+#
+#   System capabilities
+#     Supported: Bridge Router
+#     Enabled  : Bridge Router
+#
+# The names are space-separated (some releases use commas), and a few of the IEEE 802.1AB names are
+# themselves several words, so those are matched whole and the rest is split. $null when no Enabled
+# line was printed; an Enabled line with nothing after it is an empty array (the neighbour enables none).
+$Script:JunosLldpCapabilityPattern = '(?i)WLAN Access Point|DOCSIS Cable Device|Station Only|Two-port MAC Relay|C-VLAN Component|S-VLAN Component|[^,\s]+'
+function ConvertFrom-JunosLldpCapabilities {
+    param([AllowNull()][string]$Block)
+    if ([string]::IsNullOrEmpty($Block)) { return $null }
+    # Anchored to line start: "Auto-negotiation: supported, enabled" in the 802.3 TLV must not match.
+    $M = [regex]::Match($Block, '(?im)^[ \t]*Enabled[ \t]*:[ \t]*(?<v>[^\r\n]*)$')
+    if (-not $M.Success) { return $null }
+    $Names = New-Object System.Collections.Generic.List[string]
+    foreach ($Name in [regex]::Matches($M.Groups['v'].Value, $Script:JunosLldpCapabilityPattern)) { $Names.Add($Name.Value) }
+    return ,$Names.ToArray()
+}
+
 function ConvertFrom-JunosLldpTiming {
     param([string]$Block)
 
@@ -2060,6 +2189,9 @@ function ConvertFrom-JunosCapture {
                     # the autonegotiation stanzas below it repeat the label with other meanings.
                     StatisticsLastCleared = $null; InputPackets = $null; OutputPackets = $null
                     RemoteFault = $null; InterfaceFlags = $null; DeviceFlags = $null
+                    # The detected remote-fault pair and the resolved speed, from the autonegotiation
+                    # stanzas; $null where the port printed none (optics, down ports, aggregates).
+                    RemoteFaultPartner = $null; RemoteFaultLocal = $null; SpeedResolved = $null
                     BpduError = $null; LoopDetectPduError = $null
                     EthernetSwitchingError = $null; MacRewriteError = $null
                     # R4. Fixed-width statistics tables the error-counter parser cannot reach; this is
@@ -2132,6 +2264,7 @@ function ConvertFrom-JunosCapture {
                              'InputBps','OutputBps','InputErrors','OutputErrors',
                              'ActiveAlarms','ActiveDefects',
                              'StatisticsLastCleared','InputPackets','OutputPackets','RemoteFault',
+                             'RemoteFaultPartner','RemoteFaultLocal','SpeedResolved',
                              'InterfaceFlags','DeviceFlags','BpduError','LoopDetectPduError',
                              'EthernetSwitchingError','MacRewriteError',
                              'MacStatistics','PcsStatistics','FecStatistics')) {
@@ -2241,6 +2374,9 @@ function ConvertFrom-JunosCapture {
         $Timing = ConvertFrom-JunosLldpTiming -Block $Block
         $Med = ConvertFrom-JunosLldpMedInventory -Block $Block
         $Neigh = @{
+            # The ENABLED system capabilities ("Bridge", "Router", "Telephone", ...), as an array; $null
+            # when the neighbour printed no "Enabled" line, which is unmeasured rather than "none".
+            Capabilities = (ConvertFrom-JunosLldpCapabilities -Block $Block)
             LocalPort = "Unknown"; RemotePort = "Unknown"; Hostname = "Unknown"
             MacAddress = "Unknown"; ManagementIP = "Unknown"; Description = "Unknown"
             # R2. The 802.3 TLVs, raw: the far end's autonegotiation, MTU and PoE state, readable
@@ -2301,6 +2437,8 @@ function ConvertFrom-JunosCapture {
     # $VlanDict is keyed "<instance>|<name>" where an instance is printed; $VlanNameTagIndex is the
     # name-only fallback, nulled the moment two instances disagree about one name.
     $NodeData.Vlans = @(ConvertFrom-JunosVlanTable -Text $DataDict["VLANS"])
+    # The routed unit per VLAN, from the configuration where "show vlans" did not print it.
+    Set-JunosVlanL3FromConfig -Vlans $NodeData.Vlans -ConfigText $DataDict["CONFIG"]
     $VlanDict = @{}
     $VlanNameTagIndex = @{}
     foreach ($Vlan in $NodeData.Vlans) {

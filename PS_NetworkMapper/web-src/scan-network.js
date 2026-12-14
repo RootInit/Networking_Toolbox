@@ -110,7 +110,7 @@ function pollRunningScan() {
         }
 
         if (!statusResp.ok) {
-            finish("Scan failed: " + (status.reason || ('HTTP ' + statusResp.status)), "red");
+            finish("Scan failed: " + window.apiErrorText(statusResp, status), "red");
             return;
         }
         if (status.status === 'running') {
@@ -138,7 +138,7 @@ function pollRunningScan() {
             return;
         }
         if (!snapshotResp.ok) {
-            finish("Scan finished but its snapshot could not be read back (HTTP " + snapshotResp.status + "). It is saved in Network_Maps - use Load Folder to open it.", "red");
+            finish("Scan finished but its snapshot could not be read back (" + await window.readApiError(snapshotResp) + "). It is saved in Network_Maps - use Load Folder to open it.", "red");
             return;
         }
         // Read through processSelectedFiles, the same pipeline a manual upload uses, as the lazy
@@ -260,7 +260,7 @@ window.startNetworkScan = async function() {
                 window.setStatus("A scan is already running - reattaching to progress...", "orange");
                 pollRunningScan();
             } else {
-                window.setStatus("Could not start scan: " + (result.error || ('HTTP ' + resp.status)), "red");
+                window.setStatus("Could not start scan: " + window.apiErrorText(resp, result), "red");
             }
             return;
         }

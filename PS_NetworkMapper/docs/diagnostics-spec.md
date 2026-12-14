@@ -1967,7 +1967,7 @@ severity and rule. `RULES.length` is **57**.
 |---|---|---|
 | `input-errors-present` | error / info | Absorbs `crc-align-errors` and `framing-errors-present` (one bad frame, three counters). **error** only when a counter grew since the previous snapshot with no reset between; otherwise info, with `evidence.basis` saying why |
 | `output-errors-present`, `pcs-errors-present`, `fec-uncorrected-errors` | error / info | The same delta rule |
-| `remote-fault` | error | Reads the DETECTED values (`RemoteFaultPartner`/`RemoteFaultLocal`). NOT_EVALUATED until the parser stores them (follow-up); the old reading was the configured option |
+| `remote-fault` | error | Reads the DETECTED values (`RemoteFaultPartner`/`RemoteFaultLocal`), stored by the parser since the follow-up below; NOT_EVALUATED only where neither is printed. Injector `l1-remote-fault` (partner "Link failure"). The old reading was the configured option |
 | `recently-rebooted` (suppressor) | - | Boot age from `UptimeSeconds`/`FpcUptimes` (per member), the timestamp only as fallback; the direction is "booted within the hour" |
 | `port-flapped-recently` | warning | Switch links, aggregates and transit ports only. Host ports flap all day |
 | `bpdu-error`, `loop-detect-pdu-error`, `ethernet-switching-error`, `mac-rewrite-error` | unchanged | Subjects are admin-up ports; the link-not-up suppressor hid exactly the ports these errors disable |
@@ -1986,8 +1986,8 @@ severity and rule. `RULES.length` is **57**.
 | `stp-port-not-converged` | warning / info | Skipped within 60 s of a flap; info on host ports |
 | `mtu-mismatch` | warning | One finding per link; 1500/1514/1518/1522 are one MTU; the far end's interface row when it was scanned, the LLDP TLV only otherwise |
 | `autoneg-mismatch` | warning / error | error only with duplex damage; one finding per link |
-| `switch-link-below-gigabit` | warning | Resolved speed (follow-up), else a fixed configured rate, else the partner's; bundles skipped; one finding per link |
-| Switch detection | - | LLDP Bridge/Router capability when stored (follow-up); otherwise a scanned fleet device or a Junos system description. Servers, UPS cards and BMS controllers with management addresses are no longer switch links |
+| `switch-link-below-gigabit` | warning | Resolved speed (`SpeedResolved`), else a fixed configured rate, else the partner's; bundles skipped; one finding per link. The `switch-link-slow` injector is now a downshift: the partner still advertises its rate and the resolution says 100 Mbps |
+| Switch detection | - | LLDP Bridge/Router capability (`Neighbors[].Capabilities`) when printed; otherwise a scanned fleet device or a Junos system description. Servers, UPS cards and BMS controllers with management addresses are no longer switch links |
 | `native-vlan-mismatch` | error / warning | A native VLAN on one end and none on the other is now found, as a warning |
 | `lldp-one-sided`, `neighbour-never-scanned` | warning / info | The far end is matched by chassis MAC or hostname before the address: a switch advertising another management address is info, not unscanned |
 | `trunk-carries-unused-vlans` | info | Device scope, one finding listing the links |
@@ -1999,9 +1999,23 @@ fleet now carries realistic standing counters, host-port flaps and dot1x Held st
 went from ~1,780 errors on ~290 red-bordered devices to 3 errors on 3 devices (genuine Major alarms), and
 the faulted fleet (72 faults) to 23-29 errors, each a manifest entry.
 
-Parser follow-ups the rules are ready for: `Neighbors[].Capabilities` (the LLDP "Enabled" list the worker
-already matches and discards), `RemoteFaultPartner`/`RemoteFaultLocal` and `SpeedResolved` from the
-extensive "Link partner" and "Local resolution" stanzas, and `Vlans[].L3Interface`.
+Parser follow-ups the rules were ready for - **all four done 2026-12-14** (`lib/JunosParsers.ps1`, fixture
+generator, Run-Tests section 28, `rules.test.mjs`). Each is `$null`/null where the switch did not print it:
+
+| Field | Source line | Status |
+|---|---|---|
+| `Neighbors[].Capabilities` (and `MedNeighbors[]`) | `show lldp neighbors detail`: `Enabled : Bridge Router` under "System capabilities", as an array of names (multi-word names such as "WLAN Access Point" kept whole). No Enabled line is null; an empty one is `[]` | ~~follow-up~~ done |
+| `Interfaces[].RemoteFaultPartner` | `show interfaces extensive`, "Link partner:" stanza: `Remote fault: OK` (wrapped lines read) | ~~follow-up~~ done |
+| `Interfaces[].RemoteFaultLocal` | the "Local resolution:" stanza: `Remote fault: Link OK` | ~~follow-up~~ done |
+| `Interfaces[].SpeedResolved` | the "Local resolution:" stanza: `Local link Speed: 1000 Mbps`. Only that label: "Link partner Speed" stays `SpeedNegotiated`, since an advertisement is not a resolution | ~~follow-up~~ done |
+| `Vlans[].L3Interface` | `show vlans extensive`: `Layer 3 interface: irb.20` (ELS) / `Layer 3 interface: vlan.100 (UP)` (pre-ELS); "None" is null. Where the VLANS section did not print it (the table form never does), `set vlans X l3-interface irb.N` / `set routing-instances RI vlans X l3-interface irb.N` from the CONFIG section. Brace-form config is not read | ~~follow-up~~ done |
+
+Measured on the fixture (350 devices, 3 snapshots): `remote-fault` went from 0 evaluated / 9,980-10,080
+NOT_EVALUATED per snapshot (9,167-9,384 of them `Interfaces[].RemoteFaultPartner`) to 9,167-9,384
+evaluated, with the 686-823 left NOT_EVALUATED all `section:INTERFACES_EXT` (truncated captures).
+`switch-link-below-gigabit` and `client-outside-vlan-subnet` kept their subject counts and now read the
+resolved speed and the stated binding; the clean fleet's switch neighbours all carry Bridge/Router, so
+switch detection did not move there.
 
 ---
 

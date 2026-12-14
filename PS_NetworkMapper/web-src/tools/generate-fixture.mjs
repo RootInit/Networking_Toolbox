@@ -372,6 +372,7 @@ const SECTION_SUPPLIES = {
                 InputErrors: {}, OutputErrors: {}, ActiveAlarms: null, ActiveDefects: null,
                 StatisticsLastCleared: null, InputPackets: null, OutputPackets: null,
                 RemoteFault: null, InterfaceFlags: null, DeviceFlags: null,
+                RemoteFaultPartner: null, RemoteFaultLocal: null, SpeedResolved: null,
                 BpduError: null, LoopDetectPduError: null,
                 EthernetSwitchingError: null, MacRewriteError: null,
                 MacStatistics: {}, PcsStatistics: {}, FecStatistics: {},
@@ -602,6 +603,8 @@ function accessRow(port, poe, isCage) {
         StpDetail: {}, Bundle: null, BundleMembers: [], Vlans: [],
         StatisticsLastCleared: null, InputPackets: null, OutputPackets: null,
         RemoteFault: null, InterfaceFlags: null, DeviceFlags: null,
+        // The detected remote-fault pair and the resolved speed, from the autonegotiation stanzas.
+        RemoteFaultPartner: null, RemoteFaultLocal: null, SpeedResolved: null,
         BpduError: null, LoopDetectPduError: null,
         EthernetSwitchingError: null, MacRewriteError: null,
         MacStatistics: {}, PcsStatistics: {}, FecStatistics: {},
@@ -738,10 +741,22 @@ const isFibre = (port) => /^(?:xe|et)/.test(String(port));
 
 // R2/R2b/R13/R5. The fields every LLDP neighbour row carries, switch or endpoint. Omitting them here
 // is how the fixture silently stops matching production shape, so both neighbour builders use this.
-function lldpCommon({ reachable = true, med = null, link = null } = {}) {
+// Whether a device's Junos build prints "Local link Speed" under "Local resolution:". A fixed fact per
+// device (a hash of its address, not a draw), so it holds across snapshots and costs the rng nothing.
+const printsLocalLinkSpeed = (node) => detailHash(`${node.DeviceIP}|local-link-speed`) % 8 !== 0;
+
+// LLDP "System capabilities / Enabled", as the worker stores it (Neighbors[].Capabilities). A Junos
+// switch enables Bridge and Router; an unmanaged desk switch Bridge alone; the MED endpoints their own.
+const CAPS_SWITCH = ['Bridge', 'Router'];
+const CAPS_UNMANAGED = ['Bridge'];
+const CAPS_PHONE = ['Bridge', 'Telephone'];
+const CAPS_AP = ['Bridge', 'WLAN Access Point'];
+
+function lldpCommon({ reachable = true, med = null, link = null, capabilities = CAPS_SWITCH } = {}) {
     const wire = link || attachment();
     return {
         Reachable: reachable,
+        Capabilities: capabilities.slice(),
         // R2. 802.3 TLVs. Autoneg disabled on a live link is the defect this exists to expose.
         OrgInfo: [
             { OUI: '00-12-0f', Subtype: 'MAC/PHY Configuration/Status (1)', Info: autonegInfo(wire.autoneg) },
@@ -885,7 +900,7 @@ function addClients(node, gatewayNode, vlanTags) {
                 ManagementIP: first.IP === 'Unknown' ? `10.${node.zone.net}.${int(100, 240)}.${int(2, 250)}` : first.IP,
                 Description: isAp ? 'Wireless Access Point' : 'IP Phone',
                 Class: isAp ? 'Class III' : 'Class II',
-                ...lldpCommon({ med: isAp ? MED_AP : MED_PHONE, link: wire }),
+                ...lldpCommon({ med: isAp ? MED_AP : MED_PHONE, link: wire, capabilities: isAp ? CAPS_AP : CAPS_PHONE }),
             });
         }
         // Confidence depends on LLDP-MED and a VLAN split; all three verdicts need to occur.
@@ -1072,7 +1087,7 @@ for (const node of shuffled(access).slice(0, Math.max(2, Math.round(access.lengt
         LocalPort: `${row.Port}.0`, RemotePort: '1', Hostname: 'Unknown',
         MacAddress: switchMac(), ManagementIP: 'Unknown',
         Description: 'Unmanaged 8-port switch',
-        ...lldpCommon({ reachable: false }),
+        ...lldpCommon({ reachable: false, capabilities: CAPS_UNMANAGED }),
     });
 }
 
@@ -1455,6 +1470,10 @@ function applyVlanMembership(fleet) {
             RoutingInstance: 'default-switch',
             Name: VLANS.find(v => v.tag === tag).name,
             Tag: tag,
+            // "Layer 3 interface:" in "show vlans extensive", else the config's l3-interface. The clean
+            // fleet routes nothing on its switches (its gateways are not scanned), so every VLAN here
+            // prints "None"; the L3 injectors below bind the VLAN they route.
+            L3Interface: null,
             Interfaces: members.get(tag).slice().sort((a, b) => a.Port.localeCompare(b.Port)),
         }));
         for (const vlan of node.Vlans) {
@@ -1584,6 +1603,16 @@ function applyPortDetail(fleet, snapshotIndex, scanTime) {
             row.ActiveDefects = live ? 'None' : 'LINK';
             row.StatisticsLastCleared = 'Never';
             row.RemoteFault = fibre || bundle ? null : 'Online';
+            // The autonegotiation stanzas: printed exactly where the partner's Link mode is (a live copper
+            // port), and healthy - the partner's "Remote fault: OK" and the local "Remote fault: Link OK".
+            // The resolution's "Local link Speed" is the speed the wire came up at; a healthy wire
+            // resolves to what the partner advertised. Some releases print no Local link Speed at all,
+            // which is a per-device fact (its Junos build), so a slice of the fleet leaves it null and
+            // the speed rule falls back to the partner's figure there.
+            const stanza = row.DuplexNegotiated !== null;
+            row.RemoteFaultPartner = stanza ? 'OK' : null;
+            row.RemoteFaultLocal = stanza ? 'Link OK' : null;
+            row.SpeedResolved = stanza && printsLocalLinkSpeed(node) ? row.SpeedNegotiated : null;
             row.BpduError = 'None';
             row.LoopDetectPduError = 'None';
             row.EthernetSwitchingError = 'None';
@@ -1961,9 +1990,10 @@ const faultClientMac = (rng) => ['aa', 'bb', fHexByte(rng), fHexByte(rng), fHexB
 const faultSwitchMac = (rng) => ['02', 'ab', fHexByte(rng), fHexByte(rng), fHexByte(rng), fHexByte(rng)].join(':').toUpperCase();
 
 // lldpCommon's shape without lldpCommon's reach into the main stream.
-function faultLldpCommon(rng, { reachable = true, autoneg = 'enabled' } = {}) {
+function faultLldpCommon(rng, { reachable = true, autoneg = 'enabled', capabilities = CAPS_SWITCH } = {}) {
     return {
         Reachable: reachable,
+        Capabilities: capabilities.slice(),
         OrgInfo: [
             { OUI: '00-12-0f', Subtype: 'MAC/PHY Configuration/Status (1)', Info: `Autonegotiation ${autoneg}, 1000BaseTFD` },
             { OUI: '00-12-0f', Subtype: 'Maximum Frame Size (4)', Info: '1518' },
@@ -2084,6 +2114,9 @@ function injectOffSubnetClient(rng, fleet) {
     const unit = `${row.Port}.0`;
     host.Vlans.push({
         RoutingInstance: 'default-switch', Name: ISOLATED_VLAN.name, Tag: ISOLATED_VLAN.tag,
+        // The binding as the switch prints it ("Layer 3 interface: irb.3999"), which the rule reads
+        // before falling back to inferring it from the ARP and MAC tables below.
+        L3Interface: `irb.${ISOLATED_VLAN.tag}`,
         Interfaces: [{ Port: row.Port, Unit: unit, Active: true, Tagged: true, Mode: 'trunk' }],
     });
     row.Vlans = row.Vlans || [];
@@ -2309,7 +2342,7 @@ function injectSharedSegment(rng, fleet) {
         node.Neighbors.push({
             LocalPort: `${row.Port}.0`, RemotePort: ends.length === 0 ? '1' : '2', Hostname: 'Unknown',
             MacAddress: mac, ManagementIP: 'Unknown', Description: 'Unmanaged 8-port switch',
-            ...faultLldpCommon(rng, { reachable: false }),
+            ...faultLldpCommon(rng, { reachable: false, capabilities: CAPS_UNMANAGED }),
         });
         ends.push({ deviceIp: node.DeviceIP, port: row.Port });
     }
@@ -2399,8 +2432,8 @@ const L1_PORT_DEFECTS = [
     { finding: 'input-errors-present', apply: (row, rng) => { row.InputErrors.Errors = fInt(rng, 1100, 40000); } },
     { finding: 'output-errors-present', apply: (row, rng) => { row.OutputErrors.Errors = fInt(rng, 1100, 40000); } },
     { kind: 'framing-errors-present', finding: 'input-errors-present', apply: (row, rng) => { row.InputErrors['Framing errors'] = fInt(rng, 1100, 9000); } },
-    // remote-fault has no injector: the detected value it reads is not parsed yet (see rules.js), so
-    // the rule reports NOT_EVALUATED on every partner stanza and a planted value would be fixture-only.
+    // remote-fault's injector is in L1_DETECTED_DEFECTS below, appended so a given --faults N keeps
+    // planting what it planted before the detected values were parsed.
     {
         finding: 'link-alarm-on-up-port',
         apply: (row) => { row.ActiveAlarms = 'LINK'; row.ActiveDefects = 'LINK'; },
@@ -2519,6 +2552,19 @@ const L1_RETAINED_DEFECTS = [
             row.PoePowerConsumption = row.PoeMaxPower;
             row.PoE = `ON (${row.PoeMaxPower})`;
         },
+    },
+];
+
+// The rules that read the parser follow-ups (the detected remote-fault pair). Appended last to
+// INJECTORS, for the same --faults N reason as the table above.
+const L1_DETECTED_DEFECTS = [
+    {
+        // The partner signals a fault on its receive side in the base page it sends; the local end's own
+        // resolution stays "Link OK". "Link failure" is one of the values Juniper's output-field table
+        // lists for the partner (OK, Offline, Link failure, Auto-negotiation error).
+        finding: 'remote-fault', free: true, needs: 'RemoteFaultPartner',
+        where: (row) => row.RemoteFaultPartner === 'OK',
+        apply: (row) => { row.RemoteFaultPartner = 'Link failure'; },
     },
 ];
 
@@ -3076,6 +3122,9 @@ function injectRoutedUnitDown(rng, fleet) {
     const tag = fPick(rng, liveTag(host));
     const unit = { Parent: 'irb', Unit: tag, Family: 'inet', LocalAddress: `198.51.100.${fInt(rng, 1, 254)}/24`, Remote: null, Admin: 'up', Link: 'down' };
     host.LogicalUnits.push(unit);
+    // Not bound in Vlans[].L3Interface: the planted prefix is documentation space no client of that
+    // VLAN sits in, so a binding would make every client of the VLAN fleet-wide an off-subnet finding.
+    // The rule reads the irb.N -> VLAN N convention for a down unit instead.
     return {
         kind: 'routed-unit-down', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
         params: { parent: unit.Parent, unit: unit.Unit, address: unit.LocalAddress, vlanTag: tag },
@@ -3122,7 +3171,7 @@ function injectAddresslessBridge(rng, fleet) {
     host.Neighbors.push({
         LocalPort: `${row.Port}.0`, RemotePort: '5', Hostname: 'Unknown',
         MacAddress: mac, ManagementIP: 'Unknown', Description: 'Unmanaged 5-port switch',
-        ...faultLldpCommon(rng, { reachable: false }),
+        ...faultLldpCommon(rng, { reachable: false, capabilities: CAPS_UNMANAGED }),
     });
     return {
         kind: 'bridge-without-address', failureModes: ['F6'], deviceIp: host.DeviceIP, port: row.Port, mac: mac,
@@ -3169,14 +3218,19 @@ const lowerEndOf = (link) => {
         : { deviceIp: link.peer.DeviceIP, port: link.farPort, peerIp: link.device.DeviceIP, peerPort: link.nearPort };
 };
 
-// A wire between two switches that came up on two pairs. Both ends move: each end's field is what its
-// PARTNER signalled, and a wire resolves to one speed, so one end alone at 100 Mbps is not a state.
+// A wire between two switches that came up on two pairs. Both ends move, and a wire resolves to one
+// speed, so one end alone at 100 Mbps is not a state. This is the 4-pair to 2-pair downshift: each
+// partner still ADVERTISES 1000 Mbps and the local resolution says 100 Mbps, so where a device prints
+// "Local link Speed" only SpeedResolved moves - the partner figure alone would read as a healthy
+// gigabit. On a device whose release prints no resolved speed, the partner figure is all there is.
 function injectSwitchLinkSlow(rng, fleet) {
     const gigabit = (row) => /^(?:1000 Mbps|10 Gbps)$/.test(String(row.SpeedNegotiated));
     const link = pickReciprocalLink(rng, fleet, (l) => gigabit(l.nearRow) && gigabit(l.farRow));
     if (!link) return null;
-    link.nearRow.SpeedNegotiated = '100 Mbps';
-    link.farRow.SpeedNegotiated = '100 Mbps';
+    for (const row of [link.nearRow, link.farRow]) {
+        if (row.SpeedResolved !== null && row.SpeedResolved !== undefined) row.SpeedResolved = '100 Mbps';
+        else row.SpeedNegotiated = '100 Mbps';
+    }
     return {
         kind: 'switch-link-slow', failureModes: [], deviceIp: link.device.DeviceIP, port: link.nearPort, mac: null,
         params: { peerIp: link.peer.DeviceIP, peerPort: link.farPort, speed: '100 Mbps' },
@@ -3198,6 +3252,7 @@ function injectMediaConverter(rng, fleet) {
     far.MediaType = 'Fiber';
     far.Duplex = null; far.DuplexNegotiated = null;
     far.AutoNegotiation = null; far.NegotiationStatus = null; far.RemoteFault = null;
+    far.RemoteFaultPartner = null; far.RemoteFaultLocal = null; far.SpeedResolved = null;
     far.SpeedConfigured = '1000mbps'; far.SpeedNegotiated = null;
     far.PcsStatistics = { 'Bit errors': { Seconds: 0 }, 'Errored blocks': { Seconds: 0 } };
     const advertised = tlv(link.neighbor, 'MAC/PHY');
@@ -3391,6 +3446,8 @@ const INJECTORS = [
     injectStpProtocolDiffers,
     // The rules audit (2026-12): the fault forms of three rules that are now quiet on a healthy fleet.
     injectDot1xOutage, injectStpMultipleRoots, injectCounterIncrease,
+    // The parser follow-ups (detected remote fault), appended for the same reason.
+    ...L1_DETECTED_DEFECTS.map(injectPortDefect),
 ];
 
 // G1's evidence, which the fixture did not have. A switch learns every MAC it FORWARDS, so a host three

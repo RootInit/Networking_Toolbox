@@ -129,9 +129,9 @@ test('every fault kind places, and each entry carries an oracle a rule can be ch
         'l1-poe-draw-at-limit', 'l1-transmits-but-never-received',
         // The rules audit (2026-12): the RADIUS-outage pattern, two roots in one L2 domain, and a
         // cumulative error counter that rises between snapshots - the one fault only history can see.
-        // l1-remote-fault left with the rule's move to the detected values, which the parser does not
-        // store yet: there is nothing for an injector to set.
         'dot1x-authentication-outage', 'stp-multiple-roots', 'counter-increase',
+        // l1-remote-fault came back once the parser stored the detected values it plants.
+        'l1-remote-fault',
     ].sort());
     const ids = entries.map(f => f.id);
     assert.equal(new Set(ids).size, ids.length, 'ids must be unique across snapshots');

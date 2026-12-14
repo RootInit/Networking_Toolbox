@@ -38,7 +38,7 @@ window.copyConnectCommand = async function() {
             body: JSON.stringify({ ip: ip })
         });
         var result = await resp.json();
-        if (!resp.ok) throw new Error(result.error || ('HTTP ' + resp.status));
+        if (!resp.ok) throw new Error(window.apiErrorText(resp, result));
         window.setStatus(`SSH session launched for ${ip}`, "green");
     } catch (e) {
         window.setStatus("Could not launch SSH session: " + e.message, "red");
@@ -102,7 +102,7 @@ window.rescanDevice = async function() {
             }
             jobId = result.jobId;
         } else if (!resp.ok) {
-            finish("Could not start rescan: " + (result.error || ('HTTP ' + resp.status)), "red");
+            finish("Could not start rescan: " + window.apiErrorText(resp, result), "red");
             return;
         } else {
             jobId = result.jobId;
@@ -139,7 +139,7 @@ window.rescanDevice = async function() {
         }
 
         if (!statusResp.ok) {
-            finish("Rescan failed: " + (status.reason || ('HTTP ' + statusResp.status)) + " - existing data left unchanged.", "red");
+            finish("Rescan failed: " + window.apiErrorText(statusResp, status) + " - existing data left unchanged.", "red");
             return;
         }
         if (status.status === 'timeout') {
@@ -236,7 +236,7 @@ window.pingDevice = async function() {
             }
             jobId = result.jobId;
         } else if (!resp.ok) {
-            finish("Could not ping " + ip + ": " + (result.error || ('HTTP ' + resp.status)), "red");
+            finish("Could not ping " + ip + ": " + window.apiErrorText(resp, result), "red");
             return;
         } else {
             jobId = result.jobId;
@@ -273,7 +273,7 @@ window.pingDevice = async function() {
         }
 
         if (!statusResp.ok) {
-            finish("Could not ping " + ip + ": " + (status.reason || ('HTTP ' + statusResp.status)), "red");
+            finish("Could not ping " + ip + ": " + window.apiErrorText(statusResp, status), "red");
             return;
         }
         if (status.status === 'timeout') {

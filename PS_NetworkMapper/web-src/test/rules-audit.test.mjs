@@ -185,7 +185,7 @@ test('a PoE draw printed as a bare number is a measurement, and the limit rule i
     assert.equal(finding.severity, 'info');
 });
 
-test('remote fault waits for the detected values: until the parser stores them it is NOT_EVALUATED', () => {
+test('remote fault reads the detected values: a row without them is NOT_EVALUATED, never a pass', () => {
     const node = switchWith([errorRow('ge-0/0/1')]);
     const record = only(evaluate(snapshot([node]), { rules: ['remote-fault'] }).records);
     assert.equal(record.outcome, OUTCOME.NOT_EVALUATED);

@@ -420,7 +420,7 @@ window.autoloadLastScan = async function() {
                     throw stale;
                 }
                 var fileResp = await fetch('/api/snapshot?name=' + encodeURIComponent(entry.name));
-                if (!fileResp.ok) throw new Error('Snapshot "' + entry.name + '" could not be retrieved.');
+                if (!fileResp.ok) throw new Error('Snapshot "' + entry.name + '" could not be retrieved: ' + await window.readApiError(fileResp));
                 var text = await fileResp.text();
                 if (!text) throw new Error('Snapshot "' + entry.name + '" was empty.');
                 return text;
