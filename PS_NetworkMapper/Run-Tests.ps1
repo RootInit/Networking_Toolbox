@@ -6017,6 +6017,26 @@ foreach ($PvName in $PromptVariants.Keys) {
             @($N.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count
     }
 }
+# Regression: on a switch with no PoE hardware Junos rejects "poe" at the space after it, so the echo is
+# "show poe" and not "show poe interface". The first crawl then reported "ended early ... missing: POE".
+$PoeEchoVariants = [ordered]@{
+    'echo stops at "show poe", then the line is redrawn' = "admin@sw1> show poe `n                ^`nsyntax error, expecting <command>.`nadmin@sw1> show poe interface`n                ^`nsyntax error, expecting <command>.`n"
+    'echo stops at "show poe", the rest is swallowed'    = "admin@sw1> show poe`n                ^`nsyntax error, expecting <command>.`n"
+}
+foreach ($PeName in $PoeEchoVariants.Keys) {
+    $PeEcho = $PoeEchoVariants[$PeName]
+    Test-Case "splitter: rejected PoE command, $PeName - POE counts as asked, the scan is not 'ended early'" {
+        $Sb = [System.Text.StringBuilder]::new()
+        foreach ($K in $VcBodies.Keys) {
+            if ($K -eq 'show poe interface') { [void]$Sb.Append($PeEcho); continue }
+            [void]$Sb.Append("admin@sw1> $K`n$($VcBodies[$K])`n")
+        }
+        [void]$Sb.Append("admin@sw1> quit`n")
+        $N = ConvertFrom-JunosCapture -RawOutput $Sb.ToString() -TargetIP '10.10.0.1' -ExitCode 0
+        $N.ScanStatus -ne 'Partial' -and [string]$N.ScanError -notmatch 'ended early' -and
+            @($N.SectionsAttempted) -contains 'POE' -and $N.PoeEvidence -eq 'Refused'
+    }
+}
 Test-Case "splitter: a prompt glued to the end of output with no newline still starts the next section" {
     $Raw = "admin@sw1> show version`nHostname: sw1 admin@sw1> show system uptime`nCurrent time: x`n"
     $D = Split-JunosCaptureSections -RawOutput $Raw

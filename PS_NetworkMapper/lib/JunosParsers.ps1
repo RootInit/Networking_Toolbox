@@ -1955,7 +1955,14 @@ function Split-JunosCaptureSections {
         elseif ($Sec -match '^(?i)interfaces extensive\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["INTERFACES_EXT"] = $Matches.content }
         elseif ($Sec -match '^(?i)spanning-tree interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["STP"] = $Matches.content }
         elseif ($Sec -match '^(?i)spanning-tree bridge\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["STP_BRIDGE"] = $Matches.content }
-        elseif ($Sec -match '^(?i)poe interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["POE"] = $Matches.content }
+        # "poe" alone, not "poe interface": a switch with no PoE hardware rejects the word "poe" as soon
+        # as the space after it arrives, so the echo stops at "show poe" (the rest is redrawn on a fresh
+        # prompt line or swallowed). Requiring "poe interface" missed that echo, and every non-PoE switch
+        # was reported as "SSH session ended early ... missing: POE" on its first crawl. When the
+        # redraw produces a second POE section, both are kept so the refusal is still seen.
+        elseif ($Sec -match '^(?i)poe\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') {
+            if ($DataDict.ContainsKey("POE")) { $DataDict["POE"] = [string]$DataDict["POE"] + "`n" + $Matches.content } else { $DataDict["POE"] = $Matches.content }
+        }
         elseif ($Sec -match '^(?i)dot1x interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["DOT1X"] = $Matches.content }
         elseif ($Sec -match '^(?i)lldp neighbors detail\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["LLDP"] = $Matches.content }
         elseif ($Sec -match '^(?i)vlans\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VLANS"] = $Matches.content }
