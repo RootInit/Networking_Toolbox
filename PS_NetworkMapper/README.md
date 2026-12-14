@@ -311,8 +311,35 @@ the same secret redaction as `diag`. Every commit carries the `psnm <id>` commen
 ### Sharing logs safely
 
 When you need help from an AI assistant, a forum or a vendor, share an **anonymized** copy of the logs,
-never the originals. Type `anonymize` in the server console (or, with the server stopped, run
-`lib\Export-AnonymizedLogs.ps1`):
+never the originals. For any log file, run `Anonymize-Log.ps1`:
+
+```powershell
+.\Anonymize-Log.ps1 Mapper_Debug.log           # -> Mapper_Debug.anon.log + Mapper_Debug.anon-map.json
+.\Anonymize-Log.ps1 .\RawDumps\*.txt, Mapper_Debug.log -OutDir C:\Temp\share   # one consistent set of pseudonyms
+Get-ChildItem .\logs -Filter *.log | .\Anonymize-Log.ps1 -Snapshot .\Network_Maps -Seed 'Acme Corp','Jane Doe'
+.\Anonymize-Log.ps1 today.log -Map .\Mapper_Debug.anon-map.json   # continue the numbering of an earlier run
+```
+
+It is **one self-contained file**: copy it alone to any machine (Windows PowerShell 5.1 or PowerShell 7)
+and run it; it needs nothing from `lib\`. Each input gets `<name>.anon<ext>` next to it (or in `-OutDir`;
+`-OutFile` for a single input), and a real value in a file name is anonymized too
+(`Raw_10.40.1.10.txt` -> `Raw_198.18.0.10.anon.txt`). Pseudonyms are consistent across all files of one
+run, and with `-Map <earlier map>` across runs (an encrypted map asks for its password). The map is written
+as `<first-name>.anon-map.json` next to the first input (or `-MapFile`), never into `-OutDir`; `-EncryptMap`
+encrypts it. Options: `-Snapshot <NetworkMap_*.json|.json.enc|folder>` seeds every name the snapshot knows
+(asks for its password if encrypted; without it only the patterns apply), `-Seed <text>,...` always replaces
+extra literal strings such as a company or person names (`SEED-0001`), `-DropOui`, `-AnonymizeVlanNames`,
+`-Force`. At the end it prints, per file, the replacement counts by category, the output path and the
+leak-check result; a file with leak-check findings is not written (exit code 1) unless `-Force`.
+`Get-Help .\Anonymize-Log.ps1 -Full` has the details.
+
+`Anonymize-Log.ps1` is generated: its engine is `lib\LogAnonymizer.ps1` (and the helpers it uses), copied
+in by `tools\Build-AnonymizeLog.ps1`. Edit `lib\` or `tools\Anonymize-Log.template.ps1`, never the
+generated file, then run `.\tools\Build-AnonymizeLog.ps1` and commit both; `Run-Tests.ps1` fails while
+the committed file differs from a fresh build.
+
+To zip the standard logs in one go, type `anonymize` in the server console (or, with the server stopped,
+run `lib\Export-AnonymizedLogs.ps1`); it collects them and seeds from the newest snapshot by itself:
 
 ```text
 anonymize                                   # the standard logs -> AnonymizedLogs\anon_<time>.zip
@@ -697,6 +724,8 @@ plan — is the entire reason this exists.
 ## Layout
 
 - `Start-NetworkMapper.ps1` — entry point.
+- `Anonymize-Log.ps1` — anonymizes any log file for sharing; a single self-contained file, generated
+  from `lib/LogAnonymizer.ps1` by `tools/Build-AnonymizeLog.ps1` (never edit it by hand).
 - `lib/AgentExport.ps1` — AI-assistant context/dump export and the server console's `diag`/`context`
   commands (keys are read in `lib/WebServer.ps1`'s accept loop).
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
