@@ -166,52 +166,202 @@ window.resetSettingsPanel = function() {
 };
 
 // --- Multi-Snapshot Analysis: New Devices + Trends (see #analysisview / dashboard.js) ---
+//
+// Both histories live in localStorage, whose per-origin quota is about 5M characters (Chromium) and is
+// shared between them. Each is therefore stored compactly and bounded, and a save that still fails is
+// reported on screen (historyStorageNoticeHtml) rather than only in the console: a history that has
+// quietly stopped persisting looks exactly like a fleet in which nothing new ever appears.
 
-var DEVICE_HISTORY_STORAGE_KEY = 'ps_networkmapper_device_history_v1';
-// Without a cap this grows one entry per MAC ever seen; oldest lastSeen is trimmed first.
-var MAX_DEVICE_HISTORY_ENTRIES = 5000;
+var historyStorageProblems = {}; // label -> message, cleared by the next successful save
 
-function trimDeviceHistory(history) {
-    var keys = Object.keys(history);
-    if (keys.length <= MAX_DEVICE_HISTORY_ENTRIES) return history;
-    keys.sort(function (a, b) {
-        var am = window.parseTimestampMs(history[a].lastSeen);
-        var bm = window.parseTimestampMs(history[b].lastSeen);
-        return (bm === null ? -Infinity : bm) - (am === null ? -Infinity : am);
+function isQuotaError(e) {
+    return !!e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
+}
+
+// One attempt at writing `text`; records (or clears) the on-screen notice for `label`. Returns
+// 'ok', 'quota' or 'error' so the caller can shrink what it writes and try again on 'quota'.
+// The dashboard asks for both histories several times per render; an unchanged history is not
+// rewritten each time.
+var lastPersisted = {};
+
+function tryPersist(key, text) {
+    if (lastPersisted[key] === text) return 'ok';
+    try {
+        localStorage.setItem(key, text);
+        lastPersisted[key] = text;
+        return 'ok';
+    } catch (e) {
+        delete lastPersisted[key];
+        return isQuotaError(e) ? 'quota' : 'error';
+    }
+}
+
+// Removes a superseded storage key (already read into memory); true if there was one to remove.
+function dropLegacyKey(key) {
+    try {
+        if (localStorage.getItem(key) === null) return false;
+        localStorage.removeItem(key);
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function setHistoryStorageProblem(label, message) {
+    if (message) {
+        historyStorageProblems[label] = message;
+        console.warn(message);
+    } else {
+        delete historyStorageProblems[label];
+    }
+}
+
+window.getHistoryStorageProblems = function() {
+    return Object.keys(historyStorageProblems).map(function (k) { return historyStorageProblems[k]; });
+};
+
+// A visible notice for the panels built on the histories; '' when every save succeeded.
+window.historyStorageNoticeHtml = function() {
+    var problems = window.getHistoryStorageProblems();
+    if (!problems.length) return '';
+    var escape = typeof esc === 'function' ? esc : function (t) { return String(t); };
+    return '<div class="history-storage-notice" role="status">' + problems.map(escape).join('<br>') + '</div>';
+};
+
+// A stored value that is not a plain object (a corrupt "null", an array, a number) is no history.
+function plainObject(x) {
+    return x !== null && typeof x === 'object' && !Array.isArray(x);
+}
+
+function readStoredJson(key) {
+    try {
+        var raw = localStorage.getItem(key);
+        if (!raw) return null;
+        var parsed = JSON.parse(raw);
+        return plainObject(parsed) ? parsed : null;
+    } catch (e) {
+        return null; // private browsing / storage disabled / unparseable
+    }
+}
+
+// --- Device (client MAC) history ---
+// v2 is the compact form: each distinct timestamp string is stored once, and an entry is a short array,
+// about 70 characters against v1's 170. v1 is read once and migrated.
+var DEVICE_HISTORY_STORAGE_KEY = 'ps_networkmapper_device_history_v2';
+var DEVICE_HISTORY_STORAGE_KEY_V1 = 'ps_networkmapper_device_history_v1';
+// MACs seen in a loaded snapshot are never evicted, whatever the count: they are what "new" is judged
+// against. The cap bounds only the MACs remembered from snapshots no longer loaded, oldest lastSeen
+// first; 25,000 entries is about 1.75M characters, leaving room for the alarm history beside it.
+var MAX_DEVICE_HISTORY_ENTRIES = 25000;
+
+function encodeDeviceHistory(history) {
+    var tsIndex = new Map();
+    var ts = [];
+    function tsRef(value) {
+        var k = value === null || value === undefined ? '' : String(value);
+        if (!tsIndex.has(k)) { tsIndex.set(k, ts.length); ts.push(k); }
+        return tsIndex.get(k);
+    }
+    var m = {};
+    Object.keys(history).forEach(function (mac) {
+        var e = history[mac];
+        m[mac] = [tsRef(e.firstSeen), tsRef(e.lastSeen), e.lastDeviceIp === undefined ? null : e.lastDeviceIp,
+            e.lastPort === undefined ? null : e.lastPort, e.lastIp === undefined ? null : e.lastIp,
+            e.lastVlan === undefined ? null : e.lastVlan];
     });
-    keys.slice(MAX_DEVICE_HISTORY_ENTRIES).forEach(function (k) { delete history[k]; });
+    return JSON.stringify({ v: 2, ts: ts, m: m });
+}
+
+function decodeDeviceHistory(stored) {
+    var history = {};
+    if (!plainObject(stored)) return history;
+    if (stored.v === 2 && plainObject(stored.m) && Array.isArray(stored.ts)) {
+        Object.keys(stored.m).forEach(function (mac) {
+            var a = stored.m[mac];
+            if (!Array.isArray(a)) return;
+            history[mac] = {
+                firstSeen: stored.ts[a[0]] || null, lastSeen: stored.ts[a[1]] || null,
+                lastDeviceIp: a[2], lastPort: a[3], lastIp: a[4], lastVlan: a[5],
+            };
+        });
+        return history;
+    }
+    // v1: { mac: {firstSeen, lastSeen, ...} }. Entries that are not objects are dropped, not trusted.
+    Object.keys(stored).forEach(function (mac) {
+        if (plainObject(stored[mac])) history[mac] = stored[mac];
+    });
     return history;
 }
 
 function loadDeviceHistory() {
-    try {
-        var raw = localStorage.getItem(DEVICE_HISTORY_STORAGE_KEY);
-        return raw ? JSON.parse(raw) : {};
-    } catch (e) {
-        return {}; // private browsing / storage disabled
+    var stored = readStoredJson(DEVICE_HISTORY_STORAGE_KEY);
+    if (stored) return decodeDeviceHistory(stored);
+    return decodeDeviceHistory(readStoredJson(DEVICE_HISTORY_STORAGE_KEY_V1));
+}
+
+// Evicts the oldest remembered MACs beyond `cap`, never one in `pinned` (seen in a loaded snapshot).
+// Ties on lastSeen go to the oldest firstSeen first.
+function trimDeviceHistory(history, pinned, cap) {
+    var limit = typeof cap === 'number' ? cap : MAX_DEVICE_HISTORY_ENTRIES;
+    var keys = Object.keys(history);
+    if (keys.length <= limit) return history;
+    var evictable = keys.filter(function (k) { return !(pinned && pinned.has(k)); });
+    var room = Math.max(0, limit - (keys.length - evictable.length));
+    if (evictable.length <= room) return history;
+    var msOf = function (v) { var ms = window.parseTimestampMs(v); return ms === null ? -Infinity : ms; };
+    var last = new Map(), first = new Map();
+    evictable.forEach(function (k) { last.set(k, msOf(history[k].lastSeen)); first.set(k, msOf(history[k].firstSeen)); });
+    evictable.sort(function (a, b) {
+        return (last.get(b) - last.get(a)) || (first.get(b) - first.get(a)) || (a < b ? -1 : a > b ? 1 : 0);
+    });
+    evictable.slice(room).forEach(function (k) { delete history[k]; });
+    return history;
+}
+
+// Writes the history, shrinking the remembered (non-pinned) part until it fits the quota. Only if the
+// MACs of the loaded snapshots alone do not fit is the save given up, with a notice on screen.
+function saveDeviceHistory(history, pinned) {
+    var cap = Object.keys(history).length;
+    for (;;) {
+        var outcome = tryPersist(DEVICE_HISTORY_STORAGE_KEY, encodeDeviceHistory(history));
+        if (outcome === 'ok') {
+            try { localStorage.removeItem(DEVICE_HISTORY_STORAGE_KEY_V1); } catch (e) {}
+            setHistoryStorageProblem('device', null);
+            return true;
+        }
+        // The v1 copy is already merged into `history`, and at 170 characters an entry it can be most
+        // of the quota by itself: it goes before anything that is still only here.
+        if (outcome === 'quota' && dropLegacyKey(DEVICE_HISTORY_STORAGE_KEY_V1)) continue;
+        var pinnedCount = pinned ? pinned.size : 0;
+        if (outcome === 'quota' && cap > pinnedCount) {
+            cap = pinnedCount + Math.floor((cap - pinnedCount) / 2);
+            trimDeviceHistory(history, pinned, cap);
+            continue;
+        }
+        setHistoryStorageProblem('device', outcome === 'quota'
+            ? 'The client history could not be saved: browser storage is full. "New This Snapshot" and the New Devices list are correct for the snapshots loaded now, but will not be remembered after this page closes.'
+            : 'The client history could not be saved: browser storage is unavailable (private browsing, or storage disabled). New-device detection covers only the snapshots loaded now.');
+        return false;
     }
 }
 
-function saveDeviceHistory(history) {
-    try {
-        localStorage.setItem(DEVICE_HISTORY_STORAGE_KEY, JSON.stringify(history));
-    } catch (e) {
-        console.warn('Could not persist device history to localStorage:', e.message);
-    }
-}
-
-// Merges every client MAC across loaded snapshots, so "new device" detection spans weeks.
+// Merges every client MAC across loaded snapshots, so "new device" detection spans weeks. The returned
+// map carries a non-enumerable `newBySnapshot` (scanTimestamp -> count of MACs first seen there),
+// counted after the merge and before any trim.
 window.updateDeviceHistory = function() {
     var history = loadDeviceHistory();
+    var pinned = new Set();
 
     loadedSnapshots.forEach(snapshot => {
         var ts = snapshot.scanTimestamp;
         var tsMs = window.parseTimestampMs(ts);
         if (tsMs === null) return;
-        snapshot.topology.forEach(device => {
+        window.asArray(snapshot.topology).forEach(device => {
+            if (!device) return;
             window.asArray(device.TrueClients).forEach(c => {
-                if (!c.MAC) return;
+                if (!c || !c.MAC) return;
                 var mac = String(c.MAC).toLowerCase();
+                pinned.add(mac);
                 var entry = history[mac];
                 if (!entry) {
                     history[mac] = { firstSeen: ts, lastSeen: ts, lastDeviceIp: device.DeviceIP, lastPort: c.Port, lastIp: c.IP, lastVlan: c.VLAN_Tag };
@@ -233,52 +383,200 @@ window.updateDeviceHistory = function() {
         });
     });
 
-    trimDeviceHistory(history);
-    saveDeviceHistory(history);
+    var newBySnapshot = {};
+    Object.keys(history).forEach(function (mac) {
+        var first = history[mac].firstSeen;
+        if (first) newBySnapshot[first] = (newBySnapshot[first] || 0) + 1;
+    });
+
+    trimDeviceHistory(history, pinned);
+    saveDeviceHistory(history, pinned);
+    Object.defineProperty(history, 'newBySnapshot', { value: newBySnapshot, enumerable: false });
     return history;
 };
 
-// --- Reliability Heatmap history --- keyed by window.resolveDeviceIdentity; the _v2 suffix
-// abandons the old DeviceIP-keyed entries rather than mixing them under the new keys.
-var ALARM_HISTORY_STORAGE_KEY = 'ps_networkmapper_alarm_history_v2';
-// entry.days would grow a key per calendar day forever; yyyy-MM-dd sorts chronologically.
+// --- Reliability Heatmap history --- keyed by window.resolveDeviceIdentity.
+//
+// v3 stores only what is not quiet. One list of crawled dates for the whole fleet, and per device the
+// first and last crawled date it was seen on, the crawled dates in between it was missing from, and
+// the days it had an alarm or a reboot. A quiet day is reconstructed on load as "crawled, seen, no
+// entry". v2 stored a {alarmCount:0, rebooted:false} per device per day, which at 350 devices x 550
+// days was 9M characters, past the quota, after which nothing was saved at all.
+var ALARM_HISTORY_STORAGE_KEY = 'ps_networkmapper_alarm_history_v3';
+var ALARM_HISTORY_STORAGE_KEY_V2 = 'ps_networkmapper_alarm_history_v2';
+// The window, in calendar days back from the newest crawled date (not from "now", so opening an old
+// archive does not wipe it).
 var MAX_ALARM_HISTORY_DAYS = 550;
+// A device missing from every crawl for this long is gone (replaced, renamed, decommissioned).
+var ALARM_HISTORY_RETIRE_DAYS = 180;
+// The size the serialised history is held to, leaving room in the quota for the client history.
+var MAX_ALARM_HISTORY_CHARS = 1500000;
 
-function trimAlarmHistoryDays(history) {
-    Object.keys(history).forEach(function (identity) {
-        var days = history[identity] && history[identity].days;
-        if (!days) return;
-        var dates = Object.keys(days);
-        if (dates.length <= MAX_ALARM_HISTORY_DAYS) return;
-        dates.sort();
-        dates.slice(0, dates.length - MAX_ALARM_HISTORY_DAYS).forEach(function (d) { delete days[d]; });
+function dayNumber(date) {
+    var ms = Date.parse(date + 'T00:00:00Z');
+    return isFinite(ms) ? Math.floor(ms / 86400000) : null;
+}
+
+// Stored form -> the in-memory shape the heatmap reads: { crawled: [dates], devices: { id: {
+// days: {date: {alarmCount, rebooted}}, firstSeen, lastSeen, lastHostname, lastIp } } }.
+function decodeAlarmHistory(stored, legacy) {
+    var crawled = new Set();
+    var devices = {};
+    if (plainObject(stored) && stored.v === 3 && plainObject(stored.devices)) {
+        (Array.isArray(stored.crawled) ? stored.crawled : []).forEach(function (d) {
+            if (typeof d === 'string' && dayNumber(d) !== null) crawled.add(d);
+        });
+        var dates = Array.from(crawled).sort();
+        Object.keys(stored.devices).forEach(function (id) {
+            var e = stored.devices[id];
+            if (!plainObject(e) || typeof e.first !== 'string' || typeof e.last !== 'string') return;
+            var missing = new Set(Array.isArray(e.miss) ? e.miss : []);
+            var days = {};
+            dates.forEach(function (d) {
+                if (d >= e.first && d <= e.last && !missing.has(d)) days[d] = { alarmCount: 0, rebooted: false };
+            });
+            if (plainObject(e.days)) {
+                Object.keys(e.days).forEach(function (d) {
+                    var v = e.days[d];
+                    if (!Array.isArray(v)) return;
+                    days[d] = { alarmCount: Number(v[0]) || 0, rebooted: !!v[1] };
+                });
+            }
+            devices[id] = { days: days, firstSeen: e.first, lastSeen: e.last, lastHostname: e.host, lastIp: e.ip };
+        });
+    } else if (plainObject(legacy)) {
+        // v2: { id: { days: {date: {alarmCount, rebooted}}, lastHostname, lastIp } }, quiet days stored.
+        Object.keys(legacy).forEach(function (id) {
+            var e = legacy[id];
+            if (!plainObject(e) || !plainObject(e.days)) return;
+            var days = {};
+            Object.keys(e.days).forEach(function (d) {
+                var v = e.days[d];
+                if (!plainObject(v) || dayNumber(d) === null) return;
+                days[d] = { alarmCount: Number(v.alarmCount) || 0, rebooted: !!v.rebooted };
+                crawled.add(d);
+            });
+            var keys = Object.keys(days).sort();
+            if (!keys.length) return;
+            devices[id] = { days: days, firstSeen: keys[0], lastSeen: keys[keys.length - 1], lastHostname: e.lastHostname, lastIp: e.lastIp };
+        });
+    }
+    return { crawled: crawled, devices: devices };
+}
+
+function encodeAlarmHistory(model) {
+    var dates = Array.from(model.crawled).sort();
+    var devices = {};
+    Object.keys(model.devices).forEach(function (id) {
+        var e = model.devices[id];
+        var out = { first: e.firstSeen, last: e.lastSeen };
+        if (e.lastHostname) out.host = e.lastHostname;
+        if (e.lastIp) out.ip = e.lastIp;
+        var miss = [];
+        var days = {};
+        dates.forEach(function (d) {
+            if (d < e.firstSeen || d > e.lastSeen) return;
+            var day = e.days[d];
+            if (!day) { miss.push(d); return; }
+            if (day.alarmCount > 0 || day.rebooted) days[d] = day.rebooted ? [day.alarmCount, 1] : [day.alarmCount];
+        });
+        if (miss.length) out.miss = miss;
+        if (Object.keys(days).length) out.days = days;
+        devices[id] = out;
     });
-    return history;
+    return JSON.stringify({ v: 3, crawled: dates, devices: devices });
+}
+
+// Drops crawled dates before `cutoff` (a yyyy-MM-dd), except those in `keepDates`, from the fleet list
+// and every device, and devices left with no day at all.
+function dropAlarmDatesBefore(model, cutoff, keepDates) {
+    var dropped = new Set();
+    model.crawled.forEach(function (d) { if (d < cutoff && !keepDates.has(d)) dropped.add(d); });
+    if (!dropped.size) return 0;
+    dropped.forEach(function (d) { model.crawled.delete(d); });
+    Object.keys(model.devices).forEach(function (id) {
+        var e = model.devices[id];
+        dropped.forEach(function (d) { delete e.days[d]; });
+        var remaining = Object.keys(e.days).sort();
+        if (!remaining.length) { delete model.devices[id]; return; }
+        e.firstSeen = remaining[0];
+        if (e.lastSeen < e.firstSeen) e.lastSeen = remaining[remaining.length - 1];
+    });
+    return dropped.size;
+}
+
+// The three bounds: the calendar window, retirement of devices not seen for a while, and the size.
+// Nothing seen in a currently loaded snapshot is pruned.
+function pruneAlarmHistory(model, loadedDates, loadedIdentities, maxChars) {
+    var dates = Array.from(model.crawled).sort();
+    if (!dates.length) return encodeAlarmHistory(model);
+    var newest = dayNumber(dates[dates.length - 1]);
+    var dayString = function (n) { return new Date(n * 86400000).toISOString().slice(0, 10); };
+
+    dropAlarmDatesBefore(model, dayString(newest - MAX_ALARM_HISTORY_DAYS + 1), loadedDates);
+
+    var retireBefore = dayString(newest - ALARM_HISTORY_RETIRE_DAYS);
+    Object.keys(model.devices).forEach(function (id) {
+        if (model.devices[id].lastSeen < retireBefore && !loadedIdentities.has(id)) delete model.devices[id];
+    });
+
+    var text = encodeAlarmHistory(model);
+    var limit = typeof maxChars === 'number' ? maxChars : MAX_ALARM_HISTORY_CHARS;
+    // Oldest tenth of the crawled dates at a time, until it fits or only the loaded dates remain.
+    while (text.length > limit) {
+        var sorted = Array.from(model.crawled).sort().filter(function (d) { return !loadedDates.has(d); });
+        if (!sorted.length) break;
+        var cut = sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length / 10) - 1))];
+        // dropAlarmDatesBefore is exclusive, so cut just after the chosen date.
+        dropAlarmDatesBefore(model, cut + '~', loadedDates);
+        text = encodeAlarmHistory(model);
+    }
+    return text;
 }
 
 function loadAlarmHistory() {
-    try {
-        var raw = localStorage.getItem(ALARM_HISTORY_STORAGE_KEY);
-        return raw ? JSON.parse(raw) : {};
-    } catch (e) {
-        return {};
-    }
+    var stored = readStoredJson(ALARM_HISTORY_STORAGE_KEY);
+    if (stored) return decodeAlarmHistory(stored, null);
+    return decodeAlarmHistory(null, readStoredJson(ALARM_HISTORY_STORAGE_KEY_V2));
 }
 
-function saveAlarmHistory(history) {
-    try {
-        localStorage.setItem(ALARM_HISTORY_STORAGE_KEY, JSON.stringify(history));
-    } catch (e) {
-        console.warn('Could not persist alarm/reboot history to localStorage:', e.message);
+function saveAlarmHistory(model, loadedDates, loadedIdentities) {
+    var limit = MAX_ALARM_HISTORY_CHARS;
+    var text = pruneAlarmHistory(model, loadedDates, loadedIdentities, limit);
+    for (;;) {
+        var outcome = tryPersist(ALARM_HISTORY_STORAGE_KEY, text);
+        if (outcome === 'ok') {
+            try { localStorage.removeItem(ALARM_HISTORY_STORAGE_KEY_V2); } catch (e) {}
+            setHistoryStorageProblem('alarm', null);
+            return true;
+        }
+        if (outcome === 'quota' && dropLegacyKey(ALARM_HISTORY_STORAGE_KEY_V2)) continue;
+        // The quota is shared, so a fit under our own bound can still fail: halve and retry while that
+        // still removes something.
+        if (outcome === 'quota' && limit > 1000) {
+            limit = Math.floor(Math.min(limit, text.length) / 2);
+            var before = text.length;
+            text = pruneAlarmHistory(model, loadedDates, loadedIdentities, limit);
+            if (text.length < before) continue;
+        }
+        setHistoryStorageProblem('alarm', outcome === 'quota'
+            ? 'The alarm/reboot history could not be saved: browser storage is full. The Reliability heatmap shows the snapshots loaded now, but older days will not be remembered after this page closes.'
+            : 'The alarm/reboot history could not be saved: browser storage is unavailable (private browsing, or storage disabled). The Reliability heatmap covers only the snapshots loaded now.');
+        return false;
     }
 }
 
 // lastUptimeSeen must stay local to this call: persisting it makes repeated runs non-idempotent -
 // each refresh re-walks from the oldest snapshot against an already-advanced value and falsely
 // flags a reboot, which sticks because `rebooted` is OR'd into storage.
+//
+// Returns { identity: { days, firstSeen, lastSeen, lastHostname, lastIp } }, quiet days included.
 window.updateAlarmHistory = function() {
-    var history = loadAlarmHistory();
+    var model = loadAlarmHistory();
+    var history = model.devices;
     var lastUptimeSeen = {};
+    var loadedDates = new Set();
+    var loadedIdentities = new Set();
 
     loadedSnapshots
         .map(s => ({ s: s, ts: window.parseTimestampMs(s.scanTimestamp) }))
@@ -291,11 +589,16 @@ window.updateAlarmHistory = function() {
             var date = /^\d{4}-\d{2}-\d{2}/.test(snapshot.scanTimestamp)
                 ? snapshot.scanTimestamp.slice(0, 10)
                 : new Date(x.ts).toISOString().slice(0, 10);
-            (snapshot.topology || []).forEach(device => {
+            model.crawled.add(date);
+            loadedDates.add(date);
+            window.asArray(snapshot.topology).forEach(device => {
                 if (!device || !device.DeviceIP) return;
                 var identity = window.resolveDeviceIdentity(device);
-                if (!history[identity]) history[identity] = { days: {} };
+                loadedIdentities.add(identity);
+                if (!history[identity]) history[identity] = { days: {}, firstSeen: date, lastSeen: date };
                 var entry = history[identity];
+                if (!entry.firstSeen || date < entry.firstSeen) entry.firstSeen = date;
+                if (!entry.lastSeen || date > entry.lastSeen) entry.lastSeen = date;
                 var alarmCount = window.asArray(device.Alarms).length;
                 var prevUptime = lastUptimeSeen[identity] || null;
                 var rebootedToday = !!(device.Uptime && device.Uptime !== "Unknown" && prevUptime && device.Uptime !== prevUptime);
@@ -311,7 +614,8 @@ window.updateAlarmHistory = function() {
             });
         });
 
-    trimAlarmHistoryDays(history);
-    saveAlarmHistory(history);
+    // A device that was crawled-and-missing on a loaded date it falls inside of stays "not crawled";
+    // encodeAlarmHistory records that as a miss rather than a quiet day.
+    saveAlarmHistory(model, loadedDates, loadedIdentities);
     return history;
 };

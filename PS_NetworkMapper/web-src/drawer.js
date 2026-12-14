@@ -654,12 +654,7 @@ window.buildInterfaceView = function(device) {
     if (vlanFilter !== "ALL") {
         clients = clients.filter(c => String(c.VLAN_Tag) === vlanFilter.toString());
     }
-    clients.sort((a, b) => {
-        if (a.IP === "Unknown") return 1; if (b.IP === "Unknown") return -1;
-        var numA = Number(String(a.IP).split('.').map(n => (`000${n}`).slice(-3)).join(''));
-        var numB = Number(String(b.IP).split('.').map(n => (`000${n}`).slice(-3)).join(''));
-        return numA - numB;
-    });
+    clients.sort((a, b) => window.compareClientIps(a.IP, b.IP));
     clients.forEach(c => {
         var key = window.normalizePort(c.Port);
         if (!clientsByPort.has(key)) clientsByPort.set(key, []);
@@ -1290,12 +1285,7 @@ window.exportClientsCsv = function() {
     var clients = window.asArray(currentSelectedNodeData.TrueClients).slice();
 
     if (vlanFilter !== "ALL") { clients = clients.filter(c => String(c.VLAN_Tag) === vlanFilter.toString()); }
-    clients.sort((a, b) => {
-        if (a.IP === "Unknown") return 1; if (b.IP === "Unknown") return -1;
-        var numA = Number(String(a.IP).split('.').map(n => (`000${n}`).slice(-3)).join(''));
-        var numB = Number(String(b.IP).split('.').map(n => (`000${n}`).slice(-3)).join(''));
-        return numA - numB;
-    });
+    clients.sort((a, b) => window.compareClientIps(a.IP, b.IP));
 
     var rows = [['IP', 'MAC', 'Vendor', 'Category', 'Port', 'VLAN_Tag', 'Type', 'PortDesc', 'Dot1x_User', 'Dot1x_State']];
     clients.forEach(c => {

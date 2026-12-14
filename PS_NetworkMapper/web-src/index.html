@@ -302,6 +302,7 @@
         .fleet-list-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 0.83rem; }
         .fleet-list-row:last-child { border-bottom: none; }
         .fleet-list-empty { color: var(--text-dim); font-size: 0.83rem; font-style: italic; padding: 4px 0; }
+        .history-storage-notice { background: var(--warn-bg); color: var(--warn-text); border-left: 3px solid var(--warn-text); padding: 8px 10px; margin: 0 0 10px; font-size: 0.83rem; border-radius: 3px; }
 
         /* Configurable thresholds + layout, inline in the Settings tab rather than an overlay. */
         .settings-subhead { font-size: 0.7rem; font-weight: bold; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; margin: 18px 0 10px; }
@@ -1043,6 +1044,7 @@
     </div>
 
     <!-- Classic scripts sharing one global scope, loaded after the DOM; load order is not significant. -->
+    <script src="junos-time.js"></script>
     <script src="utils.js"></script>
     <script src="topology-crypto.js"></script>
     <script src="persistence.js"></script>

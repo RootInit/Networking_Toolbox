@@ -42,6 +42,15 @@ function portLastUsedLib() {
     return (typeof window !== 'undefined' && window.PortLastUsed) ? window.PortLastUsed : null;
 }
 
+// Zone-aware reading of Junos wall-clock stamps ("2026-03-12 15:32:07 CET"); see junos-time.js.
+var JunosTimeModule = (typeof module !== 'undefined' && module.exports) ? require('./junos-time.js') : null;
+function junosTimeMs(text) {
+    var lib = JunosTimeModule || (typeof window !== 'undefined' ? window.JunosTime : null);
+    if (lib) return lib.parseJunosTimestampMs(text);
+    var ms = Date.parse(text);
+    return isFinite(ms) ? ms : null;
+}
+
 var OUTCOME = { FIRED: 'FIRED', PASSED: 'PASSED', SUPPRESSED: 'SUPPRESSED', NOT_EVALUATED: 'NOT_EVALUATED' };
 
 // G-NOSCAN (section 2.4). The device contributed nothing, so no rule may read its blank fields as
@@ -351,12 +360,13 @@ function learnedEntry(row) {
 }
 
 // Seconds since boot, read from the relative uptime the worker records (P1). The absolute "System
-// booted" stamp is only a fallback: it carries a zone abbreviation, and Date.parse returns NaN for
-// CET, CEST, AEST, IST, BST, JST and most others, so outside a few US zones it never evaluated.
+// booted" stamp is only a fallback: it carries a zone abbreviation, which Date.parse cannot read for
+// CET, CEST, AEST, BST, JST and most others, so it goes through junos-time.js's zone table.
 function bootAgeOf(device, referenceMs) {
     var seconds = device ? device.UptimeSeconds : null;
     if (typeof seconds === 'number' && isFinite(seconds)) return seconds;
-    var booted = Date.parse(device ? device.Uptime : null);
+    var booted = junosTimeMs(device ? device.Uptime : null);
+    if (booted === null) booted = NaN;
     var reference = Date.parse(device ? device.CaptureTimestamp : null);
     if (!isFinite(reference)) reference = referenceMs;
     return (isFinite(booted) && isFinite(reference)) ? (reference - booted) / 1000 : null;
@@ -1687,10 +1697,10 @@ var BENIGN_ALARMS = [
 var STANDING_ALARM_DAYS = 7;
 
 function alarmTimeMs(text) {
-    var ms = Date.parse(text);
-    if (isFinite(ms)) return ms;
-    // "2026-09-01 03:14:07 CEST" - the zone abbreviation defeats Date.parse; read the wall clock as UTC,
-    // which is close enough for "older than a week".
+    var ms = junosTimeMs(text);
+    if (ms !== null) return ms;
+    // A zone the table does not know (or IST, which is ambiguous): read the wall clock as UTC, which is
+    // close enough for "older than a week".
     var m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(text || ''));
     return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
 }

@@ -111,38 +111,67 @@
         return num(device && device.UptimeSeconds);
     }
 
-    // E0. The strongest source there is: a per-port, switch-clock, second-resolution last-seen, free in
-    // output the crawler already collects. LLDP speakers only - phones, APs, switches, managed servers,
-    // not a stock workstation - so it is coverage, not correctness, that limits it.
-    function lldpAgeForPort(device, port) {
-        var best = null;
+    // Per-device lookups, built in one pass over the device's MAC and LLDP rows and then read once per
+    // port. Scanning the whole MacTable for every port made buildHistories O(ports x MAC rows) per
+    // device: 8.6 s for 350 devices across four snapshots. Cached on the device object, and rebuilt if
+    // any of the three lists it was built from has been replaced (a rescan merge swaps the device).
+    var portIndexCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+    function buildPortIndex(device) {
+        var lldp = new Map();
         var lists = [asList(device && device.Neighbors), asList(device && device.MedNeighbors)];
         for (var i = 0; i < lists.length; i++) {
             for (var j = 0; j < lists[i].length; j++) {
                 var entry = lists[i][j];
-                if (!entry || physicalPort(entry.LocalPort) !== port) continue;
+                if (!entry) continue;
                 var age = num(entry.AgeSeconds);
                 if (age === null) continue;
-                if (best === null || age < best) best = age;
+                var lp = physicalPort(entry.LocalPort);
+                var best = lldp.get(lp);
+                if (best === undefined || age < best) lldp.set(lp, age);
             }
         }
-        return best;
+        var macs = new Map();
+        var rows = asList(device && device.MacTable);
+        for (var r = 0; r < rows.length; r++) {
+            var row = rows[r];
+            if (!row) continue;
+            var mp = physicalPort(row.PhysicalPort || row.Interface);
+            var counts = macs.get(mp);
+            if (!counts) { counts = { dynamic: 0, total: 0 }; macs.set(mp, counts); }
+            counts.total += 1;
+            if (String(row.Flags || '').indexOf('D') !== -1) counts.dynamic += 1;
+        }
+        return {
+            neighbors: device && device.Neighbors, medNeighbors: device && device.MedNeighbors,
+            macTable: device && device.MacTable, lldp: lldp, macs: macs,
+        };
+    }
+
+    function portIndexOf(device) {
+        if (!device || typeof device !== 'object' || !portIndexCache) return buildPortIndex(device);
+        var cached = portIndexCache.get(device);
+        if (cached && cached.neighbors === device.Neighbors && cached.medNeighbors === device.MedNeighbors
+            && cached.macTable === device.MacTable) return cached;
+        cached = buildPortIndex(device);
+        portIndexCache.set(device, cached);
+        return cached;
+    }
+
+    // E0. The strongest source there is: a per-port, switch-clock, second-resolution last-seen, free in
+    // output the crawler already collects. LLDP speakers only - phones, APs, switches, managed servers,
+    // not a stock workstation - so it is coverage, not correctness, that limits it.
+    function lldpAgeForPort(device, port) {
+        var age = portIndexOf(device).lldp.get(port);
+        return age === undefined ? null : age;
     }
 
     // E2. P5's whole point: a dynamic entry is evidence that the endpoint transmitted within the aging
     // time; a static or persistent one was configured and says nothing about traffic at all.
     function macsForPort(device, port) {
-        var dynamic = 0;
-        var total = 0;
-        var rows = asList(device && device.MacTable);
-        for (var i = 0; i < rows.length; i++) {
-            var row = rows[i];
-            if (!row) continue;
-            if (physicalPort(row.PhysicalPort || row.Interface) !== port) continue;
-            total += 1;
-            if (String(row.Flags || '').indexOf('D') !== -1) dynamic += 1;
-        }
-        return { dynamic: dynamic, total: total };
+        var counts = portIndexOf(device).macs.get(port);
+        // A copy: the index is shared by every port and every caller of this device.
+        return counts ? { dynamic: counts.dynamic, total: counts.total } : { dynamic: 0, total: 0 };
     }
 
     // Section 3: on a truncated capture a source is unavailable, and the gate is PER SOURCE rather than

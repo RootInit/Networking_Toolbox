@@ -185,31 +185,60 @@ function computeLineDiff(oldText, newText) {
     return rows;
 }
 
-// Compares each device's two most recent captures by string equality; the line diff is lazy.
-function computeConfigChanges() {
+// Compares each device's capture in the snapshot ON SCREEN with its newest earlier capture, by string
+// equality; the line diff is lazy. Comparing the two newest captures across everything loaded made the
+// card answer about the latest snapshot whichever one was being viewed. null when the snapshot on
+// screen has no usable timestamp, since "earlier" then means nothing.
+function computeConfigChanges(snapshotIndex) {
+    var activeIdx = snapshotIndex === undefined ? activeSnapshotIndex : snapshotIndex;
+    var active = loadedSnapshots[activeIdx];
+    var activeTs = active ? window.parseTimestampMs(active.scanTimestamp) : null;
+    if (activeTs === null) return null;
+
     // Keyed by identity, not IP, so a device renumbered between captures stays one entry.
-    var byDevice = new Map(); // identity -> [{idx, ts, config, hostname, ip}]
+    var previousBy = new Map(); // identity -> newest earlier {idx, ts, config}
     loadedSnapshots.forEach((snap, idx) => {
+        if (idx === activeIdx) return;
         var ts = window.parseTimestampMs(snap.scanTimestamp);
-        if (ts === null) return;
-        (snap.topology || []).forEach(d => {
+        if (ts === null || ts >= activeTs) return;
+        window.asArray(snap.topology).forEach(d => {
             if (!d || !d.DeviceIP || !d.Configuration || d.Configuration === "Unknown") return;
             var identity = window.resolveDeviceIdentity(d);
-            if (!byDevice.has(identity)) byDevice.set(identity, []);
-            byDevice.get(identity).push({ idx: idx, ts: ts, config: d.Configuration, hostname: d.Hostname, ip: String(d.DeviceIP) });
+            var best = previousBy.get(identity);
+            if (!best || ts > best.ts) previousBy.set(identity, { idx: idx, ts: ts, config: d.Configuration });
         });
     });
 
     var changed = [];
-    byDevice.forEach((entries, identity) => {
-        if (entries.length < 2) return;
-        entries.sort((a, b) => b.ts - a.ts);
-        if (entries[0].config !== entries[1].config) {
-            // The newest capture's IP, so drill-down opens the drawer on the current one.
-            changed.push({ deviceIp: entries[0].ip, hostname: entries[0].hostname, newIdx: entries[0].idx, oldIdx: entries[1].idx });
+    window.asArray(active.topology).forEach(d => {
+        if (!d || !d.DeviceIP || !d.Configuration || d.Configuration === "Unknown") return;
+        var before = previousBy.get(window.resolveDeviceIdentity(d));
+        if (before && before.config !== d.Configuration) {
+            changed.push({ deviceIp: String(d.DeviceIP), hostname: d.Hostname, newIdx: activeIdx, oldIdx: before.idx });
         }
     });
     return changed;
+}
+
+// Minutes between boot and capture, or null when unknown. UptimeSeconds is the master RE's uptime;
+// without it the youngest member's FpcUptimes row (a member reboot is a reboot of the device's ports).
+// The "System booted:" stamp is the last resort: it carries the switch's zone abbreviation, which
+// new Date() reads only for UTC and the US zones - in CET it returned NaN and the card said "Unable to
+// determine" for the whole fleet - so it goes through the zone table in junos-time.js.
+function deviceBootAgeMinutes(d, snapTimeMs) {
+    if (!d) return null;
+    if (typeof d.UptimeSeconds === 'number' && isFinite(d.UptimeSeconds)) return d.UptimeSeconds / 60;
+    var members = window.asArray(d.FpcUptimes)
+        .map(r => r && r.UptimeSeconds)
+        .filter(v => typeof v === 'number' && isFinite(v));
+    if (members.length) return Math.min.apply(null, members) / 60;
+    if (!d.Uptime || d.Uptime === "Unknown") return null;
+    var bootTime = window.parseJunosTimestampMs(d.Uptime);
+    if (bootTime === null) return null;
+    var captured = window.parseTimestampMs(d.CaptureTimestamp);
+    var reference = captured !== null ? captured : snapTimeMs;
+    if (reference === null || reference === undefined) return null;
+    return (reference - bootTime) / 60000;
 }
 
 window.renderFleetDashboard = function() {
@@ -238,25 +267,24 @@ window.renderFleetDashboard = function() {
     var worstCpu = worstBy('MasterCpuUtilization');
     var worstMem = worstBy('MasterMemoryUtilization');
 
-    // Elapsed since boot measured from this snapshot's capture time, not wall-clock "now".
+    // Elapsed since boot at capture time, from the numeric uptime the crawler records (see
+    // deviceBootAgeMinutes). Only a device with neither falls back to the boot stamp, measured against
+    // this snapshot's capture time, not wall-clock "now".
     var recentlyRebooted = [];
-    // The timestamp must parse, not merely be truthy, or every comparison below is silently false.
-    var rebootCheckPossible = !!(activeSnapshot && window.parseTimestampMs(activeSnapshot.scanTimestamp) !== null);
-    // No device having a usable Uptime is also "couldn't check", not a genuine zero.
+    var snapTime = activeSnapshot ? window.parseTimestampMs(activeSnapshot.scanTimestamp) : null;
+    // No device having a usable uptime is "couldn't check", not a genuine zero.
     var anyUptimeUsable = false;
-    if (rebootCheckPossible) {
-        var snapTime = window.parseTimestampMs(activeSnapshot.scanTimestamp);
-        devices.forEach(d => {
-            if (!d.Uptime || d.Uptime === "Unknown") return;
-            var bootTime = window.parseTimestampMs(d.Uptime);
-            if (bootTime === null) return;
-            anyUptimeUsable = true;
-            var elapsedMin = (snapTime - bootTime) / 60000;
-            if (elapsedMin >= 0 && elapsedMin < settings.recentRebootMin) {
-                recentlyRebooted.push({ device: d, elapsedMin: elapsedMin });
-            }
-        });
-    }
+    devices.forEach(d => {
+        var elapsedMin = deviceBootAgeMinutes(d, snapTime);
+        if (elapsedMin === null) return;
+        anyUptimeUsable = true;
+        if (elapsedMin >= 0 && elapsedMin < settings.recentRebootMin) {
+            recentlyRebooted.push({ device: d, elapsedMin: elapsedMin });
+        }
+    });
+    // The capture time is needed only by the string fallback, so its absence matters only when nothing
+    // else answered.
+    var rebootCheckPossible = anyUptimeUsable || snapTime !== null;
 
     // "Unknown" means dot1x wasn't observed at all, so it is excluded rather than counted.
     var dot1xViolations = [];
@@ -281,8 +309,10 @@ window.renderFleetDashboard = function() {
     // An empty filter would render as a trustworthy "0 new", so unparseable firstSeen shows "N/A".
     var history = window.updateDeviceHistory();
     var activeSnapTs = activeSnapshot ? window.parseTimestampMs(activeSnapshot.scanTimestamp) : null;
+    // Counted by updateDeviceHistory after the merge and before any trim, so the cap can never eat it.
     var newInThisSnapshot = activeSnapTs !== null
-        ? Object.values(history).filter(h => h.firstSeen === activeSnapshot.scanTimestamp).length
+        ? (history.newBySnapshot ? (history.newBySnapshot[activeSnapshot.scanTimestamp] || 0)
+            : Object.values(history).filter(h => h.firstSeen === activeSnapshot.scanTimestamp).length)
         : null;
 
     var configChanges = computeConfigChanges();
@@ -295,14 +325,16 @@ window.renderFleetDashboard = function() {
         var attrs = (opts.onclick ? ` onclick="${opts.onclick}"` : '') + (opts.title ? ` title="${esc(opts.title)}"` : '');
         return `<div class="${cls}"${attrs}><div class="stat-value">${opts.value}</div><div class="stat-label">${opts.label}</div>${opts.spark || ''}</div>`;
     }
-    var html = `<div class="fleet-stats-grid">
+    var html = (window.historyStorageNoticeHtml ? window.historyStorageNoticeHtml() : '') + `<div class="fleet-stats-grid">
         ${card({ value: devices.length, label: 'Devices', onclick: "window.drillDownStat('devices')", spark: spark('devices') })}
         ${card({ value: unreachableDevices.length, label: 'Unreachable / Failed', tier: unreachableDevices.length > 0 ? 'critical' : '', onclick: "window.drillDownStat('unreachable')", spark: spark('unreachable') })}
         ${card({ value: totalClients, label: 'Clients', onclick: "window.drillDownStat('clients')", spark: spark('clients') })}
         ${card({ value: totalAlarms, label: 'Active Alarms', tier: totalAlarms > 0 ? 'critical' : '', onclick: "window.drillDownStat('alarms')", spark: spark('alarms') })}
         ${card({ value: dot1xViolations.length, label: 'Dot1x Violations', tier: dot1xViolations.length > 0 ? 'warn' : '', onclick: "window.drillDownStat('dot1x')", spark: spark('dot1x') })}
         ${card({ value: daisyChainCount, label: 'Daisy-Chained Ports', onclick: "window.drillDownStat('daisychains')", spark: spark('daisy') })}
-        ${card({ value: configChanges.length, label: 'Config Changed', tier: configChanges.length > 0 ? 'warn' : '', onclick: "window.drillDownStat('configchanged')" })}
+        ${configChanges === null
+            ? card({ value: 'N/A', label: 'Config Changed', title: 'Unable to determine (no scan timestamp on this snapshot)' })
+            : card({ value: configChanges.length, label: 'Config Changed', tier: configChanges.length > 0 ? 'warn' : '', onclick: "window.drillDownStat('configchanged')" })}
         ${card({ value: newInThisSnapshot === null ? 'N/A' : newInThisSnapshot, label: 'New This Snapshot', title: newInThisSnapshot === null ? 'Unable to determine (no scan timestamp on this snapshot)' : '' })}
         ${findingCards(diagnosticsCountsSafe(activeSnapshot)).map(entry => card({
             value: entry.value, label: entry.label, tier: entry.tier,
@@ -370,12 +402,18 @@ window.renderNewDevicesTable = function() {
         return bm - am;
     });
 
+    var notice = window.historyStorageNoticeHtml ? window.historyStorageNoticeHtml() : '';
+    var noticeRow = notice ? `<tr><td colspan="6">${notice}</td></tr>` : '';
     if (rows.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;">No client history yet.</td></tr>`;
+        tbody.innerHTML = noticeRow + `<tr><td colspan="6" style="text-align:center;">No client history yet.</td></tr>`;
         return;
     }
 
-    tbody.innerHTML = rows.map(r => {
+    // The history keeps every client of the loaded snapshots plus up to 25,000 remembered ones; tens of
+    // thousands of rows in one innerHTML is seconds of layout, and the newest are what this list is for.
+    var MAX_ROWS = 5000;
+    var hidden = Math.max(0, rows.length - MAX_ROWS);
+    tbody.innerHTML = noticeRow + rows.slice(0, MAX_ROWS).map(r => {
         var vendorInfo = window.lookupVendor(r.mac);
         var vendorStr = vendorInfo.vendor
             ? esc(vendorInfo.vendor) + (vendorInfo.category !== 'Other' ? ` (${esc(vendorInfo.category)})` : '')
@@ -390,7 +428,7 @@ window.renderNewDevicesTable = function() {
             <td>${esc(r.lastDeviceIp)} / ${esc(r.lastPort)}</td>
             <td>${esc(lastSeenMs !== null ? new Date(lastSeenMs).toLocaleString() : 'unknown')}</td>
         </tr>`;
-    }).join('');
+    }).join('') + (hidden ? `<tr><td colspan="6" class="fleet-list-empty" style="text-align:center;">${hidden} older entr${hidden === 1 ? 'y' : 'ies'} not shown.</td></tr>` : '');
 };
 
 window.populateTrendDeviceSelect = function() {
@@ -757,29 +795,34 @@ function extractSubnetsFromConfigs(devices) {
         var text = d.Configuration;
         var m;
 
-        // Older platforms name the RVI "vlan" rather than "irb"; keys carry the interface type.
-        var irbToSubnet = new Map(); // "irb.N"/"vlan.N" -> {ip, prefix}, this device only
+        // Older platforms name the RVI "vlan" rather than "irb"; keys carry the interface type. A unit
+        // can carry secondary addresses, each its own subnet, so the value is a list: keeping only the
+        // last `family inet address` line measured utilisation against whichever subnet came last.
+        var irbToSubnets = new Map(); // "irb.N"/"vlan.N" -> [{ip, prefix}], this device only
         var irbRe = /set interfaces (irb|vlan) unit (\d+)[^\r\n]*family inet address (\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})/g;
         while ((m = irbRe.exec(text)) !== null) {
             var prefix = parseInt(m[4], 10);
             // The regex accepts 0-99 but a valid prefix is 0-32; a bad one gives a negative count.
             if (prefix < 0 || prefix > 32) continue;
-            irbToSubnet.set(m[1] + '.' + m[2], { ip: m[3], prefix: prefix });
+            var unitKey = m[1] + '.' + m[2];
+            if (!irbToSubnets.has(unitKey)) irbToSubnets.set(unitKey, []);
+            var list = irbToSubnets.get(unitKey);
+            if (!list.some(x => x.ip === m[3] && x.prefix === prefix)) list.push({ ip: m[3], prefix: prefix });
         }
 
         var vlanRe = /set vlans (\S+) l3-interface ((?:irb|vlan)\.\d+)/g;
         while ((m = vlanRe.exec(text)) !== null) {
             var vlanName = m[1], irbUnit = m[2];
-            var subnet = irbToSubnet.get(irbUnit);
-            if (!subnet) continue;
+            var subnets = irbToSubnets.get(irbUnit);
+            if (!subnets || subnets.length === 0) continue;
 
             var existing = vlanToSubnet.get(vlanName);
-            if (existing && (existing.ip !== subnet.ip || existing.prefix !== subnet.prefix)) {
+            if (existing && subnetSetKey(existing) !== subnetSetKey(subnets)) {
                 // Two devices disagree: keep the first (deterministic) and surface the conflict.
-                conflicts.push({ vlanName: vlanName, device: d.Hostname || d.DeviceIP, kept: existing, sawInstead: subnet });
+                conflicts.push({ vlanName: vlanName, device: d.Hostname || d.DeviceIP, kept: existing, sawInstead: subnets });
                 continue;
             }
-            if (!existing) vlanToSubnet.set(vlanName, subnet);
+            if (!existing) vlanToSubnet.set(vlanName, subnets);
         }
     });
 
@@ -787,6 +830,10 @@ function extractSubnetsFromConfigs(devices) {
         console.warn('IP Space: conflicting subnet boundaries for the same VLAN name across devices - kept the first one found for each:', conflicts);
     }
     return vlanToSubnet;
+}
+
+function subnetSetKey(subnets) {
+    return subnets.map(x => x.ip + '/' + x.prefix).sort().join(',');
 }
 
 function ipToInt(ip) {
@@ -823,13 +870,17 @@ window.renderIpSpaceUtilization = function() {
     // Known boundaries first, fullest first; unknown-boundary rows trail alphabetically.
     var rows = Array.from(vlanNames).map(vlanName => {
         var ips = vlanIps.get(vlanName) || new Set();
-        var subnet = vlanToSubnet.get(vlanName);
-        if (!subnet) return { vlanName, ips, subnet: null, pct: -1 };
-        if (subnet.prefix >= 31) return { vlanName, ips, subnet, pct: -1, pointToPoint: true };
-        var base = networkBase(ipToInt(subnet.ip), subnet.prefix);
-        var usable = Math.pow(2, 32 - subnet.prefix) - 2;
-        // Require actual CIDR membership, not just a VLAN name match.
-        var inSubnet = Array.from(ips).filter(ip => { var n = ipToInt(ip); return n !== null && networkBase(n, subnet.prefix) === base; });
+        var subnets = vlanToSubnet.get(vlanName);
+        if (!subnets) return { vlanName, ips, subnet: null, pct: -1 };
+        var subnet = { text: subnets.map(x => x.ip + '/' + x.prefix).join(', '), list: subnets };
+        var measurable = subnets.filter(x => x.prefix < 31);
+        if (measurable.length === 0) return { vlanName, ips, subnet, pct: -1, pointToPoint: true, prefix: subnets[0].prefix };
+        var usable = measurable.reduce((sum, x) => sum + Math.pow(2, 32 - x.prefix) - 2, 0);
+        // Require actual CIDR membership in one of the VLAN's subnets, not just a VLAN name match.
+        var inSubnet = Array.from(ips).filter(ip => {
+            var n = ipToInt(ip);
+            return n !== null && measurable.some(x => networkBase(n, x.prefix) === networkBase(ipToInt(x.ip), x.prefix));
+        });
         var pct = usable > 0 ? Math.round((inSubnet.length / usable) * 100) : 0;
         return { vlanName, ips, subnet, usable, used: inSubnet.length, pct };
     }).sort((a, b) => (b.pct - a.pct) || a.vlanName.localeCompare(b.vlanName, undefined, { numeric: true }));
@@ -846,15 +897,15 @@ window.renderIpSpaceUtilization = function() {
         if (r.pointToPoint) {
             return `<tr>
                 <td>${esc(r.vlanName)}</td>
-                <td style="font-family:monospace;">${esc(r.subnet.ip)}/${r.subnet.prefix}</td>
+                <td style="font-family:monospace;">${esc(r.subnet.text)}</td>
                 <td>${r.ips.size} / N/A</td>
-                <td><span class="ipspace-note">point-to-point /${r.subnet.prefix}</span></td>
+                <td><span class="ipspace-note">point-to-point /${r.prefix}</span></td>
             </tr>`;
         }
         var tier = severityTier(r.pct, 75, 90);
         return `<tr>
             <td>${esc(r.vlanName)}</td>
-            <td style="font-family:monospace;">${esc(r.subnet.ip)}/${r.subnet.prefix}</td>
+            <td style="font-family:monospace;">${esc(r.subnet.text)}</td>
             <td style="font-variant-numeric:tabular-nums;">${r.used} / ${r.usable}</td>
             <td class="ipspace-util">${inlineBar(r.pct, `${r.pct}% ${SEVERITY_WORD[tier]}`, tier, `${r.used} of ${r.usable} usable addresses seen as live clients`)}</td>
         </tr>`;
@@ -878,7 +929,7 @@ window.renderReliabilityHeatmap = function() {
     });
     var dates = Array.from(dateSet).sort();
     if (dates.length === 0) {
-        container.innerHTML = '<p class="fleet-list-empty">No dated snapshots recorded yet - load snapshots with a ScanTimestamp spanning multiple days to build history.</p>';
+        container.innerHTML = (window.historyStorageNoticeHtml ? window.historyStorageNoticeHtml() : '') + '<p class="fleet-list-empty">No dated snapshots recorded yet - load snapshots with a ScanTimestamp spanning multiple days to build history.</p>';
         return;
     }
     var active = rows.filter(r => r.alarms > 0 || r.reboots > 0);
@@ -905,7 +956,7 @@ window.renderReliabilityHeatmap = function() {
         }).join('') +
         `<div class="rel-row-total" title="alarm-days / reboots">${r.alarms}<span class="rel-sep">/</span>${r.reboots}</div>`).join('');
 
-    container.innerHTML = `<div class="rel-summary">${active.length} of ${rows.length} devices recorded an alarm or reboot across ${dates.length} crawled day${dates.length === 1 ? '' : 's'}${showQuiet ? '' : (rows.length > active.length ? ` - ${rows.length - active.length} quiet device${rows.length - active.length === 1 ? '' : 's'} hidden` : '')}.</div>
+    container.innerHTML = (window.historyStorageNoticeHtml ? window.historyStorageNoticeHtml() : '') + `<div class="rel-summary">${active.length} of ${rows.length} devices recorded an alarm or reboot across ${dates.length} crawled day${dates.length === 1 ? '' : 's'}${showQuiet ? '' : (rows.length > active.length ? ` - ${rows.length - active.length} quiet device${rows.length - active.length === 1 ? '' : 's'} hidden` : '')}.</div>
         <div class="rel-grid" style="grid-template-columns: 220px repeat(${dates.length}, minmax(8px, 28px)) 96px;">
             <div class="rel-corner"></div>${header}<div class="rel-col-head rel-total-head">alarms / reboots</div>
             ${body || '<div class="fleet-list-empty" style="grid-column: 1 / -1;">Nothing to show.</div>'}
@@ -991,7 +1042,7 @@ window.drillDownStat = function(kind) {
         });
         headerText = `All ${rows.length} Daisy-Chained Ports`;
     } else if (kind === 'configchanged') {
-        computeConfigChanges().forEach(c => {
+        (computeConfigChanges(snapIdx) || []).forEach(c => {
             rows.push({
                 line1Html: `${esc(c.hostname || c.deviceIp)} <span style="color:#999; font-weight:normal;">(${esc(c.deviceIp)})</span>`,
                 line2Html: `Configuration changed since its previous capture`,

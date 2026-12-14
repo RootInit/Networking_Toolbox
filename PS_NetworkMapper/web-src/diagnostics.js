@@ -222,8 +222,16 @@ function pathOnlyNotes(notes, hops) {
 // join, and the tab re-renders on every activation.
 var diagnosticsCache = new WeakMap();
 
+// Called where a snapshot's topology changes in place (a live rescan merge). Everything below that was
+// derived from snapshots goes, not only the rule evaluation of the one that changed: every later
+// snapshot's last-used window and "previous" comparison includes it, the drawer reads "Last used" from
+// lastUsedCache, and Reclaim from both lastUsedCache and hostnameCache. A rebuild is lazy and per
+// snapshot on screen, so dropping them all costs one recomputation of what is actually looked at.
 window.invalidateDiagnosticsCache = function(snapshot) {
-    if (snapshot) diagnosticsCache.delete(snapshot);
+    diagnosticsCache = new WeakMap();
+    lastUsedCache = new WeakMap();
+    hostnameCache = new WeakMap();
+    reclaimModelCache = null;
 };
 
 function activeSnapshot() {

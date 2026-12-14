@@ -520,3 +520,51 @@ test('a typed VLAN of 0 is no VLAN given, so the panel never heads a refusal "in
     assert.ok(model.notes.includes('no-vlan-given'));
     assert.equal(model.ready, false);
 });
+
+// Bug hunt V4: a live rescan merges a fresh device into the snapshot in place and then calls
+// invalidateDiagnosticsCache. Port "Last used" and Reclaim read caches of their own, and those have to
+// go too, or the drawer keeps saying ACTIVE_NOW about a port the rescan just found shut.
+test('invalidateDiagnosticsCache also drops the last-used and hostname caches', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const PortLastUsed = (await import('../port-last-used.js')).default;
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_diag_'));
+    execFileSync(process.execPath, [new URL('../tools/generate-fixture.mjs', import.meta.url).pathname,
+        '--out', out, '--devices', '12', '--snapshots', '2', '--seed', '5'], { stdio: 'ignore' });
+    const loaded = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort()
+        .map(f => JSON.parse(fs.readFileSync(path.join(out, f), 'utf8')))
+        .map(d => ({ sourceFile: 'x', scanTimestamp: d.ScanTimestamp, topology: d.Topology }));
+    const win = {
+        PortLastUsed, Rules,
+        asArray: (x) => (x === null || x === undefined) ? [] : Array.isArray(x) ? x : [x],
+        loadSettings: () => ({}),
+    };
+    const api = new Function('window', 'document', 'loadedSnapshots', 'activeSnapshotIndex',
+        src + '\nreturn { hostnameIndex };')(win, { getElementById: () => null }, loaded, loaded.length - 1);
+
+    const snapshot = loaded[loaded.length - 1];
+    let target = null;
+    for (const device of snapshot.topology) {
+        for (const row of [].concat(device.Interfaces || [])) {
+            const r = win.portLastUsed(device.DeviceIP, row.Port);
+            if (r && r.state === 'ACTIVE_NOW') { target = { device, port: row.Port }; break; }
+        }
+        if (target) break;
+    }
+    assert.ok(target, 'the fixture has an active port to rescan');
+    const namesBefore = api.hostnameIndex(snapshot);
+
+    // What mergeRescannedDevice does: swap in a fresh object in which every port is shut.
+    const fresh = JSON.parse(JSON.stringify(target.device));
+    fresh.Hostname = 'renamed-by-rescan';
+    fresh.Interfaces = [].concat(fresh.Interfaces || []).map(r => ({ ...r, Admin: 'down', Link: 'down' }));
+    snapshot.topology[snapshot.topology.indexOf(target.device)] = fresh;
+    assert.equal(win.portLastUsed(fresh.DeviceIP, target.port).state, 'ACTIVE_NOW', 'still cached before the invalidation');
+
+    win.invalidateDiagnosticsCache(snapshot);
+    assert.notEqual(win.portLastUsed(fresh.DeviceIP, target.port).state, 'ACTIVE_NOW');
+    assert.equal(win.portLastUsed(fresh.DeviceIP, target.port).state, 'DISABLED');
+    assert.notEqual(api.hostnameIndex(snapshot), namesBefore);
+    assert.equal(api.hostnameIndex(snapshot).get(String(fresh.DeviceIP)), 'renamed-by-rescan');
+});

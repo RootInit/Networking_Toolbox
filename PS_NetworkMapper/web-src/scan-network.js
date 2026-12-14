@@ -20,7 +20,7 @@ function promptForStartIp(prefillIp, replacing) {
         input.value = prefillIp || '';
         if (descEl) {
             descEl.textContent = replacing
-                ? 'A snapshot is already loaded. Confirm the starting switch IP to re-scan the fleet - this will replace the currently-loaded data.'
+                ? 'A snapshot is already loaded. Confirm the starting switch IP to re-scan the fleet - the new scan is added alongside the snapshots already loaded, and shown when it finishes.'
                 : "No previous scan is loaded - enter the starting switch's IP address to begin a fleet crawl.";
         }
         modal.style.display = 'flex';
@@ -141,10 +141,15 @@ function pollRunningScan() {
             finish("Scan finished but its snapshot could not be read back (HTTP " + snapshotResp.status + "). It is saved in Network_Maps - use Load Folder to open it.", "red");
             return;
         }
-        // Read through processSelectedFiles, the same pipeline a manual upload uses.
-        var snapshotFile = new File([await snapshotResp.text()], status.outputFile, { type: 'application/json' });
+        // Read through processSelectedFiles, the same pipeline a manual upload uses, as the lazy
+        // {name, fetchText} source the autoload uses: wrapping the text in a File and reading it back
+        // through FileReader held the fleet two or three times over. addToLoaded keeps the snapshots
+        // already on screen - replacing them reset Trends, Topology Diff, Config Changed and the
+        // last-used window to this one capture until the folder was loaded again.
+        var outputName = status.outputFile;
+        var source = { name: outputName, fetchText: function () { return snapshotResp.text(); } };
         finish("Scan complete - " + status.visitedCount + " device(s) found. Loading...", "green");
-        await window.processSelectedFiles([snapshotFile]);
+        await window.processSelectedFiles([source], { addToLoaded: true });
     };
     // poll() is fire-and-forget; an unhandled rejection would leave scanNetworkPollActive stuck true.
     function runPoll() {
@@ -206,7 +211,7 @@ window.startNetworkScan = async function() {
             return; // cancelled - nothing was started, so no status message
         }
     } else {
-        // Scanning replaces what's on screen, so require explicit confirmation.
+        // Scanning changes what's on screen (the new snapshot becomes the one shown), so confirm.
         var computedIp = bestStartIpFromActiveSnapshot();
         try {
             startIp = await promptForStartIp(computedIp, true);

@@ -341,7 +341,10 @@ window.parseSnapshotText = async function(name, text, batch) {
         data = parsed;
     }
 
-    if (!data.Topology) throw new Error(`"${name}": missing 'Topology' array.`);
+    if (!data || !data.Topology) throw new Error(`"${name}": missing 'Topology' array.`);
+    // A one-device topology written by a producer that unwraps single-element arrays arrives as an
+    // object; everything downstream iterates it.
+    data.Topology = window.asArray(data.Topology);
 
     // Clients arrive pre-correlated server-side.
     data.Topology.forEach(device => { device.TrueClients = window.asArray(device.Clients); });
@@ -536,7 +539,18 @@ window.processSelectedFiles = async function(files, batchOptions) {
         parseSucceeded = true;
 
         if (myGeneration !== loadFilesGeneration) return;
-        loadedSnapshots = newSnapshots;
+        // addToLoaded (a finished Network Scan): the new snapshots join the ones already loaded, a file
+        // of the same name being replaced, and the newest of them is shown. Every other load replaces.
+        var addToLoaded = !!(batchOptions && batchOptions.addToLoaded) && loadedSnapshots.length > 0;
+        var keptCount = 0;
+        if (addToLoaded) {
+            var incomingNames = new Set(newSnapshots.map(s => s.sourceFile));
+            var kept = loadedSnapshots.filter(s => !incomingNames.has(s.sourceFile));
+            keptCount = kept.length;
+            loadedSnapshots = kept.concat(newSnapshots);
+        } else {
+            loadedSnapshots = newSnapshots;
+        }
         // Rendered rows close over the OLD deviceByIp, so clear the UI with the data it came from.
         var searchResultsEl = document.getElementById('searchResults');
         if (searchResultsEl) searchResultsEl.innerHTML = '';
@@ -555,6 +569,8 @@ window.processSelectedFiles = async function(files, batchOptions) {
             var effectiveTime = t !== null ? t : idx;
             if (effectiveTime >= bestTime) { bestTime = effectiveTime; bestIndex = idx; }
         });
+        // What was just scanned is what the user is waiting to see, whatever its stamp says.
+        if (addToLoaded) bestIndex = loadedSnapshots.length - 1;
 
         window.renderSnapshotSwitcher();
         window.updateDeviceHistory();
@@ -570,7 +586,9 @@ window.processSelectedFiles = async function(files, batchOptions) {
         if (skipped.length > 0) skipped.forEach(s => console.warn(`Skipped "${s.name}": ${s.reason}`));
         var bestSnapTs = window.parseTimestampMs(loadedSnapshots[bestIndex].scanTimestamp);
         window.setStatus(
-            loadedSnapshots.length > 1
+            addToLoaded
+                ? `Success! Mapped ${globalTopologyData.length} nodes - added to the ${keptCount} snapshot${keptCount === 1 ? '' : 's'} already loaded (${loadedSnapshots.length} in all).`
+                : loadedSnapshots.length > 1
                 ? `Success! Loaded ${loadedSnapshots.length} snapshots (${totalDevices} device-records total)${skippedNote}. Viewing: ${bestSnapTs !== null ? new Date(bestSnapTs).toLocaleString('en-US') : loadedSnapshots[bestIndex].sourceFile}.`
                 : `Success! Mapped ${globalTopologyData.length} nodes.`,
             "green"

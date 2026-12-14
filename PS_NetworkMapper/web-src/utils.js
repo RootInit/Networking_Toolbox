@@ -16,6 +16,26 @@ window.asArray = function(val) {
     return [val];
 };
 
+// Client list order: IPv4 numerically, then anything else that is an address (IPv6, garbage) by text,
+// then no address at all ("Unknown", null, empty) last. The old comparator turned a null or an IPv6
+// address into NaN, which a sort treats as "equal to everything", so the CSV came out in an order that
+// depended on where those rows started.
+function clientIpRank(ip) {
+    if (ip === null || ip === undefined || ip === '' || ip === 'Unknown') return { tier: 2, n: 0, s: '' };
+    var text = String(ip);
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+    if (m && [m[1], m[2], m[3], m[4]].every(o => +o <= 255)) {
+        return { tier: 0, n: ((+m[1] * 256 + +m[2]) * 256 + +m[3]) * 256 + +m[4], s: text };
+    }
+    return { tier: 1, n: 0, s: text };
+}
+window.compareClientIps = function(a, b) {
+    var x = clientIpRank(a), y = clientIpRank(b);
+    if (x.tier !== y.tier) return x.tier - y.tier;
+    if (x.n !== y.n) return x.n - y.n;
+    return x.s < y.s ? -1 : x.s > y.s ? 1 : 0;
+};
+
 // Keyboard activation for non-native interactive elements; pairs with tabindex="0" in index.html.
 window.activateOnKey = function(event, fn) {
     if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {

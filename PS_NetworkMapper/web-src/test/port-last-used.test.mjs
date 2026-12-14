@@ -509,3 +509,71 @@ test('a port on a device that stopped answering keeps its history and widens its
     assert.ok(thin.length > 0, 'no port is missing from a snapshot, so the widening case is untested');
     for (const h of thin.slice(0, 40)) wellFormed(computeLastUsed(h));
 });
+
+// ---------------------------------------------------------------------------------------------
+// The per-device port index (bug hunt V3): MAC and LLDP rows are read once per device, not once per
+// port. The answers must be exactly those of the per-port scan it replaced.
+// ---------------------------------------------------------------------------------------------
+
+function naivePhysical(port) {
+    return String(port === null || port === undefined ? '' : port).replace(/\.\d+$/, '');
+}
+function naiveLldpAge(device, port) {
+    let best = null;
+    for (const entry of [...[].concat(device.Neighbors || []), ...[].concat(device.MedNeighbors || [])]) {
+        if (!entry || naivePhysical(entry.LocalPort) !== port) continue;
+        const age = (typeof entry.AgeSeconds === 'number' && isFinite(entry.AgeSeconds)) ? entry.AgeSeconds : null;
+        if (age === null) continue;
+        if (best === null || age < best) best = age;
+    }
+    return best;
+}
+function naiveMacs(device, port) {
+    let dynamic = 0, total = 0;
+    for (const row of [].concat(device.MacTable || [])) {
+        if (!row || naivePhysical(row.PhysicalPort || row.Interface) !== port) continue;
+        total += 1;
+        if (String(row.Flags || '').indexOf('D') !== -1) dynamic += 1;
+    }
+    return { dynamic, total };
+}
+
+test('the per-device port index gives the per-port scan\'s answers on every port of the fixture', () => {
+    let compared = 0, withMacs = 0, withLldp = 0;
+    for (const snapshot of snapshots) {
+        for (const device of snapshot.Topology) {
+            const sections = [].concat(device.SectionsCaptured || []).map(String);
+            for (const row of [].concat(device.Interfaces || [])) {
+                if (!row || !row.Port) continue;
+                const o = PortLastUsed.observationFor(device, row, T0, sections);
+                const hasLldp = !sections.length || sections.includes('LLDP');
+                const hasMac = !sections.length || sections.includes('MAC_TABLE');
+                assert.deepEqual(o.lldpAgeSeconds, hasLldp ? naiveLldpAge(device, String(row.Port)) : null, `${device.DeviceIP} ${row.Port} LLDP age`);
+                assert.deepEqual(o.macs, hasMac ? naiveMacs(device, String(row.Port)) : { dynamic: 0, total: 0 }, `${device.DeviceIP} ${row.Port} MACs`);
+                compared += 1;
+                if (o.macs.total) withMacs += 1;
+                if (o.lldpAgeSeconds !== null) withLldp += 1;
+            }
+        }
+    }
+    assert.ok(compared > 1000 && withMacs > 100 && withLldp > 20, `too little coverage: ${compared} ports, ${withMacs} with MACs, ${withLldp} with LLDP`);
+});
+
+test('the port index is rebuilt when a device\'s MAC table is replaced, and callers cannot edit it', () => {
+    const device = {
+        DeviceIP: '10.0.0.1', SectionsCaptured: [],
+        MacTable: [{ PhysicalPort: 'ge-0/0/1', Flags: 'D' }],
+        Neighbors: [{ LocalPort: 'ge-0/0/1.0', AgeSeconds: 40 }, { LocalPort: 'ge-0/0/1', AgeSeconds: 12 }],
+    };
+    const row = { Port: 'ge-0/0/1' };
+    const first = PortLastUsed.observationFor(device, row, T0, []);
+    assert.deepEqual(first.macs, { dynamic: 1, total: 1 });
+    assert.equal(first.lldpAgeSeconds, 12);
+    first.macs.total = 99;
+    assert.deepEqual(PortLastUsed.observationFor(device, row, T0, []).macs, { dynamic: 1, total: 1 });
+    device.MacTable = [{ PhysicalPort: 'ge-0/0/1', Flags: 'S' }, { Interface: 'ge-0/0/1.0', Flags: 'D,SE' }];
+    device.Neighbors = [];
+    const second = PortLastUsed.observationFor(device, row, T0, []);
+    assert.deepEqual(second.macs, { dynamic: 1, total: 2 });
+    assert.equal(second.lldpAgeSeconds, null);
+});
