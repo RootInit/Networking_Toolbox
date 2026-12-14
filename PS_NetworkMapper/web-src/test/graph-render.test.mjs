@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+
+const TopologyStyle = createRequire(import.meta.url)('../topology-style.js');
 
 // vis-network redraws the whole canvas synchronously on every DataSet change, so the cost is set by
 // how many times the datasets are written. doRenderVisibleGraph is run against stubs to count them.
@@ -24,7 +27,7 @@ function fixture(leaves) {
       clusters: new Map(),
       hiddenNodeToCluster: new Map(),
     },
-    allNodeMeta: new Map(ids.map(id => [id, { label: id, shape: 'box', isStack: false, scanned: true, vlanCache: [] }])),
+    allNodeMeta: new Map(ids.map(id => [id, { label: id, shape: 'custom', isStack: false, scanned: true, vlanCache: [], ip: id, hostname: id, memberCount: 1, scanStatus: 'Ok' }])),
     secondaryEdges: leaves >= 2 ? [{ from: 'n0', to: 'n1' }] : [],
   };
 }
@@ -44,6 +47,10 @@ const BODY = src.match(/var fitOnNextRender = false;/)[0] + '\n' +
   src.match(/var DIAG_ERROR_BORDER = '[^']*';/)[0] + '\n' +
   src.match(/var DIAG_ERROR_BORDER_WIDTH = \d+;/)[0] + '\n' +
   src.match(/function applyDiagnosticMark\(row\)[\s\S]*?\n\}/)[0] + '\n' +
+  // The card/edge-style block the rows are built through, and the path-highlight state it reads.
+  src.match(/\/\/ ---- Card rendering[\s\S]*?(?=\/\/ Read live from the DOM)/)[0] + '\n' +
+  src.match(/var PATH_EDGE_COLOR = '[^']*';/)[0] + '\n' +
+  src.match(/var highlightedPathEdgeIds = \[\];/)[0] + '\n' +
   src.match(/async function doRenderVisibleGraph\(\)[\s\S]*?\n\}/)[0] +
   '\nreturn doRenderVisibleGraph().then(() => { state.fit = fitOnNextRender; });';
 
@@ -61,7 +68,7 @@ async function render(leaves, opts) {
   )(
     0,
     {
-      showProgress: () => {}, hideProgress: () => {}, applyVlanFilter: () => {},
+      showProgress: () => {}, hideProgress: () => {}, applyVlanFilter: () => {}, TopologyStyle,
       GraphLayout: { computeVisibleTree: () => fx.visible },
       ElkLayout: { computeLayout: async (ids) => new Map(ids.map(id => [id, { x: 0, y: 0 }])) },
     },
@@ -147,4 +154,23 @@ test('the error border tooltip lists the distinct error rule titles, capped at f
   // Warnings and info never mark a device.
   assert.equal(rows[2].title, null);
   assert.equal(rows[2].borderWidth, 1);
+});
+
+// Every device and group is drawn by the card renderer, and every edge row carries a full colour
+// object (with its opacity, so focus/VLAN dimming is a restyle) and a tooltip.
+test('rendered rows are custom-drawn cards and fully styled edges', async () => {
+  const { nodesDataset, edgesDataset } = await render(3);
+  for (const row of nodesDataset.rows) {
+    assert.equal(row.shape, 'custom');
+    assert.equal(typeof row.ctxRenderer, 'function');
+    assert.ok(row.title, 'each card has a tooltip');
+  }
+  for (const row of edgesDataset.rows) {
+    assert.equal(typeof row.color, 'object');
+    assert.ok(row.color.color && typeof row.color.opacity === 'number');
+    assert.ok(row.width > 0);
+    assert.ok(row.title);
+  }
+  // No link data for these synthetic edges: the neutral "mode not known" style, never a state colour.
+  assert.equal(edgesDataset.rows[0].color.color, TopologyStyle.EDGE_COLORS.unknown);
 });

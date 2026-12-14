@@ -141,26 +141,29 @@ const graphSrc = fs.readFileSync(new URL('../graph.js', import.meta.url), 'utf8'
 const drawerSrc = fs.readFileSync(new URL('../drawer.js', import.meta.url), 'utf8');
 const indexSrc = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 
-test('the diagram paints the selected node the same green as the map marker', () => {
+// The diagram marks selection with a ring around the card (topology-style.js drawNodeCard), in the
+// Map marker's selected green, rather than refilling the node.
+const TopologyStyle = createRequire(import.meta.url)('../topology-style.js');
+
+test('the diagram rings the selected node in the same green as the map marker', () => {
   const { MARKER_COLORS } = load();
-  const opts = graphSrc.match(/nodes: \{ color: \{ highlight: \{[^}]*\} \} \}/)[0];
-  assert.match(opts, new RegExp(`background: '${MARKER_COLORS.selected.background}'`));
-  assert.match(opts, new RegExp(`border: '${MARKER_COLORS.selected.border}'`));
+  assert.equal(TopologyStyle.COLORS.selected.toLowerCase(), MARKER_COLORS.selected.background.toLowerCase());
+  const styleSrc = fs.readFileSync(new URL('../topology-style.js', import.meta.url), 'utf8');
+  const draw = styleSrc.match(/function drawNodeCard\([\s\S]*?\n    \}/)[0];
+  assert.match(draw, /if \(state\.selected\) \{[\s\S]*?strokeStyle = COLORS\.selected/, 'selection strokes a ring');
 });
 
-test('the highlight is declared globally so a colour rewrite cannot drop it', () => {
-  // Both replace a node's whole colour object; vis falls back to the network-level highlight.
-  const perNode = [...graphSrc.matchAll(/color: (node\.isStack \?|meta\.(?:isStack|scanned) \?|\{ background: '#(?:97C2FC|D2E5FF|E8E8E8|f2f2f2)')/g)];
-  assert.ok(perNode.length > 0, 'the per-node colour sites should still exist');
-  for (const m of perNode) {
-    const tail = graphSrc.slice(m.index, m.index + 260);
-    assert.ok(!/highlight/.test(tail.split('\n')[0]), 'device nodes must not carry their own highlight');
-  }
+test('selection is drawn from vis-network state, so no colour rewrite can drop it', () => {
+  // Every node is a custom card whose renderer reads args.state.selected each frame; nodes do not
+  // carry their own highlight colour that a VLAN or diagnostics repaint could overwrite.
+  assert.match(graphSrc, /nodes: \{ shape: 'custom', ctxRenderer: deviceCtxRenderer/);
+  assert.match(graphSrc, /selected: args\.state\.selected/);
+  assert.doesNotMatch(graphSrc, /background: '#4CAF50'/, 'no green fill on selection');
 });
 
 test('a cluster placeholder keeps its own colour when selected', () => {
-  const cluster = graphSrc.match(/color: \{ background: '#fdf6e3'[^\n]*/)[0];
-  assert.match(cluster, /highlight: \{ background: '#fdf6e3', border: '#d9b34e' \}/);
+  const cluster = graphSrc.match(/color: \{ background: '#2a2617'[^\n]*/)[0];
+  assert.match(cluster, /highlight: \{ background: '#2a2617', border: '#d9b34e' \}/);
 });
 
 test('opening the drawer from anywhere selects the diagram node too', () => {

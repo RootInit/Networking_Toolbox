@@ -64,28 +64,51 @@
         /* Hidden with the Diagram view: the Map has its own controls in the same corners. */
         .diagram-overlay { position: absolute; z-index: 900; }
         #center-panel:not(.view-diagram) .diagram-overlay { display: none !important; }
-        #legend-group { right: 16px; bottom: 16px; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.18); }
-        #legend-group h2 { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); margin: 0 0 8px; }
+        /* Diagram legend: the same dark glass as the Map's overlay panels; collapses to its title. */
+        #legend-group { right: 16px; bottom: 16px; max-width: calc(100% - 210px); background: rgba(22,27,34,0.92); color: var(--map-ui-fg); border: 1px solid var(--map-ui-border); border-radius: 8px; padding: 8px 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.55); backdrop-filter: blur(4px); }
+        #legend-group summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
+        #legend-group summary::-webkit-details-marker { display: none; }
+        #legend-group summary::after { content: "\25BE"; color: var(--map-ui-muted); font-size: 0.7rem; }
+        #legend-group:not([open]) summary::after { content: "\25B8"; }
+        #legend-group h2 { display: inline; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--map-ui-muted); margin: 0; }
+        #legend-group .legend-cols { display: grid; grid-template-columns: auto auto; column-gap: 18px; margin-top: 8px; }
+        #legend-group .legend-col:nth-child(3) { grid-column: 2; grid-row: 1 / span 2; }
+        #legend-group .legend-col + .legend-col { margin-top: 0; }
+        #legend-group .legend-col:nth-child(2) { margin-top: 6px; }
+        #legend-group h3 { font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.05em; color: #6f7b8b; margin: 0 0 6px; font-weight: 600; }
+        #legend-group .legend-item { display: flex; align-items: center; gap: 7px; font-size: 0.7rem; color: #c3ccd8; margin-bottom: 3px; white-space: nowrap; }
+        #legend-group .lg-ico { width: 26px; height: 14px; flex: none; }
+        #legend-group .lg-ico.lg-dot { width: 14px; margin: 0 6px; }
+        #legend-group .legend-hint { margin: 4px 0 0; font-size: 0.64rem; color: #6f7b8b; max-width: 420px; }
+        /* vis-network's own tooltip, re-skinned; the content is built (escaped) by topology-style.js. */
+        #mynetwork div.vis-tooltip { background: #1b2028; color: var(--map-ui-fg); border: 1px solid var(--map-ui-border); border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,0.6); font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 12px; padding: 8px 10px; white-space: normal; max-width: 340px; }
+        .topo-tip-title { font-weight: 700; margin-bottom: 5px; word-break: break-all; color: #fff; }
+        .topo-tip-row { display: flex; justify-content: space-between; gap: 14px; line-height: 1.55; }
+        .topo-tip-row span { color: var(--map-ui-muted); }
+        .topo-tip-row b { font-weight: 600; text-align: right; word-break: break-word; }
+        .topo-tip-list { margin: 4px 0 2px; padding-left: 16px; color: #f0a8a2; }
+        .topo-tip-hint { margin-top: 5px; color: #6f7b8b; font-size: 11px; }
         #diagram-nav { left: 16px; bottom: 16px; width: 150px; height: 150px; }
         #diagram-nav svg { width: 100%; height: 100%; display: block; overflow: visible; }
-        #diagram-nav .nav-seg { fill: var(--panel-bg); stroke: var(--border); stroke-width: 1; cursor: pointer; transition: fill 0.12s; }
-        #diagram-nav .nav-seg:hover { fill: var(--hover-accent-bg); }
+        #diagram-nav .nav-seg { fill: rgba(22,27,34,0.92); stroke: var(--map-ui-border); stroke-width: 1; cursor: pointer; transition: fill 0.12s; }
+        #diagram-nav .nav-seg:hover { fill: var(--map-ui-hover); }
         #diagram-nav .nav-seg:active, #diagram-nav .nav-seg.held { fill: var(--accent); }
-        #diagram-nav .nav-glyph { fill: none; stroke: var(--text-muted); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+        #diagram-nav .nav-glyph { fill: none; stroke: var(--map-ui-muted); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
         #diagram-nav .nav-seg:hover + .nav-glyph { stroke: var(--text); }
         #diagram-nav .nav-seg:active + .nav-glyph, #diagram-nav .nav-seg.held + .nav-glyph { stroke: white; }
-        #diagram-nav .nav-center { fill: var(--subtle-bg); stroke: var(--border); stroke-width: 1; cursor: pointer; }
-        #diagram-nav .nav-center:hover { fill: var(--hover-accent-bg); }
+        #diagram-nav .nav-center { fill: #151a21; stroke: var(--map-ui-border); stroke-width: 1; cursor: pointer; }
+        #diagram-nav .nav-center:hover { fill: var(--map-ui-hover); }
         #diagram-nav .nav-center:active { fill: var(--accent); }
-        #diagram-nav .nav-ring { fill: none; stroke: var(--border); stroke-width: 1; pointer-events: none; }
-        #diagram-nav svg { filter: drop-shadow(0 2px 6px rgba(0,0,0,0.25)); }
+        #diagram-nav .nav-ring { fill: none; stroke: var(--map-ui-border); stroke-width: 1; pointer-events: none; }
+        #diagram-nav svg { filter: drop-shadow(0 3px 10px rgba(0,0,0,0.55)); }
 
         /* 24px to meet the touch-target minimum, but transparent unless hovered or dragging. */
         #side-panel-handle { flex: 0 0 24px; width: 24px; cursor: col-resize; background: transparent; z-index: 11; touch-action: none; }
         #side-panel-handle:hover, #side-panel-handle.dragging { background: var(--accent); opacity: 0.4; }
         body.resizing-side-panel { cursor: col-resize; user-select: none; }
         
-        #mynetwork { width: 100%; height: 100%; background: var(--panel-bg); }
+        /* The diagram is a picture of the network, like the Map: the same deep canvas, lit at the centre. */
+        #mynetwork { width: 100%; height: 100%; background: radial-gradient(ellipse at 50% 40%, #182029 0%, #11151b 70%); }
         #first-run { position: absolute; top: 70px; left: 50%; transform: translateX(-50%); width: min(560px, 90%); background: var(--panel-bg); border: 1px solid var(--border); border-radius: 8px; padding: 18px 22px; color: var(--text); font-size: 0.88rem; line-height: 1.5; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
         #first-run h2 { margin: 0 0 8px; font-size: 1.1rem; color: var(--heading); }
         #first-run ol { padding-left: 20px; margin: 6px 0 10px; }
@@ -627,8 +650,6 @@
         .crawl-age.old { background: var(--danger-bg); color: var(--danger-text); }
         .crawl-age.unknown { background: var(--subtle-bg); color: var(--text-muted); }
 
-        .legend-item { display: flex; align-items: center; font-size: 0.8rem; color: var(--text-muted); margin-bottom: 8px; }
-        .legend-swatch { display: inline-block; width: 14px; height: 14px; border: 2px solid; margin-right: 8px; flex-shrink: 0; }
         .type-badge { display: inline-block; padding: 1px 5px; border-radius: 3px; font-size: 0.65rem; font-weight: bold; color: white; margin-left: 6px; }
         .type-badge.dynamic { background-color: #2B7CE9; }
         .type-badge.static { background-color: #8e44ad; }
@@ -1130,14 +1151,45 @@
             <div id="mapUnplacedList" style="padding:4px 0;"></div>
         </div>
         <!-- Diagram-only overlays, hidden unless #center-panel carries .view-diagram. -->
-        <div id="legend-group" class="diagram-overlay" style="display:none;">
-            <h2>Legend</h2>
-            <div class="legend-item"><span class="legend-swatch" style="background:#97C2FC; border-color:#2B7CE9;"></span> Scanned switch</div>
-            <div class="legend-item"><span class="legend-swatch" style="background:#D2E5FF; border-color:#2B7CE9; border-radius:50%;"></span> Scanned virtual chassis / stack</div>
-            <div class="legend-item"><span class="legend-swatch" style="background:#E8E8E8; border-color:#B0B0B0;"></span> Unscanned neighbor</div>
-            <div class="legend-item"><span class="legend-swatch" style="background:#fdf6e3; border-color:#d9b34e; border-style:dashed;"></span> Collapsed group (click to expand)</div>
-            <div class="legend-item"><span class="legend-swatch" style="background:#97C2FC; border-color:#c0392b; border-width:3px;"></span> Errors found on this device (see Diagnostics)</div>
-        </div>
+        <details id="legend-group" class="diagram-overlay" style="display:none;" open>
+            <summary><h2>Legend</h2></summary>
+            <div class="legend-cols">
+            <div class="legend-col">
+                <h3>Devices</h3>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.5" y="0.5" width="29" height="15" rx="3" fill="#1f252e" stroke="#3a4351"/><rect x="0.5" y="1" width="2.5" height="14" fill="#3fb37f"/><rect x="8" y="5.5" width="14" height="5" fill="#9fb0c6"/></svg><span>Switch</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.5" y="0.5" width="29" height="15" rx="3" fill="#1f252e" stroke="#3a4351"/><rect x="0.5" y="1" width="2.5" height="14" fill="#3fb37f"/><rect x="8" y="3" width="13" height="2.6" fill="#9fb0c6"/><rect x="8" y="6.7" width="13" height="2.6" fill="#9fb0c6"/><rect x="8" y="10.4" width="13" height="2.6" fill="#9fb0c6"/><circle cx="23.5" cy="12" r="3.2" fill="#d9b860"/></svg><span>Virtual chassis (badge: members)</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.5" y="0.5" width="29" height="15" rx="3" fill="#171b21" stroke="#4a5261" stroke-dasharray="3 2"/><rect x="0.5" y="1" width="2.5" height="14" fill="#5b6573"/><rect x="9" y="4.5" width="12" height="7" fill="none" stroke="#8d97a4" stroke-dasharray="2 1.5"/></svg><span>Unscanned neighbour</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.5" y="0.5" width="29" height="15" rx="3" fill="#171b21" stroke="#4a5261" stroke-dasharray="3 2"/><rect x="0.5" y="1" width="2.5" height="14" fill="#5b6573"/><circle cx="15" cy="8" r="4.5" fill="none" stroke="#8d97a4" stroke-width="1.2"/><circle cx="15" cy="8" r="1.5" fill="#8d97a4"/></svg><span>Other-vendor neighbour</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.5" y="0.5" width="29" height="15" rx="3" fill="#2a2617" stroke="#d9b34e" stroke-dasharray="3 2"/><rect x="0.5" y="1" width="2.5" height="14" fill="#2a2617"/><path d="M11 8h8M15 4v8" stroke="#d9b34e" stroke-width="1.5"/></svg><span>Collapsed group (click to expand)</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="2" y="2" width="26" height="12" rx="3" fill="#1f252e" stroke="#4CAF50" stroke-width="1.8"/></svg><span>Selected</span></div>
+            </div>
+            <div class="legend-col">
+                <h3>Status</h3>
+                <div class="legend-item"><svg class="lg-ico lg-dot" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="2.5" fill="#1f252e" stroke="#3a4351"/><rect x="2" y="2.5" width="3" height="11" fill="#3fb37f"/></svg><span>Scanned, no findings</span></div>
+                <div class="legend-item"><svg class="lg-ico lg-dot" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="#e0a43a" stroke="#e0a43a" stroke-width="2"/></svg><span>Warnings</span></div>
+                <div class="legend-item"><svg class="lg-ico lg-dot" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="#11151b" stroke="#e0a43a" stroke-width="2"/></svg><span>Partial scan</span></div>
+                <div class="legend-item"><svg class="lg-ico lg-dot" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="#e5534b" stroke="#e5534b" stroke-width="2"/></svg><span>Errors (count; see Diagnostics)</span></div>
+                <div class="legend-item"><svg class="lg-ico lg-dot" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="#11151b" stroke="#e5534b" stroke-width="2"/></svg><span>Scan failed / unreachable</span></div>
+                <div class="legend-item"><svg class="lg-ico lg-dot" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="2.5" fill="#1f252e" stroke="#3a4351"/><rect x="2" y="2.5" width="3" height="11" fill="#5b6573"/></svg><span>Not scanned</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="1" y="5" width="8" height="6" fill="#8fa6c4"/><rect x="11" y="5" width="8" height="6" fill="#e0a43a"/><rect x="21" y="5" width="8" height="6" fill="#e5534b"/></svg><span>Zoomed out: blocks in the status colour</span></div>
+            </div>
+            <div class="legend-col">
+                <h3>Links</h3>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#7f9bbd" stroke-width="2.4" opacity="1"/></svg><span>Trunk</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#626e7e" stroke-width="1.4" opacity="1"/></svg><span>Access</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#6b7787" stroke-width="1.8" opacity="1"/></svg><span>Mode not known</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="4" x2="29" y2="4" stroke="#7f9bbd" stroke-width="1.2"/><line x1="1" y1="8.5" x2="29" y2="8.5" stroke="#7f9bbd" stroke-width="2.4"/><line x1="1" y1="13.5" x2="29" y2="13.5" stroke="#7f9bbd" stroke-width="3.6"/></svg><span>Thicker: faster / more members</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#7f9bbd" stroke-width="3"/><text x="15" y="6" text-anchor="middle" font-size="7" fill="#9fb0c6" font-weight="700">2&#215;</text></svg><span>LAG member count</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#e0a43a" stroke-width="2.4" stroke-dasharray="5 3" opacity="1"/></svg><span>STP blocking / discarding</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#ef8a3c" stroke-width="2.4" opacity="1"/></svg><span>LAG degraded (member down)</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#e5534b" stroke-width="2.4" stroke-dasharray="2 3" opacity="1"/></svg><span>Down / error-disabled</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#4f5866" stroke-width="1.4" stroke-dasharray="3 3" opacity="1"/></svg><span>To an unscanned neighbour</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#4f9dff" stroke-width="3" opacity="1"/></svg><span>Carries the filtered VLAN</span></div>
+                <div class="legend-item"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#22d3ee" stroke-width="4" opacity="1"/></svg><span>Traced path</span></div>
+            </div>
+            </div>
+            <p class="legend-hint">Hover a device for its details and port names, a link for speed, members and state.</p>
+        </details>
         <div id="diagram-nav" class="diagram-overlay" aria-label="Diagram navigation"></div>
         <div id="mapStatusNote" style="display:none; position:absolute; bottom:16px; left:16px; z-index:900; background:rgba(20,22,26,0.9); color:white; padding:8px 14px; border-radius:6px; font-size:0.82rem;"></div>
     </div>
@@ -1173,6 +1225,7 @@
     <script src="topology-crypto.js"></script>
     <script src="persistence.js"></script>
     <script src="topology-graph.js"></script>
+    <script src="topology-style.js"></script>
     <script src="l2-graph.js"></script>
     <script src="endpoint-resolution.js"></script>
     <script src="l2-path.js"></script>

@@ -45,7 +45,13 @@ function bfsDistances(adj, startId) {
   return dist;
 }
 
-function computeGraphRoot(nodeIds, edges) {
+// rankOf (optional): id -> a role rank, lower = nearer the core (see roleRank). Without it the root is
+// purely the most central node of the largest component. With it, a node of better rank wins when its
+// eccentricity is within ROLE_ECCENTRICITY_SLACK of the most central one, so a campus roots on its core
+// rather than on a busy distribution switch that happens to sit one hop more central.
+const ROLE_ECCENTRICITY_SLACK = 1;
+
+function computeGraphRoot(nodeIds, edges, rankOf) {
   if (nodeIds.length === 0) return null;
   if (nodeIds.length === 1) return nodeIds[0];
 
@@ -53,6 +59,8 @@ function computeGraphRoot(nodeIds, edges) {
   let bestId = null;
   let bestComponentSize = -1;
   let bestEccentricity = Infinity;
+  const eccOf = new Map();
+  const componentOf = new Map();
 
   const sortedIds = Array.from(nodeIds).sort(compareIpIds);
   for (const id of sortedIds) {
@@ -60,6 +68,8 @@ function computeGraphRoot(nodeIds, edges) {
     const componentSize = dist.size;
     let eccentricity = 0;
     for (const d of dist.values()) eccentricity = Math.max(eccentricity, d);
+    eccOf.set(id, eccentricity);
+    componentOf.set(id, componentSize);
 
     if (componentSize > bestComponentSize ||
         (componentSize === bestComponentSize && eccentricity < bestEccentricity)) {
@@ -68,7 +78,28 @@ function computeGraphRoot(nodeIds, edges) {
       bestId = id;
     }
   }
-  return bestId;
+  if (typeof rankOf !== 'function') return bestId;
+
+  const bestComponent = bfsDistances(adj, bestId);
+  let chosen = bestId;
+  let chosenKey = [rankOf(bestId), bestEccentricity];
+  for (const id of sortedIds) {
+    if (!bestComponent.has(id) || eccOf.get(id) > bestEccentricity + ROLE_ECCENTRICITY_SLACK) continue;
+    const key = [rankOf(id), eccOf.get(id)];
+    if (key[0] < chosenKey[0] || (key[0] === chosenKey[0] && key[1] < chosenKey[1])) {
+      chosen = id;
+      chosenKey = key;
+    }
+  }
+  return chosen;
+}
+
+// Role rank from a hostname: 0 core/spine, 1 distribution/aggregation, 2 anything else.
+function roleRank(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (/(^|[^a-z])(core|spine)\d*([^a-z]|$)/.test(h)) return 0;
+  if (/(^|[^a-z])(dist|distr|distribution|agg|aggr|aggregation)\d*([^a-z]|$)/.test(h)) return 1;
+  return 2;
 }
 
 function buildPrimaryTree(nodeIds, edges, rootId) {
@@ -460,7 +491,7 @@ function computeRecursiveRadialLayout(rootId, childrenOf, options) {
 // Dual-mode export: node:test reaches module.exports, the browser loads this as a classic <script>
 // and gets window.GraphLayout. Not an ES module - file:// can't fetch those.
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { compareIpIds, computeGraphRoot, buildPrimaryTree, computeVisibleTree, expandAncestors, computeRecursiveRadialLayout };
+    module.exports = { compareIpIds, computeGraphRoot, roleRank, buildPrimaryTree, computeVisibleTree, expandAncestors, computeRecursiveRadialLayout };
 } else if (typeof window !== 'undefined') {
-    window.GraphLayout = { compareIpIds, computeGraphRoot, buildPrimaryTree, computeVisibleTree, expandAncestors, computeRecursiveRadialLayout };
+    window.GraphLayout = { compareIpIds, computeGraphRoot, roleRank, buildPrimaryTree, computeVisibleTree, expandAncestors, computeRecursiveRadialLayout };
 }

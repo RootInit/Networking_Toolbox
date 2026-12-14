@@ -42,9 +42,11 @@ function diagnosticMarkTitle(titles) {
     return lines.join('\n');
 }
 
+// vis-network still receives a colour per node (its hit-testing and defaults read it), but the card
+// itself is painted by deviceCtxRenderer from nodeVisuals, so these only need to be dark-theme sane.
 function baseNodeColor(meta) {
-    if (!meta || !meta.scanned) return { background: '#E8E8E8', border: '#B0B0B0' };
-    return meta.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' };
+    if (!meta || !meta.scanned) return { background: '#171b21', border: '#4a5261' };
+    return { background: '#1f252e', border: '#3a4351' };
 }
 
 // The deferred callback repaints, which lands back here, so a snapshot whose evaluation never caches
@@ -77,10 +79,17 @@ function computeDiagnosticErrorIps() {
         return found;
     }
     if (snapshot) markDeferrals.delete(snapshot);   // evaluated: a later rescan starts fresh
+    // Warning counts ride along as a property, so the error map keeps its shape for every caller that
+    // reads only errors; the card's amber status dot reads this one.
+    var warningCounts = new Map();
+    found.warningCounts = warningCounts;
     (globalTopologyData || []).forEach(function (device) {
         if (!device || !device.DeviceIP) return;
-        var titles = errorRuleTitles(window.deviceFindings(device));
+        var findings = window.deviceFindings(device);
+        var titles = errorRuleTitles(findings);
         if (titles.length) found.set(String(device.DeviceIP), titles);
+        var warnings = (findings || []).filter(function (f) { return f && f.severity === 'warning'; }).length;
+        if (warnings) warningCounts.set(String(device.DeviceIP), warnings);
     });
     return found;
 }
@@ -106,14 +115,263 @@ window.refreshDiagnosticMarks = function() {
     var updates = [];
     nodesDataset.get().forEach(function (node) {
         if (node.isCluster) return;
-        updates.push(applyDiagnosticMark({ id: node.id, color: baseNodeColor(allNodeMeta.get(node.id)) }));
+        updates.push(decorateDeviceRow(applyDiagnosticMark({ id: node.id, color: baseNodeColor(allNodeMeta.get(node.id)) })));
     });
     nodesDataset.update(updates);
-    // The VLAN filter's own node styling is what was just overwritten, so hand the diagram back.
-    var vlanFilterEl = document.getElementById('vlanFilter');
-    if (vlanFilterEl && vlanFilterEl.value !== 'ALL') window.applyVlanFilter();
     return diagnosticErrorIps.size;
 };
+
+// ---- Card rendering, edge encodings and neighbourhood focus (styles live in topology-style.js) ----
+
+// id -> { kind, name, sub, count, health, errorCount }: what deviceCtxRenderer paints for a node.
+// Kept outside the DataSet so dimming and focus are a repaint, not a dataset rewrite.
+var nodeVisuals = new Map();
+// Sorted-IP-pair -> TopologyStyle.computeLinkDetails entry. Rebuilt with the graph and after a rescan.
+var linkDetails = new Map();
+// edge id -> { from, to, info, base: edgeStyle(), secondary }
+var edgeBase = new Map();
+var lastEdgeSig = new Map();
+var vlanDimmedNodes = new Set();
+var vlanEdgeTrunks = null;            // null = no VLAN filter; else edge id -> carries the VLAN
+var hoverNodeId = null;
+var focusKey = '';
+var focusNodes = null;                // null = nothing focused; else the Set of emphasised node ids
+var focusEdges = null;
+var focusSingle = null;               // the one focused device, for its port labels
+var currentScale = 1;
+// Edges are drawn in world units, so a far overview would thin them to nothing; widened per zoom band.
+var edgeWidthBoost = 1;
+function widthBoostFor(scale) { return scale < 0.1 ? 3.2 : scale < 0.2 ? 2 : scale < 0.35 ? 1.35 : 1; }
+var FOCUS_DIM = 0.24;
+var VLAN_DIM = 0.3;
+var EDGE_DIM_OPACITY = 0.12;
+
+function tooltipElement(html) {
+    // vis-network shows a string title as plain text and an Element as-is. Every device-supplied value
+    // in `html` is already escaped by TopologyStyle.
+    if (typeof document === 'undefined' || !document.createElement) return html;
+    var el = document.createElement('div');
+    el.innerHTML = html;
+    return el;
+}
+
+function deviceVisual(meta, ip) {
+    var TS = window.TopologyStyle;
+    var kind = TS.nodeKind(meta);
+    var errors = diagnosticErrorIps.get(String(ip)) || [];
+    var warnings = (diagnosticErrorIps.warningCounts && diagnosticErrorIps.warningCounts.get(String(ip))) || 0;
+    var diag = { errors: errors, warnings: warnings };
+    var health = TS.healthLevel(meta, diag);
+    var sub = String(ip);
+    if (kind === 'other' || (kind === 'unscanned' && meta && meta.description)) {
+        var vendor = TS.vendorOf(meta.description);
+        if (vendor) sub = vendor + ' · ' + ip;
+    }
+    return { kind: kind, name: meta ? meta.label : String(ip), sub: sub, count: meta ? meta.memberCount : 1,
+        health: health, errorCount: errors.length, diag: diag };
+}
+
+// Turns a device row (already through applyDiagnosticMark) into a drawn card with a rich tooltip.
+function decorateDeviceRow(row) {
+    var id = String(row.id);
+    var meta = allNodeMeta.get(id);
+    var visual = deviceVisual(meta, id);
+    nodeVisuals.set(id, visual);
+    row.shape = 'custom';
+    row.ctxRenderer = deviceCtxRenderer;
+    var hint = expandedNodes.has(id) ? 'Double-click to collapse' : 'Click for details';
+    row.title = tooltipElement(window.TopologyStyle.nodeTooltipHtml(meta || { ip: id }, visual.health, visual.diag, hint));
+    return row;
+}
+
+function nodeDimFactor(id) {
+    var f = 1;
+    if (vlanDimmedNodes.has(id)) f = VLAN_DIM;
+    if (focusNodes && !focusNodes.has(id)) f = Math.min(f, FOCUS_DIM);
+    return f < 1 ? f : 0;
+}
+
+function deviceCtxRenderer(args) {
+    var id = String(args.id);
+    var visual = nodeVisuals.get(id) || { kind: 'unscanned', name: id, sub: '', health: 'unknown' };
+    var TS = window.TopologyStyle;
+    return {
+        drawNode: function () {
+            TS.drawNodeCard(args.ctx, args.x, args.y, visual, {
+                selected: args.state.selected, hover: args.state.hover || hoverNodeId === id,
+                dimmed: nodeDimFactor(id), scale: currentScale,
+            });
+        },
+        nodeDimensions: TS.cardSize(args.ctx, visual),
+    };
+}
+
+function edgeRowFor(id) {
+    var e = edgeBase.get(id);
+    if (!e) return null;
+    var TS = window.TopologyStyle;
+    var base = e.base;
+    var color = base.color, width = base.width, opacity = e.secondary ? 0.8 : 1;
+    var isPath = highlightedPathEdgeIds.indexOf(id) !== -1;
+    if (isPath) {
+        color = PATH_EDGE_COLOR; width = Math.max(base.width + 2, 4.5); opacity = 1;
+    } else if (vlanEdgeTrunks) {
+        if (vlanEdgeTrunks.get(id)) { color = TS.EDGE_COLORS.vlan; width = base.width + 1; opacity = 1; }
+        else opacity = 0.15;
+    }
+    if (focusEdges) {
+        if (focusEdges.has(id)) { opacity = 1; width = width + 0.8; }
+        else if (!isPath) opacity = Math.min(opacity, EDGE_DIM_OPACITY);
+    }
+    var labelColor = opacity < 0.5 ? 'rgba(159,176,198,0.15)' : '#9fb0c6';
+    return {
+        id: id, width: width * edgeWidthBoost, dashes: base.dashes,
+        color: { color: color, highlight: color, hover: color, opacity: opacity },
+        font: { color: labelColor },
+    };
+}
+
+// Rewrites only the edges whose combined style changed, in one DataSet call.
+function restyleEdges() {
+    if (!edgesDataset) return;
+    var updates = [];
+    edgeBase.forEach(function (_, id) {
+        var row = edgeRowFor(id);
+        var sig = row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color;
+        if (lastEdgeSig.get(id) === sig) return;
+        lastEdgeSig.set(id, sig);
+        updates.push(row);
+    });
+    if (updates.length) edgesDataset.update(updates);
+}
+
+function nameOfIp(ip) {
+    var meta = allNodeMeta.get(String(ip));
+    return meta && meta.hostname && meta.hostname !== 'Unknown' ? meta.hostname : String(ip);
+}
+
+// A new edge row with its data-driven resting style, tooltip and LAG badge.
+function buildEdgeRow(id, from, to, secondary) {
+    var TS = window.TopologyStyle;
+    var info = linkDetails.get(TS.pairKey(from, to)) || null;
+    var base = TS.edgeStyle(info);
+    edgeBase.set(id, { from: String(from), to: String(to), info: info, base: base, secondary: !!secondary });
+    var row = edgeRowFor(id);
+    lastEdgeSig.set(id, row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color);
+    row.from = from; row.to = to;
+    row.label = TS.edgeBadge(info) || undefined;
+    row.title = tooltipElement(TS.edgeTooltipHtml(info, nameOfIp));
+    return row;
+}
+
+// The emphasised neighbourhood: the hovered node, else the selection. One selected device brings its
+// neighbours; several (a drawn path) stand on their own.
+function computeFocus() {
+    if (!network) return;
+    if (hoverNodeId && !nodeVisuals.has(hoverNodeId)) hoverNodeId = null;
+    var ids = hoverNodeId ? [hoverNodeId] : network.getSelectedNodes().map(String);
+    var key = ids.join(',');
+    if (key === focusKey) return false;
+    focusKey = key;
+    if (!ids.length) { focusNodes = null; focusEdges = null; focusSingle = null; return true; }
+    focusNodes = new Set(ids);
+    focusEdges = new Set();
+    focusSingle = ids.length === 1 ? ids[0] : null;
+    if (focusSingle) {
+        network.getConnectedNodes(focusSingle).forEach(function (n) { focusNodes.add(String(n)); });
+        network.getConnectedEdges(focusSingle).forEach(function (e) { focusEdges.add(String(e)); });
+    } else {
+        edgeBase.forEach(function (e, id) { if (focusNodes.has(e.from) && focusNodes.has(e.to)) focusEdges.add(id); });
+    }
+    return true;
+}
+
+var focusRestylePending = false;
+function onBeforeDrawing() {
+    currentScale = network.getScale();
+    var boost = widthBoostFor(currentScale);
+    var bandChanged = boost !== edgeWidthBoost;
+    edgeWidthBoost = boost;
+    // Selection also changes programmatically (search, the drawer, the path tool) without an event, so
+    // it is read here; nodes repaint this frame, edges on the next.
+    if ((computeFocus() || bandChanged) && !focusRestylePending) {
+        focusRestylePending = true;
+        setTimeout(function () { focusRestylePending = false; restyleEdges(); }, 0);
+    }
+}
+
+// Port names at both ends of the focused device's links, only while it is focused and legible.
+function onAfterDrawing(ctx) {
+    if (!focusSingle || currentScale < 0.45 || !focusEdges || !focusEdges.size) return;
+    var TS = window.TopologyStyle;
+    var ids = [];
+    focusEdges.forEach(function (id) { var e = edgeBase.get(id); if (e && e.info) ids.push(id); });
+    if (!ids.length) return;
+    var nodeIds = new Set();
+    ids.forEach(function (id) { var e = edgeBase.get(id); nodeIds.add(e.from); nodeIds.add(e.to); });
+    // A hub's own ends crowd together, so a label that would overlap one already placed is skipped
+    // (the edge tooltip still names both ports); the far ends are spread out and nearly always fit.
+    var placed = [];
+    var fits = function (x, y, w) {
+        for (var i = 0; i < placed.length; i++) {
+            var r = placed[i];
+            if (Math.abs(r.x - x) < (r.w + w) / 2 + 2 && Math.abs(r.y - y) < (r.h + 16) / 2 + 2) return false;
+        }
+        placed.push({ x: x, y: y, w: w, h: 16 });
+        return true;
+    };
+    var pos = network.getPositions(Array.from(nodeIds));
+    // The cards themselves are obstacles too: a pill must never cover a device's name.
+    nodeIds.forEach(function (n) {
+        var v = nodeVisuals.get(n);
+        if (pos[n]) placed.push({ x: pos[n].x, y: pos[n].y, w: v && v._w ? v._w : 120, h: 38 });
+    });
+    ctx.save();
+    ctx.font = '600 10px "Segoe UI", Tahoma, Arial, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    // Far ends first - one per neighbour, the more useful half when space runs out - then the
+    // focused device's own ends. pair = [end the label sits at, the other end].
+    var ends = [];
+    ids.forEach(function (id) {
+        var e = edgeBase.get(id);
+        var self = e.from === focusSingle ? e.from : e.to, other = self === e.from ? e.to : e.from;
+        ends.push({ e: e, pair: [other, self] });
+    });
+    ids.forEach(function (id) {
+        var e = edgeBase.get(id);
+        var self = e.from === focusSingle ? e.from : e.to, other = self === e.from ? e.to : e.from;
+        ends.push({ e: e, pair: [self, other] });
+    });
+    ends.forEach(function (item) {
+        var e = item.e, pair = item.pair;
+        (function () {
+            var p = pos[pair[0]], q = pos[pair[1]];
+            if (!p || !q) return;
+            var ports = pair[0] === e.info.a ? e.info.aPorts : e.info.bPorts;
+            var text = TS.portSummary(ports);
+            if (!text) return;
+            var v = nodeVisuals.get(pair[0]);
+            var hw = (v && v._w ? v._w : 120) / 2, hh = 19;
+            var dx = q.x - p.x, dy = q.y - p.y, len = Math.sqrt(dx * dx + dy * dy) || 1;
+            var ux = dx / len, uy = dy / len;
+            var exit = Math.min(Math.abs(ux) > 1e-6 ? hw / Math.abs(ux) : 1e9, Math.abs(uy) > 1e-6 ? hh / Math.abs(uy) : 1e9);
+            var w = ctx.measureText(text).width + 10;
+            // Just clear of the card, whichever way the link leaves it.
+            var d = Math.min(exit + 6 + Math.abs(ux) * w / 2 + Math.abs(uy) * 8, len / 2 - 4);
+            var x = p.x + ux * d, y = p.y + uy * d;
+            if (!fits(x, y, w)) return;
+            ctx.fillStyle = 'rgba(17,21,27,0.92)';
+            ctx.strokeStyle = e.base.color;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            if (ctx.roundRect) ctx.roundRect(x - w / 2, y - 8, w, 16, 8); else ctx.rect(x - w / 2, y - 8, w, 16);
+            ctx.fill(); ctx.stroke();
+            ctx.fillStyle = '#dfe5ee';
+            ctx.fillText(text, x, y + 0.5);
+        })();
+    });
+    ctx.restore();
+}
 
 // Read live from the DOM: the first render after page load can precede the input's change event.
 function getClusterThreshold() {
@@ -204,8 +462,16 @@ window.buildSwitchMap = async function() {
         allNodeMeta.set(ip, meta);
     });
 
+    linkDetails = window.TopologyStyle.computeLinkDetails(globalTopologyData);
+    hoverNodeId = null; focusKey = ''; focusNodes = null; focusEdges = null; focusSingle = null;
+
     var nodeIds = Array.from(allNodeMeta.keys());
-    graphRoot = window.GraphLayout.computeGraphRoot(nodeIds, allEdges);
+    // Rooted on the core where the hostnames say which that is, so the radial layout reads
+    // core -> distribution -> access outward. Unscanned neighbours never root the diagram.
+    graphRoot = window.GraphLayout.computeGraphRoot(nodeIds, allEdges, function (id) {
+        var meta = allNodeMeta.get(id);
+        return meta && meta.scanned ? window.GraphLayout.roleRank(meta.hostname) : 3;
+    });
     primaryTree = window.GraphLayout.buildPrimaryTree(nodeIds, allEdges, graphRoot);
     expandedNodes = new Set();
 
@@ -217,14 +483,32 @@ window.buildSwitchMap = async function() {
     network = new vis.Network(container, { nodes: nodesDataset, edges: edgesDataset }, {
         layout: { hierarchical: false },
         physics: { enabled: false },
-        edges: { smooth: false },
-        // Declared globally: vis falls back to this whenever a node's own colour object omits
-        // highlight, which the VLAN filter's wholesale rewrites do.
-        nodes: { color: { highlight: { background: '#4CAF50', border: '#2E7D32' } } },
+        // A gentle, consistent bend: enough to separate a link from a spoke it crosses, never a loop.
+        edges: {
+            smooth: { enabled: true, type: 'curvedCW', roundness: 0.08 },
+            chosen: false, selectionWidth: 0, hoverWidth: 0,
+            font: { size: 10, face: 'Segoe UI, Tahoma, Arial, sans-serif', strokeWidth: 4, strokeColor: '#11151b', align: 'horizontal' },
+        },
+        // Every device and group is a custom-drawn card (deviceCtxRenderer); selection is the card's
+        // own green ring, the Map marker's selected green, rather than a fill change.
+        nodes: { shape: 'custom', ctxRenderer: deviceCtxRenderer, chosen: false },
         // bindToWindow: false - vis binds keyboard shortcuts to window, eating "-" in text fields.
         // navigationButtons: false - replaced by #diagram-nav, which adds rotation and doesn't clip.
-        interaction: { navigationButtons: false, keyboard: { bindToWindow: false }, hover: true, dragNodes: true },
+        // selectConnectedEdges/hoverConnectedEdges: false - the focus logic below owns edge emphasis.
+        interaction: { navigationButtons: false, keyboard: { bindToWindow: false }, hover: true, dragNodes: true,
+            selectConnectedEdges: false, hoverConnectedEdges: false, tooltipDelay: 250 },
     });
+    network.on('beforeDrawing', onBeforeDrawing);
+    network.on('afterDrawing', onAfterDrawing);
+    network.on('hoverNode', function (params) { hoverNodeId = String(params.node); network.redraw(); });
+    network.on('blurNode', function () { hoverNodeId = null; network.redraw(); });
+    // vis sends no blurNode when the pointer leaves the canvas straight off a node.
+    if (!container.dataset.hoverLeave) {
+        container.dataset.hoverLeave = '1';
+        container.addEventListener('mouseleave', function () {
+            if (hoverNodeId !== null && network) { hoverNodeId = null; network.redraw(); }
+        });
+    }
     fitOnNextRender = true;
     window.buildDiagramNav();
     // "selectNode" doesn't fire for a blank click, but "click" does, so close the drawer here.
@@ -279,6 +563,13 @@ async function doRenderVisibleGraph() {
 
         diagnosticErrorIps = computeDiagnosticErrorIps();
         nodesDataset.clear(); edgesDataset.clear();
+        nodeVisuals.clear(); edgeBase.clear(); lastEdgeSig.clear();
+        // The hovered node may not survive the re-render (a cluster expand or collapse), and vis sends
+        // no blurNode for a node it removed.
+        hoverNodeId = null;
+        focusKey = ''; focusNodes = null; focusEdges = null; focusSingle = null;
+        // Edge ids are reissued per render, so a drawn path's ids would now name other links.
+        highlightedPathEdgeIds = [];
 
         // Added in one call each: vis redraws synchronously per dataset change and queues a repeat
         // via rAF, so n individual adds cost ~2n full repaints.
@@ -288,21 +579,20 @@ async function doRenderVisibleGraph() {
             var pos = positions.get(id) || { x: 0, y: 0 };
             var meta = allNodeMeta.get(id);
             if (meta) {
-                nodeRows.push(applyDiagnosticMark({
-                    id: id, label: meta.label, shape: meta.shape, isStack: meta.isStack,
+                nodeRows.push(decorateDeviceRow(applyDiagnosticMark({
+                    id: id, label: meta.label, shape: 'custom', isStack: meta.isStack,
                     color: baseNodeColor(meta),
-                    font: { multi: true, bold: true, color: meta.scanned ? 'black' : '#666666' },
                     vlanCache: meta.vlanCache, x: pos.x, y: pos.y, physics: false,
                     title: expandedNodes.has(id) ? 'Double-click to collapse' : undefined,
-                }));
+                })));
             } else {
                 var cluster = visible.clusters.get(id);
+                nodeVisuals.set(id, { kind: 'cluster', name: '+' + cluster.memberIds.length + ' devices', sub: 'Click to expand', health: 'unknown' });
                 nodeRows.push({
-                    id: id, label: `+${cluster.memberIds.length} devices`, shape: 'box', isCluster: true,
-                    // Keeps its own amber when selected: green means "this device's drawer is open".
-                    color: { background: '#fdf6e3', border: '#d9b34e', highlight: { background: '#fdf6e3', border: '#d9b34e' } },
-                    font: { bold: true, color: '#8a6d1a' },
-                    borderWidth: 2, shapeProperties: { borderDashes: [6, 4] },
+                    id: id, label: `+${cluster.memberIds.length} devices`, shape: 'custom', ctxRenderer: deviceCtxRenderer, isCluster: true,
+                    // Drawn amber by the card renderer; selected, it keeps its amber with the selection ring.
+                    color: { background: '#2a2617', border: '#d9b34e', highlight: { background: '#2a2617', border: '#d9b34e' } },
+                    title: tooltipElement('<div class="topo-tip"><div class="topo-tip-title">' + cluster.memberIds.length + ' devices collapsed here</div><div class="topo-tip-hint">Click to expand</div></div>'),
                     vlanCache: [], x: pos.x, y: pos.y, physics: false,
                 });
             }
@@ -311,7 +601,7 @@ async function doRenderVisibleGraph() {
         // Order-independent endpoint pairs, so a rerouted secondary edge can be spotted as a duplicate.
         var primaryPairs = new Set();
         visible.visibleEdges.forEach((e, i) => {
-            edgeRows.push({ id: `primary-${i}`, from: e.from, to: e.to, width: 2, color: '#848484', dashes: false });
+            edgeRows.push(buildEdgeRow(`primary-${i}`, e.from, e.to, false));
             var pKey = e.from < e.to ? e.from + '|' + e.to : e.to + '|' + e.from;
             primaryPairs.add(pKey);
         });
@@ -328,7 +618,7 @@ async function doRenderVisibleGraph() {
             var key = from < to ? from + '|' + to : to + '|' + from;
             if (seenSecondary.has(key) || primaryPairs.has(key)) return;
             seenSecondary.add(key);
-            edgeRows.push({ id: `secondary-${i}`, from: from, to: to, width: 1, color: '#c0c0c0', dashes: [4, 4] });
+            edgeRows.push(buildEdgeRow(`secondary-${i}`, from, to, true));
         });
 
         nodesDataset.add(nodeRows);
@@ -388,48 +678,23 @@ window.applyVlanFilter = function() {
     if (typeof window.renderMapMarkers === 'function') window.renderMapMarkers();
 
     var selectedVlan = document.getElementById('vlanFilter').value;
-    var scannedIps = new Set(globalTopologyData.filter(d => d && d.DeviceIP).map(d => String(d.DeviceIP)));
-    var nodeUpdates = [];
-
-    nodesDataset.get().forEach(node => {
-        if (node.isCluster) {
+    // Dimming is a repaint of the cards (nodeDimFactor) plus an edge restyle - the node rows keep
+    // their data, so the selection ring and health accents survive the filter.
+    vlanDimmedNodes = new Set();
+    vlanEdgeTrunks = null;
+    if (selectedVlan !== "ALL") {
+        var tag = selectedVlan.toString();
+        nodesDataset.get().forEach(node => {
             // Collapsed groups have no VLAN data of their own, so keep their styling.
-            return;
-        }
-
-        var matchesVlan = selectedVlan === "ALL" || (node.vlanCache && node.vlanCache.includes(selectedVlan.toString()));
-
-        if (!scannedIps.has(String(node.id))) {
-            // Unscanned placeholders stay gray; the filter can only dim them further.
-            nodeUpdates.push(applyDiagnosticMark({ id: node.id, color: { background: '#E8E8E8', border: '#B0B0B0' }, font: { color: matchesVlan ? '#666666' : '#dddddd' } }));
-        } else if (matchesVlan) {
-            nodeUpdates.push(applyDiagnosticMark({ id: node.id, color: node.isStack ? { background: '#D2E5FF', border: '#2B7CE9' } : { background: '#97C2FC', border: '#2B7CE9' }, font: { color: 'black' } }));
-        } else {
-            nodeUpdates.push(applyDiagnosticMark({ id: node.id, color: { background: '#f2f2f2', border: '#e6e6e6' }, font: { color: '#cccccc' } }));
-        }
-    });
-    nodesDataset.update(nodeUpdates);
-
-    // "ALL" resets every edge so a previous selection's highlighting can't stick.
-    var subtreeVlanSets = selectedVlan !== "ALL" ? computeSubtreeVlanSets() : null;
-    var edgeUpdates = [];
-    edgesDataset.get().forEach(edge => {
-        var isPrimary = String(edge.id).indexOf('primary-') === 0;
-        var baseColor = isPrimary ? '#848484' : '#c0c0c0';
-        var baseWidth = isPrimary ? 2 : 1;
-        var baseDashes = isPrimary ? false : [4, 4];
-
-        if (!subtreeVlanSets) {
-            edgeUpdates.push({ id: edge.id, color: baseColor, width: baseWidth, dashes: baseDashes });
-            return;
-        }
-
-        var trunks = edgeTrunksVlan(subtreeVlanSets, edge.from, edge.to, selectedVlan.toString());
-        edgeUpdates.push(trunks
-            ? { id: edge.id, color: '#2B7CE9', width: baseWidth + 1, dashes: baseDashes }
-            : { id: edge.id, color: '#e6e6e6', width: baseWidth, dashes: baseDashes });
-    });
-    edgesDataset.update(edgeUpdates);
+            if (node.isCluster) return;
+            if (!(node.vlanCache && node.vlanCache.includes(tag))) vlanDimmedNodes.add(String(node.id));
+        });
+        var subtreeVlanSets = computeSubtreeVlanSets();
+        vlanEdgeTrunks = new Map();
+        edgeBase.forEach((e, id) => { vlanEdgeTrunks.set(id, edgeTrunksVlan(subtreeVlanSets, e.from, e.to, tag)); });
+    }
+    restyleEdges();
+    if (network) network.redraw();
 
     if (currentSelectedNodeData) window.openRightDrawer(currentSelectedNodeData.DeviceIP);
 };
@@ -441,16 +706,17 @@ window.refreshNodeVisual = function(ip) {
     if (!device) return;
 
     var switchIp = String(device.DeviceIP);
-    var hostname = device.Hostname || "Unknown";
-    var isStack = !!(device.StackMembers && device.StackMembers.length > 1);
-    var stackIcon = isStack ? `\n[VC: ${device.StackMembers.length} Node]` : "";
-
-    var meta = {
-        label: `Switch\n${switchIp}\n(${hostname})${stackIcon}`,
-        shape: isStack ? 'database' : 'box', isStack: isStack, scanned: true,
-        vlanCache: device.TrueClients ? window.asArray(device.TrueClients).map(c => String(c.VLAN_Tag)) : [],
-    };
+    // The same construction buildSwitchMap uses, from this device alone - always scanned:true, so a
+    // rescan also promotes a gray unscanned placeholder.
+    var meta = window.TopologyGraph.buildSwitchMapNodeMeta([device]).get(switchIp);
+    if (!meta) return;
     allNodeMeta.set(switchIp, meta);
+    // Its ports, speeds and STP states may have changed, and with them its links' styles.
+    linkDetails = window.TopologyStyle.computeLinkDetails(globalTopologyData);
+    edgeBase.forEach(function (e) {
+        e.info = linkDetails.get(window.TopologyStyle.pairKey(e.from, e.to)) || null;
+        e.base = window.TopologyStyle.edgeStyle(e.info);
+    });
 
     // A rescan replaces this device's data and invalidates the evaluation, so the mark set predates the
     // findings it stands for - the rescanned device is the one node whose mark can now be wrong. Its own
@@ -466,20 +732,22 @@ window.refreshNodeVisual = function(ip) {
 
     if (nodesDataset && nodesDataset.get(switchIp)) {
         // Always scanned:true, so this also promotes a gray unscanned placeholder.
-        nodesDataset.update(applyDiagnosticMark({
+        nodesDataset.update(decorateDeviceRow(applyDiagnosticMark({
             id: switchIp, label: meta.label, shape: meta.shape, isStack: meta.isStack,
             color: baseNodeColor(meta),
-            font: { multi: true, bold: true, color: 'black' },
             vlanCache: meta.vlanCache,
-        }));
+        })));
     }
+    lastEdgeSig.clear();
+    restyleEdges();
 };
 
 // Section 6.2's answer drawn on the diagram: the consecutive device pairs of one path. Styling only -
 // no dataset rebuild, so the user's pan, zoom and expansion survive it. A hop whose devices are inside
 // a collapsed cluster has no edge to colour and is silently not drawn, which is why the hop TABLE, not
 // the diagram, is the authoritative report.
-var PATH_EDGE_COLOR = '#d9534f';
+// Cyan, distinct from every link state: red already means a link that is down.
+var PATH_EDGE_COLOR = '#22d3ee';
 var highlightedPathEdgeIds = [];
 
 function edgePairKey(from, to) {
@@ -487,18 +755,10 @@ function edgePairKey(from, to) {
 }
 
 window.clearPathHighlight = function() {
-    if (!edgesDataset || !highlightedPathEdgeIds.length) { highlightedPathEdgeIds = []; return; }
-    var updates = [];
-    highlightedPathEdgeIds.forEach(function (id) {
-        var edge = edgesDataset.get(id);
-        if (!edge) return;
-        var isPrimary = String(id).indexOf('primary-') === 0;
-        updates.push({ id: id, color: isPrimary ? '#848484' : '#c0c0c0', width: isPrimary ? 2 : 1, shadow: false });
-    });
+    if (!highlightedPathEdgeIds.length) return;
     highlightedPathEdgeIds = [];
-    edgesDataset.update(updates);
-    // A VLAN filter's own edge styling is what was overwritten, so hand the diagram back to it.
-    if (document.getElementById('vlanFilter') && document.getElementById('vlanFilter').value !== 'ALL') window.applyVlanFilter();
+    // edgeRowFor folds the VLAN filter's styling back in, so nothing has to be handed back to it.
+    restyleEdges();
 };
 
 window.highlightPathOnDiagram = function(deviceIps) {
@@ -506,16 +766,13 @@ window.highlightPathOnDiagram = function(deviceIps) {
     if (!edgesDataset || !nodesDataset || !deviceIps || deviceIps.length < 2) return 0;
     var wanted = new Set();
     for (var i = 1; i < deviceIps.length; i++) wanted.add(edgePairKey(String(deviceIps[i - 1]), String(deviceIps[i])));
-    var updates = [];
-    edgesDataset.get().forEach(function (edge) {
-        if (!wanted.has(edgePairKey(String(edge.from), String(edge.to)))) return;
-        highlightedPathEdgeIds.push(edge.id);
-        updates.push({ id: edge.id, color: PATH_EDGE_COLOR, width: 4, shadow: false });
+    edgeBase.forEach(function (e, id) {
+        if (wanted.has(edgePairKey(e.from, e.to))) highlightedPathEdgeIds.push(id);
     });
-    edgesDataset.update(updates);
+    restyleEdges();
     var present = deviceIps.filter(function (ip) { return nodesDataset.get(String(ip)); }).map(String);
     if (network && present.length) network.selectNodes(present, false);
-    return updates.length;
+    return highlightedPathEdgeIds.length;
 };
 
 window.setClusterThreshold = function(value) {

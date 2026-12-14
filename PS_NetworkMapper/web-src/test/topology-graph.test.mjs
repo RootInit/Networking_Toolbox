@@ -107,7 +107,9 @@ test('buildSwitchMap-equivalent node-meta construction does not throw and produc
   const device = { DeviceIP: '10.0.3.1', Hostname: 'd1', Neighbors: [{ ManagementIP: '10.0.3.99', Hostname: 'ghost' }] };
   const meta = buildSwitchMapNodeMeta([device]);
   assert.deepEqual(meta.get('10.0.3.99'), {
-    label: 'Switch\n10.0.3.99\n(ghost)', shape: 'box', isStack: false, scanned: false, vlanCache: [],
+    label: 'ghost', shape: 'custom', isStack: false, scanned: false, vlanCache: [],
+    ip: '10.0.3.99', hostname: 'ghost', memberCount: 1, model: null, scanStatus: null,
+    description: null, reachable: null,
   });
 });
 
@@ -133,6 +135,8 @@ test('computeVlanCache skips a malformed entry with no DeviceIP', () => {
 test('buildSwitchMap-equivalent node-meta construction produces a correctly styled stack node for a scanned device', () => {
   const meta = buildSwitchMapNodeMeta([SCANNED_STACK]);
   assert.deepEqual(meta.get('10.0.0.3'), {
-    label: 'Switch\n10.0.0.3\n(sw3)\n[VC: 2 Node]', shape: 'database', isStack: true, scanned: true, vlanCache: [],
+    label: 'sw3', shape: 'custom', isStack: true, scanned: true, vlanCache: [],
+    ip: '10.0.0.3', hostname: 'sw3', memberCount: 2, model: null, scanStatus: null,
+    description: null, reachable: true,
   });
 });
