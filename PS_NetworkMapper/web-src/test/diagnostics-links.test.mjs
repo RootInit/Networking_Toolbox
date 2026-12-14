@@ -193,7 +193,8 @@ test('diagnosticsCountsSafe is null without a helper, a snapshot, or a usable an
 });
 
 function loadGraph(window, topology) {
-    return lift('graph.js', [/function computeDiagnosticErrorIps\(\)[\s\S]*?\n\}/],
+    return lift('graph.js', [/function errorRuleTitles\(findings\)[\s\S]*?\n\}/,
+        /function computeDiagnosticErrorIps\(\)[\s\S]*?\n\}/],
         ['computeDiagnosticErrorIps'], ['window', 'globalTopologyData'], [window, topology]);
 }
 
@@ -209,7 +210,10 @@ test('computeDiagnosticErrorIps marks only devices with an error-severity findin
     };
     const { computeDiagnosticErrorIps } = loadGraph(
         { deviceFindings: (device) => byIp[String(device.DeviceIP)] }, TOPOLOGY);
-    assert.deepEqual(Array.from(computeDiagnosticErrorIps()), ['10.20.1.10']);
+    const marked = computeDiagnosticErrorIps();
+    assert.deepEqual(Array.from(marked.keys()), ['10.20.1.10']);
+    // Each marked device keeps the titles of the error rules that marked it, for the border's tooltip.
+    assert.deepEqual(marked.get('10.20.1.10'), ['dot1x held']);
 });
 
 test('computeDiagnosticErrorIps is empty when the drawer adapter is not loaded', () => {

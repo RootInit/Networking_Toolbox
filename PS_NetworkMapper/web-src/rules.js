@@ -212,6 +212,116 @@ function advertisedFrameSize(info) {
 // ---------------------------------------------------------------------------------------------------
 // Per-device derived facts, computed once for every rule that needs them
 
+// ---- Which VLANs and spanning-tree scopes a device USES, port by port (the two trunk-comparison rules).
+//
+// A distribution trunk routinely carries far more VLANs than the closet below it needs - `vlan members
+// all`, or a long list - and under VSTP one instance per VLAN. Comparing the two ends' sets alone reads
+// every pruned uplink in the estate as F11 (measured on a production fleet: nearly every access switch
+// red). What separates the fault from the pruning is whether the end that lacks the VLAN has any use for
+// it at all, so each device's use is indexed by port once here and the rules ask "anywhere but this
+// link?".
+//
+// The default VLAN (tag 1) is different: on non-ELS platforms every unconfigured port is a member of
+// it, so membership is not evidence of use. Only learned traffic in it counts.
+var DEFAULT_VLAN_TAG = 1;
+
+function addUse(map, key, port) {
+    if (key === null || key === undefined || !port) return;
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(port);
+}
+
+function vlanTagIndex(device) {
+    var byName = new Map();
+    asList(device.Vlans).forEach(function (vlan) {
+        if (!vlan || vlan.Tag === null || vlan.Tag === undefined || vlan.Name === null || vlan.Name === undefined) return;
+        byName.set(lower(vlan.Name), Number(vlan.Tag));
+    });
+    return byName;
+}
+
+function tagOfEntry(entry, byName) {
+    if (entry && typeof entry === 'object') {
+        if (entry.Tag !== null && entry.Tag !== undefined && isFinite(Number(entry.Tag))) return Number(entry.Tag);
+        entry = entry.Name;
+    }
+    if (entry === null || entry === undefined) return null;
+    return byName.has(lower(entry)) ? byName.get(lower(entry)) : null;
+}
+
+// Spanning-tree scope -> protocol. The interface view names the scope and not the protocol: VSTP prints
+// "VLAN 110", MSTP "MSTI 1" (or "instance N" above zero), and the single RSTP instance "instance 0" -
+// which under MSTP is the CIST, so the port's other keys and the bridge view decide what it is.
+var MSTP_SCOPE_RE = /^(?:MSTI\s|CIST$|instance\s+[1-9])/i;
+
+function bridgeProtocolFor(device, key) {
+    var found = null;
+    asList(device && device.StpBridge).forEach(function (stanza) {
+        if (found || !stanza || !stanza.EnabledProtocol) return;
+        var scope = String(stanza.Scope);
+        if (scope === key || (key === 'instance 0' && /^CIST$/i.test(scope))) found = String(stanza.EnabledProtocol).toUpperCase();
+    });
+    return found;
+}
+
+// One key, read in the context of the other keys on the same port.
+function protocolOfKey(key, keys, device) {
+    if (/^VLAN\b/i.test(key)) return 'VSTP';
+    if (MSTP_SCOPE_RE.test(key) || keys.some(function (k) { return MSTP_SCOPE_RE.test(k); })) return 'MSTP';
+    return bridgeProtocolFor(device, key) || 'RSTP';
+}
+
+function scopeProtocols(keys, device) {
+    var out = [];
+    keys.forEach(function (key) {
+        var protocol = protocolOfKey(key, keys, device);
+        if (out.indexOf(protocol) === -1) out.push(protocol);
+    });
+    return out.sort();
+}
+
+function vlanAndScopeUse(device) {
+    var byName = vlanTagIndex(device);
+    var vlanMembers = new Map();   // tag -> ports configured in it
+    var vlanTraffic = new Map();   // tag -> ports something was learned on in it
+    var scopePorts = new Map();    // scope key -> ports running it
+    var protocols = [];
+    asList(device.Interfaces).forEach(function (row) {
+        if (!row || !row.Port) return;
+        var port = String(row.Port);
+        asList(row.Vlans).forEach(function (entry) { addUse(vlanMembers, tagOfEntry(entry, byName), port); });
+        var keys = Object.keys(row.StpDetail || {});
+        keys.forEach(function (key) { addUse(scopePorts, key, port); });
+        scopeProtocols(keys, device).forEach(function (p) { if (protocols.indexOf(p) === -1) protocols.push(p); });
+    });
+    asList(device.Vlans).forEach(function (vlan) {
+        if (!vlan || vlan.Tag === null || vlan.Tag === undefined) return;
+        asList(vlan.Interfaces).forEach(function (member) {
+            addUse(vlanMembers, Number(vlan.Tag), member && member.Port ? stripUnit(member.Port) : null);
+        });
+    });
+    asList(device.MacTable).forEach(function (row) {
+        var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
+        var tag = row.VlanTag !== null && row.VlanTag !== undefined && isFinite(Number(row.VlanTag))
+            ? Number(row.VlanTag) : tagOfEntry(row.VlanName, byName);
+        addUse(vlanTraffic, tag, port);
+    });
+    asList(device.Clients).forEach(function (client) {
+        var tag = client.VLAN_Tag !== null && client.VLAN_Tag !== undefined && isFinite(Number(client.VLAN_Tag))
+            ? Number(client.VLAN_Tag) : tagOfEntry(client.VLAN_Name, byName);
+        addUse(vlanTraffic, tag, client.Port ? stripUnit(client.Port) : null);
+    });
+    return { vlanMembers: vlanMembers, vlanTraffic: vlanTraffic, scopePorts: scopePorts, stpProtocols: protocols.sort() };
+}
+
+function usedOutside(map, key, exclude) {
+    var ports = map.get(key);
+    if (!ports) return false;
+    var hit = false;
+    ports.forEach(function (port) { if (!exclude.has(port)) hit = true; });
+    return hit;
+}
+
 function deviceFacts(device, referenceMs) {
     var sections = asList(device.SectionsCaptured).map(String);
     var rowsByPort = new Map();
@@ -236,10 +346,13 @@ function deviceFacts(device, referenceMs) {
     var reference = Date.parse(device.CaptureTimestamp);
     if (!isFinite(reference)) reference = referenceMs;
     var bootAgeSeconds = (isFinite(booted) && isFinite(reference)) ? (reference - booted) / 1000 : null;
+    var use = vlanAndScopeUse(device);
     return {
         sections: sections, rowsByPort: rowsByPort, medPorts: medPorts,
         neighborsByPort: neighborsByPort, macsByPort: macsByPort,
         bootAgeSeconds: bootAgeSeconds,
+        vlanMembers: use.vlanMembers, vlanTraffic: use.vlanTraffic,
+        scopePorts: use.scopePorts, stpProtocols: use.stpProtocols,
         contributes: NO_CONTRIBUTION.indexOf(String(device.ScanStatus)) === -1,
     };
 }
@@ -477,6 +590,56 @@ function vlansOnlyFar(ctx) {
     return vlanTagsOf(ctx.far).filter(function (tag) { return here.indexOf(tag) === -1; });
 }
 
+// The ports that ARE this link at one end: the edge port and, on an aggregate, its members - a member's
+// own rows and MACs are the link, not "somewhere else on the device".
+function linkPorts(end) {
+    var ports = new Set([String(end.port)]);
+    asList(end.members).forEach(function (member) { if (member && member.port) ports.add(String(member.port)); });
+    return ports;
+}
+
+// Whether a device has a use for a VLAN anywhere but this link: a member port, or traffic learned in
+// it. The default VLAN's membership is every unconfigured port on some platforms, so for it only
+// traffic counts.
+function vlanUsedElsewhere(facts, end, tag) {
+    var exclude = linkPorts(end);
+    if (usedOutside(facts.vlanTraffic, tag, exclude)) return true;
+    return tag !== DEFAULT_VLAN_TAG && usedOutside(facts.vlanMembers, tag, exclude);
+}
+
+// The far-only VLANs, split three ways. Only a VLAN BOTH devices use away from this link is F11: frames
+// in it exist on both sides and cannot cross. One the near device has no use for is pruning, and one
+// the far device trunks here and uses nowhere else is over-trunking - neither strands anything.
+function vlanSplit(ctx) {
+    var split = { missingHere: [], unusedHere: [], unusedFar: [] };
+    vlansOnlyFar(ctx).forEach(function (tag) {
+        if (!vlanUsedElsewhere(ctx.facts, ctx.near, tag)) split.unusedHere.push(tag);
+        else if (!vlanUsedElsewhere(ctx.farFacts, ctx.far, tag)) split.unusedFar.push(tag);
+        else split.missingHere.push(tag);
+    });
+    return split;
+}
+
+function vlanEvidence(ctx) {
+    var split = vlanSplit(ctx);
+    return {
+        missingHere: split.missingHere, unusedHere: split.unusedHere, unusedFar: split.unusedFar,
+        here: vlanTagsOf(ctx.near), far: vlanTagsOf(ctx.far), farIp: ctx.far.ip, farPort: ctx.far.port,
+    };
+}
+
+// A trunk comparison is about a link that carries frames. A port the terse listing reports down has no
+// forwarding membership to compare - a dark trunk prints no members at all on some releases, which read
+// as "every VLAN missing" - and the link-state rules already report it. Unknown Link stays a subject.
+function bothEndsUp(ctx) {
+    var down = function (facts, row) {
+        if (!row || facts.sections.indexOf('INTERFACES_TERSE') === -1) return false;
+        var link = row.Link;
+        return link !== null && link !== undefined && lower(link) !== 'up';
+    };
+    return !down(ctx.facts, ctx.nearRow) && !down(ctx.farFacts, ctx.farRow);
+}
+
 // ---- Native VLAN (G5). "show vlans extensive" annotates each member tagged/untagged with its port
 // mode, and the one thing that combination states is the native VLAN: the untagged member of a trunk.
 
@@ -572,6 +735,68 @@ function stpComparable(ctx) {
 function scopesOnlyFar(ctx) {
     var here = Object.keys((ctx.near.stp || {}).scopes || {});
     return Object.keys((ctx.far.stp || {}).scopes || {}).filter(function (key) { return here.indexOf(key) === -1; });
+}
+
+function scopeKeysOf(end) { return Object.keys((end.stp || {}).scopes || {}).sort(); }
+
+// The protocols one END of a link runs, read off its own scope keys. A port with no instance on a device
+// that runs none anywhere is "none" - a switch with spanning tree off, which is a protocol difference -
+// while a port with no instance on a device that runs one elsewhere is [] (STP is off on that port only,
+// which is the drift rule's case).
+function endProtocols(end, facts, device) {
+    var keys = scopeKeysOf(end);
+    if (keys.length) return scopeProtocols(keys, device);
+    if (!(end.stp && end.stp.captured)) return [];
+    var bridges = asList(device && device.StpBridge).length;
+    return facts.stpProtocols.length || bridges ? [] : ['none'];
+}
+
+function protocolDifference(ctx) {
+    var here = endProtocols(ctx.near, ctx.facts, ctx.device);
+    var there = endProtocols(ctx.far, ctx.farFacts, ctx.farDevice);
+    if (!here.length || !there.length || here.join(',') === there.join(',')) return null;
+    return { here: here, far: there };
+}
+
+function bridgeProtocolsOf(device) {
+    var out = [];
+    asList(device && device.StpBridge).forEach(function (stanza) {
+        var p = stanza && stanza.EnabledProtocol ? String(stanza.EnabledProtocol) : null;
+        if (p && out.indexOf(p) === -1) out.push(p);
+    });
+    return out.sort();
+}
+
+// A subject when both ends report spanning tree (or either cannot say, so the guard answers).
+function stpBothReport(ctx) {
+    if (!(ctx.near.stp && ctx.near.stp.captured) || !(ctx.far.stp && ctx.far.stp.captured)) return true;
+    return endProtocols(ctx.near, ctx.facts, ctx.device).length > 0
+        && endProtocols(ctx.far, ctx.farFacts, ctx.farDevice).length > 0;
+}
+
+// Whether a device uses a scope anywhere but this link: another port runs it, or - for a VSTP "VLAN N"
+// scope - the device uses VLAN N, so the instance belongs here even if no other port carries it yet.
+function scopeUsedElsewhere(facts, end, key) {
+    if (usedOutside(facts.scopePorts, key, linkPorts(end))) return true;
+    var vlan = /^VLAN\s+(\d+)$/i.exec(key);
+    return !!vlan && vlanUsedElsewhere(facts, end, Number(vlan[1]));
+}
+
+// The far-only scopes, split the way the VLANs are. A scope of a protocol the near device does not run
+// at all is the protocol rule's finding, not a list of "missing" instances; one the near device has no
+// use for is pruning; one the far device runs only here is over-provisioning. What is left is drift.
+function scopeSplit(ctx) {
+    var split = { missingHere: [], unusedHere: [], unusedFar: [], otherProtocol: [] };
+    var nearRuns = ctx.facts.stpProtocols;
+    var farKeys = scopeKeysOf(ctx.far);
+    scopesOnlyFar(ctx).sort().forEach(function (key) {
+        var protocol = protocolOfKey(key, farKeys, ctx.farDevice);
+        if (nearRuns.indexOf(protocol) === -1) split.otherProtocol.push(key);
+        else if (!scopeUsedElsewhere(ctx.facts, ctx.near, key)) split.unusedHere.push(key);
+        else if (!scopeUsedElsewhere(ctx.farFacts, ctx.far, key)) split.unusedFar.push(key);
+        else split.missingHere.push(key);
+    });
+    return split;
 }
 
 function conflictingScopes(ctx) {
@@ -1374,16 +1599,34 @@ var RULES = [
     {
         // F11. One VLAN on one end of a trunk. Both ends forward, nothing about either port looks wrong,
         // and frames in that VLAN cannot cross. Anchored on the end that is MISSING the VLAN.
+        //
+        // Only a VLAN both devices use away from this link counts (vlanSplit): the end lacking it has
+        // ports or traffic in it, and so does the end carrying it. A distribution trunk that carries
+        // VLANs the closet below never uses is pruning, reported by the info rule after this one.
         id: 'vlan-absent-on-one-trunk-end', layer: 'L2', severity: 'error', scope: 'edge',
-        title: 'A VLAN is configured on one end of this link only',
-        only: vlansComparable,
+        title: 'A VLAN in use on both switches is configured on one end of this link only',
+        only: function (ctx) { return vlansComparable(ctx) && bothEndsUp(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'Vlans'), needFarPort(ctx, 'Vlans')); },
-        when: function (ctx) { return vlansOnlyFar(ctx).length > 0; },
+        when: function (ctx) { return vlanSplit(ctx).missingHere.length > 0; },
         anchor: function (ctx) { return { ip: ctx.near.ip, port: ctx.near.port }; },
         datum: 'Interfaces[].Vlans',
-        evidence: function (ctx) {
-            return { missingHere: vlansOnlyFar(ctx), here: vlanTagsOf(ctx.near), far: vlanTagsOf(ctx.far) };
+        evidence: vlanEvidence,
+    },
+    {
+        // The other half of the split: VLANs on one end of a trunk that this end has no use for, or that
+        // the far end trunks here and uses nowhere else. Nothing is stranded - this is what pruning and
+        // `vlan members all` look like - so it is info, kept visible without marking the switch red.
+        id: 'trunk-carries-unused-vlans', layer: 'L2', severity: 'info', scope: 'edge',
+        title: 'The far end trunks VLANs across this link that are not used on both sides',
+        only: function (ctx) { return vlansComparable(ctx) && bothEndsUp(ctx); },
+        guard: function (ctx) { return firstGap(needPort(ctx, 'Vlans'), needFarPort(ctx, 'Vlans')); },
+        when: function (ctx) {
+            var split = vlanSplit(ctx);
+            return split.unusedHere.length + split.unusedFar.length > 0;
         },
+        anchor: function (ctx) { return { ip: ctx.near.ip, port: ctx.near.port }; },
+        datum: 'Interfaces[].Vlans',
+        evidence: vlanEvidence,
     },
     {
         // Section 6.3. Within a converged instance exactly one end of a link is designated; two ends
@@ -1400,15 +1643,52 @@ var RULES = [
     {
         // G2. One end runs an instance for a scope the other does not, so the pruning that decides
         // whether a frame may cross is happening on one side of the wire only.
+        //
+        // Split the way the VLAN rule is (scopeSplit): a per-VLAN instance the near device has no use
+        // for is pruning, and a scope of a protocol the near device does not run is the protocol rule's
+        // finding. A port with no instance at all on a switch that runs one elsewhere - spanning tree off
+        // on this port only - is drift, and says so in `noInstanceHere`.
         id: 'stp-scope-drift', layer: 'L2', severity: 'warning', scope: 'edge',
         title: 'The two ends of this link run different spanning-tree instances',
-        only: stpComparable,
+        only: function (ctx) { return stpComparable(ctx) && bothEndsUp(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'StpDetail'), needFarPort(ctx, 'StpDetail')); },
-        when: function (ctx) { return scopesOnlyFar(ctx).length > 0; },
+        when: function (ctx) { return scopeSplit(ctx).missingHere.length > 0; },
         anchor: function (ctx) { return { ip: ctx.near.ip, port: ctx.near.port }; },
         datum: 'Interfaces[].StpDetail',
         evidence: function (ctx) {
-            return { missingHere: scopesOnlyFar(ctx), here: Object.keys((ctx.near.stp || {}).scopes || {}).sort() };
+            var split = scopeSplit(ctx);
+            return {
+                missingHere: split.missingHere, unusedHere: split.unusedHere, unusedFar: split.unusedFar,
+                otherProtocol: split.otherProtocol, noInstanceHere: scopeKeysOf(ctx.near).length === 0,
+                here: scopeKeysOf(ctx.near), farIp: ctx.far.ip, farPort: ctx.far.port,
+            };
+        },
+    },
+    {
+        // The two ends of one wire run different spanning-tree protocols (RSTP, VSTP, MSTP, or none):
+        // their scope keys cannot match, and listing every per-VLAN instance as "missing" would describe
+        // a design difference as dozens of drifts. Interoperation between them is defined but lossy -
+        // VSTP and MSTP fall back to the common instance at the boundary - so it is worth a look.
+        id: 'stp-protocol-differs', layer: 'L2', severity: 'warning', scope: 'edge',
+        title: 'The two ends of this link run different spanning-tree protocols',
+        only: function (ctx) { return stpBothReport(ctx) && bothEndsUp(ctx); },
+        guard: function (ctx) { return firstGap(needPort(ctx, 'StpDetail'), needFarPort(ctx, 'StpDetail')); },
+        when: function (ctx) { return protocolDifference(ctx) !== null; },
+        anchor: function (ctx) { return lowestEnd(ctx); },
+        datum: 'Interfaces[].StpDetail',
+        evidence: function (ctx) {
+            var differ = protocolDifference(ctx) || {};
+            // Named from the end that holds the anchor, whichever end the engine reached first.
+            var nearIsAnchor = lowestEnd(ctx).ip === ctx.near.ip && lowestEnd(ctx).port === ctx.near.port;
+            var mine = {
+                ip: ctx.near.ip, port: ctx.near.port, protocols: differ.here, scopes: scopeKeysOf(ctx.near),
+                enabledProtocol: bridgeProtocolsOf(ctx.device),
+            };
+            var theirs = {
+                ip: ctx.far.ip, port: ctx.far.port, protocols: differ.far, scopes: scopeKeysOf(ctx.far),
+                enabledProtocol: bridgeProtocolsOf(ctx.farDevice),
+            };
+            return nearIsAnchor ? { here: mine, far: theirs } : { here: theirs, far: mine };
         },
     },
     {

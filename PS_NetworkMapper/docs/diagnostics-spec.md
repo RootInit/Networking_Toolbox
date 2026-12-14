@@ -352,9 +352,11 @@ device in the fleet, which says "the capture stopped early" about something nobo
 | `bridge-without-management-address` | the `addressless-bridge` terminal | R5/F6, single-ended — two ends of one bridge are the row above |
 | `unmanaged-segment-inferred` | the `inferred-segment` terminal | §5.3's fourth fleet edge: three or more MACs behind a port with no neighbour of any kind |
 | `neighbour-never-scanned` | the `unscanned` terminal | `info`. Not a device fault: a coverage gap, and the reason a path stops at F8 |
-| `vlan-absent-on-one-trunk-end` | both ends' `Vlans` | F11, anchored on the end that is **missing** the VLAN |
+| `vlan-absent-on-one-trunk-end` | both ends' `Vlans` + each device's use of the VLAN elsewhere | F11, anchored on the end that is **missing** the VLAN. Only a VLAN **both** devices use away from this link (another member port, or learned MACs/clients) — see Appendix A, 2026-12-14 |
+| `trunk-carries-unused-vlans` | the same | `info`. The rest of the far-only VLANs: pruning (`unusedHere`) or over-trunking (`unusedFar`) |
 | `stp-both-ends-claim-segment` | both ends' `StpDetail[].Role` | §6.3, sharing `l2-path.js`'s `bothEndsClaimSegment` so the rule and the path computer cannot drift apart |
-| `stp-scope-drift` | both ends' `StpDetail` keys | **G2 closed.** One end runs an instance the other does not, so the pruning happens on one side of the wire only |
+| `stp-scope-drift` | both ends' `StpDetail` keys | **G2 closed.** One end runs an instance the other does not, so the pruning happens on one side of the wire only. Same split as the VLAN rule; a port with no instance on a switch that runs one elsewhere sets `noInstanceHere` |
+| `stp-protocol-differs` | both ends' `StpDetail` keys + `StpBridge[].EnabledProtocol` | The two ends run different protocols (RSTP/VSTP/MSTP/`none`): one finding naming both, not a list of "missing" instances |
 | `lldp-one-sided` | `edge.reciprocal` | Both devices answered and only one sees the other |
 | `duplicate-ip-two-macs` | `ArpEntries` across the fleet | C2's ambiguity, reported rather than resolved |
 | `default-route-unreadable` | `DefaultRoute.State` | R9's `Unparsed` sentinel surfaced: no default route, or a shape the regex misses — both want a human |
@@ -1934,6 +1936,22 @@ The engine held **42 rules** at the time of this audit, against the audit's "~44
 catalogues have reached that column and the successor question is no longer "what is still discarded"
 but "which of the 17 + 2 above is worth writing". That list is the next work order, and this appendix
 is not it.
+
+### Trunk comparisons split by use - 2026-12-14
+
+On a production fleet `vlan-absent-on-one-trunk-end` and `stp-scope-drift` fired on nearly every
+access uplink: a distribution trunk carries every VLAN (`vlan members all`) and, under VSTP, an instance
+per VLAN, so the closet's end "lacks" VLANs it never needed. Both rules now count a far-only VLAN or
+scope only when **both** devices use it away from this link (another member port, a VSTP instance on
+another port, or learned MACs/clients; the default VLAN by traffic only). Both skip a link whose either
+end the terse listing reports down. Rule ids changed or added (`RULES.length` is now **57**):
+
+| Rule | Severity | Change |
+|---|---|---|
+| `vlan-absent-on-one-trunk-end` | error | Fires on `evidence.missingHere` only; `unusedHere`/`unusedFar` carry the rest |
+| `trunk-carries-unused-vlans` | info | **New.** The pruned and over-trunked VLANs. No injector: every frame-to-closet uplink in the clean fixture is one |
+| `stp-scope-drift` | warning | Same split; scopes of a protocol the near switch does not run move to the rule below |
+| `stp-protocol-differs` | warning | **New.** Injector: a single-homed closet whose bridge view says MSTP under an RSTP frame |
 
 ---
 

@@ -35,7 +35,10 @@ const BODY = src.match(/var fitOnNextRender = false;/)[0] + '\n' +
   'fitOnNextRender = state.fit;\n' +
   // The diagnostic marking the node rows go through. The stub window has no diagnosticsFindingsFor,
   // so the set stays empty and every node keeps its unmarked styling.
-  src.match(/var diagnosticErrorIps = new Set\(\);/)[0] + '\n' +
+  src.match(/var diagnosticErrorIps = new Map\(\);/)[0] + '\n' +
+  src.match(/var DIAG_TOOLTIP_TITLES = \d+;/)[0] + '\n' +
+  src.match(/function errorRuleTitles\(findings\)[\s\S]*?\n\}/)[0] + '\n' +
+  src.match(/function diagnosticMarkTitle\(titles\)[\s\S]*?\n\}/)[0] + '\n' +
   src.match(/function baseNodeColor\(meta\)[\s\S]*?\n\}/)[0] + '\n' +
   src.match(/function computeDiagnosticErrorIps\(\)[\s\S]*?\n\}/)[0] + '\n' +
   src.match(/var DIAG_ERROR_BORDER = '[^']*';/)[0] + '\n' +
@@ -109,4 +112,39 @@ test('a diagram rendered while hidden defers its fit to resizeDiagram', async ()
   // fit() against a display:none container measures 0 and produces a degenerate transform.
   const hidden = await render(50, { sizedWhileHidden: true });
   assert.equal(hidden.network.fitCalls, 0);
+});
+
+// The red border's tooltip names the error rules that fired, so the operator sees WHICH rule without
+// opening the drawer: distinct titles, warnings and info left out, capped with a "+N more" line.
+test('the error border tooltip lists the distinct error rule titles, capped at five', () => {
+  const MARK = src.match(/var diagnosticErrorIps = new Map\(\);/)[0] + '\n' +
+    src.match(/var DIAG_TOOLTIP_TITLES = \d+;/)[0] + '\n' +
+    src.match(/var DIAG_ERROR_BORDER = '[^']*';/)[0] + '\n' +
+    src.match(/var DIAG_ERROR_BORDER_WIDTH = \d+;/)[0] + '\n' +
+    src.match(/function errorRuleTitles\(findings\)[\s\S]*?\n\}/)[0] + '\n' +
+    src.match(/function diagnosticMarkTitle\(titles\)[\s\S]*?\n\}/)[0] + '\n' +
+    src.match(/function computeDiagnosticErrorIps\(\)[\s\S]*?\n\}/)[0] + '\n' +
+    src.match(/function applyDiagnosticMark\(row\)[\s\S]*?\n\}/)[0] + '\n' +
+    'diagnosticErrorIps = computeDiagnosticErrorIps();\n' +
+    'return { marks: diagnosticErrorIps, rows: ids.map(id => applyDiagnosticMark({ id: id, color: {} })) };';
+  const finding = (severity, title) => ({ severity, title, ruleId: title.toLowerCase().replace(/\W+/g, '-') });
+  const findingsByIp = {
+    '10.0.0.1': [finding('error', 'A VLAN is missing'), finding('error', 'A VLAN is missing'),
+      finding('warning', 'Just a warning'), finding('error', 'Duplex mismatch')],
+    '10.0.0.2': ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven'].map(t => finding('error', t)),
+    '10.0.0.3': [finding('info', 'Pruned VLANs'), finding('warning', 'Drift')],
+  };
+  const ids = Object.keys(findingsByIp);
+  const { marks, rows } = new Function('window', 'globalTopologyData', 'expandedNodes', 'markDeferrals', 'ids', MARK)(
+    { deviceFindings: (device) => findingsByIp[device.DeviceIP] },
+    ids.map(ip => ({ DeviceIP: ip })), new Set(['10.0.0.1']), new WeakMap(), ids,
+  );
+  assert.deepEqual([...marks.keys()], ['10.0.0.1', '10.0.0.2']);
+  assert.equal(rows[0].title,
+    'Double-click to collapse\nRule errors on this device:\n- A VLAN is missing\n- Duplex mismatch');
+  assert.equal(rows[0].color.border, '#c0392b');
+  assert.equal(rows[1].title, 'Rule errors on this device:\n- One\n- Two\n- Three\n- Four\n- Five\n+2 more');
+  // Warnings and info never mark a device.
+  assert.equal(rows[2].title, null);
+  assert.equal(rows[2].borderWidth, 1);
 });

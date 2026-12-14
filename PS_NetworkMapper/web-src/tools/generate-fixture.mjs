@@ -4,6 +4,7 @@
 //   node tools/generate-fixture.mjs --devices 1500 --seed 7 --out /tmp/maps
 //   node tools/generate-fixture.mjs --snapshots 6         # six daily crawls of one fleet
 //   node tools/generate-fixture.mjs --now                 # stamp it as a scan that just ran
+//   node tools/generate-fixture.mjs --stp vstp            # per-VLAN spanning-tree instances as well
 //
 // Port lists are scraped from chassis.js's artwork, so a device's Interfaces always match what its
 // faceplate draws and art that stops matching its port names fails the fixture's assertions.
@@ -26,6 +27,13 @@ const SEED = parseInt(flag('seed', '1'), 10);
 const SNAPSHOT_COUNT = Math.max(1, parseInt(flag('snapshots', '3'), 10));
 const DEFAULT_OUT_DIR = path.resolve(path.join(HERE, '..', '..', 'Network_Maps'));
 const OUT_DIR = path.resolve(flag('out', DEFAULT_OUT_DIR));
+
+// "rstp" (the default) runs the single instance the config's "set protocols rstp" implies. "vstp" adds
+// one per-VLAN instance on every port for each VLAN it is a member of, alongside RSTP's instance 0 -
+// the shape a VSTP campus prints, where a distribution trunk runs an instance for every VLAN it carries
+// and the closet below it runs only its own.
+const STP_MODE = String(flag('stp', 'rstp')).toLowerCase();
+if (STP_MODE !== 'rstp' && STP_MODE !== 'vstp') throw new Error(`--stp must be rstp or vstp, not ${STP_MODE}`);
 
 // How many deliberate faults to inject per snapshot. Zero by default: a fault has to be described by a
 // manifest to be worth anything, and a consumer that does not read one is better off with a clean fleet.
@@ -1271,9 +1279,11 @@ function assertForwardingIsSpanningTree(fleet) {
 }
 
 // VLAN membership, section 8.2 and the data section 6.2's first filter reads. Two rules, both derived
-// rather than invented: a trunk carries exactly the tags of the switches behind it, and an access port
-// exactly the tags of the clients standing on it. Anything looser makes F11 - a VLAN missing from one
-// end of a trunk - the fixture's normal state, and a rule tested against that learns nothing.
+// rather than invented: a trunk carries the tags of the switches behind it, and an access port exactly
+// the tags of the clients standing on it. One deliberate looseness, because it is what a real campus
+// looks like and what the F11 rule must not mistake for F11: a frame or core trunk facing a closet
+// carries every campus VLAN (`vlan members all`), so the closet's end carries a subset - VLANs the
+// closet has no use for, which is pruning, not a VLAN that cannot cross.
 const ALL_VLAN_TAGS = VLANS.map(v => v.tag);
 
 // The voice VLAN is on every closet whether the draw picked it or not: addClients puts phones in it
@@ -1350,15 +1360,19 @@ function assignVlanTags(fleet) {
 // for a VLAN moves when the tree does. Mirrors Vlans[] onto the port rows exactly as the worker's second
 // pass over ConvertFrom-JunosVlanTable output does (Get-JunosNodeData.ps1).
 function applyVlanMembership(fleet) {
-    // A trunk carries the VLANs both ends configure. Taken as the intersection rather than assigned from
-    // one side, so the two ends of a link can never disagree unless something deliberately removes a tag
-    // - which is exactly what the F11 injector does.
-    const trunkTags = new Map();   // device -> Map(port -> tags[])
+    // A trunk carries the VLANs both ends configure - the intersection - so the two ends never disagree
+    // about a VLAN they both USE unless something deliberately removes a tag, which is exactly what the
+    // F11 injector does. The one exception is a frame or core facing a closet: that end trunks every
+    // VLAN it configures, as `vlan members all` does, and the closet's end only the shared ones. Both
+    // ends take the native VLAN from the shared set, so the over-trunked end cannot disagree about it.
+    const trunkTags = new Map();   // device -> Map(port -> { carried, native })
     for (const d of fleet) trunkTags.set(d, new Map());
+    const overTrunks = (self, other) => self.role !== 'ACC' && other.role === 'ACC';
     for (const l of switchLinksOf(fleet)) {
-        const carried = l.a.vlanTags.filter(t => l.b.vlanTags.includes(t));
-        trunkTags.get(l.a).set(l.aPort, carried);
-        trunkTags.get(l.b).set(l.bPort, carried);
+        const shared = l.a.vlanTags.filter(t => l.b.vlanTags.includes(t));
+        const native = shared.length ? Math.min(...shared) : null;
+        trunkTags.get(l.a).set(l.aPort, { carried: overTrunks(l.a, l.b) ? l.a.vlanTags.slice() : shared, native });
+        trunkTags.get(l.b).set(l.bPort, { carried: overTrunks(l.b, l.a) ? l.b.vlanTags.slice() : shared, native });
     }
     for (const node of fleet) {
         const rows = byPort(node);
@@ -1379,14 +1393,13 @@ function applyVlanMembership(fleet) {
                 Mode: mode,
             });
         };
-        for (const [port, carried] of trunks) {
+        for (const [port, { carried, native }] of trunks) {
             const row = rows.get(port);
             if (!row || String(row.Link).toLowerCase() !== 'up') continue;   // a dark trunk has no members
-            // Every trunk has exactly one native VLAN - the lowest tag it carries, so the two ends of a
-            // link agree on it by construction and a DISagreement can only be injected deliberately
-            // (G5's other half). A trunk carries the intersection of both ends' VLANs, so a per-device
-            // native could fall outside what a given trunk carries and leave the port with none.
-            const native = carried.length ? Math.min(...carried) : null;
+            // Every trunk has exactly one native VLAN - the lowest tag both ends share, so the two ends
+            // of a link agree on it by construction and a DISagreement can only be injected deliberately
+            // (G5's other half). A per-device native could fall outside what a given trunk carries and
+            // leave the port with none.
             for (const tag of carried) claim(tag, row, row.STP === 'FWD', 'trunk', native);
         }
         for (const client of node.Clients) {
@@ -1411,6 +1424,28 @@ function applyVlanMembership(fleet) {
                 });
             }
         }
+    }
+}
+
+// --stp vstp. One per-VLAN instance per VLAN a port is a member of, carrying the tree RSTP computed
+// (a VSTP campus whose per-VLAN trees all agree), plus a bridge stanza per VLAN. Instance 0 stays: VSTP
+// and RSTP run side by side on Junos, RSTP covering whatever VSTP does not. Rebuilt per snapshot after
+// applyVlanMembership, because membership is what decides which instances a port runs.
+function applyVstpScopes(fleet) {
+    if (STP_MODE !== 'vstp') return;
+    for (const d of fleet) {
+        for (const row of d.Interfaces) {
+            const base = (row.StpDetail || {})['instance 0'];
+            if (!base) continue;
+            const detail = { 'instance 0': base };
+            for (const v of (row.Vlans || []).slice().sort((x, y) => x.Tag - y.Tag)) {
+                detail[`VLAN ${v.Tag}`] = { ...base };
+            }
+            row.StpDetail = detail;
+        }
+        const rstp = (d.StpBridge || []).find(s => s.Scope === 'instance 0');
+        if (!rstp) continue;
+        d.StpBridge = [rstp, ...(d.Vlans || []).map(v => ({ ...rstp, Scope: `VLAN ${v.Tag}`, EnabledProtocol: 'VSTP' }))];
     }
 }
 
@@ -1628,6 +1663,7 @@ for (const node of topology) {
     if (node.role === 'ACC') addClients(node, gatewayFor(node), node._ownTags);
     const extra = [];
     if (node.role !== 'ACC') extra.push(`set protocols rstp bridge-priority ${node.role === 'CORE' ? '4k' : '8k'}`);
+    if (STP_MODE === 'vstp') extra.push('set protocols vstp vlan all');
     if (chance(0.3)) extra.push('set system services netconf ssh');
     if (chance(0.2)) extra.push(`set interfaces ${node.Interfaces[0].Port} description "${node.bldg.abbr} patch"`);
     // A bundle the configuration does not mention is a bundle that appeared by itself.
@@ -2181,11 +2217,16 @@ function injectVlanMissingFromTrunk(rng, fleet) {
             if (!peer || peer.ScanStatus !== 'Ok') continue;
             const port = String(n.LocalPort).replace(/\.\d+$/, '');
             const peerPort = String(n.RemotePort).replace(/\.\d+$/, '');
-            // Both ends must currently agree on the tag, or removing it proves nothing.
+            // Both ends must currently agree on the tag, or removing it proves nothing. And both must USE
+            // it somewhere else - another member port, or a client in it - because a VLAN one end has no
+            // use for is pruning, not F11: the fault is a VLAN that exists on both sides and cannot cross.
+            const usedElsewhere = (device, vlan, self) => vlan.Interfaces.some(m => m.Port !== self)
+                || (device.Clients || []).some(c => c.VLAN_Tag === vlan.Tag && physical(c.Port) !== self);
             for (const vlan of d.Vlans) {
                 if (!vlan.Interfaces.some(m => m.Port === port)) continue;
                 const far = peer.Vlans.find(v => v.Tag === vlan.Tag);
                 if (!far || !far.Interfaces.some(m => m.Port === peerPort)) continue;
+                if (!usedElsewhere(d, vlan, port) || !usedElsewhere(peer, far, peerPort)) continue;
                 candidates.push({ device: d, port: port, vlan: vlan, peer: peer, peerPort: peerPort });
             }
         }
@@ -2454,6 +2495,29 @@ function injectStpScopeDrift(rng, fleet) {
     };
 }
 
+// A closet switch configured for MSTP under an RSTP frame. Both ends run "instance 0", so the scope keys
+// agree and the drift rule has nothing to list - only the bridge view's protocol says the two ends of the
+// wire speak different spanning trees. Placed on a closet with exactly one switch link, so the one
+// finding the manifest promises is the only one the change can produce.
+function injectStpProtocolDiffers(rng, fleet) {
+    const byIp = new Map(fleet.map(d => [String(d.DeviceIP), d]));
+    const switchLinks = (d) => new Set(d.Neighbors.filter(n => n.Reachable !== false && byIp.has(String(n.ManagementIP)))
+        .map(n => `${n.ManagementIP}|${physical(n.LocalPort)}`)).size;
+    const runsRstp = (d) => d.SectionsCaptured.includes('STP') && d.SectionsCaptured.includes('STP_BRIDGE')
+        && (d.StpBridge || []).some(s => s.Scope === 'instance 0' && s.EnabledProtocol === 'RSTP');
+    const link = pickReciprocalLink(rng, fleet, (l) => switchLinks(l.device) === 1
+        && runsRstp(l.device) && runsRstp(l.peer)
+        && (l.nearRow.StpDetail || {})['instance 0'] && (l.farRow.StpDetail || {})['instance 0']);
+    if (!link) return null;
+    for (const stanza of link.device.StpBridge) stanza.EnabledProtocol = 'MSTP';
+    const [anchorIp, anchorPort] = lowerEnd(link);
+    return {
+        kind: 'stp-protocol-differs', failureModes: [], deviceIp: link.device.DeviceIP, port: link.nearPort, mac: null,
+        params: { protocol: 'MSTP', peerProtocol: 'RSTP', peerIp: link.peer.DeviceIP, peerPort: link.farPort },
+        expected: { finding: 'stp-protocol-differs', deviceIp: anchorIp, port: anchorPort },
+    };
+}
+
 // G5. One end of a trunk moves its native VLAN. Every VLAN is still on both ends and both still forward,
 // so only the tagged/untagged annotation differs - untagged frames leaving one end arrive in a different
 // broadcast domain at the other.
@@ -2461,12 +2525,18 @@ function injectNativeVlanMismatch(rng, fleet) {
     const trunkMembers = (row) => (row.Vlans || []).filter(v => v.Mode === 'trunk');
     const link = pickReciprocalLink(rng, fleet, (l) => {
         const members = trunkMembers(l.nearRow);
-        return members.filter(v => v.Tagged === false).length === 1 && members.length > 1;
+        const farTags = new Set(trunkMembers(l.farRow).map(v => v.Tag));
+        return members.filter(v => v.Tagged === false).length === 1
+            && members.some(v => v.Tagged === true && farTags.has(v.Tag));
     });
     if (!link) return null;
     const members = trunkMembers(link.nearRow);
     const was = members.find(v => v.Tagged === false);
-    const now = members.find(v => v.Tagged === true);
+    // A VLAN the far end also trunks: a frame or core end carries VLANs the closet does not, and moving
+    // the native onto one of those would be a VLAN missing from one end as well as a native mismatch.
+    const farTags = new Set(trunkMembers(link.farRow).map(v => v.Tag));
+    const now = members.find(v => v.Tagged === true && farTags.has(v.Tag));
+    if (!now) return null;
     // Both views of the same membership, because a switch prints one table and the crawler splits it:
     // changing the port row alone would leave the device's own VLAN list disagreeing with it.
     const setTagged = (tag, tagged) => {
@@ -3075,6 +3145,8 @@ const INJECTORS = [
     injectSwitchLinkSlow, injectMediaConverter, injectLinkLevelTypeMismatch,
     injectChassisAlarm, injectAbsentStackMember,
     ...L1_RETAINED_DEFECTS.map(injectPortDefect),
+    // The protocol half of the old scope-drift rule, split out once per-VLAN pruning stopped counting.
+    injectStpProtocolDiffers,
 ];
 
 // G1's evidence, which the fixture did not have. A switch learns every MAC it FORWARDS, so a host three
@@ -3184,6 +3256,7 @@ for (let i = 0; i < SNAPSHOT_COUNT; i++) {
     assertForwardingIsSpanningTree(topology);
     // After the tree, because the "*" marking a member as currently forwarding for a VLAN follows it.
     applyVlanMembership(topology);
+    applyVstpScopes(topology);
     applyPortDetail(topology, i, scanTime);
     const fleet = withFailures(topology, i, scanTime);
     // After withFailures, because it is the pass that blanks a truncated device's MAC table: learning

@@ -18,7 +18,29 @@ var fitOnNextRender = false;
 // because the evaluation behind it is memoised per snapshot inside diagnostics.js.
 var DIAG_ERROR_BORDER = '#c0392b';
 var DIAG_ERROR_BORDER_WIDTH = 4;
-var diagnosticErrorIps = new Set();
+// Marked device IP -> the distinct titles of the error rules that fired on it, so the tooltip can say
+// WHICH rule without the drawer being opened. A Map rather than a Set, so has/size/delete read the same.
+var diagnosticErrorIps = new Map();
+var DIAG_TOOLTIP_TITLES = 5;
+
+// The distinct error-rule titles in a device's findings, in first-seen order; [] when none is an error.
+function errorRuleTitles(findings) {
+    var titles = [];
+    (findings || []).forEach(function (f) {
+        if (!f || f.severity !== 'error') return;
+        var title = String(f.title || f.ruleId || 'Rule error');
+        if (titles.indexOf(title) === -1) titles.push(title);
+    });
+    return titles;
+}
+
+function diagnosticMarkTitle(titles) {
+    if (!titles || !titles.length) return 'Rule errors fired on this device';
+    var shown = titles.slice(0, DIAG_TOOLTIP_TITLES);
+    var lines = ['Rule errors on this device:'].concat(shown.map(function (t) { return '- ' + t; }));
+    if (titles.length > shown.length) lines.push('+' + (titles.length - shown.length) + ' more');
+    return lines.join('\n');
+}
 
 function baseNodeColor(meta) {
     if (!meta || !meta.scanned) return { background: '#E8E8E8', border: '#B0B0B0' };
@@ -35,7 +57,7 @@ var markDeferrals = new WeakMap();   // snapshot -> {pending: bool, attempts: n}
 // Through the drawer's adapter, which owns the "no engine, no snapshot" fallbacks and the merge of
 // the findings index's device- and port-scoped answers.
 function computeDiagnosticErrorIps() {
-    var found = new Set();
+    var found = new Map();
     if (typeof window.deviceFindings !== 'function') return found;
     // The diagram is the default view, so this runs at page load, where a cold fleet-scale evaluation
     // is a second of dead page with nowhere to put a spinner. Draw unmarked and repaint from the idle
@@ -57,8 +79,8 @@ function computeDiagnosticErrorIps() {
     if (snapshot) markDeferrals.delete(snapshot);   // evaluated: a later rescan starts fresh
     (globalTopologyData || []).forEach(function (device) {
         if (!device || !device.DeviceIP) return;
-        var findings = window.deviceFindings(device) || [];
-        if (findings.some(function (f) { return f && f.severity === 'error'; })) found.add(String(device.DeviceIP));
+        var titles = errorRuleTitles(window.deviceFindings(device));
+        if (titles.length) found.set(String(device.DeviceIP), titles);
     });
     return found;
 }
@@ -71,7 +93,7 @@ function applyDiagnosticMark(row) {
     // Both the tooltip and the border are rewritten rather than appended to, so a node that stops
     // carrying an error loses the mark and keeps the expand hint on the next repaint.
     var hint = expandedNodes.has(String(row.id)) ? 'Double-click to collapse' : null;
-    row.title = marked ? ((hint ? hint + '\n' : '') + 'Rule errors fired on this device') : hint;
+    row.title = marked ? ((hint ? hint + '\n' : '') + diagnosticMarkTitle(diagnosticErrorIps.get(String(row.id)))) : hint;
     if (marked) row.color = Object.assign({}, row.color, { border: DIAG_ERROR_BORDER });
     return row;
 }
@@ -437,8 +459,8 @@ window.refreshNodeVisual = function(ip) {
     var rescannedSnapshot = (typeof loadedSnapshots !== 'undefined' && loadedSnapshots[activeSnapshotIndex]) || null;
     if (typeof window.deviceFindings === 'function'
         && (!rescannedSnapshot || !window.diagnosticsReady || window.diagnosticsReady(rescannedSnapshot))) {
-        var stillErrored = (window.deviceFindings(device) || []).some(function (f) { return f && f.severity === 'error'; });
-        if (stillErrored) diagnosticErrorIps.add(switchIp);
+        var stillErrored = errorRuleTitles(window.deviceFindings(device));
+        if (stillErrored.length) diagnosticErrorIps.set(switchIp, stillErrored);
         else diagnosticErrorIps.delete(switchIp);
     }
 

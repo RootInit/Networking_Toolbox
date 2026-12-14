@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import Rules from '../rules.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..', '..');
@@ -109,6 +110,8 @@ test('every fault kind places, and each entry carries an oracle a rule can be ch
         'bridge-without-address', 'gateway-off-subnet', 'lldp-one-sided', 'mac-in-unconfigured-vlan',
         'neighbour-never-scanned', 'route-unparsed', 'routed-unit-down', 'stp-role-conflict',
         'stp-scope-drift', 'unrecorded-switch-behind-port',
+        // The protocol half of the scope-drift rule, split out when per-VLAN pruning stopped counting.
+        'stp-protocol-differs',
         // The rules the section 4.3 commands unblocked (item 15), appended for the same reason.
         'dot1x-fallback-vlan', 'native-vlan-mismatch', 'stp-recent-topology-change',
         // G1's fault (item 16), which no rule reads - see NO_FINDING below.
@@ -266,11 +269,17 @@ test('unmanaged-bridge-shared-segment gives two switches one address-less neighb
 });
 
 // F11, and the strongest form of "the manifest is the oracle" available: the clean fleet's trunk ends
-// agree on VLAN membership everywhere, so every disagreement in the faulted fleet must be one the
-// manifest names - and each named one must actually be there, on the end the manifest says.
+// agree on every VLAN both switches USE, so every such disagreement in the faulted fleet must be one the
+// manifest names - and each named one must actually be there, on the end the manifest says. A frame's
+// end of a closet uplink trunks every campus VLAN and the closet's end only its own; those pruned VLANs
+// are disagreements too, but not F11, and the clean fleet has to contain them or the rule's split
+// between the two is untested.
 test('vlan-missing-from-trunk removes a tag from exactly one end, and nothing else disagrees', () => {
     const tagsOn = (row) => new Set((row.Vlans || []).map(v => v.Tag));
-    const disagreements = (snapshot) => {
+    const usedElsewhere = (device, tag, port) =>
+        (device.Vlans || []).some(v => v.Tag === tag && v.Interfaces.some(m => m.Port !== port))
+        || (device.Clients || []).some(c => c.VLAN_Tag === tag && String(c.Port).replace(/\.\d+$/, '') !== port);
+    const disagreements = (snapshot, used) => {
         const devices = byIp(snapshot);
         const found = [];
         for (const d of snapshot.Topology) {
@@ -285,7 +294,9 @@ test('vlan-missing-from-trunk removes a tag from exactly one end, and nothing el
                 const b = tagsOn(far);
                 for (const tag of new Set([...a, ...b])) {
                     // Recorded from the end that is MISSING the tag, which is the end a rule reports.
-                    if (!a.has(tag) && b.has(tag)) found.push(`${d.DeviceIP}|${near.Port}|${tag}`);
+                    if (a.has(tag) || !b.has(tag)) continue;
+                    const both = usedElsewhere(d, tag, near.Port) && usedElsewhere(peer, tag, far.Port);
+                    if (both === used) found.push(`${d.DeviceIP}|${near.Port}|${tag}`);
                 }
             }
         }
@@ -293,14 +304,15 @@ test('vlan-missing-from-trunk removes a tag from exactly one end, and nothing el
     };
 
     for (const snapshot of clean.snapshots) {
-        assert.deepEqual(disagreements(snapshot), [], 'an uninjected fleet must carry no F11 of its own');
+        assert.deepEqual(disagreements(snapshot, true), [], 'an uninjected fleet must carry no F11 of its own');
+        assert.ok(disagreements(snapshot, false).length > 10, 'the clean fleet stopped over-trunking its closet uplinks');
     }
     for (const manifest of faulted.faults) {
         const expected = manifest.Faults
             .filter(f => f.kind === 'vlan-missing-from-trunk')
             .map(f => `${f.deviceIp}|${f.port}|${f.params.vlanTag}`).sort();
         assert.ok(expected.length > 0, `${manifest.Map}: the F11 injector placed nothing`);
-        assert.deepEqual(disagreements(mapFor(manifest)), expected);
+        assert.deepEqual(disagreements(mapFor(manifest), true), expected);
     }
     for (const f of find('vlan-missing-from-trunk')) {
         const devices = byIp(snapshotOf(f));
@@ -332,11 +344,14 @@ test('native-vlan-mismatch moves the native VLAN and changes nothing else about 
         assert.equal(untagged.length, 1, `${entry.id} left ${untagged.length} untagged VLANs on the trunk`);
         assert.equal(untagged[0].Tag, entry.params.nowNative);
         assert.equal(trunk.find(v => v.Tag === entry.params.wasNative).Tagged, true);
-        // The peer still carries the same VLANs, and still calls the old one native: the wire's membership
-        // is untouched and only the annotation disagrees.
+        // The peer still carries both VLANs, and still calls the old one native: the wire's membership
+        // is untouched and only the annotation disagrees. (Not the same SET: a frame's end of a closet
+        // uplink trunks every campus VLAN, and the closet's end only the ones it shares.)
         const peer = byIp(snapshot).get(String(entry.params.peerIp));
         const peerTrunk = rowOf(peer, entry.params.peerPort).Vlans.filter(v => v.Mode === 'trunk');
-        assert.deepEqual(peerTrunk.map(v => v.Tag).sort(), trunk.map(v => v.Tag).sort());
+        for (const tag of [entry.params.wasNative, entry.params.nowNative]) {
+            assert.ok(peerTrunk.some(v => v.Tag === tag), `${entry.id}: the peer no longer trunks VLAN ${tag}`);
+        }
         assert.equal(peerTrunk.filter(v => v.Tagged === false)[0].Tag, entry.params.wasNative);
         // The device's own VLAN list is the same table the port row came from, so it has to agree.
         const vlan = device.Vlans.find(v => v.Tag === entry.params.nowNative);
@@ -411,5 +426,36 @@ test('a fleet too small to hold a fault reports fewer faults rather than claimin
     for (const f of placed) {
         const device = byIp(tiny.snapshots[0]).get(String(f.deviceIp));
         assert.ok(device && device.ScanStatus === 'Ok');
+    }
+});
+
+// The VSTP campus: a frame trunk runs an instance for every VLAN it carries and the closet below it only
+// its own, on top of the over-trunked membership. Neither is F11 or drift - and the injected F11 (a VLAN
+// the closet uses, missing from its uplink) still has to be the error it was.
+test('a VSTP fleet reports its pruned uplinks as info only, and its injected F11 as the error', () => {
+    const vstpClean = generate([...ARGS, '--stp', 'vstp']);
+    const vstpFaulted = generate([...ARGS, '--stp', 'vstp', '--faults', '64']);
+    const WIRE = ['vlan-absent-on-one-trunk-end', 'trunk-carries-unused-vlans', 'stp-scope-drift', 'stp-protocol-differs'];
+    for (const snapshot of vstpClean.snapshots) {
+        const perVlan = snapshot.Topology.flatMap(d => d.Interfaces)
+            .filter(r => Object.keys(r.StpDetail || {}).some(k => /^VLAN \d+$/.test(k)));
+        assert.ok(perVlan.length > 100, `only ${perVlan.length} ports run a per-VLAN instance`);
+        const result = Rules.evaluate(snapshot, { records: false, rules: WIRE });
+        assert.deepEqual(result.findings.filter(f => f.ruleId !== 'trunk-carries-unused-vlans')
+            .map(f => `${f.ruleId} ${f.deviceIp} ${f.port}`), []);
+        assert.ok(result.findings.length > 10, 'the over-trunked uplinks are no longer reported at all');
+        assert.ok(result.stats['stp-scope-drift'].evaluated > 100);
+    }
+    for (const [index, manifest] of vstpFaulted.faults.entries()) {
+        const result = Rules.evaluate(vstpFaulted.snapshots[index], { records: false, rules: WIRE });
+        const f11 = manifest.Faults.filter(f => f.kind === 'vlan-missing-from-trunk');
+        assert.ok(f11.length > 0, 'the F11 injector placed nothing on the VSTP fleet');
+        for (const entry of f11) {
+            const finding = result.findings.find(f => f.ruleId === 'vlan-absent-on-one-trunk-end'
+                && f.deviceIp === entry.expected.deviceIp && f.port === entry.expected.port);
+            assert.ok(finding, `${entry.id} did not fire`);
+            assert.equal(finding.severity, 'error');
+            assert.deepEqual(finding.evidence.missingHere, [entry.params.vlanTag]);
+        }
     }
 });

@@ -382,7 +382,7 @@ test('the clean fleet holds no disagreement between two ends of one wire', () =>
     for (const snap of clean.snapshots) {
         const result = evaluate(snap, { rules: ['duplex-mismatch', 'autoneg-mismatch', 'mtu-mismatch',
             'vlan-absent-on-one-trunk-end', 'stp-both-ends-claim-segment', 'stp-scope-drift', 'lldp-one-sided',
-            'native-vlan-mismatch'] });
+            'native-vlan-mismatch', 'stp-protocol-differs'] });
         assert.deepEqual(result.findings.map(f => `${f.ruleId} ${f.deviceIp} ${f.port}`), [],
             'a wire property drawn per end rather than per wire shows up here as the fault the '
             + 'injector is supposed to be the only source of');
@@ -902,14 +902,30 @@ test('a listed stack member that is not present is a finding; a member with no s
 
 const located = (finding) => `${finding.ruleId} ${finding.deviceIp} ${finding.port}`;
 
-// Every rule has one now: `lag-member-down` was the last, and it got one when the fixture's base
-// topology grew a real aggregate for the fault to land on.
-const NO_INJECTOR = [];
+// `lag-member-down` was the last fault-backed rule to get one, when the fixture's base topology grew a
+// real aggregate for the fault to land on. `trunk-carries-unused-vlans` has none because it is not a
+// fault: it is what every frame-to-closet uplink in the clean fleet looks like, and the test after this
+// one holds it to that.
+const NO_INJECTOR = ['trunk-carries-unused-vlans'];
 
 test('one injector per rule, and the manifest says which rule each fault is for', () => {
     const promised = new Set(faulted.faults.flatMap(m => m.Faults)
         .map(f => f.expected && f.expected.finding).filter(id => RULE_IDS.includes(id)));
     assert.deepEqual([...promised].sort(), RULE_IDS.filter(id => NO_INJECTOR.indexOf(id) === -1).sort());
+});
+
+test('the clean fleet\'s pruned closet uplinks are info, never the F11 error', () => {
+    for (const snap of clean.snapshots) {
+        const result = evaluate(snap, { records: false, rules: ['vlan-absent-on-one-trunk-end', 'trunk-carries-unused-vlans'] });
+        const info = result.findings.filter(f => f.ruleId === 'trunk-carries-unused-vlans');
+        assert.ok(info.length > 10, `only ${info.length} pruned uplinks reported`);
+        assert.deepEqual(result.findings.filter(f => f.severity === 'error').map(located), []);
+        for (const finding of info) {
+            assert.equal(finding.severity, 'info');
+            assert.deepEqual(finding.evidence.missingHere, []);
+            assert.ok(finding.evidence.unusedHere.length + finding.evidence.unusedFar.length > 0);
+        }
+    }
 });
 
 test('the findings a faulted fleet grows are exactly the faults the manifest names', () => {

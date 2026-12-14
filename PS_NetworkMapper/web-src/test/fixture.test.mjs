@@ -613,7 +613,12 @@ test('VLAN membership is coherent: trunk ends agree, clients sit in VLANs their 
             checked++;
             const a = tagsOn(near);
             const b = tagsOn(far);
-            const differ = [...new Set([...a, ...b])].filter(tag => a.has(tag) !== b.has(tag));
+            // Every VLAN one end trunks and the other does not has to be one the lacking device has no
+            // use for anywhere else: a frame trunking every campus VLAN down to a closet is pruning. A
+            // VLAN that switch DOES use elsewhere would be F11, which only the injector may produce.
+            const usedElsewhere = (d, tag, port) => d.Vlans.some(v => v.Tag === tag && v.Interfaces.some(m => m.Port !== port));
+            const differ = [...new Set([...a, ...b])].filter(tag => a.has(tag) !== b.has(tag))
+                .filter(tag => (a.has(tag) ? usedElsewhere(peer, tag, far.Port) : usedElsewhere(device, tag, near.Port)));
             assert.deepEqual(differ, [],
                 `${device.DeviceIP} ${near.Port} and ${peer.DeviceIP} ${far.Port} disagree on VLAN(s) ${differ}`);
         }
