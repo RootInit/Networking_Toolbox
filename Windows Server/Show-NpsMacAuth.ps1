@@ -8,6 +8,10 @@
     identity, normalizes it to a MAC, de-duplicates, and displays two sortable lists. Denied
     entries include the NPS Reason Code and text.
 
+    Hits on the authenticated side count 6272 and 6277 events. A 6278 counts only when no 6272
+    for the same Calling-Station-ID/user lies within a few seconds of it, so a request that NPS
+    logs as both is counted once (see New-GrantDedup).
+
 .NOTES
     Run elevated (Security log access required). Remote queries use the Event Log RPC channel
     (TCP 135 + dynamic RPC), not WinRM.
@@ -18,6 +22,8 @@
 [CmdletBinding()]
 param(
     [string]$ComputerName = $env:COMPUTERNAME,
+    # Same bounds as the 'Hours back' box: a value outside them used to throw before the form opened.
+    [ValidateRange(1, 8760)]
     [int]$Hours = 24
 )
  
@@ -80,12 +86,132 @@ $WorkerScript = {
             default             { return ($p -join ':') }
         }
     }
+
+    # ---- 6272 / 6278 de-duplication ----
+    # NPS can write a 6278 ("granted full access because the host met the defined health policy", a
+    # NAP-era event that some servers still log without any NAP policy) next to the 6272 ("granted
+    # access") for the same request. Counting both doubled every Hit. The rules:
+    #   - 6272 and 6277 always count, one authentication each.
+    #   - A 6278 counts only when there is no 6272 for the same Calling-Station-ID/user within
+    #     WindowSeconds of it. So a server that logs both is counted once, and one that logs only
+    #     6278 still shows its devices.
+    # UNVERIFIED on a live NPS: whether a given server writes 6278 alongside 6272, and how far apart
+    # their timestamps are, has not been checked against real logs. Compare with
+    #   Get-WinEvent -FilterHashtable @{LogName='Security';Id=6272,6278} -MaxEvents 20 | sort TimeCreated
+    # Get-WinEvent returns newest first, so a 6278 is held until the stream has moved more than
+    # WindowSeconds past it; any 6272 that could match has been seen by then.
+    function New-GrantDedup {
+        param([int]$WindowSeconds = 5)
+        [pscustomobject]@{
+            Window     = $WindowSeconds
+            Seen6272   = New-Object 'System.Collections.Generic.HashSet[string]'
+            Pending    = New-Object 'System.Collections.Generic.Queue[object]'
+            Suppressed = 0
+        }
+    }
+
+    function Get-GrantDedupSlot {
+        param([string]$Key, [datetime]$Time)
+        return ($Key + '|' + $Time.ToString('yyyyMMddHHmmss'))
+    }
+
+    # Outputs the held 6278's payload if it counts, nothing if a 6272 already covers it.
+    function Resolve-HeldGrant {
+        param($State, $Held)
+        for ($s = -$State.Window; $s -le $State.Window; $s++) {
+            if ($State.Seen6272.Contains((Get-GrantDedupSlot -Key $Held.Key -Time $Held.Time.AddSeconds($s)))) {
+                $State.Suppressed++
+                return
+            }
+        }
+        $Held.Payload
+    }
+
+    # Feed every event (any Id) in stream order. Outputs the payloads that count as authentications
+    # now: this event's own for 6272/6277, plus any earlier 6278 that has become decidable.
+    function Step-GrantDedup {
+        param($State, [int]$Id, [string]$Key, [datetime]$Time, $Payload)
+        while ($State.Pending.Count -gt 0 -and ($State.Pending.Peek().Time - $Time).TotalSeconds -gt $State.Window) {
+            Resolve-HeldGrant -State $State -Held $State.Pending.Dequeue()
+        }
+        if ($Id -eq 6272) {
+            [void]$State.Seen6272.Add((Get-GrantDedupSlot -Key $Key -Time $Time))
+            $Payload
+        }
+        elseif ($Id -eq 6277) {
+            $Payload
+        }
+        elseif ($Id -eq 6278) {
+            $State.Pending.Enqueue([pscustomobject]@{ Key = $Key; Time = $Time; Payload = $Payload })
+        }
+    }
+
+    # End of stream: decide every 6278 still held.
+    function Complete-GrantDedup {
+        param($State)
+        while ($State.Pending.Count -gt 0) {
+            Resolve-HeldGrant -State $State -Held $State.Pending.Dequeue()
+        }
+    }
+
+    # Folds one event into its bucket (one row per MAC).
+    function Add-EventToBucket {
+        param($Bucket, $Info, [bool]$IsGranted)
+        $t = $Info.Time
+        $d = $Info.Data
+        if ($Bucket.Contains($Info.Mac)) {
+            $row = $Bucket[$Info.Mac]
+            $row.Count++
+            if ($t -gt $row.LastSeenRaw) {
+                $row.LastSeenRaw = $t
+                $row.LastSeen    = $t.ToString('yyyy-MM-dd HH:mm:ss')
+                $row.Policy      = $d['NetworkPolicyName']
+                $row.Client      = $Info.Client
+                $row.AuthType    = $d['AuthenticationType']
+                $row.Identity    = $d['SubjectUserName']
+                # Detail describes the newest event, so its inputs move together with it.
+                $row.Data        = $d
+                $row.Machine     = $Info.Machine
+                $row.EventId     = $Info.Id
+                if (-not $IsGranted) {
+                    $row.Code    = $(if ($null -ne $Info.Code) { $Info.Code } else { '' })
+                    $row.Reason  = $Info.Reason
+                }
+            }
+            if ($t -lt $row.FirstSeenRaw) {
+                $row.FirstSeenRaw = $t
+                $row.FirstSeen    = $t.ToString('yyyy-MM-dd HH:mm:ss')
+            }
+        }
+        else {
+            $Bucket[$Info.Mac] = [pscustomobject]@{
+                Mac          = $Info.Mac
+                Count        = 1
+                FirstSeen    = $t.ToString('yyyy-MM-dd HH:mm:ss')
+                FirstSeenRaw = $t
+                LastSeen     = $t.ToString('yyyy-MM-dd HH:mm:ss')
+                LastSeenRaw  = $t
+                Code         = $(if (-not $IsGranted -and $null -ne $Info.Code) { $Info.Code } else { '' })
+                Reason       = $(if (-not $IsGranted) { $Info.Reason } else { '' })
+                Policy       = $d['NetworkPolicyName']
+                Client       = $Info.Client
+                AuthType     = $d['AuthenticationType']
+                Identity     = $d['SubjectUserName']
+                EventId      = $Info.Id
+                Machine      = $Info.Machine
+                Data         = $d
+            }
+        }
+    }
  
     $result = [pscustomobject]@{
         Granted = @()
         Denied  = @()
         Total   = 0
         Skipped = 0
+        Duplicates = 0
+        Truncated  = $false
+        Oldest     = $null
         Error   = $null
         Server  = $ComputerName
     }
@@ -109,12 +235,15 @@ $WorkerScript = {
     $granted = [ordered]@{}
     $denied  = [ordered]@{}
     $fetched = 0
+    $oldest  = $null
+    $dedup   = New-GrantDedup -WindowSeconds 5
 
-    # Snapshot the buckets as fresh arrays. Sorted here so a partial paint is ordered the same way
-    # the finished one is.
+    # Snapshot the buckets as fresh arrays of row COPIES. Sorted here so a partial paint is ordered
+    # the same way the finished one is. Copies, because this loop keeps changing Count, LastSeen...
+    # on its own rows while the UI thread sorts and reads the published ones.
     $publish = {
-        $Shared['Granted']   = @($granted.Values | Sort-Object LastSeenRaw -Descending)
-        $Shared['Denied']    = @($denied.Values  | Sort-Object LastSeenRaw -Descending)
+        $Shared['Granted']   = @($granted.Values | Sort-Object LastSeenRaw -Descending | ForEach-Object { $_.PSObject.Copy() })
+        $Shared['Denied']    = @($denied.Values  | Sort-Object LastSeenRaw -Descending | ForEach-Object { $_.PSObject.Copy() })
         $Shared['Total']     = $fetched
         $Shared['Skipped']   = $result.Skipped
         $Shared['Version']   = [int]$Shared['Version'] + 1
@@ -130,6 +259,7 @@ $WorkerScript = {
         Get-WinEvent @p | ForEach-Object {
             $evt = $_
             $fetched++
+            if ($null -eq $oldest -or $evt.TimeCreated -lt $oldest) { $oldest = $evt.TimeCreated }
             try { $xml = [xml]$evt.ToXml() } catch { return }
  
             $d = @{}
@@ -179,51 +309,24 @@ $WorkerScript = {
  
             # Keep the parsed fields and let Format-Detail render on double-click, rather than
             # composing detail text for every event and throwing all but the newest away.
-            $bucket = if ($isGranted) { $granted } else { $denied }
- 
-            if ($bucket.Contains($mac)) {
-                $row = $bucket[$mac]
-                $row.Count++
-                if ($evt.TimeCreated -gt $row.LastSeenRaw) {
-                    $row.LastSeenRaw = $evt.TimeCreated
-                    $row.LastSeen    = $evt.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
-                    $row.Policy      = $d['NetworkPolicyName']
-                    $row.Client      = $client
-                    $row.AuthType    = $d['AuthenticationType']
-                    $row.Identity    = $d['SubjectUserName']
-                    # Detail describes the newest event, so its inputs move together with it.
-                    $row.Data        = $d
-                    $row.Machine     = $evt.MachineName
-                    $row.EventId     = $id
-                    if (-not $isGranted) {
-                        $row.Code    = $(if ($null -ne $code) { $code } else { '' })
-                        $row.Reason  = $reason
-                    }
-                }
-                if ($evt.TimeCreated -lt $row.FirstSeenRaw) {
-                    $row.FirstSeenRaw = $evt.TimeCreated
-                    $row.FirstSeen    = $evt.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
-                }
+            $info = [pscustomobject]@{
+                Mac     = $mac
+                Id      = $id
+                Time    = $evt.TimeCreated
+                Data    = $d
+                Client  = $client
+                Reason  = $reason
+                Code    = $code
+                Machine = $evt.MachineName
             }
-            else {
-                $row = [pscustomobject]@{
-                    Mac          = $mac
-                    Count        = 1
-                    FirstSeen    = $evt.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
-                    FirstSeenRaw = $evt.TimeCreated
-                    LastSeen     = $evt.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
-                    LastSeenRaw  = $evt.TimeCreated
-                    Code         = $(if (-not $isGranted -and $null -ne $code) { $code } else { '' })
-                    Reason       = $(if (-not $isGranted) { $reason } else { '' })
-                    Policy       = $d['NetworkPolicyName']
-                    Client       = $client
-                    AuthType     = $d['AuthenticationType']
-                    Identity     = $d['SubjectUserName']
-                    EventId      = $id
-                    Machine      = $evt.MachineName
-                    Data         = $d
-                }
-                $bucket[$mac] = $row
+
+            # Every event goes through the de-duplicator, which also releases held 6278s as time moves on.
+            $dedupKey = ([string]$d['CallingStationID'] + '|' + [string]$d['SubjectUserName']).ToLowerInvariant()
+            foreach ($g in @(Step-GrantDedup -State $dedup -Id $id -Key $dedupKey -Time $evt.TimeCreated -Payload $info)) {
+                Add-EventToBucket -Bucket $granted -Info $g -IsGranted $true
+            }
+            if (-not $isGranted) {
+                Add-EventToBucket -Bucket $denied -Info $info -IsGranted $false
             }
 
             if ($clock.Elapsed - $lastPublish -gt $interval) {
@@ -243,7 +346,16 @@ $WorkerScript = {
         }
     }
 
-    $result.Total   = $fetched
+    foreach ($g in @(Complete-GrantDedup -State $dedup)) {
+        Add-EventToBucket -Bucket $granted -Info $g -IsGranted $true
+    }
+
+    $result.Total      = $fetched
+    $result.Duplicates = $dedup.Suppressed
+    $result.Oldest     = $oldest
+    # Get-WinEvent stops at MaxEvents newest-first, so hitting the cap means older events in the
+    # window were never read: Hits and First Seen only cover back to $oldest.
+    $result.Truncated  = ($MaxEvents -gt 0 -and $fetched -ge $MaxEvents)
     $result.Granted = @($granted.Values | Sort-Object LastSeenRaw -Descending)
     $result.Denied  = @($denied.Values  | Sort-Object LastSeenRaw -Descending)
     & $publish
@@ -490,6 +602,39 @@ function Update-Both {
     Update-Pane -Pane $paneNo -Cols $DeniedCols  -Rows $script:DeniedAll  -SortIdx $script:DSortIdx -SortAsc $script:DSortAsc
 }
  
+# "N raw events in last 24h", or, when Get-WinEvent stopped at the Max events cap, the span the
+# events actually cover: the cap keeps the newest events, so Hits and First Seen stop at the oldest.
+function Format-EventSpan {
+    param($Result, [int]$Hours, $Now = (Get-Date))
+    if (-not $Result.Truncated) {
+        return ('{0:N0} raw events in last {1}h' -f $Result.Total, $Hours)
+    }
+    if ($null -eq $Result.Oldest) {
+        return ('{0:N0} raw events - capped at {0:N0} events, older ones not read' -f $Result.Total)
+    }
+    $span = $Now - $Result.Oldest
+    $spanText = if ($span.TotalHours -ge 1) { '{0:N1}h' -f $span.TotalHours } else { '{0:N0}min' -f [Math]::Max(1, $span.TotalMinutes) }
+    return ('capped at {0:N0} events - covers only the last {1} (since {2:yyyy-MM-dd HH:mm}) of the {3}h asked for' -f
+        $Result.Total, $spanText, $Result.Oldest, $Hours)
+}
+
+# Spreadsheet apps evaluate a cell that starts with = + - @ (or tab / CR) as a formula. The RADIUS
+# User-Name is chosen by whoever is on the other end of the port, so every text cell is defused with
+# a leading apostrophe before export.
+function Protect-CsvCell {
+    param($Value)
+    if ($Value -is [string] -and $Value.Length -gt 0 -and '=+-@'.Contains([string]$Value[0])) { return "'" + $Value }
+    if ($Value -is [string] -and ($Value.StartsWith("`t") -or $Value.StartsWith("`r"))) { return "'" + $Value }
+    return $Value
+}
+
+function ConvertTo-SafeCsvRow {
+    param($Row)
+    $copy = [ordered]@{}
+    foreach ($prop in $Row.PSObject.Properties) { $copy[$prop.Name] = Protect-CsvCell $prop.Value }
+    [pscustomobject]$copy
+}
+
 # Renders the same text the worker used to precompute for every event.
 function Format-Detail {
     param($Row)
@@ -615,8 +760,9 @@ $timer.Add_Tick({
     $script:DeniedAll  = @($res.Denied)
     Update-Both
  
-    $lblStatus.Text = ("{0}  |  {1} raw events in last {2}h  |  {3} granted MACs, {4} denied MACs  |  {5} non-MAC identities skipped  |  refreshed {6}" -f
-        $res.Server, $res.Total, [int]$numHours.Value, $script:GrantedAll.Count, $script:DeniedAll.Count, $res.Skipped, (Get-Date).ToString('HH:mm:ss'))
+    $lblStatus.Text = ("{0}  |  {1}  |  {2} granted MACs, {3} denied MACs  |  {4} duplicate 6278 ignored  |  {5} non-MAC identities skipped  |  refreshed {6}" -f
+        $res.Server, (Format-EventSpan -Result $res -Hours ([int]$numHours.Value)), $script:GrantedAll.Count, $script:DeniedAll.Count,
+        $res.Duplicates, $res.Skipped, (Get-Date).ToString('HH:mm:ss'))
 })
  
 $autoTimer.Add_Tick({ Start-Query })
@@ -679,6 +825,7 @@ function Export-Rows {
     $dlg.FileName = "$DefaultName-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
     if ($dlg.ShowDialog($form) -eq 'OK') {
         $view | Select-Object Mac, Count, FirstSeen, LastSeen, Code, Reason, Policy, Client, AuthType, Identity, EventId |
+            ForEach-Object { ConvertTo-SafeCsvRow $_ } |
             Export-Csv -Path $dlg.FileName -NoTypeInformation -Encoding UTF8
         $lblStatus.Text = "Exported $($view.Count) row(s) to $($dlg.FileName)"
     }

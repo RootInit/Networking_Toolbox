@@ -5,11 +5,11 @@
     Register-MacDevice.ps1
     GUI tool to register MAC-based device accounts in Active Directory. Enter a single MAC, or
     select a text file of MACs (one per line). Every account is created in the Computers OU and
-    added to the ComputerMACs group. Optionally overwrite (delete + recreate) existing MACs.
+    added to the ComputerMACs group. Optionally overwrite existing MACs: the existing account is
+    reset in place (group, password, OU), never deleted first.
 #>
 
 # CONFIG - edit to match your environment (the group and OU must already exist)
-$TempPassword     = ConvertTo-SecureString '$ecur3T3mpP@ssW0rd' -AsPlainText -Force
 $OUPath           = 'OU=Computers,OU=Authorized_Devices,DC=example,DC=com'
 $GroupName        = 'ComputerMACs'
 $StripOtherGroups = $true   # make ComputerMACs primary and remove all other groups
@@ -43,29 +43,92 @@ function Initialize-AD {
     }
 }
 
-function New-DeviceAccount($mac) {
-    $user = New-ADUser -Name $mac -SamAccountName $mac -AccountPassword $TempPassword `
-                       -Enabled $true -Path $OUPath -PassThru -Server $script:DC
-
-    # All or nothing. If a later step throws - most often the password reset, when the domain's
-    # complexity policy rejects a MAC as a password - the half-made account is removed again.
-    # Left behind it stays enabled with the temporary password, and every later run reports
-    # "already exists" and skips it, so the device never authenticates.
+# Random throwaway password for the moment between New-ADUser and the reset to the MAC. Generated per
+# account (a fixed one in the script is published with it), from RNGCryptoServiceProvider, which
+# Windows PowerShell 5.1 has. Holds upper, lower, digit and symbol, so domain complexity accepts it.
+function New-RandomPassword([int]$Length = 24) {
+    if ($Length -lt 8) { $Length = 8 }
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+-=?@_~')
+    $all  = -join $sets
+    $rng  = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
     try {
-        Add-ADGroupMember $script:Group -Members $user -Server $script:DC
-        if ($StripOtherGroups) {
-            Set-ADUser $user -Replace @{ primaryGroupID = $script:Group.PrimaryGroupToken } -Server $script:DC
-            $others = Get-ADPrincipalGroupMembership $user -Server $script:DC |
-                      Where-Object ObjectGUID -ne $script:Group.ObjectGUID
-            if ($others) { Remove-ADPrincipalGroupMembership $user -MemberOf $others -Confirm:$false -Server $script:DC }
+        $byte = New-Object byte[] 1
+        # Rejection sampling: only bytes below the largest multiple of the alphabet size, so every
+        # character is equally likely.
+        $limit = 256 - (256 % $all.Length)
+        while ($true) {
+            $chars = New-Object char[] $Length
+            for ($i = 0; $i -lt $Length; $i++) {
+                do { $rng.GetBytes($byte) } while ($byte[0] -ge $limit)
+                $chars[$i] = $all[$byte[0] % $all.Length]
+            }
+            $pw = -join $chars
+            $ok = $true
+            foreach ($set in $sets) {
+                if ($pw.IndexOfAny($set.ToCharArray()) -lt 0) { $ok = $false }
+            }
+            if ($ok) { return $pw }
         }
-
-        Set-ADAccountPassword $user -Reset -Server $script:DC `
-            -NewPassword (ConvertTo-SecureString $mac -AsPlainText -Force)
-    } catch {
-        try { Remove-ADUser $user -Confirm:$false -Server $script:DC } catch { }
-        throw
     }
+    finally {
+        $rng.Dispose()
+    }
+}
+
+# Brings an account (new or existing, by ObjectGUID) to the registered state. Order matters:
+# additive steps first, the password reset next (it is the step that most often fails, when the
+# domain's complexity policy rejects a MAC as a password), and the removal of other groups only
+# after it, so a failed overwrite leaves an existing account as usable as it was.
+function Set-DeviceAccountState($guid, $mac) {
+    $memberOf = @(Get-ADPrincipalGroupMembership $guid -Server $script:DC)
+    if (-not ($memberOf | Where-Object ObjectGUID -eq $script:Group.ObjectGUID)) {
+        Add-ADGroupMember $script:Group -Members $guid -Server $script:DC
+    }
+
+    Set-ADAccountPassword $guid -Reset -Server $script:DC `
+        -NewPassword (ConvertTo-SecureString $mac -AsPlainText -Force)
+
+    if ($StripOtherGroups) {
+        Set-ADUser $guid -Replace @{ primaryGroupID = $script:Group.PrimaryGroupToken } -Server $script:DC
+        $others = @(Get-ADPrincipalGroupMembership $guid -Server $script:DC |
+                    Where-Object ObjectGUID -ne $script:Group.ObjectGUID)
+        if ($others.Count) { Remove-ADPrincipalGroupMembership $guid -MemberOf $others -Confirm:$false -Server $script:DC }
+    }
+}
+
+function New-DeviceAccount($mac) {
+    # Created DISABLED with a random password, and enabled only once every step has worked.
+    $tempPassword = ConvertTo-SecureString (New-RandomPassword) -AsPlainText -Force
+    $user = New-ADUser -Name $mac -SamAccountName $mac -AccountPassword $tempPassword `
+                       -Enabled $false -Path $OUPath -PassThru -Server $script:DC
+
+    # All or nothing. If a later step throws, the half-made account is removed again. Left behind,
+    # every later run would report "already exists" and skip it. If that removal fails too, the
+    # account is still disabled, because Enable-ADAccount is the last step.
+    try {
+        Set-DeviceAccountState $user.ObjectGUID $mac
+        Enable-ADAccount $user.ObjectGUID -Server $script:DC
+    } catch {
+        $err = $_
+        try {
+            Remove-ADUser $user.ObjectGUID -Confirm:$false -Server $script:DC
+        } catch {
+            throw "$($err.Exception.Message) - and the rollback failed ($($_.Exception.Message)); a DISABLED account '$mac' was left in $OUPath"
+        }
+        throw $err
+    }
+}
+
+# Overwrite = reset the existing account in place. It is never deleted, so a failure part-way leaves
+# the device with the account it had rather than with none. Its enabled state is only changed at
+# the end, once everything else has worked.
+function Update-DeviceAccount($existing, $mac) {
+    $guid = $existing.ObjectGUID
+    Set-DeviceAccountState $guid $mac
+    if ($existing.DistinguishedName -notlike "*,$OUPath") {
+        Move-ADObject $guid -TargetPath $OUPath -Server $script:DC
+    }
+    Enable-ADAccount $guid -Server $script:DC
 }
 
 # Returns one status string: 'added' | 'existed' | 'invalid' | 'error'
@@ -76,14 +139,19 @@ function Register-Mac($rawMac, $overwrite) {
         return 'invalid'
     }
     try {
-        if (Get-ADUser -Filter "SamAccountName -eq '$mac'" -Server $script:DC -ErrorAction SilentlyContinue) {
+        $existing = Get-ADUser -Filter "SamAccountName -eq '$mac'" -Server $script:DC -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+        if ($existing) {
             if (-not $overwrite) {
                 Write-Log "  SKIP  '$mac' already exists (overwrite off)" $ColSkip
                 return 'existed'
             }
-            Remove-ADUser $mac -Confirm:$false -Server $script:DC
-            New-DeviceAccount $mac
-            Write-Log "  OK    '$mac' overwritten -> $GroupName" $ColOk
+            try {
+                Update-DeviceAccount $existing $mac
+            } catch {
+                throw "overwrite failed, the existing account was kept (it may be partly updated): $($_.Exception.Message)"
+            }
+            Write-Log "  OK    '$mac' overwritten (reset in place) -> $GroupName" $ColOk
             return 'added'
         }
         New-DeviceAccount $mac
@@ -155,7 +223,7 @@ $form.Controls.Add($btnFile)
 
 # --- overwrite toggle ---
 $chkOverwrite = New-Object System.Windows.Forms.CheckBox
-$chkOverwrite.Text = 'Overwrite existing accounts (delete and recreate)'; $chkOverwrite.AutoSize = $true
+$chkOverwrite.Text = 'Overwrite existing accounts (reset group, password and OU in place)'; $chkOverwrite.AutoSize = $true
 $chkOverwrite.Location = New-Object System.Drawing.Point(15, 130)
 $form.Controls.Add($chkOverwrite)
 

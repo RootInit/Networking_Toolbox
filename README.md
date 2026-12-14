@@ -50,7 +50,13 @@ cd PS_IPv4Scanner
 .\getOUI.ps1          # refresh oui.txt from the IEEE registry
 ```
 
-`Get-Help .\Ipv4Scan.ps1 -Full` documents every option.
+Jobs go through a bounded window (at most 2 × `-Threads` queued at once), so a /16 streams results
+instead of building 65k jobs up front. With `-Port`, a host that refuses the connection (TCP RST) is
+reported **Up**: it answered, only the port is closed. With `-EnableMACResolving`, MACs come from one
+`arp -a` per batch of results, not one per address.
+
+`Get-Help .\Ipv4Scan.ps1 -Full` documents every option. `Test-Ipv4Scan.ps1` runs the helper tests
+(mask validation, bounded dispatch, ARP parsing) on Windows PowerShell 5.1 or pwsh, Linux included.
 
 ---
 
@@ -58,18 +64,24 @@ cd PS_IPv4Scanner
 
 Two standalone WinForms GUIs for running a MAC Authentication Bypass (MAB) setup on Windows Server:
 one registers device MACs as AD accounts, the other reads back what NPS did with them. They share no
-code and neither depends on the other.
+code and neither depends on the other. `Test-WindowsServerScripts.ps1` tests their logic (6272/6278
+de-duplication, CSV escaping, password generation, the account create/overwrite flow against mocked
+AD cmdlets) without AD, NPS or a GUI, on Windows PowerShell 5.1 or pwsh.
 
 ### `Register-MacDevice.ps1`
 
 Registers MAC-based device accounts in Active Directory. Enter a single MAC, or pick a text file with
 one per line; each account is created in the configured OU, added to the device group, and optionally
 stripped of every other group membership. Any separator style is accepted (`aa:bb:...`, `aa-bb-...`,
-`aabb.ccdd.eeff`, bare hex). A checkbox switches on overwrite (delete + recreate) for existing MACs;
-results are tallied per run and for the session.
+`aabb.ccdd.eeff`, bare hex). A checkbox switches on overwrite for existing MACs: the existing account
+is reset in place (group, password, OU, enabled) and never deleted first, so a failed overwrite leaves
+the device its old account. Results are tallied per run and for the session.
 
-Edit the CONFIG block at the top — `$OUPath`, `$GroupName`, `$TempPassword`, `$StripOtherGroups` —
-before first use; the OU and group must already exist. Needs RSAT and rights to create users in the
+New accounts are created **disabled** with a random per-account temporary password, and enabled
+only after the group change and the password reset to the MAC have worked. A failure rolls the
+account back; if the rollback fails too, the leftover account is still disabled and the log says so.
+
+Edit the CONFIG block at the top — `$OUPath`, `$GroupName`, `$StripOtherGroups` — before first use; the OU and group must already exist. Needs RSAT and rights to create users in the
 target OU; without them the GUI still opens and reports why it can't connect.
 
 ### `Show-NpsMacAuth.ps1`
@@ -77,7 +89,15 @@ target OU; without them the GUI still opens and reports why it can't connect.
 Reads NPS audit events from the Security log — 6272 (granted), 6273 (denied), 6274 (discarded), 6276
 (quarantined), 6277 (probation), 6278 (full access) — pulls the RADIUS Calling-Station-ID out of each,
 normalizes it to a MAC, and de-duplicates into two sortable lists: authenticated and denied. Denied
-rows carry the NPS reason code and text. Double-click a row for the raw event; per-pane buttons copy
+rows carry the NPS reason code and text.
+
+Hits on the authenticated side count 6272 and 6277. A 6278 counts only when no 6272 for the same
+Calling-Station-ID/user lies within 5 seconds of it: NPS can log both for one request, which used to
+double every count, while a server that logs only 6278 still shows its devices. (Not yet verified
+against a live NPS; the status bar shows how many 6278 were dropped as duplicates.) When the
+*Max events* cap is reached, the status bar says so and shows the time span actually covered. CSV
+exports prefix cells that start with `=`, `+`, `-`, `@`, tab or CR with `'` so a spreadsheet does not
+run a crafted RADIUS user name as a formula. Double-click a row for the raw event; per-pane buttons copy
 the MAC list or export to CSV.
 
 The query runs on a background runspace, so the window stays responsive. The server box accepts a
@@ -92,4 +112,4 @@ credentials. Run elevated: reading the Security log needs it, and the title bar 
 | Parameter | Default | Description |
 |---|---|---|
 | `-ComputerName` | local machine | NPS server to query. Editable in the GUI too. |
-| `-Hours` | `24` | How far back to read. Editable in the GUI too. |
+| `-Hours` | `24` | How far back to read, 1–8760. Editable in the GUI too. |
