@@ -5,17 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Enterprise Network Visualizer</title>
 
-    <!-- Stamps data-theme before the <style> below is parsed, so dark rules apply from first paint.
-         localStorage is only the first-paint cache: the real preference lives in the encrypted config,
-         which needs a password prompt, so persistence.js reconciles the two once it resolves. -->
+    <!-- Dark mode only. Stamped before the <style> below is parsed, so dark rules apply from first
+         paint. A saved 'light' preference from older builds (localStorage / config darkMode) is ignored. -->
     <script>
-        (function() {
-            try {
-                var saved = localStorage.getItem('darkMode'); // 'dark' | 'light' | null (unset - follow OS)
-                var dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-                document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-            } catch (e) {}
-        })();
+        document.documentElement.setAttribute('data-theme', 'dark');
     </script>
 
     <script type="text/javascript" src="vendor/vis-network.min.js"></script>
@@ -831,13 +824,6 @@
         </div>
 
         <div id="sidebar-tab-settings" class="sidebar-tab-content">
-            <div class="settings-subhead">Display</div>
-            <!-- A per-browser UI choice, not fleet config, so outside the server-synced form. -->
-            <div class="settings-toggle-row">
-                <input type="checkbox" id="setting-darkMode">
-                <label for="setting-darkMode">Dark Mode</label>
-            </div>
-
             <div class="settings-subhead">Juniper Switch Login</div>
             <div class="settings-row">
                 <label for="setting-junosUsername">Username</label>

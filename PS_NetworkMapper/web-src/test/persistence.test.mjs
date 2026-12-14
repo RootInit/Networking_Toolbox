@@ -2,15 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-// persistence.js is browser-only, so it is evaluated against a minimal stub. Dark mode is the
-// interesting part: it lives in BOTH localStorage (first-paint cache) and Configuration.json.enc
-// (the source of truth that follows the operator), so the two have to stay reconciled.
+// persistence.js is browser-only, so it is evaluated against a minimal stub. The viewer is dark mode
+// only; these tests pin that an old saved light preference cannot bring the light theme back.
 const src = fs.readFileSync(new URL('../persistence.js', import.meta.url), 'utf8');
 
-function makeEnv({ loadedSettings = {}, checked = false, theme = 'light' } = {}) {
+function makeEnv({ loadedSettings = {}, theme = 'dark' } = {}) {
   const store = {};
   const elements = {
-    'setting-darkMode': { checked, addEventListener(_, fn) { this._onChange = fn; } },
     'setting-junosUsername': { value: '' },
     'setting-junosPassword': { value: '' },
   };
@@ -59,56 +57,29 @@ const NUMERIC_IDS = {
   'setting-lastUsedFloorFrameBytes': 1, 'setting-lastUsedFloorPps': 1,
 };
 
-test('toggling dark mode applies the theme, syncs the checkbox and updates the first-paint cache', () => {
-  const env = makeEnv({ theme: 'light' });
-  env.window.initDarkModeToggle();
-  const box = env.elements['setting-darkMode'];
-
-  box.checked = true;
-  box._onChange();
-
-  assert.equal(env.root.getAttribute('data-theme'), 'dark');
-  assert.equal(env.localStorage.getItem('darkMode'), 'dark');
-  assert.equal(box.checked, true);
-});
-
-test('a darkMode saved in the configuration overrides the first-paint cache', () => {
-  // Boots light (what localStorage/OS said), config says dark - the config wins.
-  const env = makeEnv({ theme: 'light', loadedSettings: { darkMode: true } });
+test('dark mode only: a config holding darkMode:false from an older build does not switch to light', () => {
+  const env = makeEnv({ theme: 'dark', loadedSettings: { darkMode: false } });
   env.window.populateSettingsInputs();
 
   assert.equal(env.root.getAttribute('data-theme'), 'dark');
-  assert.equal(env.elements['setting-darkMode'].checked, true);
-  // Written back so the next first paint has no flash.
-  assert.equal(env.localStorage.getItem('darkMode'), 'dark');
+  assert.equal(env.localStorage.getItem('darkMode'), null, 'no theme preference is cached any more');
 });
 
-test('a configuration saved before dark mode moved there leaves the current theme alone', () => {
-  const env = makeEnv({ theme: 'dark', loadedSettings: { cpuWarnPct: 70 } });
-  env.window.populateSettingsInputs();
-
-  assert.equal(env.root.getAttribute('data-theme'), 'dark');
-  assert.equal(env.localStorage.getItem('darkMode'), null, 'nothing should be written for an absent key');
-});
-
-test('saving the settings panel carries darkMode into the configuration', async () => {
-  const env = makeEnv({ theme: 'light' });
+test('dark mode only: saving the settings panel writes no darkMode key', async () => {
+  const env = makeEnv({ theme: 'dark', loadedSettings: { darkMode: false } });
   for (const id of Object.keys(NUMERIC_IDS)) env.elements[id].value = '50';
-  env.elements['setting-darkMode'].checked = true;
 
   await env.window.saveSettingsPanel();
 
-  assert.equal(env.saved.settings.darkMode, true);
   assert.equal(env.saved.configSaves, 1);
+  assert.equal('darkMode' in env.saved.settings, false);
+  assert.equal(env.root.getAttribute('data-theme'), 'dark');
 });
 
-test('darkMode survives a save made while the checkbox is off (false, not dropped)', async () => {
-  const env = makeEnv({ theme: 'dark', loadedSettings: { darkMode: true } });
-  for (const id of Object.keys(NUMERIC_IDS)) env.elements[id].value = '50';
-  env.elements['setting-darkMode'].checked = false;
-
-  await env.window.saveSettingsPanel();
-
-  // setLoadedSettings REPLACES the object, so an omitted key would silently revert the preference.
-  assert.equal(env.saved.settings.darkMode, false);
+test('dark mode only: the page stamps data-theme="dark" unconditionally and offers no toggle', () => {
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /document\.documentElement\.setAttribute\('data-theme', 'dark'\)/);
+  assert.doesNotMatch(html, /setting-darkMode/);
+  assert.doesNotMatch(html, /prefers-color-scheme/);
+  assert.doesNotMatch(src, /setting-darkMode|initDarkModeToggle|applyDarkMode/);
 });

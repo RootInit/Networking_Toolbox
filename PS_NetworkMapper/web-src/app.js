@@ -446,8 +446,8 @@ document.addEventListener('DOMContentLoaded', async function() {
     if (typeof window.ensureConfigLoaded === 'function') {
         await window.ensureConfigLoaded({ noPrompt: true }).catch(function () {});
         // The settings inputs are the only copy of the layout and clustering values that getLayoutSettings
-        // and getClusterThreshold read, and applyDarkMode runs from here too - so without this the first
-        // diagram lays out on the HTML defaults and a configured dark mode waits for the Settings tab.
+        // and getClusterThreshold read - so without this the first
+        // diagram lays out on the HTML defaults.
         // No-op for the graph at this point: it re-lays out only when `network` already exists.
         if (typeof window.populateSettingsInputs === 'function') window.populateSettingsInputs();
     }

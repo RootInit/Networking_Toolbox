@@ -1,27 +1,9 @@
 // The settings panel plus the cross-session device and alarm/reboot histories the dashboard builds
 // on. The histories are derived caches: PowerShell never writes them, and a reload rebuilds them.
 
-// --- Dark Mode ---
-// Two layers: localStorage is the first-paint cache index.html's boot script reads, since the
-// server-synced config only resolves after a password prompt. The config is the source of truth,
-// and applyDarkMode is the single writer keeping the two in step.
-function applyDarkMode(dark) {
-    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-    var checkbox = document.getElementById('setting-darkMode');
-    if (checkbox) checkbox.checked = dark;
-    try { localStorage.setItem('darkMode', dark ? 'dark' : 'light'); } catch (e) {}
-    // The trend chart samples theme colors at draw time, so it needs an explicit re-render.
-    var trendsTab = document.getElementById('analysis-tab-trends');
-    if (trendsTab && trendsTab.classList.contains('active')) window.renderTrendChart();
-}
-
-window.initDarkModeToggle = function() {
-    var checkbox = document.getElementById('setting-darkMode');
-    if (!checkbox) return;
-    checkbox.checked = document.documentElement.getAttribute('data-theme') === 'dark';
-    checkbox.addEventListener('change', function() { applyDarkMode(checkbox.checked); });
-};
-document.addEventListener('DOMContentLoaded', window.initDarkModeToggle);
+// --- Theme ---
+// Dark mode only: index.html stamps data-theme="dark" at first paint and nothing changes it. There is
+// no toggle; a darkMode key left in an older Configuration.json is ignored (and dropped on next save).
 
 // --- Configurable Thresholds (#sidebar-tab-settings) --- persisted in Configuration.json.enc.
 // The layout values must mirror index.html's static defaults, the fallback until a config loads.
@@ -87,9 +69,6 @@ window.populateSettingsInputs = function() {
         if (el) el.value = settings[key];
     });
 
-    // Tri-state: a config with no darkMode key must not override the choice applied at first paint.
-    if (typeof settings.darkMode === 'boolean') applyDarkMode(settings.darkMode);
-
     var creds = window.getLoadedCredentials ? window.getLoadedCredentials() : { username: '', password: '' };
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');
@@ -135,9 +114,6 @@ window.saveSettingsPanel = async function() {
 
     // Not DEFAULT_SETTINGS keys, but written here regardless: setLoadedSettings REPLACES the settings
     // object, so anything left out would be dropped on the next threshold save.
-    var darkEl = document.getElementById('setting-darkMode');
-    if (darkEl) settings.darkMode = darkEl.checked;
-
     var scopesEl = document.getElementById('setting-allowedScopes');
     // The server re-validates; this catches the typo before a round trip and names the bad entry.
     if (scopesEl) {

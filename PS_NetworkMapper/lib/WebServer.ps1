@@ -375,13 +375,13 @@ function Get-MapperLoginPageHtml {
     if ($Message) { $Note = '<p class="msg" role="alert">' + [System.Net.WebUtility]::HtmlEncode($Message) + '</p>' }
     $Head = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
         '<meta name="robots" content="noindex"><title>PS_NetworkMapper - sign in</title><style>' +
-        'body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f3f5f8;color:#1d2430;margin:0}' +
-        '.card{max-width:26em;margin:4em auto;background:#fff;border:1px solid #d5dbe3;border-radius:10px;padding:1.6em 1.8em;box-shadow:0 2px 10px rgba(0,0,0,.06);line-height:1.5}' +
-        'h1{font-size:1.3em;margin:0 0 .6em}label{display:block;font-weight:600;margin:1em 0 .3em}' +
-        'input[type=password]{width:100%;box-sizing:border-box;padding:.55em .7em;font-size:1em;border:1px solid #b8c2cf;border-radius:6px}' +
-        'button{margin-top:1em;width:100%;padding:.6em;font-size:1em;font-weight:600;color:#fff;background:#1f6feb;border:0;border-radius:6px;cursor:pointer}' +
-        '.msg{background:#fdecec;border:1px solid #f3b4b4;color:#8a1c1c;border-radius:6px;padding:.5em .7em}' +
-        '.hint{color:#5a6576;font-size:.9em}code{background:#eef1f5;padding:0 .25em;border-radius:3px}</style></head><body><main class="card">'
+        ':root{color-scheme:dark}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#14161a;color:#e4e6ea;margin:0}' +
+        '.card{max-width:26em;margin:4em auto;background:#1c1f26;border:1px solid #3a3f4a;border-radius:10px;padding:1.6em 1.8em;box-shadow:0 2px 10px rgba(0,0,0,.4);line-height:1.5}' +
+        'h1{font-size:1.3em;margin:0 0 .6em;color:#7fa8d9}label{display:block;font-weight:600;margin:1em 0 .3em}' +
+        'input[type=password]{width:100%;box-sizing:border-box;padding:.55em .7em;font-size:1em;color:#e4e6ea;background:#232833;border:1px solid #4a5160;border-radius:6px}' +
+        'button{margin-top:1em;width:100%;padding:.6em;font-size:1em;font-weight:600;color:#fff;background:#2B7CE9;border:0;border-radius:6px;cursor:pointer}' +
+        '.msg{background:#3a1f22;border:1px solid #7a3a3f;color:#f3b4b4;border-radius:6px;padding:.5em .7em}' +
+        '.hint{color:#9aa3b0;font-size:.9em}code{background:#232833;padding:0 .25em;border-radius:3px}</style></head><body><main class="card">'
     if ($LoginEnabled) {
         $Body = '<h1>Sign in to the network viewer</h1>' + $Note +
             '<p>Type the password you entered when the mapper started: the encryption password that unlocks its saved settings, or the web viewer password if you set one.</p>' +
