@@ -45,7 +45,7 @@ $ConnectScriptPath = Join-Path $ScriptDir "lib\Connect-Switch.ps1"
 $VisualizerRoot = Join-Path $ScriptDir "web-src"
 # Scoped to this one path - never widen to $ScriptDir, which would expose lib/'s *.ps1 and logs.
 $SingleFileVisualizerPath = Join-Path $ScriptDir "lib\Network_Visualizer.html"
-if (Test-Path $SingleFileVisualizerPath -PathType Leaf) {
+if (Test-Path -LiteralPath $SingleFileVisualizerPath -PathType Leaf) {
     Write-Host "Using portable single-file visualizer: $SingleFileVisualizerPath" -ForegroundColor Cyan
 } else {
     $SingleFileVisualizerPath = $null
@@ -56,7 +56,7 @@ $ConfigPath = Join-Path $ScriptDir $(if ($NoEncryption) { "Configuration.json" }
 . (Join-Path $ScriptDir "lib\TopologyCrypto.ps1")
 $DebugLog = Join-Path $ScriptDir "Mapper_Debug.log"
 $SnapshotDir = Join-Path $ScriptDir "Network_Maps"
-if (-not (Test-Path $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
+if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
 
 # Works on 5.1 and pwsh 7+, unlike manually marshaling the BSTR.
 function ConvertFrom-SecurePassword {
@@ -76,10 +76,10 @@ $JunosPassword = $null
 $AllowedScopes = @()
 
 if ($NoEncryption) {
-    if (Test-Path $ConfigPath) {
+    if (Test-Path -LiteralPath $ConfigPath) {
         try {
             # -Encoding UTF8 explicit, or a BOM-less file is read as ANSI and non-ASCII is corrupted.
-            $ConfigParsed = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $ConfigParsed = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($ConfigParsed.credentials) {
                 $JunosUsername = $ConfigParsed.credentials.username
                 $JunosPassword = $ConfigParsed.credentials.password
@@ -97,19 +97,27 @@ if ($NoEncryption) {
     Assert-TopologyCryptoRuntime
 
     Write-Host ""
-    # Read-Host -AsSecureString accepts a bare Enter, and an empty password breaks key derivation.
-    do {
-        $EncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Enter encryption password" -AsSecureString)
-        if ([string]::IsNullOrEmpty($EncryptionPassword)) { Write-Host "Password cannot be empty." -ForegroundColor Red }
-    } while ([string]::IsNullOrEmpty($EncryptionPassword))
+    $ConfigExists = Test-Path -LiteralPath $ConfigPath
+    if ($ConfigExists) {
+        # Read-Host -AsSecureString accepts a bare Enter, and an empty password breaks key derivation.
+        do {
+            $EncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Enter encryption password" -AsSecureString)
+            if ([string]::IsNullOrEmpty($EncryptionPassword)) { Write-Host "Password cannot be empty." -ForegroundColor Red }
+        } while ([string]::IsNullOrEmpty($EncryptionPassword))
+    } else {
+        # First run: this password keys the new configuration and every snapshot of the session, and
+        # a typo is unrecoverable - so it is typed twice (Read-ConfirmedNewPassword, TopologyCrypto.ps1).
+        Write-Host "No Configuration.json.enc yet - choose the encryption password for this install." -ForegroundColor Cyan
+        $EncryptionPassword = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt $Prompt -AsSecureString) }
+    }
 
-    if (Test-Path $ConfigPath) {
+    if ($ConfigExists) {
         $Attempts = 0
         $DecryptedConfigJson = $null
         while ($null -eq $DecryptedConfigJson -and $Attempts -lt 3) {
             $Attempts++
             try {
-                $Envelope = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $Envelope = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 $DecryptedConfigJson = Unprotect-TopologyPayload -Envelope $Envelope -Password $EncryptionPassword -ExpectedFormats @("PSNetworkMapper-EncryptedConfig")
             } catch {
                 Write-Host "Failed to decrypt Configuration.json.enc: $_" -ForegroundColor Red
@@ -224,7 +232,7 @@ if (-not (Test-IpInAllowedScopes -IP $SwitchIP -AllowedScopes $AllowedScopes)) {
     exit 1
 }
 
-if (-not (Test-Path $WorkerPath)) { Write-Host "Worker script missing at $WorkerPath!" -ForegroundColor Red; exit 1 }
+if (-not (Test-Path -LiteralPath $WorkerPath)) { Write-Host "Worker script missing at $WorkerPath!" -ForegroundColor Red; exit 1 }
 
 # Fail closed rather than downgrade: Invoke-FleetCrawl treats absent key material as "write
 # plaintext", and only an explicit -NoEncryption may ask for that.

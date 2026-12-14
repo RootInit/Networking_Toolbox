@@ -1802,7 +1802,11 @@ function Split-JunosCaptureSections {
 
     $DataDict = @{}
     if ([string]::IsNullOrEmpty($RawOutput)) { return $DataDict }
-    $Sections = $RawOutput -split "(?m)^.*>\s*show\s+"
+    # Only a real echoed prompt starts a section: "user@host>" or "user@host:fpc0>" at the start of a
+    # line, optionally after a VC "{master:0}" marker on the same line. A looser "^.*>\s*show" also cut
+    # at an interface description or config line holding "->show" / "> show", silently truncating
+    # the config backup and every port after it while the scan still recorded as Ok.
+    $Sections = [regex]::Split($RawOutput, '^(?:\{[^{}\r\n]+\}[ \t]*)?[^\s@>#{}]+@[^\s@>#{}]+[>#][ \t]*show[ \t]+', 'Multiline, IgnoreCase, CultureInvariant')
 
     foreach ($Sec in $Sections) {
         # A virtual chassis prints "{master:0}" on its own line above every prompt. The split consumes
@@ -1872,7 +1876,7 @@ function Get-JunosCaptureTruncation {
     if ($Missing.Count -gt 0) {
         return "Session ended before the batch finished ($ExitText); $($Missing.Count) of $(@(Get-JunosBatchSectionKeys).Count) sections were never echoed back and are missing from this node: $($Missing -join ', ')."
     }
-    $QuitEchoed = (-not [string]::IsNullOrEmpty($RawOutput)) -and ($RawOutput -match '(?m)^[^\r\n]*>\s*quit\s*$')
+    $QuitEchoed = (-not [string]::IsNullOrEmpty($RawOutput)) -and ($RawOutput -match '(?m)^(?:\{[^{}\r\n]+\}[ \t]*)?[^\s@>#{}]+@[^\s@>#{}]+[>#][ \t]*quit\s*$')
     $NonZeroExit = $false
     if ($null -ne $ExitCode) {
         $ExitInt = 0

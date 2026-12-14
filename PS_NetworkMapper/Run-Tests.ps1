@@ -725,23 +725,26 @@ Test-Case "the redirected streams are decoded as UTF-8, not the console codepage
 }
 
 # --- log mutex name ---
-Test-Case "the log mutex name is computed once per run, not per log line" {
+# The mutex-guarded append moved into SshHelpers.ps1 (Add-JunosLogText), shared by every writer.
+$SshHelpersSrc = Get-Content -LiteralPath (Join-Path $LibDir 'SshHelpers.ps1') -Raw
+Test-Case "the worker appends through the shared Add-JunosLogText, holding no mutex code of its own" {
     $WriteLogIdx = $JunosNodeDataSrc.IndexOf('function Write-LogMsg')
-    $Body = $JunosNodeDataSrc.Substring($WriteLogIdx)
-    $Body -notmatch '16777619'
+    $Body = $JunosNodeDataSrc.Substring($WriteLogIdx, 800)
+    $Body -match 'Add-JunosLogText -Path \$DebugLogPath' -and $JunosNodeDataSrc -notmatch '16777619|Threading\.Mutex'
 }
 Test-Case "the worker touches no System.Security.Cryptography type (FIPS-enforced hosts throw on MD5 before the worker emits anything)" {
-    $JunosNodeDataSrc -notmatch 'System\.Security\.Cryptography'
+    $JunosNodeDataSrc -notmatch 'System\.Security\.Cryptography' -and $SshHelpersSrc -notmatch 'System\.Security\.Cryptography'
 }
-Test-Case "the mutex-name block yields a stable 8-hex-char name with no crypto provider" {
-    $Block = [regex]::Match($JunosNodeDataSrc, '(?s)\$Hash = \[long\]2166136261.*?-f \$Hash\)').Value
-    $DebugLogPath = 'C:\Users\Test\ScanNetwork_Debug.log'
-    Invoke-Expression $Block; $A = $LogMutexName
-    Invoke-Expression $Block; $B = $LogMutexName
-    [bool]$Block -and ($A -eq $B) -and ($A -match '^Global\\JunosMapperLog_[0-9a-f]{8}$')
+Test-Case "Get-JunosLogMutexName yields a stable 8-hex-char name with no crypto provider, the same for two spellings of one path" {
+    . (Join-Path $LibDir 'SshHelpers.ps1')
+    $A = Get-JunosLogMutexName -Path 'C:\Users\Test\ScanNetwork_Debug.log'
+    $B = Get-JunosLogMutexName -Path 'C:\Users\Test\ScanNetwork_Debug.log'
+    $C = Get-JunosLogMutexName -Path 'C:\USERS\test\scannetwork_debug.LOG'
+    $D = Get-JunosLogMutexName -Path 'C:\Users\Test\Mapper_Debug.log'
+    ($A -eq $B) -and ($A -eq $C) -and ($A -ne $D) -and ($A -match '^Global\\JunosMapperLog_[0-9a-f]{8}$')
 }
-Test-Case "the worker masks with an int64 literal (bare 0xFFFFFFFF parses as Int32 -1, a no-op mask that overflows to double)" {
-    ($JunosNodeDataSrc -match '-band\s+0xFFFFFFFFL') -and ($JunosNodeDataSrc -notmatch '-band\s+0xFFFFFFFF\b')
+Test-Case "the mutex-name hash masks with an int64 literal (bare 0xFFFFFFFF parses as Int32 -1, a no-op mask that overflows to double)" {
+    ($SshHelpersSrc -match '-band\s+0xFFFFFFFFL') -and ($SshHelpersSrc -notmatch '-band\s+0xFFFFFFFF\b')
 }
 
 # The single-threaded accept loop serves one request at a time, so a handler that serializes a large
@@ -3488,13 +3491,20 @@ try {
     $AgLiveProc = Start-Process -FilePath $Engine -PassThru -NoNewWindow -RedirectStandardInput $AgStdin -RedirectStandardOutput $AgStdout -RedirectStandardError $AgStderr `
         -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $AgLive 'Start-NetworkMapper.ps1'), '-NoEncryption', '-NoBrowser', '-WebPort', "$AgPort")
     $AgBody = $null
+    $AgToken = $null
     $Deadline = [DateTime]::UtcNow.AddSeconds(90)
     while ($null -eq $AgBody -and [DateTime]::UtcNow -lt $Deadline -and -not $AgLiveProc.HasExited) {
         Start-Sleep -Milliseconds 500
         try {
+            # Every /api/* call needs this launch's session token, printed in the console's viewer link.
+            if (-not $AgToken) {
+                $AgOutSoFar = Get-Content -LiteralPath $AgStdout -Raw -ErrorAction SilentlyContinue
+                if ($AgOutSoFar -match 'psnm_launch=([0-9a-f]{64})') { $AgToken = $Matches[1] } else { continue }
+            }
             $Req = [System.Net.HttpWebRequest]::Create("http://localhost:$AgPort/api/snapshots")
             $Req.Proxy = $null; $Req.Timeout = 5000
             $Req.Headers.Add('Origin', "http://localhost:$AgPort")
+            $Req.Headers.Add('X-PSNM-Token', $AgToken)
             $Resp = $Req.GetResponse()
             $Reader = [System.IO.StreamReader]::new($Resp.GetResponseStream())
             $AgBody = $Reader.ReadToEnd(); $Reader.Dispose(); $Resp.Dispose()
@@ -3506,6 +3516,57 @@ try {
         $null -ne $AgBody -and $AgBody -match 'NetworkMap_2026-01-01_000000\.json' -and -not $AgLiveProc.HasExited -and
             $AgOut -match 'Console diagnostics commands are disabled: console input is redirected' -and
             ([regex]::Matches($AgOut, 'Console diagnostics commands are disabled')).Count -eq 1 -and $AgOut -notmatch "Type 'help' for diagnostics"
+    }
+
+    # The request gate on the real listener (lib/WebServer.ps1 Get-MapperRequestRejection).
+    function Invoke-AgLiveRequest {
+        param([string]$Path, [hashtable]$Headers = @{}, [string]$Method = 'GET', [byte[]]$Body)
+        $R = [System.Net.HttpWebRequest]::Create("http://localhost:$AgPort$Path")
+        $R.Proxy = $null; $R.Timeout = 10000; $R.AllowAutoRedirect = $false; $R.Method = $Method
+        foreach ($K in $Headers.Keys) { $R.Headers.Add($K, $Headers[$K]) }
+        if ($null -ne $Body) { $R.ContentType = 'application/json'; $R.ContentLength = $Body.Length; $S = $R.GetRequestStream(); try { $S.Write($Body, 0, $Body.Length) } catch {} finally { try { $S.Dispose() } catch {} } }
+        try { $Resp = $R.GetResponse() } catch [System.Net.WebException] { $Resp = $_.Exception.Response; if ($null -eq $Resp) { throw } }
+        $Rd = [System.IO.StreamReader]::new($Resp.GetResponseStream()); $Text = $Rd.ReadToEnd(); $Rd.Dispose()
+        $Out = [PSCustomObject]@{ Status = [int]$Resp.StatusCode; Body = $Text; SetCookie = $Resp.Headers['Set-Cookie']; Location = $Resp.Headers['Location'] }
+        $Resp.Dispose()
+        return $Out
+    }
+    if ($AgToken) {
+        Test-Case "live gate: /api/session-password without the session token is 403, even with a same-origin Referer" {
+            $R = Invoke-AgLiveRequest -Path '/api/session-password' -Headers @{ Referer = "http://localhost:$AgPort/" }
+            $R.Status -eq 403 -and $R.Body -match 'Session token missing or stale' -and $R.Body -notmatch '"password"'
+        }
+        Test-Case "live gate: a wrong token is refused" {
+            (Invoke-AgLiveRequest -Path '/api/snapshots' -Headers @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = ('0' * 64) }).Status -eq 403
+        }
+        Test-Case "live gate: the launch link answers 302 to / with an HttpOnly SameSite=Strict port-scoped session cookie" {
+            $R = Invoke-AgLiveRequest -Path "/?psnm_launch=$AgToken"
+            $R.Status -eq 302 -and $R.Location -eq '/' -and $R.SetCookie -match "^psnm_session_$AgPort=$AgToken;" -and
+                $R.SetCookie -match 'HttpOnly' -and $R.SetCookie -match 'SameSite=Strict'
+        }
+        Test-Case "live gate: the session cookie alone (what the browser sends with fetch) unlocks /api/*" {
+            $R = Invoke-AgLiveRequest -Path '/api/snapshots' -Headers @{ Origin = "http://localhost:$AgPort"; Cookie = "other=1; psnm_session_$AgPort=$AgToken" }
+            $R.Status -eq 200 -and $R.Body -match 'NetworkMap_2026-01-01_000000'
+        }
+        Test-Case "live gate: the token does not replace the same-origin check (no Origin/Referer is still 403)" {
+            (Invoke-AgLiveRequest -Path '/api/snapshots' -Headers @{ 'X-PSNM-Token' = $AgToken }).Status -eq 403
+        }
+        Test-Case "live gate: the viewer page without the cookie explains where the launch link is; with it, the viewer is served" {
+            $No = Invoke-AgLiveRequest -Path '/'
+            $Yes = Invoke-AgLiveRequest -Path '/' -Headers @{ Cookie = "psnm_session_$AgPort=$AgToken" }
+            $No.Status -eq 403 -and $No.Body -match 'psnm_launch' -and $Yes.Status -eq 200 -and $Yes.Body -notmatch 'Open the viewer from the PowerShell window'
+        }
+        Test-Case "live gate: a declared body over the cap is refused with 413 before any handler reads it" {
+            $Big = [System.Text.Encoding]::ASCII.GetBytes('{"ip":"' + ('a' * (1MB + 10)) + '"}')
+            $H = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            (Invoke-AgLiveRequest -Path '/api/ping' -Method 'POST' -Headers $H -Body $Big).Status -eq 413
+        }
+        Test-Case "live gate: the token is never written to Mapper_Debug.log" {
+            $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
+            [bool]$DebugText -and $DebugText -match 'REQUEST REFUSED \[no-token\]' -and $DebugText -notmatch $AgToken
+        }
+    } else {
+        Test-Case "live gate: the console printed a viewer link carrying the session token" { $false }
     }
 } catch {
     Test-Case "live server: the smoke test could start ($_)" { $false }
@@ -5793,6 +5854,392 @@ return @{ Node = $Node; Logs = @() }
     }
 } finally {
     Remove-Item -LiteralPath $PoeSnapDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "`n--- 27. Bug-hunt fixes: request gate, prompt splitter, bracketed paths, shutdown, shared log, askpass, culture ---" -ForegroundColor Cyan
+
+# ---- 1. request gate (WebServer.ps1 Get-MapperRequestRejection) ----
+function New-GateRequest {
+    param([string]$Remote = '127.0.0.1', [string]$HostHeader = 'localhost:8787', [string]$Path = '/api/config', [hashtable]$Headers = @{}, [long]$ContentLength = 0, [string]$Method = 'GET')
+    $H = @{}
+    if ($null -ne $HostHeader) { $H['Host'] = $HostHeader }
+    foreach ($K in $Headers.Keys) { $H[$K] = $Headers[$K] }
+    $Ep = $(if ($Remote) { [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse($Remote), 50000) } else { $null })
+    [PSCustomObject]@{ RemoteEndPoint = $Ep; Headers = $H; Url = [uri]"http://localhost:8787$Path"; HttpMethod = $Method; ContentLength64 = $ContentLength }
+}
+$GateToken = New-MapperApiToken
+Test-Case "gate: the session token is 64 hex chars and new each launch" {
+    $GateToken -match '^[0-9a-f]{64}$' -and (New-MapperApiToken) -ne $GateToken
+}
+Test-Case "gate: loopback peers pass - 127.0.0.1, 127.x, ::1 and IPv4-mapped ::ffff:127.0.0.1" {
+    $Ok = foreach ($A in '127.0.0.1', '127.8.9.10', '::1', '::ffff:127.0.0.1') {
+        $null -eq (Get-MapperRequestRejection -Request (New-GateRequest -Remote $A -Headers @{ 'X-PSNM-Token' = $GateToken }) -Port 8787 -ApiToken $GateToken)
+    }
+    @($Ok | Where-Object { -not $_ }).Count -eq 0
+}
+Test-Case "gate: a LAN peer is refused 403 even with Host: localhost, a same-origin Referer and the token" {
+    $Bad = foreach ($A in '192.168.1.50', '10.0.0.5', '::ffff:10.0.0.5', 'fe80::1') {
+        $R = Get-MapperRequestRejection -Request (New-GateRequest -Remote $A -Headers @{ Referer = 'http://localhost:8787/'; 'X-PSNM-Token' = $GateToken }) -Port 8787 -ApiToken $GateToken
+        $R -and $R.Status -eq 403 -and $R.Reason -eq 'not-loopback'
+    }
+    @($Bad | Where-Object { -not $_ }).Count -eq 0
+}
+Test-Case "gate: a request with no readable peer address is refused" {
+    (Get-MapperRequestRejection -Request (New-GateRequest -Remote '') -Port 8787 -ApiToken $GateToken).Reason -eq 'not-loopback'
+}
+Test-Case "gate: Host must be localhost / 127.0.0.1 / [::1] with this port" {
+    $Good = foreach ($H in 'localhost:8787', '127.0.0.1:8787', '[::1]:8787') { $null -eq (Get-MapperRequestRejection -Request (New-GateRequest -HostHeader $H -Path '/') -Port 8787 -ApiToken $GateToken) }
+    $Bad = foreach ($H in 'evil.example:8787', 'localhost:9999', 'localhost', '') { (Get-MapperRequestRejection -Request (New-GateRequest -HostHeader $H -Path '/') -Port 8787 -ApiToken $GateToken).Reason -eq 'bad-host' }
+    @($Good + $Bad | Where-Object { -not $_ }).Count -eq 0
+}
+Test-Case "gate: /api/* without the token is refused; the header or this port's cookie passes; another port's cookie does not" {
+    $None = Get-MapperRequestRejection -Request (New-GateRequest) -Port 8787 -ApiToken $GateToken
+    $Hdr = Get-MapperRequestRejection -Request (New-GateRequest -Headers @{ 'X-PSNM-Token' = $GateToken }) -Port 8787 -ApiToken $GateToken
+    $Cookie = Get-MapperRequestRejection -Request (New-GateRequest -Headers @{ Cookie = "a=b; psnm_session_8787=$GateToken" }) -Port 8787 -ApiToken $GateToken
+    $OtherPort = Get-MapperRequestRejection -Request (New-GateRequest -Headers @{ Cookie = "psnm_session_9999=$GateToken" }) -Port 8787 -ApiToken $GateToken
+    $Wrong = Get-MapperRequestRejection -Request (New-GateRequest -Headers @{ 'X-PSNM-Token' = $GateToken.Substring(0, 63) }) -Port 8787 -ApiToken $GateToken
+    $None.Status -eq 403 -and $None.Reason -eq 'no-token' -and $null -eq $Hdr -and $null -eq $Cookie -and $OtherPort.Reason -eq 'no-token' -and $Wrong.Reason -eq 'no-token'
+}
+Test-Case "gate: static assets need no token; with the token switched off (-DisableApiToken) /api/* needs none either" {
+    $null -eq (Get-MapperRequestRejection -Request (New-GateRequest -Path '/utils.js') -Port 8787 -ApiToken $GateToken) -and
+        $null -eq (Get-MapperRequestRejection -Request (New-GateRequest) -Port 8787 -ApiToken $null) -and
+        (Get-MapperRequestRejection -Request (New-GateRequest -Remote '192.168.1.5') -Port 8787 -ApiToken $null).Reason -eq 'not-loopback'
+}
+Test-Case "gate: a declared body over 1 MB is 413 on /api/ping; save-config gets 8 MB" {
+    $H = @{ 'X-PSNM-Token' = $GateToken }
+    $Ping = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/ping' -Method POST -ContentLength (1MB + 1) -Headers $H) -Port 8787 -ApiToken $GateToken
+    $SaveOk = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/save-config' -Method POST -ContentLength (2MB) -Headers $H) -Port 8787 -ApiToken $GateToken
+    $SaveBig = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/save-config' -Method POST -ContentLength (8MB + 1) -Headers $H) -Port 8787 -ApiToken $GateToken
+    $Ping.Status -eq 413 -and $null -eq $SaveOk -and $SaveBig.Status -eq 413
+}
+Test-Case "gate: Test-MapperTokenEqual refuses empty, prefix and longer values" {
+    (Test-MapperTokenEqual -Presented 'abc' -Expected 'abc') -and -not (Test-MapperTokenEqual -Presented '' -Expected 'abc') -and
+        -not (Test-MapperTokenEqual -Presented 'ab' -Expected 'abc') -and -not (Test-MapperTokenEqual -Presented 'abcd' -Expected 'abc') -and
+        -not (Test-MapperTokenEqual -Presented $null -Expected $null)
+}
+Test-Case "Read-WebRequestBody: a chunked body (no declared length) over the cap throws InvalidDataException; under it decodes UTF-8" {
+    $Small = [PSCustomObject]@{ ContentLength64 = -1; InputStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes('{"n":"Jos' + [char]0xE9 + '"}')) }
+    $Big = [PSCustomObject]@{ ContentLength64 = -1; InputStream = [System.IO.MemoryStream]::new((New-Object byte[] 2000)) }
+    $Text = Read-WebRequestBody -Request $Small -MaxBytes 1000
+    $Threw = $null
+    try { $null = Read-WebRequestBody -Request $Big -MaxBytes 1000 } catch { $Threw = $_.Exception }
+    $Text -eq ('{"n":"Jos' + [char]0xE9 + '"}') -and $Threw -is [System.IO.InvalidDataException]
+}
+Test-Case "launch link: the right token answers 302 to / with the session cookie; a wrong one or an /api path is not handled" {
+    function New-HdrResponse { [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new() } }
+    $Good = New-HdrResponse
+    $GoodReq = [PSCustomObject]@{ HttpMethod = 'GET'; Url = [uri]"http://localhost:8787/?psnm_launch=$GateToken" }
+    $Handled = Invoke-MapperLaunchRedirect -Request $GoodReq -Response $Good -Port 8787 -ApiToken $GateToken
+    $WrongReq = [PSCustomObject]@{ HttpMethod = 'GET'; Url = [uri]"http://localhost:8787/?psnm_launch=$('f' * 64)" }
+    $ApiReq = [PSCustomObject]@{ HttpMethod = 'GET'; Url = [uri]"http://localhost:8787/api/config?psnm_launch=$GateToken" }
+    $SlashReq = [PSCustomObject]@{ HttpMethod = 'GET'; Url = [uri]"http://localhost:8787//evil.example/?psnm_launch=$GateToken" }
+    $Slash = New-HdrResponse
+    $null = Invoke-MapperLaunchRedirect -Request $SlashReq -Response $Slash -Port 8787 -ApiToken $GateToken
+    $Handled -eq $true -and $Good.StatusCode -eq 302 -and $Good.Headers['Location'] -eq '/' -and
+        $Good.Headers['Set-Cookie'] -eq "psnm_session_8787=$GateToken; Path=/; HttpOnly; SameSite=Strict" -and
+        -not (Invoke-MapperLaunchRedirect -Request $WrongReq -Response (New-HdrResponse) -Port 8787 -ApiToken $GateToken) -and
+        -not (Invoke-MapperLaunchRedirect -Request $ApiReq -Response (New-HdrResponse) -Port 8787 -ApiToken $GateToken) -and
+        $Slash.Headers['Location'] -eq '/'
+}
+Test-Case "dispatcher: the gate runs before every route, every /api route keeps its same-origin check, the token joins the log secrets" {
+    $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+    $GateIdx = $Web.IndexOf('$Rejection = Get-MapperRequestRejection')
+    $FirstRoute = $Web.IndexOf('$Request.Url.AbsolutePath -eq "/api/connect"')
+    $Routes = [regex]::Matches($Web, '\$Request\.Url\.AbsolutePath -eq "/api/[^"]+"\) \{\s*if \(-not \(Test-SameOriginRequest').Count
+    $AllRoutes = [regex]::Matches($Web, '\$Request\.Url\.AbsolutePath -eq "/api/[^"]+"\) \{').Count
+    $GateIdx -gt 0 -and $GateIdx -lt $FirstRoute -and $Routes -eq $AllRoutes -and $AllRoutes -ge 12 -and
+        $Web -match 'MapperLogSecrets = @\(\$JunosPassword, \$EncryptionPassword, \$SnapshotPassword, \$script:MapperApiToken\)' -and
+        $Web -match 'Start-Process \$LaunchUrl'
+}
+
+# ---- 2. capture splitter: only a real echoed prompt starts a section ----
+$SplitCfg = @"
+set system host-name sw1
+set interfaces ge-0/0/1 description "patch->show room"
+set interfaces ge-0/0/2 description "uplink > show floor"
+set snmp location "a>show b"
+set vlans v10 vlan-id 10
+"@ -replace "`r`n", "`n"
+$SplitDesc = "Interface       Admin Link Description`nge-0/0/1        up    up   Rack 4 -> show floor booth`nge-0/0/2        up    up   AP-2 > show x"
+Test-Case "splitter: config lines holding '->show' and '> show x' stay in CONFIG; the next section still splits" {
+    $Raw = "admin@sw1> show configuration | display set`n$SplitCfg`n`nadmin@sw1> show interfaces extensive`nPhysical interface: ge-0/0/1`n"
+    $D = Split-JunosCaptureSections -RawOutput $Raw
+    $D['CONFIG'] -match 'vlan-id 10' -and $D['CONFIG'] -match 'patch->show room' -and $D['CONFIG'] -match 'uplink > show floor' -and
+        $D['INTERFACES_EXT'] -match 'Physical interface: ge-0/0/1' -and $D.Keys.Count -eq 2
+}
+Test-Case "splitter: a description holding '-> show' keeps every row of INTERFACES_DESC and the following STP section" {
+    $Raw = "admin@sw1> show interfaces descriptions`n$SplitDesc`n`n{master:0}`nadmin@sw1> show spanning-tree interface`nSpanning tree interface parameters`n"
+    $D = Split-JunosCaptureSections -RawOutput $Raw
+    $D['INTERFACES_DESC'] -match 'AP-2 > show x' -and $D['STP'] -match 'Spanning tree interface parameters' -and $D['INTERFACES_DESC'] -notmatch 'master'
+}
+Test-Case "splitter: 'user@host:fpc0>' and a same-line '{master:0}' prefix are prompts; CRLF streams split the same" {
+    $Raw = "admin@sw1:fpc0> show version`nHostname: sw1`n{master:0}admin@sw1> show system uptime`nCurrent time: x`r`nadmin@sw1> show vlans`r`nv10`r`n"
+    $D = Split-JunosCaptureSections -RawOutput $Raw
+    $D['VERSION'] -match 'Hostname: sw1' -and $D['UPTIME'] -match 'Current time' -and $D['VLANS'] -match 'v10'
+}
+Test-Case "end to end: a VC capture whose config holds '->show' / '> show' keeps the whole config and every section" {
+    $B = [ordered]@{}; foreach ($K in $VcBodies.Keys) { $B[$K] = $VcBodies[$K] }
+    $B['show configuration | display set'] = $SplitCfg
+    $N = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $B -Marker '{master:1}') -TargetIP '10.10.0.1' -ExitCode 0
+    $N.ScanStatus -eq 'Ok' -and $N.Configuration -match 'vlan-id 10' -and @($N.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count
+}
+Test-Case "truncation: an output line ending in '> quit' is not the echoed quit (exit 255 is still Partial)" {
+    $Raw = (New-TestJunosCapture -Bodies $VcBodies -Marker '{master:1}' -NoQuit) + "  Description: lab > quit`n"
+    (ConvertFrom-JunosCapture -RawOutput $Raw -TargetIP '10.10.0.1' -ExitCode 255).ScanStatus -eq 'Partial'
+}
+
+# ---- 3 + 8. bracketed paths and an invariant snapshot name ----
+$BrRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_[v2]_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $BrRoot -Force | Out-Null
+$SavedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+$SavedDebugLogPath3 = $script:DebugLogPath
+try {
+    $BrConfig = Join-Path $BrRoot 'Configuration.json.enc'
+    [System.IO.File]::WriteAllText($BrConfig, '{"format":"PSNetworkMapper-EncryptedConfig","x":1}')
+    Test-Case "[v2] folder: /api/config finds and serves the existing config (was 404, inviting an overwrite)" {
+        $R = New-MockResponse
+        Invoke-GetConfigAction -Response $R -ConfigPath $BrConfig
+        $R.StatusCode -eq 200 -and (Get-MockResponseText -Response $R) -match 'EncryptedConfig'
+    }
+    $BrSnap = Join-Path $BrRoot 'Network_Maps'
+    New-Item -ItemType Directory -Path $BrSnap -Force | Out-Null
+    Test-Case "[v2] folder: Write-MapperDebugLog and Add-JunosLogText append (were silently swallowed)" {
+        $script:DebugLogPath = Join-Path $BrRoot 'Mapper_Debug.log'
+        Write-MapperDebugLog 'bracket line one'
+        Add-JunosLogText -Path (Join-Path $BrRoot 'Mapper_Debug.log') -Lines @('bracket line two')
+        $T = [System.IO.File]::ReadAllText((Join-Path $BrRoot 'Mapper_Debug.log'))
+        $T -match 'bracket line one' -and $T -match 'bracket line two'
+    }
+    Test-Case "[v2] folder: the credential file and the askpass pair are removed" {
+        $F1 = Join-Path $BrRoot 'junos_cred_1_ab.json'; $F2 = Join-Path $BrRoot 'ssh_askpass_1_ab.bat'; $F3 = Join-Path $BrRoot 'ssh_pass_1_ab.txt'
+        foreach ($F in $F1, $F2, $F3) { [System.IO.File]::WriteAllText($F, 'x') }
+        Remove-JunosCredentialFile -CredentialFile $F1
+        Remove-JunosAskPass -AskPassContext ([PSCustomObject]@{ AskPassPath = $F2; AskPassText = $F3 })
+        -not [System.IO.File]::Exists($F1) -and -not [System.IO.File]::Exists($F2) -and -not [System.IO.File]::Exists($F3)
+    }
+    $BrWorker = Join-Path $BrRoot 'FakeWorker.ps1'
+    Set-Content -LiteralPath $BrWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
+$Base = @{
+    DeviceIP = $TargetIP; Hostname = "sw-$TargetIP"; JunosVersion = "x"; Gateway = "x";
+    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @();
+    Uptime = "x"; LastConfigured = "x"; LastConfiguredBy = "x"; Alarms = @();
+    MasterCpuUtilization = "x"; MasterMemoryUtilization = "x"; MedNeighbors = @();
+    Configuration = "x"; ScanStatus = "Ok"; ScanError = $null
+}
+return @{ Node = $Base; Logs = @('fake worker ran') }
+'@
+    # th-TH: the current culture's calendar is Buddhist (2569), which used to name the snapshot file.
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::new('th-TH')
+    $BrCrawl = Invoke-FleetCrawl -StartIP '10.6.0.1' -AllowedScopes @('10.6.0.') -MaxConcurrent 2 -WorkerPath $BrWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $BrSnap -ProgressTable @{} -DebugLogPath (Join-Path $BrRoot 'ScanNetwork_Debug.log') 3>$null 6>$null
+    $ThStamp = Get-JunosLogTimestamp
+    $ThChangeId = New-JunosChangeId
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = $SavedCulture
+    $BrFiles = @(Get-ChildItem -LiteralPath $BrSnap -File)
+    $Year = [string][DateTime]::Now.Year
+    Test-Case "[v2] folder: a crawl writes its snapshot and its debug log (Out-File -FilePath used to throw)" {
+        $BrFiles.Count -eq 1 -and $BrFiles[0].Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}\.json$' -and
+            [System.IO.File]::ReadAllText((Join-Path $BrRoot 'ScanNetwork_Debug.log')) -match 'Fleet Crawl Debug Log'
+    }
+    Test-Case "th-TH: the snapshot name, log stamps and change ids use the Gregorian year, not 2569" {
+        $BrFiles.Count -eq 1 -and $BrFiles[0].Name.StartsWith("NetworkMap_$Year-") -and $ThStamp.StartsWith("$Year-") -and $ThChangeId.StartsWith($Year)
+    }
+    Test-Case "[v2] folder: /api/snapshots lists the snapshot" {
+        $R = New-MockResponse
+        Invoke-GetSnapshotsAction -Response $R -SnapshotDir $BrSnap
+        (Get-MockResponseText -Response $R) -match 'NetworkMap_'
+    }
+} finally {
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = $SavedCulture
+    $script:DebugLogPath = $SavedDebugLogPath3
+    Remove-Item -LiteralPath $BrRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+Test-Case "no wildcard -Path/-FilePath file access left in lib/ or Start-NetworkMapper.ps1" {
+    $Offenders = foreach ($F in @(Get-ChildItem -LiteralPath $LibDir -Filter '*.ps1' -File) + @(Get-Item -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1'))) {
+        $Lines = [System.IO.File]::ReadAllLines($F.FullName)
+        for ($i = 0; $i -lt $Lines.Count; $i++) {
+            $L = $Lines[$i]
+            if ($L -match '^\s*#') { continue }
+            if ($L -match '\b(Test-Path|Get-Content|Set-Content|Out-File|Remove-Item|Get-ChildItem|Get-Item|Add-Content)\s+(-Path\s+|-FilePath\s+|\$)' -and $L -notmatch '-LiteralPath') { "$($F.Name):$($i + 1)" }
+        }
+    }
+    if (@($Offenders).Count) { Write-Host "    offenders: $($Offenders -join ', ')" -ForegroundColor Yellow }
+    @($Offenders).Count -eq 0
+}
+
+# ---- 4. Ctrl+C shutdown: kill the ssh first, then BeginStop with one bounded wait ----
+Test-Case "shutdown: a pipeline stuck in an uninterruptible wait is abandoned after the bound, not waited for" {
+    $Stuck = [powershell]::Create().AddScript('[System.Threading.Thread]::Sleep(8000)')
+    $Async = $Stuck.BeginInvoke()
+    Start-Sleep -Milliseconds 300
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $Leaked = Stop-MapperPipelinesBounded -Pipelines @($Stuck) -TimeoutSeconds 1
+    $Clock.Stop()
+    $Leaked -eq 1 -and $Clock.Elapsed.TotalSeconds -lt 4
+}
+Test-Case "shutdown: an interruptible pipeline is stopped and disposed within the bound" {
+    $Sleeper = [powershell]::Create().AddScript('Start-Sleep -Seconds 30')
+    $null = $Sleeper.BeginInvoke()
+    Start-Sleep -Milliseconds 300
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $Leaked = Stop-MapperPipelinesBounded -Pipelines @($Sleeper, $null) -TimeoutSeconds 5
+    $Clock.Stop()
+    $Leaked -eq 0 -and $Clock.Elapsed.TotalSeconds -lt 4
+}
+Test-Case "shutdown: the rescans' ssh.exe are killed BEFORE any stop, and no synchronous .PS.Stop() is left in the finally" {
+    $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+    $Fin = $Web.Substring($Web.IndexOf('SERVER SHUTDOWN (IsListening='))
+    $Kill = $Fin.IndexOf('Stop-JunosOrphanProcessesLocal -TargetIP $script:PendingScan.IP')
+    $Stop = $Fin.IndexOf('Stop-MapperPipelinesBounded -Pipelines')
+    $Kill -gt 0 -and $Stop -gt $Kill -and $Fin -notmatch '\.PS\.Stop\(\)' -and $Fin -match 'Close-MapperRunspacePoolBounded -Pool \$script:RescanPool'
+}
+
+# ---- 5. one shared, mutex-guarded log append ----
+$LogDir5 = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_log5_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $LogDir5 -Force | Out-Null
+try {
+    $Shared = Join-Path $LogDir5 'Mapper_Debug.log'
+    $Pool5 = [runspacefactory]::CreateRunspacePool(1, 8); $Pool5.Open()
+    $Jobs5 = foreach ($W in 1..8) {
+        $P = [powershell]::Create(); $P.RunspacePool = $Pool5
+        $null = $P.AddScript({ param($Lib, $Path, $W) . (Join-Path $Lib 'SshHelpers.ps1'); foreach ($i in 1..150) { Add-JunosLogText -Path $Path -Lines @("w$W line $i") } }).AddArgument($LibDir).AddArgument($Shared).AddArgument($W)
+        [PSCustomObject]@{ P = $P; A = $P.BeginInvoke() }
+    }
+    foreach ($J in $Jobs5) { $null = $J.P.EndInvoke($J.A); $J.P.Dispose() }
+    $Pool5.Close(); $Pool5.Dispose()
+    Test-Case "shared log: 8 concurrent writers x 150 lines, none lost or interleaved" {
+        $L = [System.IO.File]::ReadAllLines($Shared)
+        $L.Count -eq 1200 -and @($L | Where-Object { $_ -notmatch '^w\d line \d+$' }).Count -eq 0
+    }
+    Test-Case "shared log: -MaxBytes restarts the file with the notice; -Overwrite starts it over; a bad path never throws" {
+        $Cap = Join-Path $LogDir5 'cap.log'
+        [System.IO.File]::WriteAllText($Cap, ('x' * 500))
+        Add-JunosLogText -Path $Cap -Lines @('after') -MaxBytes 100 -TruncateNotice '=== truncated ==='
+        $AfterCap = [System.IO.File]::ReadAllLines($Cap)
+        Add-JunosLogText -Path $Cap -Lines @('fresh') -Overwrite
+        $AfterOver = [System.IO.File]::ReadAllLines($Cap)
+        Add-JunosLogText -Path (Join-Path $LogDir5 'no\such\dir\x.log') -Lines @('y')
+        ($AfterCap -join '|') -eq '=== truncated ===|after' -and ($AfterOver -join '|') -eq 'fresh' -and
+            [System.IO.File]::ReadAllBytes($Cap)[0] -ne 0xEF
+    }
+} finally {
+    Remove-Item -LiteralPath $LogDir5 -Recurse -Force -ErrorAction SilentlyContinue
+}
+Test-Case "shared log: the worker, orchestrator, orphan reaper and web server all append through Add-JunosLogText, never Out-File" {
+    $Fc = Get-Content -LiteralPath (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
+    $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+    $Wk = Get-Content -LiteralPath (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
+    $Orphan = [regex]::Match($Fc, '(?s)function Write-OrphanCleanupLogLocal \{.*?\n    \}').Value
+    $DebugLocal = [regex]::Match($Fc, '(?s)function Write-DebugLogLocal \{.*?\n    \}').Value
+    $MapperLog = [regex]::Match($Web, '(?s)function Write-MapperDebugLog \{.*?\n\}').Value
+    $Orphan -match 'Add-JunosLogText' -and $DebugLocal -match 'Add-JunosLogText' -and $MapperLog -match 'Add-JunosLogText' -and
+        $MapperLog -match 'Protect-JunosLogLine' -and $Wk -match 'Add-JunosLogText -Path \$DebugLogPath' -and
+        $Fc -notmatch 'Out-File[^\r\n]*DebugLogPath' -and $Web -notmatch 'Out-File[^\r\n]*DebugLogPath' -and $Web -notmatch 'AppendAllText'
+}
+
+# ---- 6. askpass .bat names its sibling via %~dp0, ASCII only ----
+$SavedTemp = $env:TEMP
+$NonAsciiTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_Jos" + [char]0xE9 + "_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $NonAsciiTemp -Force | Out-Null
+try {
+    $env:TEMP = $NonAsciiTemp
+    $Ap = New-JunosAskPass -Password 'pw-ascii-test' 3>$null
+    $BatBytes = [System.IO.File]::ReadAllBytes($Ap.AskPassPath)
+    $BatText = [System.Text.Encoding]::ASCII.GetString($BatBytes)
+    Test-Case "askpass: under a non-ASCII %TEMP% the .bat is pure ASCII and types its sibling via %~dp0, not an absolute path" {
+        @($BatBytes | Where-Object { $_ -ge 0x80 }).Count -eq 0 -and
+            $BatText -eq ('@type "%~dp0' + [System.IO.Path]::GetFileName($Ap.AskPassText) + '"') -and
+            $BatText -notmatch 'pnm_Jos' -and [System.IO.File]::ReadAllText($Ap.AskPassText) -eq 'pw-ascii-test'
+    }
+    Remove-JunosAskPass -AskPassContext $Ap
+} finally {
+    $env:TEMP = $SavedTemp
+    Remove-Item -LiteralPath $NonAsciiTemp -Recurse -Force -ErrorAction SilentlyContinue
+}
+Test-Case "askpass: a sibling name that is not plain ASCII is refused rather than written into the .bat" {
+    $Threw = $false
+    try { $null = Get-JunosAskPassBatchText -AskPassTextPath ('C:\T\ssh_pass_' + [char]0xE9 + '.txt') } catch { $Threw = $true }
+    $Threw
+}
+
+# ---- 7. Connect-Switch: credential file gone at once, askpass pair gone after authentication ----
+$CsDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_cs_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $CsDir -Force | Out-Null
+try {
+    function New-CsAskPass {
+        $Bat = Join-Path $CsDir ("ssh_askpass_" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.bat')
+        $Txt = Join-Path $CsDir ("ssh_pass_" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
+        [System.IO.File]::WriteAllText($Bat, 'x'); [System.IO.File]::WriteAllText($Txt, 'x')
+        [PSCustomObject]@{ AskPassPath = $Bat; AskPassText = $Txt }
+    }
+    # A stand-in process: "still running" for the first 8 polls, recording whether the files existed.
+    function New-CsProcess {
+        param($Ctx, [int]$RunningPolls)
+        $P = [PSCustomObject]@{ State = @{ Calls = 0; Seen = [System.Collections.Generic.List[bool]]::new(); Ctx = $Ctx; Running = $RunningPolls } }
+        $P | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+            param($Ms)
+            Start-Sleep -Milliseconds $Ms
+            $S = $this.State
+            $S.Calls++
+            $S.Seen.Add([System.IO.File]::Exists($S.Ctx.AskPassText))
+            return ($S.Calls -gt $S.Running)
+        }
+        return $P
+    }
+    Test-Case "Connect-Switch: the askpass pair is deleted while the session is still running, once the auth window is over" {
+        $Ctx = New-CsAskPass
+        $Proc = New-CsProcess -Ctx $Ctx -RunningPolls 8
+        Wait-JunosProcessWithAskPassCleanup -Process $Proc -AskPassContext $Ctx -AskPassLifetimeSeconds 0.2 -PollMilliseconds 50
+        $Seen = $Proc.State.Seen
+        $Seen[0] -and -not $Seen[$Seen.Count - 2] -and -not [System.IO.File]::Exists($Ctx.AskPassPath)
+    }
+    Test-Case "Connect-Switch: a session that ends inside the auth window still removes the pair at exit" {
+        $Ctx = New-CsAskPass
+        Wait-JunosProcessWithAskPassCleanup -Process (New-CsProcess -Ctx $Ctx -RunningPolls 0) -AskPassContext $Ctx -AskPassLifetimeSeconds 30 -PollMilliseconds 10
+        -not [System.IO.File]::Exists($Ctx.AskPassPath) -and -not [System.IO.File]::Exists($Ctx.AskPassText)
+    }
+} finally {
+    Remove-Item -LiteralPath $CsDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+Test-Case "Connect-Switch: the credential file is removed right after it is read, before the askpass is even written" {
+    $Cs = Get-Content -LiteralPath (Join-Path $LibDir 'Connect-Switch.ps1') -Raw
+    $Read = $Cs.IndexOf('Get-Content -LiteralPath $CredentialFile')
+    $Remove = $Cs.IndexOf('Remove-JunosCredentialFile -CredentialFile $CredentialFile')
+    $AskPass = $Cs.IndexOf('New-JunosAskPass -Password')
+    $Read -gt 0 -and $Remove -gt $Read -and $Remove -lt $AskPass -and $Cs -match 'Wait-JunosProcessWithAskPassCleanup -Process \$Process' -and
+        $Cs -notmatch '\$Process\.WaitForExit\(\)'
+}
+
+# ---- 9. first-run password typed twice ----
+function New-AnswerQueue { param([string[]]$Answers) $Q = [System.Collections.Generic.Queue[string]]::new(); foreach ($A in $Answers) { $Q.Enqueue($A) }; return , $Q }
+Test-Case "first-run password: a mismatch and an empty entry are asked again; the confirmed value is returned" {
+    $Q = New-AnswerQueue @('first', 'frist', '', 'Secret-1', 'Secret-1')
+    $R = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) $Q.Dequeue() } 6>$null
+    $R -eq 'Secret-1' -and $Q.Count -eq 0
+}
+Test-Case "first-run password: the comparison is case-sensitive and gives up after -MaxAttempts" {
+    $Q = New-AnswerQueue @('Pw', 'pw', 'Pw', 'pW')
+    $Threw = $null
+    try { $null = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) $Q.Dequeue() } -MaxAttempts 2 6>$null } catch { $Threw = $_.Exception.Message }
+    $Threw -match 'no encryption password was confirmed'
+}
+Test-Case "Start-NetworkMapper: the confirm prompt runs only when no Configuration.json.enc exists" {
+    $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+    $Start -match '(?s)\$ConfigExists = Test-Path -LiteralPath \$ConfigPath\s+if \(\$ConfigExists\) \{.*?Enter encryption password.*?\} else \{.*?Read-ConfirmedNewPassword'
+}
+
+# ---- 10. Measure-WritePath measures what ships ----
+Test-Case "Measure-WritePath: the default run times -Compress and calls it shipped; pretty is opt-in" {
+    $M = Get-Content -LiteralPath (Join-Path $ProjectRoot 'tools\Measure-WritePath.ps1') -Raw
+    $M -match '\[switch\]\$PrettyJson' -and $M -notmatch 'CompressJson' -and $M -match "'ConvertTo-Json -Depth 100 -Compress \(shipped\)'" -and
+        $M -match 'Protect-JunosSensitiveFileAcl -Path \$PlainPath'
+}
+
+# ---- Run-AllTests: index.html counts toward the stale-build check ----
+Test-Case "Run-AllTests: the stale-build check includes web-src/index.html and the files it references" {
+    $Ra = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Run-AllTests.ps1') -Raw
+    $Ra -match "Join-Path \`$WebSrcDir 'index.html'" -and $Ra -match '\$Inlined \+= @\(Get-Item -LiteralPath \$IndexHtml\)'
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan

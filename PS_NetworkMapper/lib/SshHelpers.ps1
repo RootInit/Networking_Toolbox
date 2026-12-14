@@ -48,7 +48,15 @@ function New-JunosCredentialFile {
 
 function Remove-JunosCredentialFile {
     param([Parameter(Mandatory=$true)][string]$CredentialFile)
-    Remove-Item -Path $CredentialFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $CredentialFile -Force -ErrorAction SilentlyContinue
+}
+
+# The askpass .bat body: types its sibling password file, addressed relative to the .bat itself.
+function Get-JunosAskPassBatchText {
+    param([Parameter(Mandatory=$true)][string]$AskPassTextPath)
+    $Leaf = [System.IO.Path]::GetFileName($AskPassTextPath)
+    if ($Leaf -notmatch '^[A-Za-z0-9._-]+\z') { throw "Askpass file name is not plain ASCII: $Leaf" }
+    return "@type `"%~dp0$Leaf`""
 }
 
 # Writes the plaintext-password askpass temp files SSH_ASKPASS needs. Caller must call
@@ -64,7 +72,12 @@ function New-JunosAskPass {
         [System.IO.File]::WriteAllText($AskPassText, $Password)
         [System.IO.File]::WriteAllText($AskPassPath, "")
         Protect-JunosSensitiveFileAcl -Path $AskPassPath
-        [System.IO.File]::WriteAllText($AskPassPath, "@type `"$AskPassText`"")
+        # The .bat names its sibling through %~dp0 (cmd expands it from the script's own path), never
+        # the absolute %TEMP% path: cmd reads a .bat in the OEM code page, so a non-ASCII profile name
+        # (C:\Users\Jos<e-acute>\...) written into the file decoded to a wrong path, ssh got an empty
+        # password and every device failed as AuthFailed. The leaf is ASCII (PID + hex GUID), and the
+        # content is written as ASCII so no BOM or multi-byte sequence ever reaches cmd.
+        [System.IO.File]::WriteAllText($AskPassPath, (Get-JunosAskPassBatchText -AskPassTextPath $AskPassText), [System.Text.Encoding]::ASCII)
     } catch {
         # The caller never receives a context object, so it can't clean up after a partial write.
         if (Test-Path -LiteralPath $AskPassText) {
@@ -84,7 +97,128 @@ function New-JunosAskPass {
 
 function Remove-JunosAskPass {
     param([Parameter(Mandatory=$true)]$AskPassContext)
-    Remove-Item -Path $AskPassContext.AskPassPath, $AskPassContext.AskPassText -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $AskPassContext.AskPassPath, $AskPassContext.AskPassText -Force -ErrorAction SilentlyContinue
+}
+
+# ------------------------------------------------------------------------------------------------
+# Shared log append. Mapper_Debug.log and the crawl log have several writers at once - the web
+# server's accept loop, the crawl orchestrator and its orphan reaper, and every worker process - and
+# Out-File -Append takes an exclusive handle, so an unserialised writer silently lost its line (the
+# worker alone used the mutex; the orchestrator's RETRY/TIMEOUT/CLEANUP lines were the casualties).
+# Every writer goes through Add-JunosLogText, which serialises on one named mutex per log file.
+# ------------------------------------------------------------------------------------------------
+
+# The per-log-file mutex name. Hashed in-script (FNV-1a) rather than with a .NET provider: under the
+# Windows FIPS policy, MD5 and every *Managed hash class throw from their constructor, and
+# String.GetHashCode is per-process randomised on Core. 0xFFFFFFFFL, not 0xFFFFFFFF - PowerShell
+# parses the latter as Int32 -1, making the mask a no-op. The path is made absolute and upper-cased
+# first so every process spelling the same file differently still lands on the same mutex.
+function Get-JunosLogMutexName {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $Key = $Path
+    try { $Key = [System.IO.Path]::GetFullPath($Path) } catch {}
+    $Key = $Key.ToUpperInvariant()
+    $Hash = [long]2166136261
+    foreach ($Byte in [System.Text.Encoding]::UTF8.GetBytes($Key)) {
+        $Hash = $Hash -bxor $Byte
+        $Hash = ($Hash * 16777619) -band 0xFFFFFFFFL
+    }
+    return "Global\JunosMapperLog_" + ('{0:x8}' -f $Hash)
+}
+
+# A log stamp in the invariant calendar: Get-Date -Format uses the current culture's, which is the
+# Buddhist year 2569 on th-TH and a Hijri date on ar-SA.
+function Get-JunosLogTimestamp {
+    param([string]$Format = 'yyyy-MM-dd HH:mm:ss')
+    return [DateTime]::Now.ToString($Format, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Appends lines (already stamped and scrubbed by the caller) to a shared log file as UTF-8 without a
+# BOM. -Overwrite starts the file over; -MaxBytes starts it over with -TruncateNotice once the file
+# has grown past that size. Best-effort and silent: it never throws and never writes to the pipeline
+# (the web server calls it from a finally while Ctrl+C is stopping the pipeline). The literal path is
+# used as-is, so a folder named "[v2]" is not read as a wildcard.
+function Add-JunosLogText {
+    param(
+        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Path,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Lines,
+        [switch]$Overwrite,
+        [long]$MaxBytes = 0,
+        [string]$TruncateNotice,
+        [int]$TimeoutMilliseconds = 5000
+    )
+    if ([string]::IsNullOrEmpty($Path) -or $null -eq $Lines -or $Lines.Count -eq 0) { return }
+    $FullPath = $Path
+    try {
+        if (-not [System.IO.Path]::IsPathRooted($Path)) {
+            $FullPath = Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $Path
+        }
+    } catch {}
+    $Mutex = $null
+    $Acquired = $false
+    try {
+        try { $Mutex = New-Object System.Threading.Mutex($false, (Get-JunosLogMutexName -Path $FullPath)) } catch { $Mutex = $null }
+        if ($Mutex) {
+            # AbandonedMutexException still grants the mutex: its previous owner died mid-write.
+            try { $Acquired = $Mutex.WaitOne($TimeoutMilliseconds) } catch [System.Threading.AbandonedMutexException] { $Acquired = $true } catch { $Acquired = $false }
+        }
+        # Written even on a mutex timeout: a line that might collide beats a line certainly dropped.
+        $Mode = [System.IO.FileMode]::Append
+        $AllLines = @($Lines)
+        if ($Overwrite) {
+            $Mode = [System.IO.FileMode]::Create
+        } elseif ($MaxBytes -gt 0) {
+            try {
+                $Info = New-Object System.IO.FileInfo($FullPath)
+                if ($Info.Exists -and $Info.Length -gt $MaxBytes) {
+                    $Mode = [System.IO.FileMode]::Create
+                    if ($TruncateNotice) { $AllLines = @($TruncateNotice) + $AllLines }
+                }
+            } catch {}
+        }
+        $Text = ($AllLines -join [Environment]::NewLine) + [Environment]::NewLine
+        $Bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)
+        # Retried briefly: an editor, a tail or antivirus can still hold the file for a moment.
+        for ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+            $Stream = $null
+            try {
+                $Stream = New-Object System.IO.FileStream($FullPath, $Mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+                $Stream.Write($Bytes, 0, $Bytes.Length)
+                break
+            } catch {
+                if ($Attempt -lt 5) { Start-Sleep -Milliseconds (25 * $Attempt) }
+            } finally {
+                if ($Stream) { try { $Stream.Dispose() } catch {} }
+            }
+        }
+    } catch {
+    } finally {
+        if ($Acquired) { try { $Mutex.ReleaseMutex() } catch {} }
+        if ($Mutex) { try { $Mutex.Dispose() } catch {} }
+    }
+}
+
+# Waits for an interactive ssh.exe to exit, deleting the askpass pair once ssh can no longer need it:
+# after -AskPassLifetimeSeconds (authentication is over long before - ConnectTimeout is 5 s and the
+# password is asked at most NumberOfPasswordPrompts times in a row), or at exit if that comes first.
+# A console window closed mid-session kills this process before any finally, so waiting for the
+# session to end left the plaintext password in %TEMP% until the next run's 4-hour sweep.
+function Wait-JunosProcessWithAskPassCleanup {
+    param(
+        [Parameter(Mandatory=$true)]$Process,
+        [Parameter(Mandatory=$true)]$AskPassContext,
+        [double]$AskPassLifetimeSeconds = 30,
+        [int]$PollMilliseconds = 500
+    )
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $Removed = $false
+    while (-not $Process.WaitForExit($PollMilliseconds)) {
+        if (-not $Removed -and $Clock.Elapsed.TotalSeconds -ge $AskPassLifetimeSeconds) {
+            Remove-JunosAskPass -AskPassContext $AskPassContext
+            $Removed = $true
+        }
+    }
+    if (-not $Removed) { Remove-JunosAskPass -AskPassContext $AskPassContext }
 }
 
 # Last line of defence for Mapper_Debug.log, the crawl log and crash text: removes the given secret
@@ -118,7 +252,7 @@ function Clear-StaleJunosTempFiles {
     $Patterns = @("junos_cred_*.json", "ssh_pass_*.txt", "ssh_askpass_*.bat", "ssh_out_*.txt", "ssh_err_*.txt")
     foreach ($Pattern in $Patterns) {
         try {
-            Get-ChildItem -Path $env:TEMP -Filter $Pattern -File -ErrorAction SilentlyContinue |
+            Get-ChildItem -LiteralPath $env:TEMP -Filter $Pattern -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.LastWriteTime -lt $Cutoff } |
                 Remove-Item -Force -ErrorAction SilentlyContinue
         } catch {}

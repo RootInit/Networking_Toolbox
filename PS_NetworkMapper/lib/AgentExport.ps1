@@ -2136,7 +2136,7 @@ function New-AgentContextMarkdown {
     $Dn = { param($D) Get-AgentDisplayName -Index $Index -Dev $D }
 
     [void]$Sb.Append("# PS_NetworkMapper - AI agent context$Nl$Nl")
-    [void]$Sb.Append("- Generated: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC$Nl")
+    [void]$Sb.Append("- Generated: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)) UTC$Nl")
     [void]$Sb.Append("- Snapshot: $(Split-Path -Leaf $SnapshotFile) (scan time $(Format-AgentDate $ScanTimestamp))$Nl")
     [void]$Sb.Append("- Devices: $($Index.Devices.Count) ($CountText); LLDP links between scanned devices: $($Index.Links.Count)$Nl")
     if ($Index.DomainSuffix) { [void]$Sb.Append("- Host names below omit the common suffix ``$($Index.DomainSuffix)``; the CLI accepts short or full names.$Nl") }
@@ -2726,7 +2726,7 @@ function New-AgentDiagnosticsDump {
     $Dump = [ordered]@{}
     $Dump.readme = Get-AgentDumpReadme
     $Dump.schemaVersion = $script:AgentExportSchemaVersion
-    $Dump.generated = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $Dump.generated = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
     $Dump.query = [ordered]@{
         parameters = $QueryEcho
         mode = $(if ($Overview) { 'fleet-overview' } else { 'targeted' })
@@ -2933,10 +2933,10 @@ function Invoke-AgentDiagnosticsExport {
         if (-not $DumpDir) { $DumpDir = Join-Path (Split-Path -Parent $SnapshotDir) 'AgentDumps' }
         $DumpDir = Resolve-AgentUserPath $DumpDir
         if (-not (Test-Path -LiteralPath $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
-        $OutFile = Join-Path $DumpDir ("dump_{0}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        $OutFile = Join-Path $DumpDir ("dump_{0}.json" -f ([DateTime]::Now.ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)))
         # Two dumps in the same second must not overwrite each other.
         $N = 2
-        while (Test-Path -LiteralPath $OutFile) { $OutFile = Join-Path $DumpDir ("dump_{0}_{1}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $N); $N++ }
+        while (Test-Path -LiteralPath $OutFile) { $OutFile = Join-Path $DumpDir ("dump_{0}_{1}.json" -f ([DateTime]::Now.ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)), $N); $N++ }
     } else {
         $OutFile = Resolve-AgentUserPath $OutFile
         $OutDir = Split-Path -Parent $OutFile

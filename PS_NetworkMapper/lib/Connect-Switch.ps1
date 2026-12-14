@@ -21,7 +21,11 @@ Clear-StaleJunosTempFiles
 $AskPass = $null
 try {
     # -Encoding UTF8 explicit: 5.1's Get-Content falls back to ANSI on the BOM-less credential file.
-    $CredData = Get-Content $CredentialFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    # -LiteralPath: a %TEMP% under a folder with [ ] in its name is not a wildcard.
+    $CredData = Get-Content -LiteralPath $CredentialFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    # Deleted the moment it is read, not when the session ends: an interactive session can last
+    # hours, and closing the console window kills this process before the finally ever runs.
+    Remove-JunosCredentialFile -CredentialFile $CredentialFile
     $Username = $CredData.Username
     $AskPass = New-JunosAskPass -Password $CredData.Password
 
@@ -34,7 +38,9 @@ try {
     foreach ($EnvKey in $AskPass.EnvironmentVariables.Keys) { $ProcInfo.EnvironmentVariables[$EnvKey] = $AskPass.EnvironmentVariables[$EnvKey] }
 
     $Process = [System.Diagnostics.Process]::Start($ProcInfo)
-    $Process.WaitForExit()
+    # The askpass pair is only needed while ssh authenticates; it is removed once that window is
+    # over (see Wait-JunosProcessWithAskPassCleanup) rather than when the session ends.
+    Wait-JunosProcessWithAskPassCleanup -Process $Process -AskPassContext $AskPass
 } finally {
     # Null-guarded: the throw may have happened before New-JunosAskPass ever ran.
     if ($AskPass) { Remove-JunosAskPass -AskPassContext $AskPass }

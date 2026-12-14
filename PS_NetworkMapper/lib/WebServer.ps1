@@ -1,6 +1,8 @@
-# HttpListener-based local webserver for Network_Visualizer. Binds "localhost" only and runs
-# unauthenticated: it can open an SSH session with in-memory switch credentials, so it is safe only
-# while caller and process owner are the same person. Dot-source it, then Start-MapperWebServer.
+# HttpListener-based local webserver for Network_Visualizer. It can open an SSH session with in-memory
+# switch credentials and hands the browser the session's encryption password, so every request
+# passes Get-MapperRequestRejection first: loopback peer only (on Windows http.sys listens on every
+# interface whatever the "localhost" prefix says), a localhost Host header, a per-launch session
+# token on every /api/* call, and a request-body cap. Dot-source it, then Start-MapperWebServer.
 
 . (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
@@ -59,17 +61,11 @@ function Write-MapperDebugLog {
     # The session's passwords, the switch login in user@host form and askpass paths never reach the log.
     $LogSecrets = @($script:MapperLogSecrets) + @($script:JunosPassword, $script:MapperConsoleSnapshotPassword, $script:MapperConsoleConfigPassword)
     $Message = @(foreach ($Line in $Message) { Protect-JunosLogLine -Text $Line -Secrets $LogSecrets -Username $script:JunosUsername })
-    # Best-effort: a full disk or a concurrent truncation must not take down the caller.
-    # -Encoding utf8 explicit, or a mixed-encoding file causes CJK mojibake in text editors.
-    try {
-        $ExistingFile = Get-Item -LiteralPath $script:DebugLogPath -ErrorAction SilentlyContinue
-        if ($ExistingFile -and $ExistingFile.Length -gt $script:DebugLogMaxBytes) {
-            "=== Mapper_Debug.log truncated at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') (exceeded $($script:DebugLogMaxBytes) bytes) ===" | Out-File -FilePath $script:DebugLogPath -Encoding utf8
-        }
-        $Stamp = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] "
-        $Stamped = foreach ($Line in $Message) { $Stamp + $Line }
-        ($Stamped -join [Environment]::NewLine) | Out-File -FilePath $script:DebugLogPath -Append -Encoding utf8
-    } catch {}
+    # Best-effort (Add-JunosLogText never throws): a full disk must not take down the caller. The
+    # shared, mutex-guarded append, because a rescan worker writes this same file concurrently.
+    $Now = Get-JunosLogTimestamp
+    $Stamped = @(foreach ($Line in $Message) { "[$Now] " + $Line })
+    Add-JunosLogText -Path $script:DebugLogPath -Lines $Stamped -MaxBytes $script:DebugLogMaxBytes -TruncateNotice "=== Mapper_Debug.log truncated at $Now (exceeded $($script:DebugLogMaxBytes) bytes) ==="
 }
 
 # Caps client-controlled text hitting the log; larger than elsewhere - JS stacks run long.
@@ -146,11 +142,204 @@ function Invoke-ClientErrorAction {
     Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = "logged" }
 }
 
+# Request-body caps. Every /api/* body is a small JSON object; save-config carries the whole
+# Configuration.json (devices, scopes, credentials envelope), so it gets more room.
+$script:MaxRequestBodyBytes = 1MB
+$script:MaxSaveConfigBodyBytes = 8MB
+
 # ContentEncoding falls back to the ANSI codepage on 5.1 when no charset is declared; decode UTF-8.
+# Reads at most -MaxBytes: a chunked body declares no length, so the cap is enforced while reading.
 function Read-WebRequestBody {
+    param($Request, [long]$MaxBytes = $script:MaxRequestBodyBytes)
+    # InvalidDataException: the dispatcher answers that type with a 413 instead of a 500.
+    if ($Request.ContentLength64 -gt $MaxBytes) { throw [System.IO.InvalidDataException]::new("Request body too large ($($Request.ContentLength64) bytes; the limit is $MaxBytes).") }
+    $Buffer = [System.IO.MemoryStream]::new()
+    try {
+        $Chunk = New-Object byte[] 65536
+        while ($true) {
+            $Read = $Request.InputStream.Read($Chunk, 0, $Chunk.Length)
+            if ($Read -le 0) { break }
+            if ($Buffer.Length + $Read -gt $MaxBytes) { throw [System.IO.InvalidDataException]::new("Request body too large (over $MaxBytes bytes).") }
+            $Buffer.Write($Chunk, 0, $Read)
+        }
+        return [System.Text.Encoding]::UTF8.GetString($Buffer.ToArray())
+    } finally {
+        $Buffer.Dispose()
+        try { $Request.InputStream.Close() } catch {}
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Request gate. Origin/Referer (Test-SameOriginRequest) only stop a browser page on another site;
+# curl sets any header it likes. So, before any route runs:
+#   - the TCP peer must be loopback. On Windows the "http://localhost:<port>/" prefix makes http.sys
+#     ROUTE by Host header, but it still listens on every interface, so a LAN host sending
+#     "Host: localhost:8787" reached /api/session-password.
+#   - the Host header must name this server on loopback (DNS-rebinding guard; http.sys checks it too).
+#   - every /api/* call must carry the per-launch session token: another OS user on the same machine
+#     (an RDS or shared jump host) IS loopback. The token reaches the browser without any viewer
+#     change: Start-MapperWebServer opens "/?psnm_launch=<token>", the server answers with an
+#     HttpOnly SameSite=Strict cookie and a redirect to "/", and the browser sends the cookie on every
+#     same-origin fetch('/api/...'). The X-PSNM-Token header is accepted too, for clients that are
+#     not a browser. The token is new each launch, so a tab from an earlier run must be reopened.
+#   - a declared body over the cap is refused before it is read.
+# ------------------------------------------------------------------------------------------------
+$script:MapperApiTokenHeader = 'X-PSNM-Token'
+$script:MapperLaunchQueryName = 'psnm_launch'
+
+function New-MapperApiToken {
+    $Bytes = New-Object byte[] 32
+    $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $Rng.GetBytes($Bytes) } finally { $Rng.Dispose() }
+    return (($Bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+# Port-qualified: cookies are not port-scoped, so two instances on one machine must not share a name.
+function Get-MapperSessionCookieName {
+    param([int]$Port)
+    return "psnm_session_$Port"
+}
+
+# Length-independent compare, so the time taken does not reveal how much of a guess was right.
+function Test-MapperTokenEqual {
+    param([AllowNull()][string]$Presented, [AllowNull()][string]$Expected)
+    if ([string]::IsNullOrEmpty($Presented) -or [string]::IsNullOrEmpty($Expected)) { return $false }
+    $Diff = $Presented.Length -bxor $Expected.Length
+    for ($i = 0; $i -lt $Expected.Length; $i++) {
+        $P = $(if ($i -lt $Presented.Length) { [int]$Presented[$i] } else { 0 })
+        $Diff = $Diff -bor ($P -bxor [int]$Expected[$i])
+    }
+    return $Diff -eq 0
+}
+
+# The value of one cookie from the raw Cookie header (HttpListener's own parser differs by runtime).
+function Get-MapperRequestCookie {
+    param($Request, [string]$Name)
+    $Header = $null
+    try { $Header = $Request.Headers['Cookie'] } catch {}
+    if ([string]::IsNullOrEmpty($Header)) { return $null }
+    foreach ($Part in ($Header -split ';')) {
+        $Pair = $Part.Trim() -split '=', 2
+        if ($Pair.Length -eq 2 -and $Pair[0].Trim() -ceq $Name) { return $Pair[1].Trim() }
+    }
+    return $null
+}
+
+# True when the request carries this launch's token, in the session cookie or the X-PSNM-Token header.
+function Test-MapperApiToken {
+    param($Request, [int]$Port, [AllowNull()][string]$ApiToken)
+    if ([string]::IsNullOrEmpty($ApiToken)) { return $false }
+    $FromHeader = $null
+    try { $FromHeader = $Request.Headers[$script:MapperApiTokenHeader] } catch {}
+    if (Test-MapperTokenEqual -Presented $FromHeader -Expected $ApiToken) { return $true }
+    return (Test-MapperTokenEqual -Presented (Get-MapperRequestCookie -Request $Request -Name (Get-MapperSessionCookieName -Port $Port)) -Expected $ApiToken)
+}
+
+# Loopback peer only: 127.0.0.0/8, ::1, and an IPv4-mapped loopback (::ffff:127.0.0.1) from a
+# dual-stack socket. A request with no readable peer address is refused.
+function Test-MapperLoopbackRequest {
     param($Request)
-    $Reader = [System.IO.StreamReader]::new($Request.InputStream, [System.Text.Encoding]::UTF8)
-    try { return $Reader.ReadToEnd() } finally { $Reader.Close() }
+    $Address = $null
+    try { $Address = $Request.RemoteEndPoint.Address } catch {}
+    if ($null -eq $Address) { return $false }
+    if ($Address -isnot [System.Net.IPAddress]) {
+        $Parsed = $null
+        if (-not [System.Net.IPAddress]::TryParse([string]$Address, [ref]$Parsed)) { return $false }
+        $Address = $Parsed
+    }
+    if ($Address.IsIPv4MappedToIPv6) { $Address = $Address.MapToIPv4() }
+    return [System.Net.IPAddress]::IsLoopback($Address)
+}
+
+# The Host header must be this server's own loopback name and port.
+function Test-MapperHostHeader {
+    param($Request, [int]$Port)
+    $HostHeader = $null
+    try { $HostHeader = $Request.Headers['Host'] } catch {}
+    if ([string]::IsNullOrEmpty($HostHeader)) { return $false }
+    $Allowed = @("localhost:$Port", "127.0.0.1:$Port", "[::1]:$Port")
+    foreach ($A in $Allowed) { if ($HostHeader.Trim() -eq $A) { return $true } }
+    return $false
+}
+
+# $null when the request may proceed to the routes, else @{ Status; Error } to send instead.
+# -ApiToken empty means the token check is off (Start-MapperWebServer -DisableApiToken).
+function Get-MapperRequestRejection {
+    param($Request, [int]$Port, [AllowNull()][string]$ApiToken)
+    if (-not (Test-MapperLoopbackRequest -Request $Request)) {
+        return @{ Status = 403; Error = 'Refused: this server only answers requests from this computer (loopback).'; Reason = 'not-loopback' }
+    }
+    if (-not (Test-MapperHostHeader -Request $Request -Port $Port)) {
+        return @{ Status = 403; Error = "Refused: unexpected Host header (expected localhost:$Port)."; Reason = 'bad-host' }
+    }
+    $Path = [string]$Request.Url.AbsolutePath
+    if ($Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) {
+        if ($ApiToken -and -not (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $ApiToken)) {
+            return @{ Status = 403; Error = 'Session token missing or stale. The token changes every time the mapper starts: reopen the viewer from the link printed in the PowerShell window.'; Reason = 'no-token' }
+        }
+        $Cap = $(if ($Path -eq '/api/save-config') { $script:MaxSaveConfigBodyBytes } else { $script:MaxRequestBodyBytes })
+        if ($Request.ContentLength64 -gt $Cap) {
+            return @{ Status = 413; Error = "Request body too large ($($Request.ContentLength64) bytes; the limit is $Cap)."; Reason = 'too-large' }
+        }
+    }
+    return $null
+}
+
+# A GET of the viewer page carrying "?psnm_launch=<this launch's token>": answer with the session
+# cookie and a redirect to the same path without the query, so the token leaves the address bar.
+# Returns $true when it handled the request.
+function Invoke-MapperLaunchRedirect {
+    param($Request, $Response, [int]$Port, [AllowNull()][string]$ApiToken)
+    if ([string]::IsNullOrEmpty($ApiToken) -or $Request.HttpMethod -ne 'GET') { return $false }
+    $Presented = Get-QueryParam -Query $Request.Url.Query -Name $script:MapperLaunchQueryName
+    if ($null -eq $Presented) { return $false }
+    $Path = [string]$Request.Url.AbsolutePath
+    if ($Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if (-not (Test-MapperTokenEqual -Presented $Presented -Expected $ApiToken)) { return $false }
+    $Response.Headers.Add('Set-Cookie', "$(Get-MapperSessionCookieName -Port $Port)=$ApiToken; Path=/; HttpOnly; SameSite=Strict")
+    $Response.Headers.Add('Cache-Control', 'no-store')
+    # Always "/": echoing the request path would make "//other.host" an open redirect.
+    $Response.Headers.Add('Location', '/')
+    Send-WebResponse -Response $Response -StatusCode 302 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Redirecting'))
+    return $true
+}
+
+# The viewer page itself, as opposed to its static assets.
+function Test-MapperEntryPagePath {
+    param([string]$AbsolutePath)
+    return ($AbsolutePath -eq '/' -or $AbsolutePath -eq '/index.html' -or $AbsolutePath -eq '/Network_Visualizer.html')
+}
+
+# The viewer page opened without this launch's cookie (a bookmark, a tab left from an earlier run, a
+# typed URL): every API call would fail with a bare "HTTP 403", so say what to do instead.
+function Send-MapperTokenRequiredPage {
+    param($Response)
+    $Html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>PS_NetworkMapper - open the launch link</title></head>' +
+        '<body style="font-family:sans-serif;max-width:40em;margin:3em auto;line-height:1.5">' +
+        '<h1>Open the viewer from the PowerShell window</h1>' +
+        '<p>This page was opened without the session link. For safety the mapper makes a new link every time it starts, ' +
+        'and only that link unlocks the viewer.</p>' +
+        '<p>Copy the <code>http://localhost:...?psnm_launch=...</code> address printed in the PowerShell window that is ' +
+        'running Start-NetworkMapper.ps1 and open it in this browser.</p></body></html>'
+    $Response.Headers.Add('Cache-Control', 'no-store')
+    Send-WebResponse -Response $Response -StatusCode 403 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Html)) -ContentType 'text/html; charset=utf-8'
+}
+
+# Rejections are logged, but at most once a minute per reason: a LAN scanner hitting the port must
+# not fill Mapper_Debug.log.
+$script:MapperRejectionLogged = @{}
+function Write-MapperRejectionLog {
+    param($Request, [hashtable]$Rejection)
+    $Now = Get-Date
+    $Last = $script:MapperRejectionLogged[$Rejection.Reason]
+    if ($Last -and ($Now - $Last).TotalSeconds -lt 60) { return }
+    $script:MapperRejectionLogged[$Rejection.Reason] = $Now
+    $Peer = '?'
+    try { $Peer = [string]$Request.RemoteEndPoint.Address } catch {}
+    $HostText = ''
+    try { $HostText = ConvertTo-SafeLogField -Text ([string]$Request.Headers['Host']) -MaxLength 200 } catch {}
+    $PathText = ConvertTo-SafeLogField -Text ([string]$Request.Url.AbsolutePath) -MaxLength 200
+    Write-MapperDebugLog "REQUEST REFUSED [$($Rejection.Reason)] $($Request.HttpMethod) $PathText from $Peer (Host: $HostText) -> $($Rejection.Status) (further refusals for this reason are not logged for 60s)"
 }
 
 # [System.Web.HttpUtility] isn't reliably present on both target runtimes; WebUtility is.
@@ -746,14 +935,14 @@ function Invoke-ScanNetworkStatusAction {
 function Invoke-GetConfigAction {
     param($Response, [string]$ConfigPath)
 
-    if (-not (Test-Path $ConfigPath)) {
+    if (-not (Test-Path -LiteralPath $ConfigPath)) {
         Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No configuration file yet" }
         return
     }
 
     try {
         # -Encoding UTF8 explicit, or 5.1 reads a BOM-less UTF-8 file as ANSI and mangles non-ASCII.
-        $Raw = Get-Content $ConfigPath -Raw -Encoding UTF8
+        $Raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
         Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Raw)) -ContentType "application/json; charset=utf-8"
     } catch {
         if ($script:WebResponseStarted) {
@@ -779,7 +968,7 @@ function Invoke-GetSessionPasswordAction {
 function Invoke-GetSnapshotsAction {
     param($Response, [string]$SnapshotDir)
 
-    if (-not (Test-Path $SnapshotDir)) {
+    if (-not (Test-Path -LiteralPath $SnapshotDir)) {
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ snapshots = @() }
         return
     }
@@ -1275,6 +1464,60 @@ function Invoke-MapperConsolePoll {
 }
 
 # Starts the listener, opens a browser, then serves one request at a time until Ctrl+C.
+# How long shutdown waits for in-flight pipelines (and then each runspace pool) before abandoning them.
+$script:ShutdownStopSeconds = 5
+
+# BeginStop() on every pipeline at once, then ONE bounded wait shared by all of them, then
+# EndStop()+Dispose() for those that finished. Returns how many were abandoned still stopping.
+# Never calls the synchronous Stop(): it blocks on an uninterruptible native wait (a worker's
+# WaitForExit), sequentially per pipeline, which turned Ctrl+C into minutes of hang.
+function Stop-MapperPipelinesBounded {
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Pipelines, [double]$TimeoutSeconds = 5)
+    $Entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($PS in @($Pipelines)) {
+        if ($null -eq $PS) { continue }
+        try {
+            $Entries.Add([PSCustomObject]@{ PS = $PS; Async = $PS.BeginStop($null, $null) })
+        } catch {
+            # Already stopped/disposed, or never started: nothing to wait for.
+            try { $PS.Dispose() } catch {}
+        }
+    }
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $Leaked = 0
+    foreach ($Entry in $Entries) {
+        $RemainingMs = [int][math]::Max(0, ($TimeoutSeconds * 1000) - $Clock.ElapsedMilliseconds)
+        $Done = $Entry.Async.IsCompleted
+        if (-not $Done) { try { $Done = $Entry.Async.AsyncWaitHandle.WaitOne($RemainingMs) } catch { $Done = $false } }
+        if ($Done) {
+            try { $Entry.PS.EndStop($Entry.Async) } catch {}
+            try { $Entry.PS.Dispose() } catch {}
+        } else {
+            $Leaked++
+        }
+    }
+    if ($Leaked -gt 0) {
+        Write-MapperDebugLog "SHUTDOWN: abandoned $Leaked pipeline(s) still stopping after $($TimeoutSeconds)s - Dispose() would have blocked on them."
+    }
+    return $Leaked
+}
+
+# Close() blocks on a wedged runspace as long as Stop() does, so close asynchronously and give up
+# after the bounded wait.
+function Close-MapperRunspacePoolBounded {
+    param($Pool, [double]$TimeoutSeconds = 5, [string]$Name = 'pool')
+    if ($null -eq $Pool) { return }
+    $Handle = $Pool.BeginClose($null, $null)
+    $Done = $Handle.IsCompleted
+    if (-not $Done -and $TimeoutSeconds -gt 0) { $Done = $Handle.AsyncWaitHandle.WaitOne([int]($TimeoutSeconds * 1000)) }
+    if ($Done) {
+        try { $Pool.EndClose($Handle) } catch {}
+        $Pool.Dispose()
+    } else {
+        Write-MapperDebugLog "SHUTDOWN: $Name still closing - abandoned rather than blocking on Close()."
+    }
+}
+
 function Start-MapperWebServer {
     param(
         # Makes Invoke-SaveConfigAction write plaintext Configuration.json.
@@ -1314,12 +1557,17 @@ function Start-MapperWebServer {
         # there is no HTTP route. -ChangeLogDir holds the append-only changes.jsonl audit log.
         [switch]$EnableChanges,
         [AllowNull()][AllowEmptyString()][string]$ChangeLogDir,
-        [switch]$NoBrowser
+        [switch]$NoBrowser,
+        # Turns the per-launch session token off (loopback, Host and body-size checks stay on). An
+        # escape hatch only: without the token any local account can call /api/session-password.
+        [switch]$DisableApiToken
     )
 
     # Must precede anything that can fail: Write-MapperDebugLog is a no-op until this is set.
     $script:DebugLogPath = $DebugLogPath
-    $script:MapperLogSecrets = @($JunosPassword, $EncryptionPassword, $SnapshotPassword) | Where-Object { $_ }
+    $script:MapperApiToken = $(if ($DisableApiToken) { $null } else { New-MapperApiToken })
+    # The token is a credential too: scrub it should it ever reach a log line.
+    $script:MapperLogSecrets = @($JunosPassword, $EncryptionPassword, $SnapshotPassword, $script:MapperApiToken) | Where-Object { $_ }
     $script:JunosUsername = $JunosUsername
 
     $Listener = [System.Net.HttpListener]::new()
@@ -1375,14 +1623,23 @@ function Start-MapperWebServer {
     # The SSH launch must reuse the engine running this process - see Get-PowerShellEnginePath.
     $PowerShellExePath = Get-PowerShellEnginePath
 
+    # The launch URL carries this run's token once; the server swaps it for a session cookie.
+    $LaunchUrl = $(if ($script:MapperApiToken) { "$($Prefix)?$($script:MapperLaunchQueryName)=$($script:MapperApiToken)" } else { $Prefix })
     Write-Host "`nWeb UI listening on $Prefix (localhost only - Ctrl+C to stop)" -ForegroundColor Cyan
+    if ($script:MapperApiToken) {
+        Write-Host "Viewer link for this session (new every launch; open it to reconnect a browser):" -ForegroundColor Cyan
+        Write-Host "  $LaunchUrl" -ForegroundColor Cyan
+    } else {
+        Write-MapperDebugLog "API TOKEN DISABLED (-DisableApiToken): any local account can call the API"
+        Write-Warning "-DisableApiToken: the session token is off, so any account on this computer can call the API."
+    }
     # Guarded: an unguarded throw would leave the listener bound with the accept loop never entered.
     try {
-        if (-not $NoBrowser) { Start-Process $Prefix }
+        if (-not $NoBrowser) { Start-Process $LaunchUrl }
     } catch {
         Write-MapperDebugLog "BROWSER LAUNCH FAILED [$Prefix] $_"
         Write-Host "Could not open a browser automatically ($_)." -ForegroundColor Yellow
-        Write-Host "The server is running - open $Prefix manually." -ForegroundColor Yellow
+        Write-Host "The server is running - open the viewer link above manually." -ForegroundColor Yellow
     }
 
     # Keyboard commands for the AI diagnostics export. Checked once: without a pollable console
@@ -1452,7 +1709,17 @@ function Start-MapperWebServer {
             $RequestStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
             try {
-                if ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/connect") {
+                # Before any route: loopback peer, Host header, session token on /api/*, body cap.
+                $Rejection = Get-MapperRequestRejection -Request $Request -Port $Port -ApiToken $script:MapperApiToken
+                if ($Rejection) {
+                    Write-MapperRejectionLog -Request $Request -Rejection $Rejection
+                    Send-WebJson -Response $Response -StatusCode $Rejection.Status -Object @{ error = $Rejection.Error; reason = $Rejection.Error }
+                } elseif (Invoke-MapperLaunchRedirect -Request $Request -Response $Response -Port $Port -ApiToken $script:MapperApiToken) {
+                    # Answered: session cookie set, redirected to "/".
+                } elseif ($script:MapperApiToken -and $Request.HttpMethod -eq "GET" -and (Test-MapperEntryPagePath -AbsolutePath $Request.Url.AbsolutePath) -and
+                          -not (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $script:MapperApiToken)) {
+                    Send-MapperTokenRequiredPage -Response $Response
+                } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/connect") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
                     } else {
@@ -1536,7 +1803,7 @@ function Start-MapperWebServer {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
                     } else {
-                        $Body = Read-WebRequestBody -Request $Request
+                        $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxSaveConfigBodyBytes
                         Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -NoEncryption:$NoEncryption
                     }
                 } elseif ($SingleFileVisualizerPath) {
@@ -1548,6 +1815,10 @@ function Start-MapperWebServer {
                 # A disconnect after the body started is a client event; a 500 would just throw again.
                 if ($script:WebResponseStarted) {
                     Write-MapperDebugLog "REQUEST ABORTED [$($Request.HttpMethod) $($Request.Url.AbsolutePath)] Client disconnected mid-response: $_"
+                } elseif ($_.Exception -is [System.IO.InvalidDataException]) {
+                    # Read-WebRequestBody's cap, hit by a chunked body that declared no length.
+                    Write-MapperRejectionLog -Request $Request -Rejection @{ Reason = 'too-large'; Status = 413 }
+                    try { Send-WebJson -Response $Response -StatusCode 413 -Object @{ error = $_.Exception.Message; reason = $_.Exception.Message } } catch {}
                 } else {
                     Write-MapperDebugLog "UNHANDLED REQUEST ERROR [$($Request.HttpMethod) $($Request.Url.AbsolutePath)] [$($_.Exception.GetBaseException().GetType().FullName)] $_`nStackTrace: $($_.ScriptStackTrace)"
                     try { Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Server error: $_" } } catch {}
@@ -1574,48 +1845,51 @@ function Start-MapperWebServer {
         # FIRST statement in the finally: Ctrl+C raises a PipelineStoppedException the catch above
         # doesn't intercept, so neither SERVER FATAL nor ACCEPT LOOP EXITED is written on the most
         # common exit. Raw .NET because Ctrl+C breaks pipeline OUTPUT - log to a file, never a stream.
+        # Add-JunosLogText writes straight to the file and emits nothing, so it is safe here.
         try {
             if ($script:DebugLogPath) {
-                [System.IO.File]::AppendAllText(
-                    $script:DebugLogPath,
-                    "[$([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss'))] SERVER SHUTDOWN (IsListening=$($Listener.IsListening))`r`n",
-                    [System.Text.Encoding]::UTF8)
+                Add-JunosLogText -Path $script:DebugLogPath -Lines @("[$(Get-JunosLogTimestamp)] SERVER SHUTDOWN (IsListening=$($Listener.IsListening))")
             }
         } catch {}
 
         # Independently try/catch'd: one unrelated resource throwing must not leak the rest.
         try { $Listener.Stop() } catch { Write-MapperDebugLog "SHUTDOWN ERROR [Listener.Stop] $_" }
         try { $Listener.Close() } catch { Write-MapperDebugLog "SHUTDOWN ERROR [Listener.Close] $_" }
+        # Ctrl+C must not hang. PowerShell.Stop() is synchronous and cannot interrupt a worker parked in
+        # $Process.WaitForExit(120000) - only the ssh.exe exiting ends that wait - so the rescans' ssh
+        # processes are killed FIRST, then every pipeline gets BeginStop() and one bounded wait between
+        # them, the way FleetCrawl's PendingDisposal does. Whatever has not stopped is abandoned: the
+        # process is exiting anyway, and Dispose()/Close() would block exactly as long as Stop() did.
+        $StopList = [System.Collections.Generic.List[object]]::new()
         try {
             # .Collected: PS is already disposed, and the reap could hit an unrelated ssh.exe.
             if ($script:PendingScan -and -not $script:PendingScan.Collected) {
-                try { $script:PendingScan.PS.Stop() } catch {}
-                $script:PendingScan.PS.Dispose()
                 # Same ssh.exe grandchild leak as the other rescan cleanup points.
                 Stop-JunosOrphanProcessesLocal -TargetIP $script:PendingScan.IP -SinceTime $script:PendingScan.StartTime.AddSeconds(-2) -DebugLogPath $script:DebugLogPath
+                $StopList.Add($script:PendingScan.PS)
             }
         } catch { Write-MapperDebugLog "SHUTDOWN ERROR [PendingScan cleanup] $_" }
         try {
             foreach ($Orphan in $script:OrphanedScans) {
-                try { $Orphan.PS.Stop() } catch {}
-                $Orphan.PS.Dispose()
-                Stop-JunosOrphanProcessesLocal -TargetIP $Orphan.IP -SinceTime $Orphan.StartTime.AddSeconds(-2) -DebugLogPath $script:DebugLogPath
+                try { Stop-JunosOrphanProcessesLocal -TargetIP $Orphan.IP -SinceTime $Orphan.StartTime.AddSeconds(-2) -DebugLogPath $script:DebugLogPath } catch {}
+                $StopList.Add($Orphan.PS)
             }
         } catch { Write-MapperDebugLog "SHUTDOWN ERROR [OrphanedScans cleanup] $_" }
         try {
-            if ($script:PendingScanNetwork -and -not $script:PendingScanNetwork.Collected) {
-                try { $script:PendingScanNetwork.PS.Stop() } catch {}
-                try { $script:PendingScanNetwork.PS.Dispose() } catch {}
-                try { $script:PendingScanNetwork.Runspace.Dispose() } catch {}
-            }
+            if ($script:PendingScanNetwork -and -not $script:PendingScanNetwork.Collected) { $StopList.Add($script:PendingScanNetwork.PS) }
         } catch { Write-MapperDebugLog "SHUTDOWN ERROR [PendingScanNetwork cleanup] $_" }
-        try { $script:RescanPool.Close(); $script:RescanPool.Dispose() } catch { Write-MapperDebugLog "SHUTDOWN ERROR [RescanPool cleanup] $_" }
         try {
-            if ($script:PendingPing -and -not $script:PendingPing.Collected) { try { $script:PendingPing.PS.Stop() } catch {}; $script:PendingPing.PS.Dispose() }
-        } catch { Write-MapperDebugLog "SHUTDOWN ERROR [PendingPing cleanup] $_" }
+            if ($script:PendingPing -and -not $script:PendingPing.Collected) { $StopList.Add($script:PendingPing.PS) }
+            foreach ($Orphan in $script:OrphanedPings) { $StopList.Add($Orphan.PS) }
+        } catch { Write-MapperDebugLog "SHUTDOWN ERROR [ping cleanup] $_" }
+        $AbandonedPipelines = 0
+        try { $AbandonedPipelines = Stop-MapperPipelinesBounded -Pipelines $StopList.ToArray() -TimeoutSeconds $script:ShutdownStopSeconds } catch { Write-MapperDebugLog "SHUTDOWN ERROR [pipeline stop] $_" }
         try {
-            foreach ($Orphan in $script:OrphanedPings) { try { $Orphan.PS.Stop() } catch {}; $Orphan.PS.Dispose() }
-        } catch { Write-MapperDebugLog "SHUTDOWN ERROR [OrphanedPings cleanup] $_" }
-        try { $script:PingPool.Close(); $script:PingPool.Dispose() } catch { Write-MapperDebugLog "SHUTDOWN ERROR [PingPool cleanup] $_" }
+            if ($script:PendingScanNetwork -and -not $script:PendingScanNetwork.Collected -and $AbandonedPipelines -eq 0) { $script:PendingScanNetwork.Runspace.Dispose() }
+        } catch { Write-MapperDebugLog "SHUTDOWN ERROR [PendingScanNetwork runspace] $_" }
+        # No wait when a pipeline was abandoned: the wedged runspace is exactly what Close() awaits.
+        $PoolWait = $(if ($AbandonedPipelines -gt 0) { 0 } else { $script:ShutdownStopSeconds })
+        try { Close-MapperRunspacePoolBounded -Pool $script:RescanPool -TimeoutSeconds $PoolWait -Name 'RescanPool' } catch { Write-MapperDebugLog "SHUTDOWN ERROR [RescanPool cleanup] $_" }
+        try { Close-MapperRunspacePoolBounded -Pool $script:PingPool -TimeoutSeconds $PoolWait -Name 'PingPool' } catch { Write-MapperDebugLog "SHUTDOWN ERROR [PingPool cleanup] $_" }
     }
 }

@@ -92,7 +92,9 @@ cd PS_NetworkMapper
 .\Start-NetworkMapper.ps1 -SwitchIP 192.0.2.1
 ```
 
-The first run prompts for an encryption password, then opens `http://localhost:8787`. Two things go
+The first run prompts for an encryption password (twice, since a typo cannot be recovered), then opens the
+viewer through a one-time launch link (`http://localhost:8787/?psnm_launch=...`, also printed in the
+console; it changes every start, so reopen it from there after a restart). Two things go
 in the **Settings** tab before your first crawl, and both are then saved — encrypted — for next time:
 
 1. **Your Juniper login.** Yours, not a shared one; see [accountability](#you-supply-your-own-credentials--there-is-no-shared-account).
@@ -682,7 +684,9 @@ previously killed run left behind, age-gated at 4 hours so a concurrent session'
 | Scope entries validated as dotted IPv4 prefixes with in-range octets | On save, in the browser and again server-side — a typo'd prefix would otherwise silently fence nothing |
 | Username validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$` | At save time *and* again at the single `ssh.exe` argument builder every caller funnels through |
 | Target IP validated as four 0–255 octets | Same choke point — closes command injection even for values that bypassed the save-time check |
-| Web server bound to `localhost` only | `HttpListener` prefix |
+| Web server answers loopback peers only, with a `localhost` Host header | Checked per request: on Windows the `localhost` prefix alone still listens on every interface |
+| Per-launch session token on every API call | The launch link swaps it for an `HttpOnly; SameSite=Strict` cookie; keeps other local accounts out |
+| Request bodies capped (1 MB; 8 MB for save-config) | Refused with 413 before they are read |
 | Same-origin check on every API call, failing closed when `Origin` and `Referer` are both absent | Guards against DNS rebinding and drive-by requests from other pages |
 | Static file serving scoped to the visualizer path alone | `lib/*.ps1` and the debug logs are never served; snapshots come only from the path-confined `/api/snapshot` |
 | Snapshot names matched against an anchored pattern *and* path-confined to `Network_Maps/` | Blocks traversal via the snapshot API |
@@ -707,10 +711,10 @@ without a config-management system.
   isn't SSH to a switch you named, and the tile requests disclose roughly where your fleet is to a
   third party. Everything else — Leaflet, vis-network, the OUI database — is vendored locally. Stay off
   the Map tab, or point `web-src/map.js`'s `L.tileLayer` at an internal tile server and rebuild.
-- The local web server is **unauthenticated**. It binds localhost and checks origins, but anything
-  running as your user on your machine can reach it, and it holds switch credentials in memory. It is
-  safe only while the person at the keyboard and the process owner are the same person. Stop it when
-  you're done.
+- The local web server's only credential is the per-launch session token. It answers loopback only,
+  checks origins and needs the token, but anything running as your user can read the token from the
+  console or the browser, and the server holds switch credentials in memory. It is safe only while the
+  person at the keyboard and the process owner are the same person. Stop it when you're done.
 - **No TLS on localhost.** Traffic between your browser and the server is plaintext loopback.
 - **The encryption password lives in browser memory** for the life of the tab, and in the PowerShell
   process for the life of the session.

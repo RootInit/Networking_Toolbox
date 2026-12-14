@@ -1463,7 +1463,7 @@ function Get-LogAnonReadme {
     $Lines = [System.Collections.Generic.List[string]]::new()
     $Lines.Add('PS_NetworkMapper - anonymized log export')
     $Lines.Add('========================================')
-    $Lines.Add("Created (UTC): $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'))")
+    $Lines.Add("Created (UTC): $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))")
     $Lines.Add("Files: $(@($Entries).Count)   Seeded from snapshot: $($Info.Seeded)   MAC vendor (OUI) kept: $($Info.KeepOui)   VLAN names anonymized: $($Info.AnonymizeVlanNames)")
     $Lines.Add('')
     $Lines.Add('Pseudonyms are consistent: the same real value is the same token in every file of this export,')
@@ -1677,7 +1677,7 @@ function Invoke-LogAnonymizerExport {
         Write-Host 'Exporting anyway (-Force). REVIEW THE OUTPUT BEFORE SHARING IT.' -ForegroundColor Red
     }
 
-    $Stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $Stamp = [DateTime]::Now.ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
     $OutDir = Join-Path $ProjectRoot 'AnonymizedLogs'
     $AsZip = $true
     if ($OutFile) {

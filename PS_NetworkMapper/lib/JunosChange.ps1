@@ -163,7 +163,7 @@ function New-JunosChangeId {
     $Bytes = New-Object byte[] 2
     $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try { $Rng.GetBytes($Bytes) } finally { $Rng.Dispose() }
-    return ('{0}-{1:x2}{2:x2}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Bytes[0], $Bytes[1])
+    return ('{0}-{1:x2}{2:x2}' -f ([DateTime]::Now.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)), $Bytes[0], $Bytes[1])
 }
 
 # ------------------------------------------------------------------------------------------------
@@ -272,7 +272,7 @@ function Add-JunosChangeEntry {
             Purpose = $Purpose.Trim(); Commands = [string[]]@($Command | ForEach-Object { ([string]$_).Trim() })
             ConfigLines = [string[]]$Config.ToArray(); OpLines = [string[]]$Op.ToArray()
             Rollback = $(if ($Rollback) { $Rollback.Trim() } else { $null }); ConfirmMinutes = $Confirm
-            StagedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            StagedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
         }
         $Store.NextEntry++
         $Store.Entries.Add($E)
@@ -797,7 +797,7 @@ function Invoke-JunosChangeDevice {
                         & $Record $St $Res
                         $R.Committed = $true
                         $CommitDoneUtc = [DateTime]::UtcNow
-                        if ($Plan.ConfirmMinutes -gt 0) { $R.AutoRollbackAt = (Get-Date).AddMinutes($Plan.ConfirmMinutes).ToString('yyyy-MM-dd HH:mm:ss') }
+                        if ($Plan.ConfirmMinutes -gt 0) { $R.AutoRollbackAt = (Get-Date).AddMinutes($Plan.ConfirmMinutes).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) }
                         break
                     }
                     if ($Res.Ok) { $Res.Ok = $false; $Res.Errors = @($Res.Errors) + 'commit did not report "commit complete"' }
@@ -806,7 +806,7 @@ function Invoke-JunosChangeDevice {
                     $Hung = $Res.TimedOut -or $Res.Eof
                     if (-not $Hung) { & $Abandon }
                     Close-JunosCliSession -Session $Cli; $Cli = $null
-                    if ($Plan.ConfirmMinutes -gt 0) { $R.AutoRollbackAt = (Get-Date).AddMinutes($Plan.ConfirmMinutes).ToString('yyyy-MM-dd HH:mm:ss') }
+                    if ($Plan.ConfirmMinutes -gt 0) { $R.AutoRollbackAt = (Get-Date).AddMinutes($Plan.ConfirmMinutes).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) }
                     # Never "nothing was committed" without looking: ask the switch.
                     $V = & $VerifyCommit
                     if ($V.State -eq 'committed') {
@@ -1084,7 +1084,7 @@ function Invoke-JunosChangeConsoleCommand {
             Write-Host "Newest $($Rows.Count) change-log entr$(if ($Rows.Count -eq 1) { 'y' } else { 'ies' }) ($Path):" -ForegroundColor Cyan
             foreach ($Row in $Rows) {
                 $When = $Row.timestamp
-                if ($When -is [datetime]) { $When = $When.ToString('yyyy-MM-dd HH:mm:ss') } else { $When = ([string]$When).Replace('T', ' '); $When = $When.Substring(0, [math]::Min(19, $When.Length)) }
+                if ($When -is [datetime]) { $When = $When.ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) } else { $When = ([string]$When).Replace('T', ' '); $When = $When.Substring(0, [math]::Min(19, $When.Length)) }
                 Write-Host ("  {0}  {1}  {2,-24} {3,-30} {4}" -f $When, $Row.changeId, "$($Row.device.name)", $Row.status, (@($Row.purposes) -join ' / '))
                 if ($Row.note) { Write-Host "      $($Row.note)" -ForegroundColor DarkGray }
             }

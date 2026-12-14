@@ -117,9 +117,20 @@ $Artifact = Join-Path (Join-Path $ProjectRoot 'lib') 'Network_Visualizer.html'
 $WebSrcDir = Join-Path $ProjectRoot 'web-src'
 if ((Test-Path -LiteralPath $Artifact) -and (Test-Path -LiteralPath $WebSrcDir)) {
     $ArtifactTime = (Get-Item -LiteralPath $Artifact).LastWriteTimeUtc
-    # Only the inlined sources matter: tools/ and test/ are not part of the bundle.
-    $Newer = @(Get-ChildItem -LiteralPath $WebSrcDir -Filter '*.js' -File |
-        Where-Object { $_.LastWriteTimeUtc -gt $ArtifactTime })
+    # Only the inlined sources matter: index.html itself (the build inlines into it), the top-level
+    # *.js, and every local script/stylesheet index.html references (vendor/ included). tools/ and
+    # test/ are not part of the bundle.
+    $Inlined = @(Get-ChildItem -LiteralPath $WebSrcDir -Filter '*.js' -File)
+    $IndexHtml = Join-Path $WebSrcDir 'index.html'
+    if (Test-Path -LiteralPath $IndexHtml) {
+        $Inlined += @(Get-Item -LiteralPath $IndexHtml)
+        $IndexText = [System.IO.File]::ReadAllText($IndexHtml)
+        foreach ($Ref in [regex]::Matches($IndexText, '(?i)(?:src|href)\s*=\s*["'']([^"'':?#]+\.(?:js|css))["'']')) {
+            $RefPath = Join-Path $WebSrcDir ($Ref.Groups[1].Value -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+            if (Test-Path -LiteralPath $RefPath -PathType Leaf) { $Inlined += @(Get-Item -LiteralPath $RefPath) }
+        }
+    }
+    $Newer = @($Inlined | Where-Object { $_.LastWriteTimeUtc -gt $ArtifactTime } | Sort-Object FullName -Unique)
     if ($Newer.Count -gt 0) {
         $BuildCheck = 'stale'
         Write-Host ''

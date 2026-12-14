@@ -24,16 +24,19 @@ param(
     [int[]]$ConfigKiB = @(0, 40, 120),
     [int]$Runs = 3,
     [string]$LibPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'lib'),
-    # Serialize with -Compress instead of the shipped pretty-printer, to price the alternative.
-    [switch]$CompressJson
+    # Serialize with the old pretty-printer instead of the shipped -Compress (FleetCrawl.ps1's
+    # Write-TopologyOutputLocal), to price what -Compress saved.
+    [switch]$PrettyJson
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $LibPath 'FileHelpers.ps1')
 . (Join-Path $LibPath 'TopologyCrypto.ps1')
+# Protect-JunosSensitiveFileAcl: the shipped plaintext branch hardens the file's ACL before writing.
+. (Join-Path $LibPath 'SshHelpers.ps1')
 
 $OutDir = Join-Path ([System.IO.Path]::GetTempPath()) 'pnm-writepath-bench'
-if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
+if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 
 # ---------------------------------------------------------------- synthetic topology
 
@@ -167,7 +170,7 @@ Emit ("PSVersion      : {0} ({1})" -f $PSVersionTable.PSVersion, $PSVersionTable
 Emit ("Host           : {0}  {1} logical CPUs" -f $env:COMPUTERNAME, $env:NUMBER_OF_PROCESSORS)
 Emit ("Topology       : {0} devices x {1} ports" -f $Devices, $PortsPerDevice)
 Emit ("Runs per case  : {0} (plus one discarded warmup)" -f $Runs)
-Emit ("Serializer     : {0}" -f $(if ($CompressJson) { 'ConvertTo-Json -Depth 100 -Compress' } else { 'ConvertTo-Json -Depth 100 (shipped)' }))
+Emit ("Serializer     : {0}" -f $(if ($PrettyJson) { 'ConvertTo-Json -Depth 100 (pretty, NOT shipped - comparison only)' } else { 'ConvertTo-Json -Depth 100 -Compress (shipped)' }))
 Emit ""
 
 $Salt = New-Object byte[] 16
@@ -200,7 +203,7 @@ foreach ($Kib in $ConfigKiB) {
 
     $Wrap = @{ Topology = $Topology; ScanTimestamp = '2026-09-13T00:00:00Z' }
     # Warmup, discarded - same serializer as the timed runs, so JIT and GC state match.
-    if ($CompressJson) { $null = $Wrap | ConvertTo-Json -Depth 100 -Compress } else { $null = $Wrap | ConvertTo-Json -Depth 100 }
+    if ($PrettyJson) { $null = $Wrap | ConvertTo-Json -Depth 100 } else { $null = $Wrap | ConvertTo-Json -Depth 100 -Compress }
 
     for ($run = 1; $run -le $Runs; $run++) {
         [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
@@ -208,10 +211,10 @@ foreach ($Kib in $ConfigKiB) {
 
         # Only the serializer under test runs. Measuring both would leave the unused string live
         # across the whole write, inflating peak working set by its full size.
-        $Serialize = if ($CompressJson) {
-            Measure-Stage 'ConvertTo-Json -Depth 100 -Compress' { $Wrap | ConvertTo-Json -Depth 100 -Compress }
+        $Serialize = if ($PrettyJson) {
+            Measure-Stage 'ConvertTo-Json -Depth 100 (pretty)' { $Wrap | ConvertTo-Json -Depth 100 }
         } else {
-            Measure-Stage 'ConvertTo-Json -Depth 100' { $Wrap | ConvertTo-Json -Depth 100 }
+            Measure-Stage 'ConvertTo-Json -Depth 100 -Compress' { $Wrap | ConvertTo-Json -Depth 100 -Compress }
         }
         $Json = $Serialize.Result
 
@@ -222,8 +225,13 @@ foreach ($Kib in $ConfigKiB) {
 
         $PlainPath = Join-Path $OutDir 'plain.json'
         $EncPath   = Join-Path $OutDir 'enc.json'
-        $WritePlain = Measure-Stage 'Out-File plaintext' { $Json | Out-File -FilePath $PlainPath -Encoding utf8; (Get-Item $PlainPath).Length }
-        $WriteEnc   = Measure-Stage 'Out-File envelope'  { $Env5.Result | Out-File -FilePath $EncPath -Encoding utf8; (Get-Item $EncPath).Length }
+        # As shipped: touch the file empty and harden its ACL BEFORE the plaintext lands, then write.
+        $WritePlain = Measure-Stage 'touch+ACL+Out-File plaintext' {
+            [System.IO.File]::WriteAllText($PlainPath, '')
+            Protect-JunosSensitiveFileAcl -Path $PlainPath
+            $Json | Out-File -LiteralPath $PlainPath -Encoding utf8; (Get-Item -LiteralPath $PlainPath).Length
+        }
+        $WriteEnc   = Measure-Stage 'Out-File envelope'  { $Env5.Result | Out-File -LiteralPath $EncPath -Encoding utf8; (Get-Item -LiteralPath $EncPath).Length }
 
         $DestPath = Join-Path $OutDir 'dest.json'
         $Move = Measure-Stage 'Move-FileAtomic' { Move-FileAtomic -SourcePath $EncPath -DestinationPath $DestPath; $true }

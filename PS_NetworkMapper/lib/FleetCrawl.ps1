@@ -30,9 +30,8 @@ function Stop-JunosOrphanProcessesLocal {
     param([Parameter(Mandatory=$true)][string]$TargetIP, [Parameter(Mandatory=$true)][datetime]$SinceTime, [string]$DebugLogPath)
     function Write-OrphanCleanupLogLocal {
         param([string]$Message)
-        if ($DebugLogPath) {
-            try { "[$(Get-Date -Format 'HH:mm:ss')] $Message" | Out-File -FilePath $DebugLogPath -Append -Encoding utf8 } catch {}
-        }
+        # The shared, mutex-guarded append (SshHelpers.ps1): workers write this log at the same time.
+        if ($DebugLogPath) { Add-JunosLogText -Path $DebugLogPath -Lines @("[$(Get-JunosLogTimestamp -Format 'HH:mm:ss')] $Message") }
     }
     try {
         # Anchored on the "$Username@$TargetIP" token: "*10.1.1.5*" would also match 10.1.1.50-59.
@@ -126,11 +125,11 @@ function Invoke-FleetCrawl {
         if ($DebugLogPath) {
             # Worker error/warning streams are relayed verbatim, so scrub the credentials here.
             $Message = Protect-JunosLogLine -Text $Message -Secrets @($Password) -Username $Username
-            try { "[$(Get-Date -Format 'HH:mm:ss')] $Message" | Out-File -FilePath $DebugLogPath -Append -Encoding utf8 } catch {}
+            # Shared, mutex-guarded append (SshHelpers.ps1): every worker writes this file concurrently.
+            Add-JunosLogText -Path $DebugLogPath -Lines @("[$(Get-JunosLogTimestamp -Format 'HH:mm:ss')] $Message")
         }
     }
-    # -Encoding utf8 required: 5.1's Out-File default is UTF-16LE with a BOM.
-    if ($DebugLogPath) { try { "=== Fleet Crawl Debug Log - $(Get-Date) ===" | Out-File -FilePath $DebugLogPath -Force -Encoding utf8 } catch {} }
+    if ($DebugLogPath) { Add-JunosLogText -Path $DebugLogPath -Overwrite -Lines @("=== Fleet Crawl Debug Log - $(Get-JunosLogTimestamp) ===") }
 
     # Single write path for init/periodic/final writes so encryption is wired in once.
     function Write-TopologyOutputLocal {
@@ -144,13 +143,13 @@ function Invoke-FleetCrawl {
         $PlainJson = @{ Topology = $Topology; ScanTimestamp = $ScanTimestampIso } | ConvertTo-Json -Depth 100 -Compress
         if ($Encrypted) {
             $Envelope = Protect-TopologyPayload -PlainJson $PlainJson -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations $Iterations
-            $Envelope | ConvertTo-Json -Depth 5 | Out-File -FilePath $Path -Encoding utf8
+            $Envelope | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $Path -Encoding utf8
         } else {
             # An unencrypted snapshot holds every device's unredacted config, so touch the file empty
             # and harden its ACL BEFORE the plaintext lands.
             [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Path), "")
             Protect-JunosSensitiveFileAcl -Path $Path
-            $PlainJson | Out-File -FilePath $Path -Encoding utf8
+            $PlainJson | Out-File -LiteralPath $Path -Encoding utf8
         }
     }
 
@@ -210,7 +209,9 @@ function Invoke-FleetCrawl {
     }
 
     $ScanDateTime = Get-Date
-    $ScanTimestamp = $ScanDateTime.ToString("yyyy-MM-dd_HHmmss")
+    # InvariantCulture: on th-TH the current culture's calendar names the file 2569-..., and AgentExport
+    # parses these names back with the invariant calendar.
+    $ScanTimestamp = $ScanDateTime.ToString("yyyy-MM-dd_HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
     $ScanTimestampIso = $ScanDateTime.ToString("o")
     $OutputExtension = if ($Encrypted) { ".json.enc" } else { ".json" }
     $OutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp$OutputExtension"
@@ -720,6 +721,6 @@ function Invoke-FleetCrawl {
         } catch {
             Write-DebugLogLocal "ORCHESTRATOR: runspace pool close failed: $_"
         }
-        if (Test-Path $TempOutputFile) { Remove-Item -LiteralPath $TempOutputFile -Force }
+        if (Test-Path -LiteralPath $TempOutputFile) { Remove-Item -LiteralPath $TempOutputFile -Force }
     }
 }

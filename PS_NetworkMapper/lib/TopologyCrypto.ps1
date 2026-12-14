@@ -170,3 +170,19 @@ function Unprotect-TopologyPayload {
 
     return [System.Text.Encoding]::UTF8.GetString($PlainBytes)
 }
+
+# First run (no Configuration.json.enc yet): the password typed now keys the new configuration and
+# every snapshot written this session, and nothing can recover a typo - so it is entered twice and
+# must match. -ReadSecret takes the prompt text and returns the typed string (Read-Host in
+# production, a canned list in tests). Throws after -MaxAttempts failed rounds.
+function Read-ConfirmedNewPassword {
+    param([Parameter(Mandatory = $true)][scriptblock]$ReadSecret, [ValidateRange(1, 100)][int]$MaxAttempts = 5)
+    for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+        $First = [string](& $ReadSecret "Choose an encryption password")
+        if ([string]::IsNullOrEmpty($First)) { Write-Host "Password cannot be empty." -ForegroundColor Red; continue }
+        $Second = [string](& $ReadSecret "Type the same password again to confirm")
+        if ($First -ceq $Second) { return $First }
+        Write-Host "The two passwords do not match - try again." -ForegroundColor Red
+    }
+    throw "Aborted: no encryption password was confirmed after $MaxAttempts attempt(s)."
+}

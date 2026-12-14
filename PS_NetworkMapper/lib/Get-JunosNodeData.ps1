@@ -45,10 +45,10 @@ function Save-RawDump {
     param([string]$RawOutput)
     # Web paths run in a runspace pool with no working directory, so anchor next to $DebugLogPath.
     $DumpDir = if ($DebugLogPath) { Join-Path (Split-Path -Parent $DebugLogPath) "RawDumps" } else { Join-Path $PWD "RawDumps" }
-    if (-not (Test-Path $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
     $RawLogPath = Join-Path $DumpDir "Raw_$TargetIP.txt"
     $RedactedOutput = $RawOutput -replace '(?ms)(^.*?>\s*show\s+configuration\s*\|\s*display\s+set[^\r\n]*[\r\n]+).*?(?=[\r\n]+(?:\{[^}]+\}[\r\n]+)?\S+@\S+[>#]|\z)', '$1[CONFIGURATION REDACTED - not written to RawDumps by design; see the Configuration field in NetworkMap output]'
-    $RedactedOutput | Out-File $RawLogPath -Force -Encoding utf8
+    $RedactedOutput | Out-File -LiteralPath $RawLogPath -Force -Encoding utf8
     return $RawLogPath
 }
 
@@ -56,48 +56,22 @@ function Save-RawDump {
 function Save-RawErrDump {
     param([string]$ErrOutput)
     $DumpDir = if ($DebugLogPath) { Join-Path (Split-Path -Parent $DebugLogPath) "RawDumps" } else { Join-Path $PWD "RawDumps" }
-    if (-not (Test-Path $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
     $RawErrLogPath = Join-Path $DumpDir "RawErr_$TargetIP.txt"
-    $ErrOutput | Out-File $RawErrLogPath -Force -Encoding utf8
+    $ErrOutput | Out-File -LiteralPath $RawErrLogPath -Force -Encoding utf8
     return $RawErrLogPath
 }
 
 $Logs = [System.Collections.Generic.List[string]]::new()
-
-# Computed once: the name depends only on $DebugLogPath. Hashed in-script rather than with a .NET
-# provider: under the Windows FIPS policy, MD5 and every *Managed hash class throw from their
-# constructor, and String.GetHashCode is per-process randomized on Core. 0xFFFFFFFFL, not
-# 0xFFFFFFFF - PowerShell parses the latter as Int32 -1, making the mask a no-op.
-$LogMutexName = $null
-if ($DebugLogPath) {
-    $Hash = [long]2166136261
-    foreach ($Byte in [System.Text.Encoding]::UTF8.GetBytes($DebugLogPath)) {
-        $Hash = $Hash -bxor $Byte
-        $Hash = ($Hash * 16777619) -band 0xFFFFFFFFL
-    }
-    $LogMutexName = "Global\JunosMapperLog_" + ('{0:x8}' -f $Hash)
-}
 
 function Write-LogMsg {
     param([string]$msg)
     # Scrubbed before it reaches $Logs or the file: an exception text can carry anything.
     $Line = Protect-JunosLogLine -Text "[$TargetIP] $msg" -Secrets @($Password) -Username $Username
     $Logs.Add($Line)
-    if ($DebugLogPath) {
-        # Out-File -Append takes an exclusive handle and many workers share this log: under 8-way
-        # concurrency a bare retry loop lost over half the lines. The name is per-log-path.
-        $Mutex = New-Object System.Threading.Mutex($false, $LogMutexName)
-        $Acquired = $false
-        try {
-            # AbandonedMutexException still grants the mutex, and Out-File is never left half-written.
-            try { $Acquired = $Mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $Acquired = $true }
-            "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Line" | Out-File -FilePath $DebugLogPath -Append -Encoding utf8
-        } catch {
-        } finally {
-            if ($Acquired) { try { $Mutex.ReleaseMutex() } catch {} }
-            $Mutex.Dispose()
-        }
-    }
+    # Many workers, the orchestrator and the web server share this log: Add-JunosLogText (SshHelpers.ps1)
+    # serialises every writer on one named mutex per log file.
+    if ($DebugLogPath) { Add-JunosLogText -Path $DebugLogPath -Lines @("[$(Get-JunosLogTimestamp)] $Line") }
 }
 
 # ReadToEndAsync completes when the child closes its end, so a killed ssh.exe resolves immediately.
