@@ -256,6 +256,23 @@ function Invoke-ConnectAction {
 }
 
 # Async because a scan can take ~50s and the accept loop serves one request at a time.
+# The single-device rescan job: resolves the PoE hint for the device from the newest snapshot (the
+# same Get-JunosPoeHintTable the crawl uses), then runs the worker and returns its result unchanged.
+# Any hint failure just means no hint - the worker then sends "show poe interface" as it always did.
+$script:RescanWithPoeHintScript = @'
+param($WorkerPath, $TargetIP, $Username, $Password, $DebugLogPath, $SnapshotDir, $SnapshotPassword, $PoeHintsPath)
+$WorkerArgs = @{ TargetIP = $TargetIP; Username = $Username; Password = $Password }
+if ($DebugLogPath) { $WorkerArgs.DebugLogPath = $DebugLogPath }
+try {
+    . $PoeHintsPath
+    if (Test-JunosWorkerTakesPoeHint -WorkerPath $WorkerPath) {
+        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir -Password $SnapshotPassword
+        $WorkerArgs.PoeHint = Get-JunosPoeHintForDevice -IP $TargetIP -Table $PoeHintTable
+    }
+} catch {}
+& $WorkerPath @WorkerArgs
+'@
+
 function Invoke-RescanAction {
     param($Response, [string]$Body, [string]$WorkerPath, [string]$JunosUsername, [string]$JunosPassword, [string[]]$AllowedScopes)
 
@@ -330,8 +347,13 @@ function Invoke-RescanAction {
 
     # Never -HumanReadable (it ends in `exit`) and never -Log; -DebugLogPath IS passed.
     $JobId = [guid]::NewGuid().ToString()
-    $PS = [powershell]::Create().AddCommand($WorkerPath).AddParameter("TargetIP", $TargetIP).AddParameter("Username", $JunosUsername).AddParameter("Password", $JunosPassword)
-    if ($script:DebugLogPath) { $PS.AddParameter("DebugLogPath", $script:DebugLogPath) | Out-Null }
+    # The PoE hint is resolved INSIDE the job, not here: reading (and decrypting) the previous snapshot
+    # takes seconds, and this thread is the accept loop. The script returns exactly what the worker
+    # returns, so Invoke-RescanStatusAction is unchanged.
+    $PS = [powershell]::Create().AddScript($script:RescanWithPoeHintScript).
+        AddArgument($WorkerPath).AddArgument($TargetIP).AddArgument($JunosUsername).AddArgument($JunosPassword).
+        AddArgument([string]$script:DebugLogPath).AddArgument([string]$script:MapperConsoleSnapshotDir).
+        AddArgument([string]$script:MapperConsoleSnapshotPassword).AddArgument((Join-Path $PSScriptRoot "PoeHints.ps1"))
     $PS.RunspacePool = $script:RescanPool
     # Nothing else references $PS until BeginInvoke succeeds, so a throw here leaks it.
     try {
@@ -635,6 +657,8 @@ function Invoke-ScanNetworkAction {
     # Start-NetworkMapper.ps1 -AgentContext: FleetCrawl.ps1 (the runspace's startup script) loads
     # AgentExport.ps1 and rewrites the context after the final snapshot write.
     if ($AgentContextPath) { $PS.AddParameter("AgentContextPath", $AgentContextPath).AddParameter("AgentContextLocations", @($AgentContextLocations)) | Out-Null }
+    # Reads the previous snapshot for per-device PoE hints (lib\PoeHints.ps1) inside the scan's runspace.
+    if ($script:MapperConsoleSnapshotPassword) { $PS.AddParameter("SnapshotPassword", [string]$script:MapperConsoleSnapshotPassword) | Out-Null }
 
     # A fresh runspace doesn't inherit Invoke-FleetCrawl's definition from this session.
     $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -968,7 +992,7 @@ function New-MapperConsoleState {
     # MaxLength fits a multi-line 'change -Command ...' on one line. Approval is the pending typed-yes
     # prompt after 'apply' (see Start-MapperConsoleApproval); ApprovalHandler replaces the real
     # apply/cancel calls in tests.
-    return @{ Enabled = -not $Disabled; Buffer = New-Object System.Text.StringBuilder; Prompted = $false; LastLine = $null; MaxLength = 8000
+    return @{ Enabled = -not $Disabled; Buffer = New-Object System.Text.StringBuilder; Prompted = $false; LastLine = $null; MaxLength = 8000; Overflow = $false
         Approval = $null; ApprovalHandler = $null; ApprovalSettleMs = 1000; ApprovalTimeoutSec = 300 }
 }
 
@@ -998,16 +1022,24 @@ function Update-MapperConsoleLine {
             $Line = $Buf.ToString()
             [void]$Buf.Clear()
             $State.Prompted = $false
+            if ($State.Overflow) {
+                # A cut-off line could still parse (fewer -Command lines, '-ConfirmMinutes 1' for
+                # 10): refuse it whole rather than run what is left.
+                $State.Overflow = $false
+                Write-Host "Line refused: it is longer than $([int]$State.MaxLength) characters and was cut off. Nothing was run. Split it into several shorter lines (several 'change' lines build one plan)." -ForegroundColor Red
+                return $null
+            }
             if ($Line.Trim()) { $State.LastLine = $Line }
             return $Line
         }
         ([System.ConsoleKey]::Backspace) {
-            if ($Buf.Length -gt 0) { [void]$Buf.Remove($Buf.Length - 1, 1); & $Erase 1 }
+            if ($Buf.Length -gt 0 -and -not $State.Overflow) { [void]$Buf.Remove($Buf.Length - 1, 1); & $Erase 1 }
             return $null
         }
         ([System.ConsoleKey]::Escape) {
             & $Erase $Buf.Length
             [void]$Buf.Clear()
+            $State.Overflow = $false
             return $null
         }
         ([System.ConsoleKey]::UpArrow) {
@@ -1023,7 +1055,11 @@ function Update-MapperConsoleLine {
     }
     $Ch = $Key.KeyChar
     if ([int]$Ch -lt 32 -or [int]$Ch -eq 127) { return $null }
-    if ($Buf.Length -ge $State.MaxLength) { return $null }
+    if ($Buf.Length -ge $State.MaxLength) {
+        if (-not $State.Overflow) { Write-Host '' ; Write-Host "(line over $([int]$State.MaxLength) characters - it will be refused on Enter)" -ForegroundColor Red }
+        $State.Overflow = $true
+        return $null
+    }
     & $Prompt
     [void]$Buf.Append($Ch)
     Write-Host $Ch -NoNewline
@@ -1096,16 +1132,23 @@ function Invoke-MapperConsoleLine {
 #   1. Start: every key already buffered is drained and DISCARDED (a pasted block that contained
 #      'apply' and then 'yes' must not approve). Keys arriving during a short settle window are
 #      discarded too; only then is the question printed.
-#   2. After the question, keys build an answer line (echoed). Enter: exactly 'yes' (trimmed, any
-#      case) applies; anything else cancels and keeps the plan.
+#   2. After the question, keys build an answer line (echoed). Enter: exactly the request's one-time
+#      token (yes-7f3a: "yes-" + the change id's random suffix; trimmed, any case) applies; anything
+#      else - a plain 'yes' included - cancels and keeps the plan. A canned or pasted 'yes' (an AI's
+#      next block, a slow paste spanning the settle window) therefore cannot approve.
 #   3. No answer within ApprovalTimeoutSec cancels.
 # ------------------------------------------------------------------------------------------------
 
 function Start-MapperConsoleApproval {
     param([Parameter(Mandatory = $true)][hashtable]$State, [Parameter(Mandatory = $true)]$Request, [System.Collections.Queue]$KeyQueue)
     $Now = [DateTime]::UtcNow
+    $Token = [string]$Request.ApprovalToken
+    if (-not $Token) {
+        if (Get-Command -Name Get-JunosChangeApprovalToken -ErrorAction SilentlyContinue) { $Token = Get-JunosChangeApprovalToken -ChangeId ([string]$Request.ChangeId) }
+        else { $Token = 'yes-' + ([guid]::NewGuid().ToString('N').Substring(0, 4)) }
+    }
     $State.Approval = @{
-        Request = $Request; Buffer = (New-Object System.Text.StringBuilder); Discarded = 0; Asked = $false
+        Request = $Request; Token = $Token; Buffer = (New-Object System.Text.StringBuilder); Discarded = 0; Asked = $false
         AskAt = $Now.AddMilliseconds([int]$State.ApprovalSettleMs); Deadline = $Now.AddSeconds([int]$State.ApprovalTimeoutSec)
     }
     $State.Approval.Discarded += (Clear-MapperConsoleKeys -KeyQueue $KeyQueue)
@@ -1125,8 +1168,10 @@ function Clear-MapperConsoleKeys {
 function Invoke-MapperConsoleApprovalAnswer {
     param([Parameter(Mandatory = $true)][hashtable]$State, [string]$Answer, [string]$Reason)
     $Request = $State.Approval.Request
+    $Token = [string]$State.Approval.Token
     $State.Approval = $null
-    $Yes = ($null -ne $Answer -and $Answer.Trim() -ieq 'yes')
+    $Yes = ($null -ne $Answer -and $Token -and $Answer.Trim() -ieq $Token)
+    if (-not $Yes -and -not $Reason -and $null -ne $Answer -and $Answer.Trim() -ieq 'yes') { $Reason = "answered 'yes' instead of the code $Token" }
     if (-not $Reason) { $Reason = $(if ($Yes) { 'approved' } else { 'cancelled by the operator' }) }
     if ($State.ApprovalHandler) { return (& $State.ApprovalHandler $Request $Yes $Reason) }
     try {
@@ -1157,7 +1202,7 @@ function Update-MapperConsoleApprovalTick {
     }
     if (-not $A.Asked -and $Now -ge $A.AskAt) {
         if ($A.Discarded -gt 0) { Write-Host "($($A.Discarded) key(s) typed or pasted before this question were discarded.)" -ForegroundColor DarkGray }
-        Write-Host "Type yes to apply these changes to $($A.Request.DeviceCount) device(s), or no to cancel: " -NoNewline -ForegroundColor Magenta
+        Write-Host "Type $($A.Token) to apply these changes to $($A.Request.DeviceCount) device(s), or no to cancel: " -NoNewline -ForegroundColor Magenta
         $A.Asked = $true
     }
 }

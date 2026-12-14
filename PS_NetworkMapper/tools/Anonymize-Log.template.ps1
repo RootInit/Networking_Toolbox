@@ -371,6 +371,10 @@ try {
         if ($MapEncrypted) { $Kind = 'encrypted' }
         Write-Host "  Pseudonym map ($Kind): $MapWritten" -ForegroundColor Yellow
         Write-Warning 'DO NOT UPLOAD OR SHARE THE MAP FILE. It turns every pseudonym back into the real value; keep it to translate answers.'
+        if (-not $MapEncrypted) {
+            Write-Host '  !!! The map is PLAINTEXT and sits next to the inputs: it holds every real name, IP, MAC and user.' -ForegroundColor Red
+            Write-Host '  !!! Share only the *.anon.* copies, never *.anon-map.json; use -EncryptMap to encrypt it.' -ForegroundColor Red
+        }
     } else {
         Write-Host '  No file was written, so no map was written.' -ForegroundColor Yellow
     }

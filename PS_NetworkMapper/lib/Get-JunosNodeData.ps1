@@ -15,7 +15,17 @@ param (
     [switch]$Log,
 
     # Written as failures happen: a job the orchestrator abandons as hung never calls EndInvoke.
-    [string]$DebugLogPath
+    [string]$DebugLogPath,
+
+    # The orchestrator's PoE decision for this device (Resolve-JunosPoeHint in JunosParsers.ps1): when
+    # Skip is $true, "show poe interface" is left out of the batch because the model has no PoE
+    # hardware. Optional - no hint means the command is sent.
+    [hashtable]$PoeHint,
+
+    # Tests only: a fake ssh behind an interpreter, as Open-JunosCliSession takes. Production leaves
+    # both unset and ssh.exe is found on PATH.
+    [string]$SshExe,
+    [string[]]$SshPrefixArgs = @()
 )
 
 $WorkerScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD }
@@ -108,11 +118,18 @@ function Invoke-InteractiveBatch {
     # ssh.exe is started DIRECTLY, not via `cmd.exe /c`: Windows does not kill a child with its parent
     # and .NET Framework 4.x has no Kill(entireProcessTree), so killing a wrapper left ssh.exe holding
     # the session and a write handle on the unredacted config text.
-    $SshExe = "ssh.exe"
-    $SshCmd = Get-Command "ssh.exe" -CommandType Application -ErrorAction SilentlyContinue
-    if ($SshCmd) { $SshExe = @($SshCmd)[0].Source }
+    $SshArgText = $SshArgs -join ' '
+    if ($SshExe) {
+        # Test hook: quote the prefix (a script path may hold spaces); the ssh arguments never do.
+        $Prefix = @($SshPrefixArgs | ForEach-Object { if ([string]$_ -match '\s') { '"' + $_ + '"' } else { [string]$_ } })
+        $SshArgText = (@($Prefix) + @($SshArgs)) -join ' '
+    } else {
+        $SshExe = "ssh.exe"
+        $SshCmd = Get-Command "ssh.exe" -CommandType Application -ErrorAction SilentlyContinue
+        if ($SshCmd) { $SshExe = @($SshCmd)[0].Source }
+    }
     # No quoting needed (the regexes admit no whitespace); ArgumentList doesn't exist on .NET 4.x.
-    $ProcInfo = New-Object System.Diagnostics.ProcessStartInfo($SshExe, ($SshArgs -join ' '))
+    $ProcInfo = New-Object System.Diagnostics.ProcessStartInfo($SshExe, $SshArgText)
     $ProcInfo.UseShellExecute = $false; $ProcInfo.CreateNoWindow = $true
     $ProcInfo.RedirectStandardInput = $true
     $ProcInfo.RedirectStandardOutput = $true
@@ -154,7 +171,10 @@ function Invoke-InteractiveBatch {
         # count and age that answer "why is this broken NOW". The only net-new command in the batch;
         # "spanning-tree bridge" and "spanning-tree interface" are distinct prefixes, so no collision.
         $Process.StandardInput.WriteLine("show spanning-tree bridge")
-        $Process.StandardInput.WriteLine("show poe interface")
+        # Left out only on a model the orchestrator's hint says has no PoE hardware, where it answers
+        # "syntax error, expecting <command>." and nothing else. ConvertFrom-JunosCapture records the
+        # skip as an answered section with no PoE ports, so the capture is not Partial.
+        if (-not $SkipPoe) { $Process.StandardInput.WriteLine("show poe interface") }
         # Three upgrades in place, not additions: each is a more detailed form of the command it
         # replaces, so the section key and the batch length are unchanged and the prefix collision
         # section 4.3 documents never arises.
@@ -203,6 +223,9 @@ function Invoke-InteractiveBatch {
 # The initializer lives in JunosParsers.ps1 with the parse that fills it, so a test can build the same
 # node from a synthetic capture. FleetCrawl.ps1's placeholder mirrors it key-for-key.
 $NodeData = New-JunosNodeData -TargetIP $TargetIP
+
+# Decided before the session: the batch is written blind, so the model cannot be read mid-session.
+$SkipPoe = ($null -ne $PoeHint) -and ($PoeHint.Skip -eq $true)
 
 try {
     if ($HumanReadable) { Write-Host "`nGathering node data for $TargetIP..." -ForegroundColor Cyan }
@@ -265,7 +288,7 @@ try {
     $ParseLog = [System.Collections.Generic.List[string]]::new()
     try {
         $null = ConvertFrom-JunosCapture -RawOutput $RawOutput -TargetIP $TargetIP -NodeData $NodeData `
-            -LogMessages $ParseLog -TimedOut:$Result.TimedOut -ExitCode $Result.ExitCode
+            -LogMessages $ParseLog -TimedOut:$Result.TimedOut -ExitCode $Result.ExitCode -PoeHint $PoeHint
     } finally {
         foreach ($ParseLogLine in $ParseLog) { Write-LogMsg $ParseLogLine }
     }

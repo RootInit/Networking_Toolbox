@@ -951,6 +951,361 @@ function ConvertFrom-JunosPoeInterface {
     return $ByPort
 }
 
+# ===================================================================================================
+# PoE capability by model: which switches have PoE hardware, so the batch can leave "show poe
+# interface" out on the ones that answer it with "syntax error, expecting <command>." and nothing else.
+#
+# Sources, read 2026-12: the Junos "PoE overview" version-support table (junos/poe/topics/concept/
+# poe-overview), the per-family hardware guides' "models" / "system overview" pages (ex2300, ex3400,
+# ex4000, ex4100, ex4100-f, ex4100-h, ex4300, ex4400), the EX3200/EX4200 model-number pages and
+# datasheet 1000215, the SRX300-line datasheet's PoE+ port table and the EX8200 line-card datasheet.
+#   EX2200   PoE+: -24P-4G, -48P-4G, -C-12P-2G.        none: -24T-4G, -48T-4G, -24T-4G-DC, -C-12T-2G
+#   EX2300   "all except EX2300-C-12T, -24T and -48T support PoE/PoE+": -24P, -48P, -24MP, -48MP, -C-12P
+#   EX3200   -24P/-48P full PoE; -24T/-48T have PoE on the FIRST 8 PORTS (partial PoE, AC units only)
+#   EX4200   -24P/-48P/-24PX/-48PX full PoE(+); -24T/-48T 8-port partial PoE; -24F (SFP) none
+#   EX3300   -24P/-48P PoE+; -24T/-48T/-48T-BF/-24T-DC none
+#   EX3400   -24P/-48P PoE+; -24T/-48T/-48T-AFI/-24T-DC none (an older Junos table listed the T models
+#            under PoE+; the hardware guide and HCT do not - see "exceptions" below)
+#   EX4000   -8P/-12P/-24P/-48P PoE+ 30 W, -12MP/-24MP/-48MP 60 W; -12T/-24T/-48T none
+#   EX4100   -24P/-48P PoE+, -24MP/-48MP PoE++ 90 W; -24T/-48T none
+#   EX4100-F -12P/-24P/-48P PoE+; -12T/-24T/-48T none
+#   EX4100-H -12MP/-24MP PoE++ 90 W; -24F (fibre) none
+#   EX4300   -24P/-48P PoE+, -48MP (EX4300-MP) up to 95 W; -24T/-48T/-48T-AFI/-48T-DC/-32F none
+#   EX4400   -24P/-48P/-24MP/-48MP/-48XP/-48MXP 802.3bt 90 W; -24T/-48T/-48F/-24X none
+#   EX4500, EX4550 (incl. -32T 10GBASE-T), EX4600, EX4650, EX9200 + every EX9200 line card (-40T,
+#            -40F, -MPC, ...), QFX5100/5110/5120 (incl. the 10GBASE-T -48T models): no PoE ports.
+#            EX4600 runs PoE commands only as a member of a mixed VC with EX4300s - the PoE ports are
+#            the EX4300's, which the VC rule below covers.
+#   EX6200 / EX8200 chassis: PoE depends on the line card (EX6200-48P, EX8200-48PL) - Unknown.
+#   SRX300 line: PoE+ ports SRX300 0, SRX320 6 (SRX320-POE only), SRX340 0, SRX345 0, SRX380 16.
+#
+# Suffix conventions: -P = PoE/PoE+, -PX = PoE+ (EX4200/EX2200), -MP / -XP / -MXP = multigigabit or
+# 10G with PoE+/PoE++, -C-12P / -F-12P = compact/fanless PoE, -POE (SRX). -T = copper, NO PoE, -F /
+# -X = fibre, -TP does not appear on any Junos switch. Trailing ordering/airflow/power tokens (-AFI,
+# -AFO, -DC, -TAA, -VC, -S, -4G/-2G on EX2200) do not change the answer and are stripped.
+#
+# Exceptions - a name that looks non-PoE but is PoE, and the reverse:
+#   - EX3200-24T, EX3200-48T, EX4200-24T, EX4200-48T: -T, but 8 PoE ports. Classified Yes.
+#   - EX4550-32T, QFX5100-48T, QFX5120-48T, EX9200-40T: copper "-T" ports with no PoE - and no PoE on
+#     any model in those families, so the family rule, not the suffix, answers No.
+#   - "srx320" alone is both SRX320 (no PoE) and possibly SRX320-POE: Unknown unless "-poe" is present.
+#   - DC-powered EX3200/EX4200 T models have no PoE but print the same model string: still Yes (send).
+#
+# Answers: 'Yes', 'No' or 'Unknown'. Unknown means the batch still sends the command - only a No skips
+# it, because a false No loses PoE data on a PoE switch. A wrong No is self-correcting: see
+# Resolve-JunosPoeHint, which never skips twice in a row on the model table alone.
+# ===================================================================================================
+
+# Exact entries, normalized (lower case, ordering/airflow tokens stripped). The table answers first.
+$Script:JunosPoeModelTable = @{
+    'ex2200-24p' = 'Yes'; 'ex2200-48p' = 'Yes'; 'ex2200-24px' = 'Yes'; 'ex2200-48px' = 'Yes'; 'ex2200-c-12p' = 'Yes'
+    'ex2200-24t' = 'No'; 'ex2200-48t' = 'No'; 'ex2200-c-12t' = 'No'
+    'ex2300-24p' = 'Yes'; 'ex2300-48p' = 'Yes'; 'ex2300-24mp' = 'Yes'; 'ex2300-48mp' = 'Yes'; 'ex2300-c-12p' = 'Yes'
+    'ex2300-24t' = 'No'; 'ex2300-48t' = 'No'; 'ex2300-c-12t' = 'No'
+    'ex3200-24p' = 'Yes'; 'ex3200-48p' = 'Yes'; 'ex3200-24t' = 'Yes'; 'ex3200-48t' = 'Yes'
+    'ex4200-24p' = 'Yes'; 'ex4200-48p' = 'Yes'; 'ex4200-24px' = 'Yes'; 'ex4200-48px' = 'Yes'
+    'ex4200-24t' = 'Yes'; 'ex4200-48t' = 'Yes'; 'ex4200-24f' = 'No'
+    'ex3300-24p' = 'Yes'; 'ex3300-48p' = 'Yes'; 'ex3300-24t' = 'No'; 'ex3300-48t' = 'No'
+    'ex3400-24p' = 'Yes'; 'ex3400-48p' = 'Yes'; 'ex3400-24t' = 'No'; 'ex3400-48t' = 'No'
+    'ex4000-8p' = 'Yes'; 'ex4000-12p' = 'Yes'; 'ex4000-24p' = 'Yes'; 'ex4000-48p' = 'Yes'
+    'ex4000-12mp' = 'Yes'; 'ex4000-24mp' = 'Yes'; 'ex4000-48mp' = 'Yes'
+    'ex4000-12t' = 'No'; 'ex4000-24t' = 'No'; 'ex4000-48t' = 'No'
+    'ex4100-24p' = 'Yes'; 'ex4100-48p' = 'Yes'; 'ex4100-24mp' = 'Yes'; 'ex4100-48mp' = 'Yes'
+    'ex4100-24t' = 'No'; 'ex4100-48t' = 'No'
+    'ex4100-f-12p' = 'Yes'; 'ex4100-f-24p' = 'Yes'; 'ex4100-f-48p' = 'Yes'
+    'ex4100-f-12t' = 'No'; 'ex4100-f-24t' = 'No'; 'ex4100-f-48t' = 'No'
+    'ex4100-h-12mp' = 'Yes'; 'ex4100-h-24mp' = 'Yes'; 'ex4100-h-24f' = 'No'
+    'ex4300-24p' = 'Yes'; 'ex4300-48p' = 'Yes'; 'ex4300-48mp' = 'Yes'
+    'ex4300-24t' = 'No'; 'ex4300-48t' = 'No'; 'ex4300-32f' = 'No'
+    'ex4400-24p' = 'Yes'; 'ex4400-48p' = 'Yes'; 'ex4400-24mp' = 'Yes'; 'ex4400-48mp' = 'Yes'
+    'ex4400-48xp' = 'Yes'; 'ex4400-48mxp' = 'Yes'
+    'ex4400-24t' = 'No'; 'ex4400-48t' = 'No'; 'ex4400-48f' = 'No'; 'ex4400-24x' = 'No'
+    'srx300' = 'No'; 'srx320-poe' = 'Yes'; 'srx340' = 'No'; 'srx345' = 'No'; 'srx380' = 'Yes'
+    'srx320' = 'Unknown'
+}
+
+# Families with no PoE hardware on any model, whatever the suffix. Anchored on the family number so
+# "ex4500" does not also catch a hypothetical "ex45000".
+$Script:JunosNoPoeFamilyPattern = '^(?:ex45[05]0|ex46[05]0|ex92\d\d|qfx\d{4}|mx\d+|ptx\d+)(?:-|$)'
+# Access families whose suffix is reliable once the table has been tried: -P / -PX / -MP / -XP / -MXP
+# is PoE, -T / -F / -X is not. EX3200/EX4200 are deliberately absent - their -T is PoE.
+$Script:JunosPoeSuffixFamilyPattern = '^ex(?:2200|2300|3300|3400|4000|4100|4300|4400)(?:-[cfh])?-\d+'
+
+function ConvertTo-JunosPoeModelKey {
+    param([AllowNull()][string]$Model)
+    if ([string]::IsNullOrWhiteSpace($Model)) { return $null }
+    $Text = $Model.Trim().ToLowerInvariant()
+    $Match = [regex]::Match($Text, '^(?<m>(?:ex|qfx|srx|mx|ptx|acx|nfx)\d{3,5}[a-z0-9]*(?:-[a-z0-9]+)*)')
+    if (-not $Match.Success) { return $null }
+    $Key = $Match.Groups['m'].Value
+    # SRX branch SKUs carry their PoE in the name ("srx320-poe", "srx380-p-sys-jb-ac"); everything
+    # after the platform is either that marker or bundle/power tokens.
+    if ($Key -match '^(?<base>srx\d+[a-z0-9]*)(?<rest>-.*)?$') {
+        $Base = $Matches.base
+        if ([string]$Matches.rest -match '(?:^|-)poe(?:-|$)') { return "$Base-poe" }
+        return $Base
+    }
+    # Ordering, airflow, power and bundle tokens, stripped from the end until none is left.
+    do {
+        $Before = $Key
+        $Key = $Key -replace '-(?:afi|afo|dc|ac|taa|vc|bf|s|[24]g|jb|sys|p-sys|ac-dc)$', ''
+    } while ($Key -ne $Before)
+    return $Key
+}
+
+function Get-JunosPoeCapability {
+    param([AllowNull()][string]$Model)
+
+    $Key = ConvertTo-JunosPoeModelKey -Model $Model
+    if (-not $Key) { return 'Unknown' }
+    if ($Script:JunosPoeModelTable.ContainsKey($Key)) { return $Script:JunosPoeModelTable[$Key] }
+    # SRX branch naming puts "-poe" on the PoE SKU (SRX320-POE, SRX240H-POE, SRX210HE-POE).
+    if ($Key -match '^srx\d+[a-z0-9]*-poe$') { return 'Yes' }
+    if ($Key -match $Script:JunosNoPoeFamilyPattern) { return 'No' }
+    if ($Key -match "$($Script:JunosPoeSuffixFamilyPattern)(?:p|px|mp|xp|mxp)$") { return 'Yes' }
+    if ($Key -match "$($Script:JunosPoeSuffixFamilyPattern)(?:t|f|x)$") { return 'No' }
+    return 'Unknown'
+}
+
+# The Juniper model a free-text string names: an LLDP System Description ("Juniper Networks, Inc.
+# ex2300-c-12p Ethernet Switch, kernel JUNOS 18.2R3-S2.9, ..." / "Juniper Networks, Inc. ex4300-48p ,
+# version 18.4R2-S3.4 Build date: ..."), a chassis-hardware Description ("EX4300-48P") or a
+# virtual-chassis Model column. $null when the text is not Juniper's or names no model. A virtual
+# chassis advertises ONE model over LLDP (the master's), so this is never the whole stack.
+function Get-JunosModelFromText {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $Pattern = '(?i)(?<![a-z0-9])(?<m>(?:ex|qfx|srx|acx|mx|ptx|nfx)\d{3,5}[a-z0-9]*(?:-[a-z0-9]+)*)'
+    # A bare model string ("ex4300-48p", "EX4300-48P") is accepted as it is; inside longer text the
+    # string must say it is Juniper's, so another vendor's "MX" or "EX" product name is not read.
+    if ($Text.Trim() -match "^$Pattern\s*$") { return $Matches.m.ToLowerInvariant() }
+    if ($Text -notmatch '(?i)juniper|junos') { return $null }
+    $Match = [regex]::Match($Text, $Pattern)
+    if (-not $Match.Success) { return $null }
+    return $Match.Groups['m'].Value.ToLowerInvariant()
+}
+
+# One answer for a set of models: a virtual chassis gets the command if ANY member is Yes or Unknown,
+# so only an all-No set (and at least one model) is No.
+function Get-JunosPoeCapabilityForModels {
+    param([AllowNull()][object[]]$Models)
+    $Known = @($Models | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($Known.Count -eq 0) { return 'Unknown' }
+    $Answers = @($Known | ForEach-Object { Get-JunosPoeCapability -Model ([string]$_) })
+    if ($Answers -contains 'Yes') { return 'Yes' }
+    if ($Answers -contains 'Unknown') { return 'Unknown' }
+    return 'No'
+}
+
+# Reads a field from a node or row whichever way it arrived: a hashtable from the worker, a
+# PSCustomObject from ConvertFrom-Json, a Dictionary from JavaScriptSerializer.
+function Get-JunosPoeHintField {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $Prop = $Object.PSObject.Properties[$Name]
+    if ($Prop) { return $Prop.Value }
+    return $null
+}
+
+# The models a node itself reports: every virtual-chassis member (or the standalone chassis row),
+# plus the Chassis / FPC descriptions of "show chassis hardware". Lower case, de-duplicated.
+function Get-JunosNodeModels {
+    param($Node)
+    $Models = New-JunosList
+    foreach ($Member in @(Get-JunosPoeHintField $Node 'StackMembers')) {
+        $Model = Get-JunosModelFromText -Text ([string](Get-JunosPoeHintField $Member 'Model'))
+        if ($Model -and -not $Models.Contains($Model)) { $Models.Add($Model) }
+    }
+    foreach ($Row in @(Get-JunosPoeHintField $Node 'ChassisInventory')) {
+        if ([string](Get-JunosPoeHintField $Row 'Item') -notmatch '^(?:Chassis|FPC \d+)$') { continue }
+        $Model = Get-JunosModelFromText -Text ([string](Get-JunosPoeHintField $Row 'Description'))
+        if ($Model -and -not $Models.Contains($Model)) { $Models.Add($Model) }
+    }
+    return @($Models.ToArray())
+}
+
+# Section 3.5's refusal texts that mean "this switch has no PoE commands at all" (the CLI never heard
+# of the command), as opposed to a refusal that a PoE switch can also give.
+$Script:JunosPoeAbsentPattern = '(?i)syntax error|expecting <command>|unknown command'
+# Refusals a PoE-capable image gives on a box without PoE hardware - or a PoE switch whose PoE daemon
+# is down. Read as "no PoE hardware" only when the device's own model says No.
+$Script:JunosPoeUnsupportedPattern = '(?i)not supported|subsystem is not running|not running'
+
+# The compact record a previous snapshot's node leaves for the next crawl: what models it had, whether
+# PoE data ever came back, and how its last PoE answer was reached.
+#   Evidence 'Data'    - PoE rows came back.
+#   Evidence 'Refused' - the device itself refused the command (or a skip carried that forward).
+#   Evidence 'Model'   - the command was skipped on the model table alone, never confirmed.
+function ConvertTo-JunosPoeHintRecord {
+    param($Node)
+    if ($null -eq $Node) { return $null }
+    $Models = @(Get-JunosNodeModels -Node $Node)
+    $HadData = [string](Get-JunosPoeHintField $Node 'PoeEvidence') -eq 'Data'
+    if (-not $HadData) {
+        foreach ($Iface in @(Get-JunosPoeHintField $Node 'Interfaces')) {
+            if ($null -eq $Iface) { continue }
+            $Oper = Get-JunosPoeHintField $Iface 'PoeOperStatus'
+            $Admin = Get-JunosPoeHintField $Iface 'PoeAdminStatus'
+            $Display = [string](Get-JunosPoeHintField $Iface 'PoE')
+            # The display string is "<oper> (<watts>)" only when a PoE row was read; "Unknown" otherwise.
+            if ($null -ne $Oper -or $null -ne $Admin -or $Display -match '\(\d') { $HadData = $true; break }
+        }
+    }
+    $Evidence = [string](Get-JunosPoeHintField $Node 'PoeEvidence')
+    if ($HadData) { $Evidence = 'Data' }
+    if (-not $Evidence) {
+        # A snapshot from before PoeEvidence existed still says it: the refusal is in SectionErrors.
+        $Errors = Get-JunosPoeHintField $Node 'SectionErrors'
+        $PoeError = [string](Get-JunosPoeHintField $Errors 'POE')
+        if ($PoeError -match $Script:JunosPoeAbsentPattern) { $Evidence = 'Refused' }
+    }
+    if (-not $Evidence) { $Evidence = $null }
+    return @{ Models = $Models; HadPoeData = $HadData; Evidence = $Evidence }
+}
+
+# The per-device decision the orchestrator hands the worker as -PoeHint. Inputs, best first: the
+# previous snapshot's record of this device (all VC members), then the LLDP System Descriptions this
+# device was discovered through. Models from both are pooled - a disagreement is resolved toward
+# sending, because any Yes or Unknown member sends.
+#
+# Skip = $true only when the pooled models classify No AND one of:
+#   - the device has already confirmed it (previous Evidence 'Refused'), or
+#   - nothing has been tried yet (no previous evidence): a first, table-only skip, Evidence 'Model'.
+# Never skipped:
+#   - when the previous snapshot of this device had PoE data (the table is wrong for it);
+#   - right after a table-only skip (previous Evidence 'Model'): this scan sends the command once to
+#     verify, so a wrong "No" in the table costs at most one scan's PoE data, and the answer it gets
+#     ('Refused' or 'Data') decides every later scan.
+function Resolve-JunosPoeHint {
+    param(
+        $Previous,
+        [AllowNull()][object[]]$LldpDescriptions
+    )
+
+    $Models = New-JunosList
+    $Sources = New-JunosList
+    if ($Previous -and @($Previous.Models).Count -gt 0) {
+        foreach ($M in @($Previous.Models)) { if ($M -and -not $Models.Contains([string]$M)) { $Models.Add([string]$M) } }
+        $Sources.Add('previous snapshot')
+    }
+    $LldpAdded = $false
+    foreach ($Desc in @($LldpDescriptions)) {
+        $M = Get-JunosModelFromText -Text ([string]$Desc)
+        if ($M -and -not $Models.Contains($M)) { $Models.Add($M); $LldpAdded = $true }
+    }
+    if ($LldpAdded) { $Sources.Add('LLDP') }
+
+    $ModelList = @($Models.ToArray())
+    $Capability = Get-JunosPoeCapabilityForModels -Models $ModelList
+    $Hint = @{
+        Capability = $Capability; Skip = $false; Models = $ModelList
+        Source = $(if ($Sources.Count -gt 0) { $Sources -join ' + ' } else { 'none' })
+        Evidence = $null; Reason = $null
+    }
+    $PrevEvidence = if ($Previous) { [string]$Previous.Evidence } else { '' }
+
+    if ($Previous -and $Previous.HadPoeData) {
+        $Hint.Capability = 'Yes'
+        $Hint.Reason = 'the previous snapshot of this device had PoE data'
+        return $Hint
+    }
+    if ($Capability -ne 'No') {
+        $Hint.Reason = if ($ModelList.Count -eq 0) { 'no model known' } else { "model $($ModelList -join ', ') is $Capability" }
+        return $Hint
+    }
+    if ($PrevEvidence -eq 'Model') {
+        $Hint.Reason = "verifying: the last scan skipped PoE on the model table alone ($($ModelList -join ', '))"
+        return $Hint
+    }
+    $Hint.Skip = $true
+    $Hint.Evidence = if ($PrevEvidence -eq 'Refused') { 'Refused' } else { 'Model' }
+    $Hint.Reason = "model $($ModelList -join ', ') has no PoE hardware ($($Hint.Source))"
+    return $Hint
+}
+
+# Fills PoeCapability / PoeSkipped / PoeEvidence on a parsed node, and keeps a "no PoE hardware" answer
+# out of SectionErrors. Runs at the end of ConvertFrom-JunosCapture, while Interfaces is still the
+# port-keyed table. Returns the section keys the truncation check must not expect (POE when the
+# command was deliberately not sent).
+function Update-JunosPoeCapability {
+    param(
+        [hashtable]$NodeData,
+        [hashtable]$DataDict,
+        [AllowNull()]$PoeHint,
+        [System.Collections.Generic.List[string]]$LogMessages,
+        [AllowNull()][string]$VersionText
+    )
+
+    $Actual = New-JunosList
+    foreach ($M in @(Get-JunosNodeModels -Node $NodeData)) { $Actual.Add($M) }
+    # "show version" names the model on every member ("Model: ex4300-48p"), even where neither the
+    # VC table nor the hardware inventory parsed.
+    foreach ($VM in [regex]::Matches([string]$VersionText, '(?im)^\s*Model:\s*(?<m>\S+)')) {
+        $M = Get-JunosModelFromText -Text $VM.Groups['m'].Value
+        if ($M -and -not $Actual.Contains($M)) { $Actual.Add($M) }
+    }
+    $ActualModels = @($Actual.ToArray())
+    $ActualCap = Get-JunosPoeCapabilityForModels -Models $ActualModels
+    $ModelText = if ($ActualModels.Count -gt 0) { $ActualModels -join ', ' } else { 'this switch' }
+
+    $Skipped = ($null -ne $PoeHint) -and ((Get-JunosPoeHintField $PoeHint 'Skip') -eq $true)
+    if ($Skipped) {
+        $HintModels = @(Get-JunosPoeHintField $PoeHint 'Models') -join ', '
+        if ($ActualModels.Count -gt 0 -and $ActualCap -ne 'No') {
+            # The hint was wrong for this device (a VC whose LLDP showed only a non-PoE master, or a
+            # replaced chassis). POE stays out of SectionsCaptured, so the viewer reports it as not
+            # collected rather than as "no PoE ports"; the next scan's hint comes from these models.
+            $NodeData.PoeCapability = $ActualCap
+            $NodeData.PoeSkipped = "hint said $HintModels; device reports $ModelText"
+            $NodeData.PoeEvidence = $null
+            $LogMessages.Add("PoE: not collected this scan - skipped on a hint ($HintModels) but the switch reports $ModelText; the next scan will ask")
+            return @('POE')
+        }
+        $NodeData.PoeCapability = 'No'
+        $NodeData.PoeSkipped = "model $(if ($ActualModels.Count -gt 0) { $ModelText } else { $HintModels })"
+        $NodeData.PoeEvidence = [string](Get-JunosPoeHintField $PoeHint 'Evidence')
+        if (-not $NodeData.PoeEvidence) { $NodeData.PoeEvidence = 'Model' }
+        # Answered, with no PoE ports: every PoE rule then sees the section and treats the ports as
+        # non-subjects (web-src/rules.js poeCapable/reports), exactly as for a refused command.
+        $NodeData.SectionsCaptured = @(@($NodeData.SectionsCaptured) + 'POE' | Where-Object { $_ } | Sort-Object -Unique)
+        $NodeData.SectionsAttempted = @(@($NodeData.SectionsAttempted) + 'POE' | Where-Object { $_ } | Sort-Object -Unique)
+        $LogMessages.Add("PoE: skipped, $(if ($ActualModels.Count -gt 0) { $ModelText } else { $HintModels }) has no PoE hardware")
+        return @('POE')
+    }
+
+    $HasRows = $false
+    if ($NodeData.Interfaces -is [System.Collections.IDictionary]) {
+        foreach ($Iface in $NodeData.Interfaces.Values) {
+            if ($null -ne $Iface.PoeOperStatus -or $null -ne $Iface.PoeAdminStatus) { $HasRows = $true; break }
+        }
+    }
+    if ($HasRows) {
+        $NodeData.PoeCapability = 'Yes'; $NodeData.PoeEvidence = 'Data'
+        return @()
+    }
+    $PoeError = if ($NodeData.SectionErrors -and $NodeData.SectionErrors.ContainsKey('POE')) { [string]$NodeData.SectionErrors['POE'] } else { $null }
+    if ($PoeError) {
+        if ($PoeError -match $Script:JunosPoeAbsentPattern -or ($PoeError -match $Script:JunosPoeUnsupportedPattern -and $ActualCap -eq 'No')) {
+            # Not a failure: the CLI has no PoE commands because the box has no PoE hardware. Kept out
+            # of SectionErrors so diag and the viewer stop listing it as a refused command; the
+            # section stays in SectionsCaptured, so the PoE rules read the ports as non-PoE.
+            $NodeData.SectionErrors.Remove('POE')
+            $NodeData.PoeCapability = 'No'; $NodeData.PoeEvidence = 'Refused'
+            $LogMessages.Add("PoE: $ModelText has no PoE hardware (the switch does not offer 'show poe interface')")
+            return @()
+        }
+        # Permission denied and anything else stays a refusal the operator should see.
+        $NodeData.PoeCapability = $ActualCap
+        return @()
+    }
+    $NodeData.PoeCapability = $ActualCap
+    return @()
+}
+
 # R9. The default route in full, not just its next-hop address.
 #
 # Gateway = "Unknown" currently means two different things: there is no default route, or there is
@@ -1434,6 +1789,10 @@ function New-JunosNodeData {
         # own ports' counters without moving the master's stamp; UptimeSeconds is the master's row.
         UptimeSeconds = $null
         FpcUptimes = @()
+        # Whether this device has PoE hardware: 'Yes' / 'No' / 'Unknown' (see Get-JunosPoeCapability).
+        # PoeSkipped says why "show poe interface" was not sent ($null when it was); PoeEvidence is how
+        # the answer was reached - 'Data', 'Refused' or 'Model' - which the next crawl's hint reads.
+        PoeCapability = 'Unknown'; PoeSkipped = $null; PoeEvidence = $null
     }
 }
 
@@ -1494,11 +1853,15 @@ function Get-JunosCaptureTruncation {
         [AllowNull()][string]$RawOutput,
         [AllowNull()]$SectionsAttempted,
         [switch]$TimedOut,
-        [AllowNull()]$ExitCode
+        [AllowNull()]$ExitCode,
+        # Sections the worker deliberately did not ask for (POE on a model with no PoE hardware): never
+        # echoed, and not a sign of a session that ended early.
+        [AllowNull()][string[]]$SkippedSections
     )
 
     $Attempted = @($SectionsAttempted | Where-Object { $_ } | ForEach-Object { [string]$_ })
-    $Missing = @(Get-JunosBatchSectionKeys | Where-Object { $Attempted -notcontains $_ })
+    $Skipped = @($SkippedSections | Where-Object { $_ })
+    $Missing = @(Get-JunosBatchSectionKeys | Where-Object { $Attempted -notcontains $_ -and $Skipped -notcontains $_ })
     $ExitText = if ($null -ne $ExitCode) { "ssh exit=$ExitCode" } else { "ssh exit code unknown" }
 
     if ($TimedOut) {
@@ -1531,7 +1894,10 @@ function ConvertFrom-JunosCapture {
         [hashtable]$NodeData,
         [System.Collections.Generic.List[string]]$LogMessages,
         [switch]$TimedOut,
-        [AllowNull()]$ExitCode
+        [AllowNull()]$ExitCode,
+        # The orchestrator's PoE decision (Resolve-JunosPoeHint); Skip = $true means the batch left
+        # "show poe interface" out. $null = no hint, the command was sent.
+        [AllowNull()]$PoeHint
     )
 
     if ($null -eq $NodeData) { $NodeData = New-JunosNodeData -TargetIP $TargetIP }
@@ -2082,13 +2448,17 @@ function ConvertFrom-JunosCapture {
     }
     if ($ClientList.Count -gt 0) { $NodeData.Clients = @($NodeData.Clients) + $ClientList.ToArray() }
 
+    # Before the array conversion: it reads the port-keyed table for PoE rows.
+    $PoeSkippedSections = @(Update-JunosPoeCapability -NodeData $NodeData -DataDict $DataDict -PoeHint $PoeHint `
+        -LogMessages $LogMessages -VersionText $DataDict["VERSION"])
+
     $NodeData.Interfaces = ConvertTo-JunosInterfaceArray -Interfaces $NodeData.Interfaces
 
     # A batch that did not finish still parses cleanly, so the node would look complete while missing
     # every command the session never reached. Flagged Partial so the orchestrator retries it. Only an
     # otherwise-clean node: a parser fault ("Error") is the more urgent fact.
     if ($NodeData.ScanStatus -eq "Ok") {
-        $Truncation = Get-JunosCaptureTruncation -RawOutput $RawOutput -SectionsAttempted $NodeData.SectionsAttempted -TimedOut:$TimedOut -ExitCode $ExitCode
+        $Truncation = Get-JunosCaptureTruncation -RawOutput $RawOutput -SectionsAttempted $NodeData.SectionsAttempted -TimedOut:$TimedOut -ExitCode $ExitCode -SkippedSections $PoeSkippedSections
         if ($Truncation) {
             $NodeData.ScanStatus = "Partial"
             $NodeData.ScanError = $Truncation

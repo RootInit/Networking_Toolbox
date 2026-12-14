@@ -4,6 +4,8 @@
 . (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
+# Per-device PoE hints from the previous snapshot (and JunosParsers.ps1's model classifier).
+. (Join-Path $PSScriptRoot "PoeHints.ps1")
 # Optional: the AI agent context writer. Guarded so a missing/broken file can never stop a crawl -
 # Invoke-FleetCrawl checks for Write-AgentContextFile before using it.
 try { . (Join-Path $PSScriptRoot "AgentExport.ps1") } catch { Write-Warning "AgentExport.ps1 not loaded - the AI agent context file will not be written: $_" }
@@ -108,7 +110,10 @@ function Invoke-FleetCrawl {
         # When set, the AI agent context markdown is (re)written here after the final snapshot write.
         [string]$AgentContextPath,
         # Configuration.json `devices` (location entries only) for the context's location column.
-        [object[]]$AgentContextLocations
+        [object[]]$AgentContextLocations,
+        # The password snapshots are encrypted with, used only to read the PREVIOUS snapshot for PoE
+        # hints. Without it (or with -NoEncryption snapshots) a plain .json is still read.
+        [AllowNull()][AllowEmptyString()][string]$SnapshotPassword
     )
 
     # Sweep up plaintext credential/askpass files a prior crashed run left in %TEMP%.
@@ -180,6 +185,8 @@ function Invoke-FleetCrawl {
             # P1. $null, not 0: a device that never answered has an unknown uptime, and zero would read
             # as "booted this second" - which is a reset against every later snapshot.
             UptimeSeconds = $null; FpcUptimes = @()
+            # Nothing was asked, so nothing is known about PoE either.
+            PoeCapability = 'Unknown'; PoeSkipped = $null; PoeEvidence = $null
             ScanStatus = $Status
             ScanError  = $ScanErrorText
         }
@@ -208,6 +215,23 @@ function Invoke-FleetCrawl {
     $OutputExtension = if ($Encrypted) { ".json.enc" } else { ".json" }
     $OutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp$OutputExtension"
     $TempOutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp.$PID.$([guid]::NewGuid().ToString('N')).tmp$OutputExtension"
+
+    # PoE hints, read before this crawl writes its own (empty) snapshot - which would otherwise be the
+    # newest file. Best-effort: no table means every device is sent "show poe interface" as before.
+    $PoeHintTable = $null
+    $WorkerTakesPoeHint = Test-JunosWorkerTakesPoeHint -WorkerPath $WorkerPath
+    # Descriptions this crawl's own LLDP tables give for each management IP, best evidence for a
+    # device the previous snapshot does not hold.
+    $LivePoeLldp = @{}
+    if ($WorkerTakesPoeHint) {
+        $PoeHintClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir -Password $SnapshotPassword
+        if ($PoeHintTable.Error) {
+            Write-DebugLogLocal "POE HINTS: none from the previous snapshot ($($PoeHintTable.Error)); LLDP-only hints."
+        } else {
+            Write-DebugLogLocal "POE HINTS: $($PoeHintTable.Records.Count) device(s) from $($PoeHintTable.File) in $([Math]::Round($PoeHintClock.Elapsed.TotalSeconds, 1))s"
+        }
+    }
 
     $RunspacePool = [runspacefactory]::CreateRunspacePool(1, $MaxConcurrent)
     $RunspacePool.Open()
@@ -260,6 +284,9 @@ function Invoke-FleetCrawl {
                 # Neither is an address to connect to.
                 if ([string]::IsNullOrEmpty($NIP) -or $NIP -eq "Unknown") { continue }
                 if ($Neigh.Reachable -eq $false) { continue }
+                # The neighbour's advertised System Description names its model: the PoE hint for a
+                # device the previous snapshot does not know.
+                Add-JunosPoeHintLldp -Lldp $LivePoeLldp -IP $NIP -Description ([string]$Neigh.Description)
                 $InScope = Test-IpInAllowedScopes -IP $NIP -AllowedScopes $AllowedScopes
 
                 if ($InScope -and !$Visited.Contains($NIP) -and !$Enqueued.Contains($NIP)) {
@@ -389,6 +416,13 @@ function Invoke-FleetCrawl {
                     if ($Log) { $PS.AddParameter("Log") | Out-Null }
                     # A job abandoned as hung never reaches EndInvoke, so it must log as it goes.
                     if ($DebugLogPath) { $PS.AddParameter("DebugLogPath", $DebugLogPath) | Out-Null }
+                    if ($WorkerTakesPoeHint) {
+                        # A retry reads the earlier attempt's node first: it is newer than the snapshot.
+                        $PriorNode = if ($LastFailedNode.ContainsKey($NextIP)) { $LastFailedNode[$NextIP] } else { $null }
+                        $PoeHint = Get-JunosPoeHintForDevice -IP $NextIP -Table $PoeHintTable -Previous $PriorNode -LiveLldp $LivePoeLldp
+                        if ($PoeHint.Skip) { Write-DebugLogLocal "POE HINT: $NextIP - 'show poe interface' not sent: $($PoeHint.Reason)" }
+                        $PS.AddParameter("PoeHint", $PoeHint) | Out-Null
+                    }
 
                     $PS.RunspacePool = $RunspacePool
                     # Captured BEFORE BeginInvoke(): its ssh.exe's CreationDate could predate a later stamp.

@@ -412,7 +412,7 @@ function Set-FileContentAtomic {
 }
 
 # ================================================================================================
-# From lib/AgentExport.ps1 (10 statement(s); generated - edit lib/AgentExport.ps1, not this copy)
+# From lib/AgentExport.ps1 (13 statement(s); generated - edit lib/AgentExport.ps1, not this copy)
 # ================================================================================================
 
 # Serialized snapshots store an empty array as null and a single item as a bare object. Callers wrap
@@ -588,12 +588,27 @@ function Get-AgentSnapshotFiles {
         $M = [regex]::Match($F.Name, '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
         if ($M.Success) {
             $Parsed = [datetime]::MinValue
-            if ([datetime]::TryParseExact($M.Groups[1].Value, 'yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$Parsed)) { $Stamp = $Parsed }
+            # The name carries local time; compared in UTC, like LastWriteTimeUtc of the odd names.
+            if ([datetime]::TryParseExact($M.Groups[1].Value, 'yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$Parsed)) { $Stamp = $Parsed.ToUniversalTime() }
         }
         [PSCustomObject]@{ File = $F; Stamp = $Stamp }
     }
     $Rows | Sort-Object -Property @{ Expression = 'Stamp'; Descending = $true }, @{ Expression = { $_.File.LastWriteTimeUtc }; Descending = $true } | ForEach-Object { $_.File }
 }
+
+# Junos keywords whose next token is a secret. Hyphenated ones are listed whole: the lookbehind
+# keeps 'password' from matching inside 'authentication-password', which is listed itself. An NTP
+# 'authentication-key <id> type <t> value <secret>' keeps its key id; the value is redacted.
+# (One statement: tools\Build-AnonymizeLog.ps1 copies assignments that functions read, not the
+# variables those assignments read in turn.)
+$script:AgentSecretValueRx = [regex]::new('(?<p>(?<![\w-])(?:' + ((@('secret', 'chap-secret', 'shared-secret', 'encrypted-password', 'plain-text-password-value', 'authentication-password',
+                'privacy-password', 'authentication-key', 'privacy-key', 'hmac-key', 'community', 'pre-shared-key', 'simple-password', 'password', 'key-string',
+                'hello-authentication-key', 'passphrase', 'ssh-rsa', 'ssh-ed25519', 'ssh-ecdsa', 'ssh-dss') | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|') +
+    '|md5[ \t]+\d+[ \t]+key)[ \t]+(?:(?:ascii-text|hexadecimal)[ \t]+)?)(?!\d+[ \t]+type[ \t]|\])(?:"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)', 'IgnoreCase, Multiline, CultureInvariant')
+
+$script:AgentNtpKeyValueRx = [regex]::new('(?<p>(?<![\w-])authentication-key[ \t]+\S+[ \t]+type[ \t]+\S+[ \t]+value[ \t]+)(?:"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)', 'IgnoreCase, CultureInvariant')
+
+$script:AgentHashRx = [regex]::new('\$(?:1|5|6|8|9)\$[^\s";]*', 'CultureInvariant')
 
 # Every config string that leaves this module passes through here. Values after the secret-bearing
 # keywords are replaced, and any crypt/Junos hash ($1$ $5$ $6$ $8$ $9$) anywhere is replaced too.
@@ -602,14 +617,14 @@ function Protect-AgentConfigText {
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
     # "md5 <n> key" (OSPF/BGP/VRRP auth) and the ascii-text/hexadecimal qualifier of pre-shared-key
     # put the secret one token later, so they are part of the keyword match.
-    $Keywords = 'secret|encrypted-password|authentication-key|community|pre-shared-key|simple-password|password|key-string|hello-authentication-key|shared-secret|passphrase|md5[ \t]+\d+[ \t]+key'
-    $Out = [regex]::Replace($Text, "(?im)((?<![\w-])(?:$Keywords)[ \t]+(?:(?:ascii-text|hexadecimal)[ \t]+)?)(""(?:[^""\\\r\n]|\\.)*""|[^\s;]+)", '$1"<REDACTED>"')
-    $Out = [regex]::Replace($Out, '\$(?:1|5|6|8|9)\$[^\s";]*', '<REDACTED>')
+    $Out = $script:AgentSecretValueRx.Replace($Text, '${p}"<REDACTED>"')
+    $Out = $script:AgentNtpKeyValueRx.Replace($Out, '${p}"<REDACTED>"')
+    $Out = $script:AgentHashRx.Replace($Out, '<REDACTED>')
     return $Out
 }
 
 # ================================================================================================
-# From lib/LogAnonymizer.ps1 (98 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
+# From lib/LogAnonymizer.ps1 (107 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
 # ================================================================================================
 
 $script:LogAnonState = $null
@@ -622,27 +637,46 @@ $script:LogAnonIPv4Core = "$($script:LogAnonOct)(?:\.$($script:LogAnonOct)){3}"
 
 # Not inside a longer dotted number (OIDs, 4-part versions): no digit or "digit." before, no digit or
 # ".digit" after. A letter or "_" before is fine, so Raw_10.1.2.3.txt is caught.
-$script:LogAnonIPv4Rx = [regex]::new("(?<![0-9])(?<![0-9]\.)$($script:LogAnonIPv4Core)(?![0-9])(?!\.[0-9])", 'CultureInvariant')
+# The patterns run over every byte of every exported file (twice), so the hot ones are Compiled.
+$script:LogAnonIPv4Rx = [regex]::new("(?<![0-9])(?<![0-9]\.)$($script:LogAnonIPv4Core)(?![0-9])(?!\.[0-9])", 'CultureInvariant, Compiled')
+
+# A run of 5+ dotted numbers: an address with a port (netstat/tcpdump "10.1.2.3.22") or an SNMP OID
+# carrying an address (...4.20.1.1.10.1.2.3). The evaluator replaces only a 4-part window that is a
+# KNOWN real address, or the first four of exactly five parts when that /24 is a real one - so
+# versions and ordinary OIDs stay.
+$script:LogAnonDottedRunRx = [regex]::new('(?<![0-9])(?<![0-9]\.)[0-9]{1,5}(?:\.[0-9]{1,5}){4,}(?![0-9])(?!\.[0-9])', 'CultureInvariant, Compiled')
+
+# An address with dashes or underscores for dots (host10-30-0-10, ip_10_30_0_10); replaced when the
+# address or its /24 is a real one.
+$script:LogAnonDashedIpRx = [regex]::new("(?<![0-9])(?<a>$($script:LogAnonOct))(?<s>[-_])(?<b>$($script:LogAnonOct))\k<s>(?<c>$($script:LogAnonOct))\k<s>(?<d>$($script:LogAnonOct))(?![0-9])", 'CultureInvariant, Compiled')
 
 $script:LogAnonIPv4ExactRx = [regex]::new("^$($script:LogAnonIPv4Core)$", 'CultureInvariant')
 
-$script:LogAnonMacColonRx = [regex]::new('(?<![0-9A-Za-z:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![0-9A-Za-z]|[:-][0-9A-Fa-f])', 'CultureInvariant')
+$script:LogAnonMacColonRx = [regex]::new('(?<![0-9A-Za-z:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![0-9A-Za-z]|[:-][0-9A-Fa-f])', 'CultureInvariant, Compiled')
 
-$script:LogAnonMacDotRx = [regex]::new('(?<![0-9A-Za-z.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Za-z]|\.[0-9A-Fa-f])', 'CultureInvariant')
+$script:LogAnonMacDotRx = [regex]::new('(?<![0-9A-Za-z.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Za-z]|\.[0-9A-Fa-f])', 'CultureInvariant, Compiled')
 
-# A bare 12-hex string is a MAC only right after a "mac"/"mac address" label.
-$script:LogAnonMacBareRx = [regex]::new('(?<p>\bmac(?:[ _-]?(?:address|addr))?["'']?\s*[:=]?\s*["'']?)(?<v>[0-9a-f]{12})(?![0-9a-z])', 'IgnoreCase, CultureInvariant')
+# A bare 12-hex string is a MAC right after a MAC-ish label - mac / mac address, also inside a longer
+# key (ChassisMac, "BaseMac":), station / Calling-Station-Id / Called-Station-Id (RADIUS, 802.1X),
+# bssid. Anywhere else it is replaced only when it is a MAC the map already knows (LogAnonMacKnownRx).
+$script:LogAnonMacBareRx = [regex]::new('(?<p>(?:mac|station|bssid)(?:[ _-]?(?:address|addr|id))?["'']?\s*[:=]?\s*["'']?)(?<v>[0-9a-f]{12})(?![0-9a-z])', 'IgnoreCase, CultureInvariant, Compiled')
+
+# Bare or 0x-prefixed 12 hex digits anywhere; the evaluator replaces only a known real MAC.
+$script:LogAnonMacKnownRx = [regex]::new('(?<![0-9A-Za-z])(?<x>0[xX])?(?<v>[0-9A-Fa-f]{12})(?![0-9A-Za-z])', 'CultureInvariant, Compiled')
+
+# Leak check: a MAC in any notation (also bare, 0x and space-separated) - flagged when it is a known real one.
+$script:LogAnonMacAnyRx = [regex]::new('(?<![0-9A-Za-z])(?:0[xX])?(?:[0-9A-Fa-f]{2}(?:[:\- ]?[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})(?![0-9A-Za-z])', 'CultureInvariant, Compiled')
 
 $script:LogAnonMacExactRx = [regex]::new('^(?:[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})$', 'CultureInvariant')
 
 # Candidates only; Get-LogAnonIPv6Token validates (8 groups or '::', at least two non-empty groups),
 # so times (10:22:33), MACs and PowerShell's [Type]::Member are never taken for addresses.
-$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:])', 'CultureInvariant')
+$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:])', 'CultureInvariant, Compiled')
 
 # Juniper chassis/FPC serials: two letters + 4 digits + 6 alphanumerics (PE3714100218, WS3718350048),
 # and JN + 10 hex (MX chassis). Anything else is caught by context ("Serial", JSON Serial fields) or
 # by seeding from the snapshot.
-$script:LogAnonSerialRx = [regex]::new('(?<![A-Za-z0-9-])(?:[A-Z]{2}[0-9]{4}[A-Z0-9]{6}|JN[0-9A-F]{10})(?![A-Za-z0-9-])', 'CultureInvariant')
+$script:LogAnonSerialRx = [regex]::new('(?<![A-Za-z0-9-])(?:[A-Z]{2}[0-9]{4}[A-Z0-9]{6}|JN[0-9A-F]{10})(?![A-Za-z0-9-])', 'CultureInvariant, Compiled')
 
 $script:LogAnonInterfaceRx = [regex]::new('^(?:ge|xe|et|mge|fe|so|gr|ip|lt|vt|fxp|em|me|vme|lo|ae|irb|vlan|reth|st|vcp|bme|jsrv|pp|ppd|ppe|sp|pfe|pfh|cbp|esi|dsc|lsi|mtun|pimd|pime|tap|gre|ipip|vtep|fab|swfab)(?:-[0-9]+(?:/[0-9]+){0,2}(?::[0-9]+)?)?[0-9]*(?:\.[0-9]+)?\*?$', 'IgnoreCase, CultureInvariant')
 
@@ -740,12 +774,13 @@ function New-LogPseudonymMap {
         # Evaluator caches (raw match -> output); case-sensitive, since the output keeps the case.
         FieldCache     = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
         MacCache       = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        Ip4Cache       = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     }
 }
 
 function Get-LogAnonOptions {
     param([hashtable]$Options)
-    $O = @{ KeepOui = $true; AnonymizeVlanNames = $false; SecretValues = @(); RegisterOnly = $false; Json = $false }
+    $O = @{ KeepOui = $true; AnonymizeVlanNames = $false; SecretValues = @(); RegisterOnly = $false; FastRegister = $false; Json = $false }
     if ($Options) { foreach ($K in $Options.Keys) { $O[$K] = $Options[$K] } }
     if ($O.ContainsKey('DropOui') -and $O.DropOui) { $O.KeepOui = $false }
     return $O
@@ -844,6 +879,18 @@ function Add-LogAnonLiteral {
     if (-not (Test-LogAnonLiteralOk -Map $Map -Category $Category -Value $Value)) { return }
     $V = $Value.Trim()
     if (-not $Map.Literals.ContainsKey($V)) { $Map.Literals[$V] = $Token; $Map.LiteralCategories[$V] = $Category; $Map.LiteralVersion++ }
+    # Spelling variants of the same name: dashes as underscores (uw_cmu_core01), dots as dashes
+    # (sw1-example-net), URL-encoded (uw%2Dcmu%2Dcore01). Each gets the matching variant of the token.
+    $Variants = [System.Collections.Generic.List[object]]::new()
+    if ($V.IndexOf('-') -ge 0) { $Variants.Add(@($V.Replace('-', '_'), $Token.Replace('-', '_'))) }
+    if ($V.IndexOf('.') -ge 0) { $Variants.Add(@($V.Replace('.', '-'), $Token.Replace('.', '-'))); $Variants.Add(@($V.Replace('.', '_'), $Token.Replace('.', '_'))) }
+    if ($V.IndexOf('-') -ge 0 -or $V.IndexOf('.') -ge 0) { $Variants.Add(@($V.Replace('-', '%2D').Replace('.', '%2E'), $Token.Replace('-', '%2D').Replace('.', '%2E'))) }
+    foreach ($Va in $Variants) {
+        if ($Va[0] -cne $V -and -not $Map.Literals.ContainsKey($Va[0])) {
+            $Map.Literals[$Va[0]] = $Va[1]; $Map.LiteralCategories[$Va[0]] = $Category
+            [void]$Map.Issued.Add($Va[1]); $Map.LiteralVersion++
+        }
+    }
     # The same value inside a JSON file has its backslashes and quotes escaped (lab\\user581).
     $Esc = ConvertTo-LogAnonJsonEscaped $V
     if ($Esc -cne $V -and -not $Map.Literals.ContainsKey($Esc)) {
@@ -1345,7 +1392,79 @@ $script:LogAnonIPv6Eval = [System.Text.RegularExpressions.MatchEvaluator]{
 
 $script:LogAnonIPv4Eval = [System.Text.RegularExpressions.MatchEvaluator]{
     param($M)
-    return (Get-LogAnonIPv4Token -Map $script:LogAnonState.Map -Ip $M.Value)
+    # Cached (raw -> output): a log repeats the same few addresses thousands of times, and a
+    # dictionary hit is far cheaper than the function call.
+    $Map = $script:LogAnonState.Map
+    $Out = $null
+    if ($Map.Ip4Cache.TryGetValue($M.Value, [ref]$Out)) {
+        if ($Out -cne $M.Value) { if ($Map.Counts.ContainsKey('ip')) { $Map.Counts['ip']++ } else { $Map.Counts['ip'] = 1 } }
+        return $Out
+    }
+    $Out = Get-LogAnonIPv4Token -Map $Map -Ip $M.Value
+    $Map.Ip4Cache[$M.Value] = $Out
+    return $Out
+}
+
+# Is a.b.c.d (as four strings) a valid dotted quad? No leading zeros, each 0-255.
+function Test-LogAnonOctets {
+    param([string[]]$Parts)
+    foreach ($O in $Parts) {
+        if ($O.Length -lt 1 -or $O.Length -gt 3 -or ($O.Length -gt 1 -and $O[0] -eq '0')) { return $false }
+        if ([int]$O -gt 255) { return $false }
+    }
+    return $true
+}
+
+# Real addresses inside a dotted run (see LogAnonDottedRunRx): returns the run with them replaced,
+# or -Check: the list of real addresses found (for the leak check).
+function Convert-LogAnonDottedRun {
+    param($Map, [string]$Run, [switch]$Check)
+    $Parts = $Run.Split('.')
+    $Found = [System.Collections.Generic.List[string]]::new()
+    $I = 0
+    while ($I -le $Parts.Count - 4) {
+        $Win = $Parts[$I..($I + 3)]
+        if (Test-LogAnonOctets $Win) {
+            $Ip = $Win -join '.'
+            $Known = $Map.Forward.ContainsKey('ip4:' + $Ip)
+            $PortForm = ($Parts.Count -eq 5 -and $I -eq 0 -and $Parts[4].Length -le 5 -and [int]$Parts[4] -le 65535 -and $Map.RealSubnets.Contains(($Win[0..2] -join '.')))
+            if (($Known -or $PortForm) -and -not $Map.Issued.Contains($Ip) -and -not (Test-LogAnonSafeIPv4 $Ip)) {
+                if ($Check) { $Found.Add($Ip) }
+                else {
+                    $New = (Get-LogAnonIPv4Token -Map $Map -Ip $Ip).Split('.')
+                    for ($J = 0; $J -lt 4; $J++) { $Parts[$I + $J] = $New[$J] }
+                }
+                $I += 4
+                continue
+            }
+        }
+        $I++
+    }
+    if ($Check) { return , $Found.ToArray() }
+    return ($Parts -join '.')
+}
+
+$script:LogAnonDottedRunEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    return (Convert-LogAnonDottedRun -Map $script:LogAnonState.Map -Run $M.Value)
+}
+
+$script:LogAnonDashedIpEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $Map = $script:LogAnonState.Map
+    $Ip = '{0}.{1}.{2}.{3}' -f $M.Groups['a'].Value, $M.Groups['b'].Value, $M.Groups['c'].Value, $M.Groups['d'].Value
+    $Sub = '{0}.{1}.{2}' -f $M.Groups['a'].Value, $M.Groups['b'].Value, $M.Groups['c'].Value
+    if ($Map.Issued.Contains($Ip) -or (Test-LogAnonSafeIPv4 $Ip)) { return $M.Value }
+    if (-not $Map.Forward.ContainsKey('ip4:' + $Ip) -and -not $Map.RealSubnets.Contains($Sub)) { return $M.Value }
+    return (Get-LogAnonIPv4Token -Map $Map -Ip $Ip).Replace('.', $M.Groups['s'].Value)
+}
+
+$script:LogAnonMacKnownEval = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($M)
+    $Map = $script:LogAnonState.Map
+    $V = $M.Groups['v'].Value
+    if (-not $Map.Forward.ContainsKey('mac:' + $V.ToLowerInvariant())) { return $M.Value }
+    return $M.Groups['x'].Value + (Get-LogAnonMacToken -Map $Map -Text $V -KeepOui ([bool]$script:LogAnonState.Opt.KeepOui))
 }
 
 $script:LogAnonFqdnEval = [System.Text.RegularExpressions.MatchEvaluator]{
@@ -1367,7 +1486,9 @@ $script:LogAnonAskPassRx = [regex]::new('(?<p>\bSSH_ASKPASS[ \t]*[=:][ \t]*)(?<v
 
 $script:LogAnonAtTypeRx = [regex]::new('(?<p>@type[ \t]+)(?<v>"[^"\r\n]*"|\S+)', 'IgnoreCase, CultureInvariant')
 
-$script:LogAnonTempCredRx = [regex]::new('[^\s"''<>|]*(?:ssh_pass_|ssh_askpass_|junos_cred_)[\w-]+\.(?:txt|bat|json)', 'IgnoreCase, CultureInvariant')
+# Starts only where a path-like token starts (the lookbehind): unanchored, the leading loop was
+# retried at every character of a long token.
+$script:LogAnonTempCredRx = [regex]::new('(?<![^\s"''<>|])[^\s"''<>|]*?(?:ssh_pass_|ssh_askpass_|junos_cred_)[\w-]+\.(?:txt|bat|json)', 'IgnoreCase, CultureInvariant')
 
 $script:LogAnonKvSecretRx = [regex]::new('(?<p>\b(?:password|passwd|pwd|secret|community|passphrase|api[_-]?key|token)\b[ \t]*[:=][ \t]*)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;"''}\]]+)', 'IgnoreCase, CultureInvariant')
 
@@ -1447,7 +1568,8 @@ function Protect-LogAnonSecrets {
 
 # -Options: KeepOui ($true; DropOui = $true is the same as KeepOui = $false), AnonymizeVlanNames
 # ($false), SecretValues (strings removed wherever they appear), RegisterOnly (seeding: register
-# what is found, skip the free-text literal pass; the return value is then not meant for output).
+# what is found, skip the free-text literal pass; the return value is then not meant for output),
+# FastRegister (with RegisterOnly: also skip the MAC/IP replacement passes, only noting real /24s).
 # Use the same options for every file of one export.
 function ConvertTo-AnonymizedText {
     [CmdletBinding()]
@@ -1473,12 +1595,24 @@ function ConvertTo-AnonymizedText {
             $script:LogAnonCurrentCategory = $R[1]
             $T = $R[0].Replace($T, $script:LogAnonPathEval)
         }
-        $T = $script:LogAnonMacColonRx.Replace($T, $script:LogAnonMacEval)
-        $T = $script:LogAnonMacDotRx.Replace($T, $script:LogAnonMacEval)
-        $T = $script:LogAnonMacBareRx.Replace($T, $script:LogAnonMacBareEval)
+        # FastRegister (the export's first pass over its files): addresses only need their /24
+        # noted there - their tokens are made in the second pass, and they register no free-text
+        # literal - so the costly MAC / IPv6 / IPv4 replacement passes are skipped.
+        if ($Opt.FastRegister) {
+            foreach ($M in $script:LogAnonIPv4Rx.Matches($T)) { $V = $M.Value; [void]$Map.RealSubnets.Add($V.Substring(0, $V.LastIndexOf('.'))) }
+        } else {
+            $T = $script:LogAnonMacColonRx.Replace($T, $script:LogAnonMacEval)
+            $T = $script:LogAnonMacDotRx.Replace($T, $script:LogAnonMacEval)
+            $T = $script:LogAnonMacBareRx.Replace($T, $script:LogAnonMacBareEval)
+            $T = $script:LogAnonMacKnownRx.Replace($T, $script:LogAnonMacKnownEval)
+        }
         $T = $script:LogAnonSerialRx.Replace($T, $script:LogAnonSerialEval)
-        $T = $script:LogAnonIPv6Rx.Replace($T, $script:LogAnonIPv6Eval)
-        $T = $script:LogAnonIPv4Rx.Replace($T, $script:LogAnonIPv4Eval)
+        if (-not $Opt.FastRegister) {
+            $T = $script:LogAnonIPv6Rx.Replace($T, $script:LogAnonIPv6Eval)
+            $T = $script:LogAnonDottedRunRx.Replace($T, $script:LogAnonDottedRunEval)
+            $T = $script:LogAnonIPv4Rx.Replace($T, $script:LogAnonIPv4Eval)
+            $T = $script:LogAnonDashedIpRx.Replace($T, $script:LogAnonDashedIpEval)
+        }
         $T = (Get-LogAnonFqdnRegex $Map).Replace($T, $script:LogAnonFqdnEval)
         return $T
     } finally {
@@ -1592,7 +1726,8 @@ function Test-AnonymizedOutput {
         @([regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s"<]', 'CultureInvariant'), 'secret-hash'),
         @([regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY', 'CultureInvariant'), 'secret-key'),
         @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|EncryptionPassword|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
-        @([regex]::new('(?:^|["''\s])set\s[^\r\n]*?\b(?:secret|encrypted-password|authentication-key|community|pre-shared-key|simple-password|key-string)\s+(?!\\?"<REDACTED)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
+        @([regex]::new('(?:^|(?<=["''\s]))set\s[^\r\n]*?\b(?:secret|chap-secret|shared-secret|encrypted-password|plain-text-password-value|authentication-password|privacy-password|authentication-key|privacy-key|hmac-key|community|pre-shared-key|simple-password|key-string|hello-authentication-key|passphrase|md5\s+\d+\s+key)\s+(?:(?:ascii-text|hexadecimal)\s+)?(?!\\?"<REDACTED|<REDACTED|\d+\s+type\s)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
+        @([regex]::new('\bauthentication-key\s+\S+\s+type\s+\S+\s+value\s+(?!\\?"<REDACTED|<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bAuthorization[ \t]*[:=][ \t]*(?:Basic|Bearer)[ \t]+(?!<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-header')
     )
     $SecretList = @($SecretValues | Where-Object { $_ -and ([string]$_).Length -ge 4 } | ForEach-Object { [string]$_ })
@@ -1616,6 +1751,22 @@ function Test-AnonymizedOutput {
         }
         foreach ($M in $script:LogAnonIPv4Rx.Matches($Text)) {
             if (-not $Map.Issued.Contains($M.Value) -and -not (Test-LogAnonSafeIPv4 $M.Value)) { & $Add $Name $Text $M.Index 'ipv4' $M.Value }
+        }
+        # Addresses with a port or inside an OID, and with dashes/underscores for dots.
+        foreach ($M in $script:LogAnonDottedRunRx.Matches($Text)) {
+            $Found = Convert-LogAnonDottedRun -Map $Map -Run $M.Value -Check
+            foreach ($Ip in $Found) { & $Add $Name $Text $M.Index 'ipv4' $Ip }
+        }
+        foreach ($M in $script:LogAnonDashedIpRx.Matches($Text)) {
+            $Ip = '{0}.{1}.{2}.{3}' -f $M.Groups['a'].Value, $M.Groups['b'].Value, $M.Groups['c'].Value, $M.Groups['d'].Value
+            if ($Map.Issued.Contains($Ip) -or (Test-LogAnonSafeIPv4 $Ip)) { continue }
+            if ($Map.Forward.ContainsKey('ip4:' + $Ip) -or $Map.RealSubnets.Contains(($Ip.Substring(0, $Ip.LastIndexOf('.'))))) { & $Add $Name $Text $M.Index 'ipv4' $M.Value }
+        }
+        # A known real MAC in any other notation (bare, 0x, space-separated, a JSON string).
+        foreach ($M in $script:LogAnonMacAnyRx.Matches($Text)) {
+            if ($Map.Issued.Contains($M.Value) -or $script:LogAnonMacExactRx.IsMatch($M.Value)) { continue }
+            $Hex = ($M.Value -replace '^0[xX]', '' -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+            if ($Map.Forward.ContainsKey('mac:' + $Hex)) { & $Add $Name $Text $M.Index 'mac' $M.Value }
         }
         foreach ($Rx in @($script:LogAnonMacColonRx, $script:LogAnonMacDotRx)) {
             foreach ($M in $Rx.Matches($Text)) {
@@ -2043,6 +2194,10 @@ try {
         if ($MapEncrypted) { $Kind = 'encrypted' }
         Write-Host "  Pseudonym map ($Kind): $MapWritten" -ForegroundColor Yellow
         Write-Warning 'DO NOT UPLOAD OR SHARE THE MAP FILE. It turns every pseudonym back into the real value; keep it to translate answers.'
+        if (-not $MapEncrypted) {
+            Write-Host '  !!! The map is PLAINTEXT and sits next to the inputs: it holds every real name, IP, MAC and user.' -ForegroundColor Red
+            Write-Host '  !!! Share only the *.anon.* copies, never *.anon-map.json; use -EncryptMap to encrypt it.' -ForegroundColor Red
+        }
     } else {
         Write-Host '  No file was written, so no map was written.' -ForegroundColor Yellow
     }

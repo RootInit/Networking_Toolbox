@@ -3220,6 +3220,56 @@ Test-Case "a failing command returns Ok=false with the error and prints it inste
 }
 $AgRejRun = Invoke-AgentConsoleCommand -Line 'diag -Device $(Remove-Item x)' -Session $AgSession 6>$null
 Test-Case "a rejected line runs nothing and reports why" { -not $AgRejRun.Ok -and $AgRejRun.Error -match 'subexpressions' -and $null -eq $AgRejRun.DumpPath }
+Test-Case "device lookup: an IP query never matches by substring (10.0.0.1 is not 10.0.0.11), and a duplicated exact name returns every match" {
+    $T = @((New-AgTestNode '10.0.0.11' 'dup.siteA.example.net' @() $null), (New-AgTestNode '10.0.0.12' 'dup.siteB.example.net' @() $null), (New-AgTestNode '10.0.0.13' 'other' @() $null))
+    $I = New-AgentFleetIndex -Topology $T
+    @(Find-AgentDevice -Index $I -Query '10.0.0.1').Count -eq 0 -and @(Find-AgentDevice -Index $I -Query '10.0.0.13').Count -eq 1 -and
+        @(Find-AgentDevice -Index $I -Query 'dup').Count -eq 2 -and @(Find-AgentDeviceExact -Index $I -Query 'DUP').Count -eq 2 -and @(Find-AgentDeviceExact -Index $I -Query 'du').Count -eq 0
+}
+Test-Case "diag -Device: an exact name two switches share is flagged as ambiguous in the dump warnings" {
+    $T = @((New-AgTestNode '10.0.0.11' 'dup.siteA.example.net' @() $null), (New-AgTestNode '10.0.0.12' 'dup.siteB.example.net' @() $null))
+    $D = New-AgentDiagnosticsDump -Index (New-AgentFleetIndex -Topology $T) -SnapshotInfo @{ Path = 'x.json'; ScanTimestamp = '2026-01-02T00:00:00Z' } -Device 'dup' 6>$null
+    @($D.Dump.query.warnings | Where-Object { $_ -match "-Device 'dup' is ambiguous: 2 devices have this exact name" }).Count -eq 1
+}
+Test-Case "redaction: SNMPv3, NTP key values, CHAP, hmac and ssh public keys are redacted; the NTP key id stays; 'password ]' is left alone" {
+    $Cfg = @"
+set snmp v3 usm local-engine user u1 authentication-sha authentication-password "AuthPw9"
+set snmp v3 usm local-engine user u1 privacy-aes128 privacy-password PrivPw9
+set system ntp authentication-key 7 type sha256 value "NtpVal9"
+set interfaces ge-0/0/1 unit 0 family inet ppp-options chap chap-secret ChapSec9
+set protocols ospf area 0 interface ge-0/0/2 authentication md5 1 hmac-key HmacK9
+set system login user ops authentication ssh-rsa "ssh-rsa AAAAB3NzaPubKey9 ops@host"
+set system login password ]
+"@
+    $R = Protect-AgentConfigText $Cfg
+    $R -notmatch 'AuthPw9|PrivPw9|NtpVal9|ChapSec9|HmacK9|AAAAB3NzaPubKey9' -and $R -match 'authentication-key 7 type sha256 value "<REDACTED>"' -and
+        $R -match 'privacy-password "<REDACTED>"' -and $R -match '(?m)^set system login password \]\r?$'
+}
+Test-Case "MAC keys need whole octets: '10.20.30' and 'a0:1:2b:3c:4d:5e' are not MACs; 0x/bare 12-hex still are" {
+    $null -eq (ConvertTo-AgentMacKey '10.20.30') -and $null -eq (ConvertTo-AgentMacKey 'a0:1:2b:3c:4d:5e') -and $null -eq (ConvertTo-AgentMacKey 'a0:1b-2c:3d:4e:5f') -and
+        (ConvertTo-AgentMacKey 'a01b2c3d4e5f') -eq 'a01b2c3d4e5f'
+}
+Test-Case "snapshot order: the name stamp (local time) and odd names (file time) are compared in UTC" {
+    $D = Join-Path $AgTmp ('snaporder_' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $D | Out-Null
+    $Old = Join-Path $D 'NetworkMap_2026-01-01_000000.json'; $Odd = Join-Path $D 'NetworkMap_manual.json'; $New = Join-Path $D 'NetworkMap_2026-01-03_000000.json'
+    foreach ($F in $Old, $Odd, $New) { Set-Content -LiteralPath $F -Value '{}' }
+    (Get-Item -LiteralPath $Odd).LastWriteTimeUtc = [datetime]::new(2026, 1, 2, 0, 0, 0, [System.DateTimeKind]::Utc)
+    (Get-Item -LiteralPath $Old).LastWriteTimeUtc = [datetime]::new(2026, 6, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+    $Names = @(Get-AgentSnapshotFiles -SnapshotDir $D | ForEach-Object { $_.Name })
+    ($Names -join ',') -eq 'NetworkMap_2026-01-03_000000.json,NetworkMap_manual.json,NetworkMap_2026-01-01_000000.json'
+}
+Test-Case "console output paths: the wrong file type is refused, a path outside the project is warned about, inside is quiet" {
+    $Root = Join-Path $AgTmp 'proj'
+    $E = $null; try { $null = Test-AgentConsoleOutputPath -Path (Join-Path $Root 'x.txt') -Kind 'md' -ParamName '-ContextPath' -ProjectRoot $Root } catch { $E = "$_" }
+    $E2 = $null; try { $null = Test-AgentConsoleOutputPath -Path (Join-Path $Root 'x.exe') -Kind 'zip-or-folder' -ParamName '-OutFile' -ProjectRoot $Root } catch { $E2 = "$_" }
+    $W = Test-AgentConsoleOutputPath -Path (Join-Path $AgTmp 'elsewhere.json') -Kind 'json' -ParamName '-OutFile' -ProjectRoot $Root 6>$null
+    $Q = Test-AgentConsoleOutputPath -Path (Join-Path $Root 'dumps/d.json') -Kind 'json' -ParamName '-OutFile' -ProjectRoot $Root 6>$null
+    $E -match 'must name a \.md file' -and $E2 -match '\.zip file or a folder' -and $W -match 'OUTSIDE the project folder' -and $null -eq $Q
+}
+Test-Case "console: diag -OutFile with a non-.json name is refused before anything is written" {
+    $R = Invoke-AgentConsoleCommand -Line "diag -Device swa -OutFile '$(Join-Path $AgTmp 'bad.txt')'" -Session @{ SnapshotDir = $AgTmp; NoPrompt = $true } 6>$null
+    -not $R.Ok -and $R.Error -match 'must name a \.json file' -and -not (Test-Path -LiteralPath (Join-Path $AgTmp 'bad.txt'))
+}
 Test-Case "an empty line is a no-op" { $R = Invoke-AgentConsoleCommand -Line '   ' -Session $AgSession 6>$null; $R.Ok -and $null -eq $R.Command }
 
 # Encrypted snapshot, password taken from the session (what the server holds) - no prompt.
@@ -3954,7 +4004,10 @@ $ChPassword = 'ChPwSecret-7f3!'
 
 # A fake Junos behind the session layer: reads stdin line by line, echoes each line, answers like the
 # CLI (prompts written WITHOUT a newline), and records every received line per IP and login. Its
-# behaviour per IP comes from the scenario JSON (lockedBy, setError, checkError, loginFailFrom, vc).
+# behaviour per IP comes from the scenario JSON (lockedBy, setError, setWarn, checkError,
+# loginFailFrom, vc, hostName, hidePending, oldComments, commitExtra, commitFail,
+# commitFailCommitted, commitHangSec). It keeps a commit history per IP and prints it for
+# `show system commit` the way Junos does (entry line, comment indented below it).
 Set-Content -LiteralPath $ChFake -Encoding utf8 -Value @'
 $ScenarioPath = $null; $Rest = @()
 for ($I = 0; $I -lt $args.Count; $I++) { if ($args[$I] -eq '-Scenario') { $ScenarioPath = $args[$I + 1]; $I++ } else { $Rest += [string]$args[$I] } }
@@ -3972,7 +4025,12 @@ if ($Cfg.loginFailFrom -and $N -ge [int]$Cfg.loginFailFrom) { [Console]::Error.W
 $Tx = Join-Path $StateDir "$Ip.transcript"
 function W([string]$T) { [Console]::Out.Write($T.Replace("`r", '')); [Console]::Out.Flush() }
 $HostName = 'fake' + $Ip.Split('.')[3]
+if ($Cfg.hostName) { $HostName = [string]$Cfg.hostName } elseif ($Sc.hostNames -and $Sc.hostNames.$Ip) { $HostName = [string]$Sc.hostNames.$Ip }
 $P = "$User@$HostName"
+$HistFile = Join-Path $StateDir "$Ip.history"
+function Get-Hist { if (Test-Path -LiteralPath $HistFile) { @(Get-Content -LiteralPath $HistFile) } else { @() } }
+function Add-Hist([string]$Header, [string]$Comment) { Set-Content -LiteralPath $HistFile -Value (@("$Header|$Comment") + @(Get-Hist)) }
+function Get-Comment([string]$Line) { if ($Line -match 'comment "(.*)"$') { return $Matches[1] }; return '' }
 $Mode = 'op'; $Cand = New-Object System.Collections.Generic.List[string]
 W "--- JUNOS 22.4R3.25 Kernel 64-bit`n"
 if ($Cfg.vc) { W "{master:0}`n" }
@@ -3995,28 +4053,49 @@ while ($null -ne ($L = [Console]::In.ReadLine())) {
         }
         elseif ($L -match '^clear dot1x interface (\S+)') { $Out = '' }
         elseif ($L -eq 'show system commit') {
-            $Pend = Join-Path $StateDir "$Ip.pending"
-            if ((Test-Path -LiteralPath $Pend) -and -not $Cfg.hidePending) { $Out = "0   2026-12-10 10:00:00 UTC by $User via cli commit confirmed, rollback in $(Get-Content -LiteralPath $Pend)mins`n    psnm x`n1   2026-12-09 09:00:00 UTC by $User via cli" }
-            else { $Out = "0   2026-12-10 10:00:00 UTC by $User via cli`n1   2026-12-09 09:00:00 UTC by $User via cli" }
+            $Lines = @(); $I = 0
+            foreach ($E in (Get-Hist)) {
+                $Hd = $E.Split('|')[0]; $Cm = $E.Substring($E.IndexOf('|') + 1)
+                if ($I -eq 0 -and $Cfg.hidePending) { $Hd = $Hd -replace ' commit confirmed, rollback in \d+mins', '' }
+                $Lines += "$I   2026-12-10 10:00:0$I UTC by $User via cli$Hd"
+                if ($Cm) { $Lines += "    $Cm" }
+                $I++
+            }
+            foreach ($Cm in @($Cfg.oldComments)) { if ($Cm) { $Lines += "$I   2026-12-08 08:00:00 UTC by $User via cli"; $Lines += "    $Cm"; $I++ } }
+            $Lines += "$I   2026-12-07 07:00:00 UTC by $User via cli"
+            $Out = $Lines -join "`n"
         }
         elseif ($L -match '^show ') { $Out = "fake output for: $L`nsecret `$9`$SecretHashValue" }
         else { $Out = "                ^`nunknown command." }
     } else {
         if ($L -match '^(set|delete|deactivate|activate) ') {
-            if ($Cfg.setError -and $L -match $Cfg.setError) { $Out = "                         ^`nsyntax error." } else { $Cand.Add($L) }
+            if ($Cfg.setError -and $L -match $Cfg.setError) { $Out = "                         ^`nsyntax error." }
+            elseif ($Cfg.setWarn -and $L -match $Cfg.setWarn) { $Out = "warning: value 4095 is out of range, statement ignored" }
+            else { $Cand.Add($L) }
         }
         elseif ($L -eq 'show | compare') { foreach ($C in $Cand) { $Out += "[edit]`n+  $C`n" } }
         elseif ($L -eq 'commit check') {
             if ($Cfg.checkError) { $Out = "error: Vlan PRN2 is not defined`nerror: configuration check-out failed" } else { $Out = 'configuration check succeeds' }
         }
         elseif ($L -match '^commit confirmed (\d+)') {
-            $Out = "configuration check succeeds`ncommit confirmed will be automatically rolled back in $($Matches[1]) minutes unless confirmed`ncommit complete"
-            $Cand.Clear()
-            Set-Content -LiteralPath (Join-Path $StateDir "$Ip.pending") -Value $Matches[1]
+            $Mins = $Matches[1]
+            if ($Cfg.commitHangSec) { Start-Sleep -Seconds ([int]$Cfg.commitHangSec) }
+            if ($Cfg.commitFail) { $Out = "error: Could not commit: statement constraint check failed`nerror: configuration check-out failed" }
+            else {
+                if ($Cfg.commitFailCommitted) { $Out = "fpc1:`nerror: remote commit-configuration failed on fpc1`nerror: configuration check-out failed" }
+                else { $Out = "$($Cfg.commitExtra)configuration check succeeds`ncommit confirmed will be automatically rolled back in $Mins minutes unless confirmed`ncommit complete" }
+                $Cand.Clear()
+                Set-Content -LiteralPath (Join-Path $StateDir "$Ip.pending") -Value $Mins
+                Add-Hist " commit confirmed, rollback in ${Mins}mins" (Get-Comment $L)
+            }
         }
         elseif ($L -match '^commit( comment .*)?$') {
             $Out = 'commit complete'
-            if (Test-Path -LiteralPath (Join-Path $StateDir "$Ip.pending")) { Remove-Item -LiteralPath (Join-Path $StateDir "$Ip.pending"); Set-Content -LiteralPath (Join-Path $StateDir "$Ip.confirmed") -Value $N }
+            if (Test-Path -LiteralPath (Join-Path $StateDir "$Ip.pending")) {
+                Remove-Item -LiteralPath (Join-Path $StateDir "$Ip.pending"); Set-Content -LiteralPath (Join-Path $StateDir "$Ip.confirmed") -Value $N
+                $H = @(Get-Hist); if ($H.Count -gt 0) { $H[0] = $H[0] -replace ' commit confirmed, rollback in \d+mins', ''; Set-Content -LiteralPath $HistFile -Value $H }
+            }
+            Add-Hist '' (Get-Comment $L)
             $Cand.Clear()
         }
         elseif ($L -eq 'rollback 0') { $Cand.Clear(); $Out = 'load complete' }
@@ -4034,7 +4113,9 @@ while ($null -ne ($L = [Console]::In.ReadLine())) {
 '@
 function Set-ChScenario { param([hashtable]$Devices)
     Get-ChildItem -LiteralPath $ChState -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    @{ stateDir = $ChState; devices = $Devices } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ChScenario -Encoding utf8
+    # Each fake answers with the planned switch's hostname unless the scenario says otherwise.
+    $Names = @{ '10.0.0.1' = 'swa'; '10.0.0.2' = 'swb'; '10.0.0.3' = 'swc'; '10.0.0.4' = 'swd'; '10.0.0.9' = 'island' }
+    @{ stateDir = $ChState; devices = $Devices; hostNames = $Names } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ChScenario -Encoding utf8
 }
 function Get-ChTranscript { param([string]$Ip) $F = Join-Path $ChState "$Ip.transcript"; if (Test-Path -LiteralPath $F) { @(Get-Content -LiteralPath $F) } else { @() } }
 function New-ChSession { param([switch]$Disabled, [string[]]$Scopes = @('10.0.0.'), $CrawlBusy = $null)
@@ -4107,7 +4188,11 @@ Test-Case "disabled by default: the server's switch and session flag are off unl
 $ChS = New-ChSession
 foreach ($ChErr in @(
         @("change -Device nosuch -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'does not match any switch'),
-        @("change -Device example -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'ambiguous'),
+        @("change -Device example -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'does not match any switch in the newest snapshot exactly'),
+        @("change -Device sw -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'partial names are not accepted'),
+        @("change -Device 10.0.0 -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'does not match any switch'),
+        @("change -Device swa -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable' -ConfirmMinutes 2", 'at least 3'),
+        @("change -Device swa -Purpose ""p"" -Command 'del interfaces ge-0/0/1 disable'", "abbreviated 'delete'"),
         @("change -Device 'sw*' -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'wildcards'),
         @("change -Device swa,nosuch -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable'", 'does not match'),
         @("change -Device swa -Purpose ""p"" -Command 'set interfaces ge-0/0/1 disable','commit confirmed 3'", "Command 2 .*'commit' lines are not allowed"),
@@ -4220,31 +4305,34 @@ try {
         $St.Calls.Count -eq 0 -and $St.Approval.Discarded -eq 8 -and -not $St.Approval.Asked
     }
     $St.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
+    $ChToken = [string]$St.Approval.Token
     $AskOut = & { Invoke-MapperConsolePoll -State $St -KeyQueue (New-Object System.Collections.Queue) } 6>&1 | Out-String
-    $Q3 = New-ChKeys "yes`r"
+    $Q3 = New-ChKeys "$ChToken`r"
     Invoke-MapperConsolePoll -State $St -KeyQueue $Q3 6>$null
-    Test-Case "approval: the question names the device count; a freshly typed 'yes' approves the reviewed request" {
-        $AskOut -match 'Type yes to apply these changes to 1 device\(s\), or no to cancel:' -and $AskOut -match '8 key\(s\) typed or pasted before this question were discarded' -and
-            $St.Calls.Count -eq 1 -and $St.Calls[0].Yes -eq $true -and $St.Calls[0].Request.DeviceCount -eq 1 -and $null -eq $St.Approval
+    Test-Case "approval: the question asks for the per-change code (yes-<id suffix>) and names the device count; typing it approves the reviewed request" {
+        $Req = $St.Calls[0].Request
+        $ChToken -match '^yes-[0-9a-f]{4}$' -and $ChToken -eq ('yes-' + $Req.ChangeId.Substring($Req.ChangeId.Length - 4)) -and $Req.ApprovalToken -eq $ChToken -and
+        $AskOut -match "Type $ChToken to apply these changes to 1 device\(s\), or no to cancel:" -and $AskOut -match '8 key\(s\) typed or pasted before this question were discarded' -and
+            $St.Calls.Count -eq 1 -and $St.Calls[0].Yes -eq $true -and $Req.DeviceCount -eq 1 -and $null -eq $St.Approval
     }
-    foreach ($ChAns in @(@(' YES ', $true), @('Yes', $true), @('no', $false), @('y', $false), @('yes please', $false), @('', $false), @('ye', $false))) {
-        Test-Case "approval: answer '$($ChAns[0])' -> $(if ($ChAns[1]) { 'apply' } else { 'cancel' })" {
+    foreach ($ChAns in @(@(' YES-AB12 ', $true), @('yes-ab12', $true), @('yes', $false), @('Yes', $false), @('yes-ab13', $false), @('no', $false), @('y', $false), @('yes please', $false), @('', $false), @('ye', $false))) {
+        Test-Case "approval: answer '$($ChAns[0])' to the code yes-ab12 -> $(if ($ChAns[1]) { 'apply' } else { 'cancel' })" {
             $S2 = New-ChApprovalState
-            Start-MapperConsoleApproval -State $S2 -Request @{ ChangeId = 'x'; DeviceCount = 1 } -KeyQueue (New-Object System.Collections.Queue)
+            Start-MapperConsoleApproval -State $S2 -Request @{ ChangeId = '20261214-101500-ab12'; DeviceCount = 1 } -KeyQueue (New-Object System.Collections.Queue)
             $S2.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
             Invoke-MapperConsolePoll -State $S2 -KeyQueue (New-Object System.Collections.Queue) 6>$null
             Invoke-MapperConsolePoll -State $S2 -KeyQueue (New-ChKeys "$($ChAns[0])`r") 6>$null
             $S2.Calls.Count -eq 1 -and $S2.Calls[0].Yes -eq $ChAns[1] -and $null -eq $S2.Approval
         }
     }
-    Test-Case "approval: Backspace edits the answer ('yex' + Backspace + 's' = yes)" {
+    Test-Case "approval: Backspace edits the answer ('yes-ab1x' + Backspace + '2' = the code)" {
         $S3 = New-ChApprovalState
-        Start-MapperConsoleApproval -State $S3 -Request @{ ChangeId = 'x'; DeviceCount = 1 } -KeyQueue (New-Object System.Collections.Queue)
+        Start-MapperConsoleApproval -State $S3 -Request @{ ChangeId = 'x'; DeviceCount = 1; ApprovalToken = 'yes-ab12' } -KeyQueue (New-Object System.Collections.Queue)
         $S3.Approval.AskAt = [DateTime]::UtcNow.AddSeconds(-1)
         Invoke-MapperConsolePoll -State $S3 -KeyQueue (New-Object System.Collections.Queue) 6>$null
-        $Q = New-ChKeys 'yex'
+        $Q = New-ChKeys 'yes-ab1x'
         $Q.Enqueue([System.ConsoleKeyInfo]::new([char]8, [System.ConsoleKey]::Backspace, $false, $false, $false))
-        foreach ($K in (New-ChKeys "s`r")) { $Q.Enqueue($K) }
+        foreach ($K in (New-ChKeys "2`r")) { $Q.Enqueue($K) }
         Invoke-MapperConsolePoll -State $S3 -KeyQueue $Q 6>$null
         $S3.Calls.Count -eq 1 -and $S3.Calls[0].Yes
     }
@@ -4270,6 +4358,89 @@ try {
     $script:JunosUsername = $ChSaved.User; $script:JunosPassword = $ChSaved.Pw; $script:AllowedScopes = $ChSaved.Scopes; $script:MapperChangeLogDir = $ChSaved.Log
 }
 
+# --- abbreviations (H2): only full keywords from the allow-lists
+foreach ($ChAb in @('conf', 'configur exclusive', 'del protocols rstp', 'comm', 'rollb 1', 'req sys reb', 'request sys reboot', 'request system reb',
+        'se cli screen-length 10', 'star shell', 'st shell', 'sh interfaces', 'set int ge-0/0/1 disable', 'delete int ge-0/0/1', 'delete', 'deactivate',
+        'wildcard delete int ge-0/0/*', 'monitor traffic interface ge-0/0/1', 'file delete /var/tmp/x', 'save /var/tmp/x', 'ed interfaces', 'ex', 'q', 'lo merge terminal')) {
+    Test-Case "abbreviations refused (Junos would expand them): '$ChAb'" { [bool](Get-JunosChangeLineClass $ChAb).Error -and $null -eq (Get-JunosChangeLineClass $ChAb).Class }
+}
+Test-Case "abbreviations: the messages say what the word abbreviates and to spell commands out" {
+    (Get-JunosChangeLineClass 'del protocols rstp').Error -match "abbreviated 'delete'.*Spell Junos commands out in full" -and
+        (Get-JunosChangeLineClass 'comm').Error -match "abbreviation of 'commit'" -and (Get-JunosChangeLineClass 'set int x').Error -match "abbreviated 'interfaces'" -and
+        (Get-JunosChangeLineClass 'request sys reboot').Error -match "abbreviated 'request system'" -and (Get-JunosChangeLineClass 'request system reb').Error -match "'request system reboot'" -and
+        (Get-JunosChangeLineClass 'monitor traffic').Error -match 'not a supported command'
+}
+Test-Case "full keywords still classify: wildcard delete <hierarchy>, ping/traceroute/test are operational, request system reboot is high risk" {
+    (Get-JunosChangeLineClass 'wildcard delete interfaces ge-0/0/*').Class -eq 'config' -and (Get-JunosChangeLineClass 'ping 10.0.0.2 count 3').Class -eq 'operational' -and
+        (Get-JunosChangeLineClass 'request system reboot').Class -eq 'operational' -and @(Get-JunosChangeLineRisks -Line 'request system power-cycle' -Class 'operational').Count -eq 1
+}
+Test-Case "commit comment: '?' (the CLI help key) is stripped too" {
+    (Get-JunosChangeCommitComment -ChangeId 'ID2' -Purposes @('why? because')) -eq '"psnm ID2: why because"'
+}
+
+# --- exact, unambiguous device resolution (H1)
+$ChDupTop = @(
+    (New-AgTestNode '10.0.0.11' 'sw1.siteA.example.net' @() $null), (New-AgTestNode '10.0.0.12' 'sw1.siteB.example.net' @() $null),
+    (New-AgTestNode '10.0.0.15' '10.0.0.15' @() $null), (New-AgTestNode '10.0.0.20' 'core-sw-10.siteA.example.net' @() $null),
+    (New-AgTestNode '10.0.0.21' 'dist-a.siteA.example.net' @() $null), (New-AgTestNode '10.0.0.22' 'dist-b.siteA.example.net' @() $null)
+)
+foreach ($N in $ChDupTop[4], $ChDupTop[5]) { $N.LogicalUnits = @($N.LogicalUnits, @{ Parent = 'irb'; Unit = 10; Family = 'inet'; LocalAddress = '10.0.10.1/24'; Admin = 'up'; Link = 'up' }) }
+$ChDupIdx = New-AgentFleetIndex -Topology $ChDupTop
+foreach ($ChRes in @(
+        @('sw1', 'ambiguous: it matches 2 switches exactly \(sw1\.siteA\.example\.net \(10\.0\.0\.11\), sw1\.siteB\.example\.net \(10\.0\.0\.12\)\)'),
+        @('10.0.0.1', 'does not match any switch'), @('core-sw-1', 'does not match any switch'), @('10.0.10.1', 'ambiguous: it matches 2 switches'),
+        @('siteA', 'does not match any switch'))) {
+    Test-Case "device resolution for changes refuses '$($ChRes[0])' (exact only, exactly one)" {
+        $E = $null; try { $null = Resolve-JunosChangeDevice -Index $ChDupIdx -Query $ChRes[0] } catch { $E = "$_" }
+        [bool]($E -match $ChRes[1])
+    }
+}
+Test-Case "device resolution for changes: full name, short name, IP and serial of a unique switch resolve" {
+    (Resolve-JunosChangeDevice -Index $ChDupIdx -Query 'SW1.SITEA.EXAMPLE.NET').IP -eq '10.0.0.11' -and (Resolve-JunosChangeDevice -Index $ChDupIdx -Query 'core-sw-10').IP -eq '10.0.0.20' -and
+        (Resolve-JunosChangeDevice -Index $ChDupIdx -Query '10.0.0.15').Name -eq '10.0.0.15' -and (Resolve-JunosChangeDevice -Index $ChDupIdx -Query 'SER-dist-a.siteA.example.net').IP -eq '10.0.0.21'
+}
+
+# --- the session layer
+Test-Case "error detection is anchored: 'syntax error' / 'permission denied' inside an output line (a log, a description) is not an error" {
+    @(Get-JunosCliErrorLines "Dec 10 10:00:00 sshd: permission denied for x`ndescription ""syntax error in room 2""`n  error: real one").Count -eq 1
+}
+function New-ChMemSession { param([string]$Data, [string]$PromptId)
+    $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Data)
+    @{ Stream = [System.IO.MemoryStream]::new($Bytes); ReadBuffer = (New-Object byte[] 8192); Decoder = ([System.Text.Encoding]::UTF8.GetDecoder()); PendingRead = $null; Eof = $false
+        Buffer = (New-Object System.Text.StringBuilder); Transcript = (New-Object System.Text.StringBuilder); PromptId = $PromptId; Mode = 'op'; NewData = $false
+        Process = [pscustomobject]@{ StandardInput = [System.IO.StringWriter]::new() } }
+}
+Test-Case "prompt wait: a [yes,no] question is answered 'no' exactly once (no second answer that would desync the next step)" {
+    $Ss = New-ChMemSession -Data "Reboot the system ? [yes,no] (no) " -PromptId 'admin@sw1'
+    $W = Wait-JunosCliPrompt -Session $Ss -TimeoutSec 5
+    $Sent = $Ss.Process.StandardInput.ToString()
+    $W.Interactive -eq 'confirmation' -and $W.Eof -and ([regex]::Matches($Sent, 'no')).Count -eq 1
+}
+Test-Case "prompt wait: only the tail is searched - a 3 MB output before the prompt is returned whole, quickly" {
+    $Body = ('x' * 99 + "`n") * 30000
+    $Ss = New-ChMemSession -Data ($Body + "{master:0}`nadmin@sw1> ") -PromptId 'admin@sw1'
+    $Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $W = Wait-JunosCliPrompt -Session $Ss -TimeoutSec 60
+    $Sw.Stop()
+    -not $W.TimedOut -and $W.Mode -eq 'op' -and $W.Output.Length -ge $Body.Length -and $W.Output.StartsWith($Body) -and $Sw.Elapsed.TotalSeconds -lt 20
+}
+Test-Case "prompt wait: the pager prompt is answered with a space and removed from the output" {
+    $Ss = New-ChMemSession -Data "line1`n---(more 50%)---" -PromptId 'admin@sw1'
+    $W = Wait-JunosCliPrompt -Session $Ss -TimeoutSec 5
+    $Ss.Process.StandardInput.ToString() -eq ' ' -and $W.Output -notmatch 'more' -and $W.Output -match 'line1'
+}
+
+# --- console line length (L1)
+Test-Case "console: a line longer than the limit is refused on Enter, not run truncated; the next line works" {
+    $St = New-MapperConsoleState
+    $St.MaxLength = 10
+    $Got = @()
+    $Out = & { foreach ($K in (New-ChKeys "change -Device swa -ConfirmMinutes 10`r")) { $Got += , (Update-MapperConsoleLine -State $St -Key $K) } } 6>&1 | Out-String
+    $After = $null
+    foreach ($K in (New-ChKeys "plan`r")) { $After = Update-MapperConsoleLine -State $St -Key $K 6>$null }
+    @($Got | Where-Object { $null -ne $_ }).Count -eq 0 -and $Out -match 'Line refused: it is longer than 10 characters' -and $After -eq 'plan' -and -not $St.Overflow
+}
+
 # --- execution against the fake Junos
 function Invoke-ChApply { param([hashtable]$Session, [string[]]$Lines)
     foreach ($L in $Lines) { $R = & $ChRun $L $Session; if (-not $R.Ok) { throw "staging failed: $($R.Error)" } }
@@ -4288,7 +4459,7 @@ try {
         $S2 = @($T1 | Where-Object { $_ -like '2|*' } | ForEach-Object { $_.Substring(2) })
         $X1.Exec.Ok -and $X1.Exec.Results[0].Status -eq 'applied-confirmed' -and
             ($S1 -join '|') -eq ("set cli screen-length 0|set cli screen-width 0|set cli complete-on-space off|configure exclusive|set interfaces ge-0/0/1 description ""Printer room 101""|show | compare|commit check|commit confirmed 5 comment ""psnm ${Id1}: Label the printer port""|exit|exit") -and
-            ($S2 -join '|') -eq ("set cli screen-length 0|set cli screen-width 0|set cli complete-on-space off|show system commit|configure exclusive|commit comment ""psnm $Id1 confirmed""|exit|exit") -and
+            ($S2 -join '|') -eq ("set cli screen-length 0|set cli screen-width 0|set cli complete-on-space off|show system commit|configure exclusive|commit comment ""psnm $Id1 confirmed""|exit|show system commit|exit") -and
             (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.confirmed')) -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.pending'))
     }
     Test-Case "execute: the compare output is captured, the dump and log are written, the plan is cleared, the next diag line is offered" {
@@ -4386,6 +4557,105 @@ try {
         $Out = & { $script:ChChanges = Invoke-AgentConsoleCommand -Line 'changes -Count 3' -Session $S } 6>&1 | Out-String
         $script:ChChanges.Ok -and @($script:ChChanges.Change.Entries).Count -eq 3 -and $Out -match 'change-log entries' -and $Out -match 'psnm '
     }
+    # --- commit result detection (M1): "commit complete" wins; anything else is checked on the switch
+    Set-ChScenario @{ '10.0.0.1' = @{ commitExtra = "fpc1:`nerror: remote commit-configuration failed on fpc1`n" } }
+    $X9 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""VC noise"" -Command 'set interfaces ge-0/0/2 description ""x""'")
+    Test-Case "commit: an error line next to 'commit complete' (VC member) is a warning, the commit counts and is confirmed" {
+        $R = $X9.Exec.Results[0]
+        $R.Status -eq 'applied-confirmed' -and $R.Result.Committed -and @($R.Result.Warnings | Where-Object { $_ -match 'remote commit-configuration failed' }).Count -eq 1 -and
+            (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.confirmed')) -and (@(Get-JunosChangeAuditEntries -Path $X9.Exec.LogPath -Count 1))[0].warnings -match 'remote commit'
+    }
+    Set-ChScenario @{ '10.0.0.1' = @{ commitFailCommitted = $true } }
+    $X10 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Errors but committed"" -Command 'set interfaces ge-0/0/2 description ""y""'")
+    Test-Case "commit: errors and no 'commit complete', but show system commit (fresh login) lists it pending -> committed, NOT confirmed, never 'nothing committed'" {
+        $R = $X10.Exec.Results[0]
+        $T = @(Get-ChTranscript '10.0.0.1')
+        $R.Status -eq 'applied-pending-auto-rollback' -and $R.Result.Committed -and $R.Note -match 'WAS committed' -and $R.Note -match 'Do not commit' -and
+            @(Get-Content -LiteralPath (Join-Path $ChState '10.0.0.1.logins')).Count -eq 2 -and ($T -join '|') -match '2\|show system commit' -and ($T -join '|') -notmatch 'confirmed"' -and
+            $X10.Out -notmatch 'nothing was committed' -and @($R.Result.Steps | Where-Object { $_.Kind -eq 'verify' }).Count -eq 1
+    }
+    Set-ChScenario @{ '10.0.0.1' = @{ commitFail = $true } }
+    $X11 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Really failed"" -Command 'set interfaces ge-0/0/2 description ""z""'")
+    Test-Case "commit: a failed commit is called 'nothing committed' only after show system commit (fresh login) confirms it" {
+        $R = $X11.Exec.Results[0]
+        $R.Status -eq 'failed' -and -not $R.Result.Committed -and $R.Note -match 'Verified with a fresh login' -and $R.Error -match 'Could not commit' -and
+            @(Get-Content -LiteralPath (Join-Path $ChState '10.0.0.1.logins')).Count -eq 2 -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.pending'))
+    }
+    Set-ChScenario @{ '10.0.0.1' = @{ commitHangSec = 8 } }
+    $S12 = New-ChSession; $S12.ChangeCommitTimeoutSec = 3
+    $X12 = Invoke-ChApply $S12 @("change -Device swa -Purpose ""Slow commit"" -Command 'set interfaces ge-0/0/2 description ""w""'")
+    Test-Case "commit: a commit that times out is 'unknown-check-switch' (checked, never called failed)" {
+        $R = $X12.Exec.Results[0]
+        $R.Status -eq 'unknown-check-switch' -and $R.Error -match 'commit result unknown' -and $R.Note -match "Check 'show system commit'" -and -not $X12.Exec.Ok
+    }
+
+    # --- the pending check (M2/M8): entry 0, this change, still pending
+    Set-ChScenario @{ '10.0.0.1' = @{ hidePending = $true; oldComments = @('psnm old: revert; rollback in case of trouble', 'rollback in 5mins') } }
+    $X13 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Undo; rollback in 5mins if needed"" -Command 'set interfaces ge-0/0/3 disable'")
+    Test-Case "pending check: 'rollback in' text in this change's purpose or an older comment does not count - entry 0 must be pending; nothing is confirmed" {
+        $R = $X13.Exec.Results[0]
+        $R.Status -eq 'applied-pending-auto-rollback' -and $R.Error -match "no pending 'commit confirmed'" -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.confirmed')) -and
+            ((Get-ChTranscript '10.0.0.1') -join '|') -notmatch 'confirmed"'
+    }
+    Test-Case "pending check: show system commit is parsed per entry; another commit in entry 0, or a stale pending entry, is refused" {
+        $Id = '20261214-101500-ab12'
+        $Other = "0   2026-12-10 10:05:00 UTC by bob via cli`n    rollback in 5mins? no`n1   2026-12-10 10:00:00 UTC by admin via cli commit confirmed, rollback in 4mins`n    psnm ${Id}: x"
+        $Mine = "0   2026-12-10 10:00:00 UTC by admin via cli commit confirmed, rollback in 4mins`n    psnm ${Id}: x`n1   2026-12-09 09:00:00 UTC by admin via cli"
+        $H1 = @(ConvertFrom-JunosCommitHistory $Other); $H2 = @(ConvertFrom-JunosCommitHistory $Mine)
+        $H1.Count -eq 2 -and -not (Test-JunosChangeCommitEntry -Entry $H1[0] -ChangeId $Id) -and (Get-JunosChangePendingMinutes $H1[0]) -eq -1 -and
+            (Test-JunosChangeCommitEntry -Entry $H2[0] -ChangeId $Id) -and (Get-JunosChangePendingMinutes $H2[0]) -eq 4 -and
+            -not (Test-JunosChangeCommitEntry -Entry $H2[0] -ChangeId '20261214-101500-ab1') -and -not (Test-JunosChangeCommitEntry -Entry $H2[0] -ChangeId $Id -Kind 'confirm')
+    }
+    Test-Case "confirm: after the confirming commit, entry 0 must be 'psnm <id> confirmed' and entry 1 the change; the confirmed entry is recorded" {
+        $Last = @(Get-JunosChangeAuditEntries -Path $X1.Exec.LogPath -Count 500 | Where-Object { $_.changeId -eq "psnm $Id1" -and $_.status -eq 'applied-confirmed' })[0]
+        $Last.confirmedEntry -match "^0 .*\| psnm $([regex]::Escape($Id1)) confirmed$" -and @($Last.steps | Where-Object { $_.kind -eq 'verify' -and $_.ok }).Count -eq 1
+    }
+
+    # --- identity (M3)
+    Set-ChScenario @{ '10.0.0.1' = @{ hostName = 'swz' } }
+    $X14 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Wrong box"" -Command 'set interfaces ge-0/0/4 disable'")
+    Test-Case "identity: a login whose prompt names another switch is aborted before ANY line is sent" {
+        $R = $X14.Exec.Results[0]
+        $R.Status -eq 'failed' -and $R.Error -match "Identity check failed: 10\.0\.0\.1 answered as 'admin@swz'.*swa\.example\.net" -and
+            @(Get-ChTranscript '10.0.0.1').Count -eq 0 -and $X14.Out -match 'Identity check failed'
+    }
+
+    # --- config statements must print nothing (M9)
+    Set-ChScenario @{ '10.0.0.1' = @{ setWarn = 'vlan-id 4095' } }
+    $X15 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Odd value"" -Command 'set vlans TEST vlan-id 4095','set vlans TEST description ""t""'")
+    Test-Case "config statement: any output from a set line (here a warning) fails the change before commit (rollback 0, nothing committed)" {
+        $R = $X15.Exec.Results[0]
+        $T = (Get-ChTranscript '10.0.0.1') -join '|'
+        $R.Status -eq 'failed' -and $R.Error -match 'Junos printed output for this statement.*out of range' -and $T -match 'vlan-id 4095\|1\|rollback 0' -and $T -notmatch 'commit|description'
+    }
+
+    # --- audit durability (M4)
+    Test-Case "audit: a 'started' record is appended before anything is sent, the result right after the switch" {
+        $Recs = @(Get-JunosChangeAuditEntries -Path $X1.Exec.LogPath -Count 500 | Where-Object { $_.changeId -eq "psnm $Id1" })
+        $Recs.Count -eq 2 -and $Recs[0].status -eq 'started' -and $Recs[1].status -eq 'applied-confirmed'
+    }
+    Test-Case "audit: a crash while a switch runs still logs it (unknown-check-switch) and writes the dump; the next switch is not started" {
+        Set-ChScenario @{}
+        $S = New-ChSession
+        $null = & $ChRun "change -Device swa,swb -Purpose ""Crash"" -Command 'clear dot1x interface ge-0/0/1'" $S
+        $Req = (& $ChRun 'apply' $S).ApprovalRequest
+        function Invoke-JunosChangeDevice { throw 'simulated crash' }
+        $Threw = $false
+        try { $null = Invoke-JunosChangeApproved -Request $Req -Session $S 6>$null } catch { $Threw = "$_" -match 'simulated crash' }
+        $Recs = @(Get-JunosChangeAuditEntries -Path (Get-JunosChangeLogPath -Session $S) -Count 500 | Where-Object { $_.changeId -eq "psnm $($Req.ChangeId)" })
+        $Dump = Join-Path (Get-JunosChangeDumpDir -Session $S) "change_$($Req.ChangeId).json"
+        $Threw -and $Recs.Count -eq 2 -and $Recs[0].status -eq 'started' -and $Recs[1].status -eq 'unknown-check-switch' -and $Recs[1].device.ip -eq '10.0.0.1' -and
+            (Test-Path -LiteralPath $Dump) -and $S.ChangeStore.Entries.Count -eq 0
+    }
+
+    # --- redaction in the review, log and dump (M5)
+    Set-ChScenario @{}
+    $X16 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""SNMPv3"" -Command 'set snmp v3 usm local-engine user u1 authentication-sha authentication-password ""S3cretAuth9""','set snmp v3 usm local-engine user u1 privacy-aes128 privacy-password Priv4cy9'")
+    Test-Case "redaction: SNMPv3 authentication-/privacy-password values never reach the review, console, change log or dump" {
+        $Log = [System.IO.File]::ReadAllText($X16.Exec.LogPath); $Dump = [System.IO.File]::ReadAllText($X16.Exec.DumpPath)
+        $X16.Req.ReviewText -match 'authentication-password "<REDACTED>"' -and $X16.Req.ReviewText -notmatch 'S3cretAuth9|Priv4cy9' -and
+            $Log -notmatch 'S3cretAuth9|Priv4cy9' -and $Dump -notmatch 'S3cretAuth9|Priv4cy9' -and $X16.Out -notmatch 'S3cretAuth9|Priv4cy9'
+    }
     Test-Case "session layer: an askpass is created for the login and removed afterwards" {
         @(Get-ChildItem -LiteralPath $env:TEMP -Filter "ssh_pass_$($PID)_*" -ErrorAction SilentlyContinue).Count -eq 0
     }
@@ -4427,7 +4697,7 @@ Test-Case "context file: has the 'Making changes' instructions" {
     $AgContext -match '## Making changes' -and $AgContext -match '-EnableChanges' -and $AgContext -match 'list EVERY change' -and
         $AgContext -match 'smallest change' -and $AgContext -match 'NOT automatically reversible' -and $AgContext -match '-Rollback' -and
         $AgContext -match 'more than one switch' -and $AgContext -match 'Never include ``?configure' -and $AgContext -match 'single quotes' -and
-        $AgContext -match 'type ``?yes``? themselves' -and $AgContext -match 'rescan' -and $AgContext -match 'commit confirmed' -and $AgContext -match '-ConfirmMinutes'
+        $AgContext -match 'type the `yes-xxxx` code the prompt shows themselves' -and $AgContext -match 'Spell every Junos keyword out in full' -and $AgContext -match 'one-time code' -and $AgContext -match 'rescan' -and $AgContext -match 'commit confirmed' -and $AgContext -match '-ConfirmMinutes'
 }
 Test-Case "context file: every change example line parses, stages nothing invalid and uses the fleet's names" {
     $Lines = @([regex]::Matches($AgContext, '(?m)^(change -Device .*|plan|apply)$') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notmatch '<' })
@@ -4440,7 +4710,8 @@ Test-Case "context file: every change example line parses, stages nothing invali
 }
 Test-Case "help lists the change verbs" {
     $H = Get-AgentConsoleHelp
-    $H -match 'change -Device <name\|IP>' -and $H -match 'apply  ' -and $H -match 'changes \[-Count' -and $H -match 'type yes'
+    $H -match 'change -Device <name\|IP>' -and $H -match 'apply  ' -and $H -match 'changes \[-Count' -and $H -match 'one-time code it asks for \(yes-xxxx\)' -and
+        $H -match 'Spell every keyword out in full' -and $H -match '0 or 3-60'
 }
 Test-Case ".gitignore keeps ChangeLog/ out of git" {
     (Get-Content (Join-Path (Split-Path -Parent $ProjectRoot) '.gitignore') -Raw) -match '(?m)^PS_NetworkMapper/\*\*/ChangeLog/'
@@ -4525,6 +4796,39 @@ Test-Case "IPv6: global -> 2001:db8:<n>::<m> (same /64 same n), link-local -> fe
 }
 Test-Case "IPv6: PowerShell [Type]::Member and hh:mm:ss times are not addresses" {
     $LaV6 -match '\[Math\]::Round\(1\) at 10:22:33$'
+}
+
+# --- shapes found by the bug hunt (M5/M6/M7/L7)
+$LaBhMap = New-LogPseudonymMap
+Register-LogAnonymizerSeed -Map $LaBhMap -Topology @(@{ DeviceIP = '10.30.0.10'; Hostname = 'uw-cmu-core01.washington.edu'; StackMembers = @(@{ Serial = 'PE3714100218'; Role = 'Master' }) }) -SnapshotJson '{"Clients":[{"MAC":"02:ab:64:c1:84:1b"}],"x":"02:ab:64:c1:84:1a"}'
+$LaBhIn = "tcp4  0  0  10.30.0.10.22   10.30.0.5.51234  ESTABLISHED`nIP 10.30.0.10.22 > 10.30.0.20.51515: Flags [S]`nOID 1.3.6.1.2.1.4.20.1.1.10.30.0.10 = x`nhost10-30-0-10.washington.edu ip_10_30_0_10`n02AB64C1841A`nCalling-Station-Id = 02ab64c1841a`n{""ChassisMac"":""02ab64c1841b""} 0x02ab64c1841a`nuw_cmu_core01 uw%2Dcmu%2Dcore01 uw-cmu-core01-washington-edu`nversion 1.2.3.4.5 snmp 1.3.6.1.4.1.2636`nset snmp v3 usm local-engine user u1 authentication-sha authentication-password ""S3cretAuth!""`nset system ntp authentication-key 1 type md5 value ""NtpS3cret""`nset access profile p client bob chap-secret ""Chap3ecret1""`n"
+$LaBhOut = ConvertTo-AnonymizedText -Text $LaBhIn -Map $LaBhMap
+Test-Case "addresses with a port (a.b.c.d.port, netstat/tcpdump) and IPv4 at the end of an OID are anonymized; the port and OID prefix stay" {
+    $LaBhOut -notmatch '10\.30\.0\.' -and $LaBhOut -match '198\.1[89]\.\d+\.10\.22 ' -and $LaBhOut -match '198\.1[89]\.\d+\.5\.51234 ' -and
+        $LaBhOut -match 'OID 1\.3\.6\.1\.2\.1\.4\.20\.1\.1\.198\.1[89]\.\d+\.10 = x' -and $LaBhOut -match 'snmp 1\.3\.6\.1\.4\.1\.2636' -and $LaBhOut -match 'version 1\.2\.3\.4\.5'
+}
+Test-Case "known MACs in bare, upper-case, 0x and JSON (ChassisMac) form are replaced like the colon form" {
+    $LaBhOut -notmatch '(?i)64c1841[ab]|64:c1:84' -and $LaBhOut -match '(?m)^02AB64\d{6}\r?$' -and $LaBhOut -match 'Calling-Station-Id = 02ab64\d{6}' -and
+        $LaBhOut -match '"ChassisMac":"02ab64\d{6}"' -and $LaBhOut -match ' 0x02ab64\d{6}'
+}
+Test-Case "dashed and underscore IPs (host10-30-0-10, ip_10_30_0_10) and underscore / URL-encoded / dashed-FQDN name variants are replaced" {
+    $LaBhOut -notmatch '(?i)washington|uw.cmu|uw%2Dcmu|10[-_]30[-_]0[-_]10' -and $LaBhOut -match 'host198-1[89]-\d+-10\.' -and $LaBhOut -match 'ip_198_1[89]_\d+_10' -and
+        $LaBhOut -match 'sw_0001 sw%2D0001 sw-0001-'
+}
+Test-Case "SNMPv3 authentication-password, NTP key value and chap-secret are redacted" {
+    $LaBhOut -notmatch 'S3cretAuth|NtpS3cret|Chap3ecret1' -and $LaBhOut -match 'authentication-password "<REDACTED>"' -and $LaBhOut -match 'authentication-key 1 type md5 value "<REDACTED>"'
+}
+Test-Case "leak check: clean on the anonymized text; on the raw text it flags the port/OID/dashed IPs, the MACs in every form and the new secret keywords" {
+    $Clean = Test-AnonymizedOutput -Map $LaBhMap -Texts @{ x = $LaBhOut }
+    $Raw = Test-AnonymizedOutput -Map $LaBhMap -Texts @{ x = $LaBhIn }
+    $Lines = @{}; foreach ($F in $Raw.Findings) { $Lines["$($F.Category):$($F.Line)"] = 1 }
+    $Clean.Total -eq 0 -and $Lines.ContainsKey('ipv4:1') -and $Lines.ContainsKey('ipv4:3') -and $Lines.ContainsKey('ipv4:4') -and
+        $Lines.ContainsKey('mac:5') -and $Lines.ContainsKey('mac:6') -and $Lines.ContainsKey('mac:7') -and
+        $Lines.ContainsKey('secret-config:10') -and $Lines.ContainsKey('secret-config:11') -and $Lines.ContainsKey('secret-config:12')
+}
+Test-Case "leak check: a seeded MAC is found in dash, dot and upper-case bare form" {
+    $R = Test-AnonymizedOutput -Map $LaBhMap -Texts @{ x = "a 02-AB-64-C1-84-1A`nb 02ab.64c1.841a`nc 02AB64C1841B" }
+    @($R.Findings | Where-Object { $_.Category -eq 'mac' }).Count -ge 3
 }
 
 # --- MAC
@@ -4804,6 +5108,30 @@ Test-Case "map file: without a password it is plaintext JSON next to (not inside
     $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir -NoPrompt } 6>$null
     $R.Ok -and (Test-Path (Join-Path $OutDir 'Mapper_Debug.log')) -and (Test-Path (Join-Path $OutDir 'README.txt')) -and
         (Split-Path -Parent $R.MapPath) -eq $LaRoot -and $R.MapPath -like '*map_*.json' -and @(Get-ChildItem $OutDir -Recurse -Filter 'map_*').Count -eq 0
+}
+Test-Case "export: per-file progress for both passes, and a loud PLAINTEXT warning when the map is not encrypted" {
+    $Out = & { $script:LaProgRes = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile (Join-Path $LaRoot 'progout') -NoPrompt } 6>&1 | Out-String
+    $script:LaProgRes.Ok -and $Out -match 'pass 1/2 \(collecting names\) 1/1  Mapper_Debug\.log' -and $Out -match 'pass 2/2 \(anonymizing\) 1/1' -and
+        $Out -match '!!! The pseudonym map was written in PLAINTEXT' -and $Out -match 'DO NOT UPLOAD OR SHARE IT'
+}
+Test-Case "export: an explicit -MapFile inside the output folder is refused and nothing is written" {
+    $OutDir = Join-Path $LaRoot 'mapinside'
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir -MapFile (Join-Path $OutDir 'm.json') -NoPrompt } 6>$null
+    -not $R.Ok -and $R.Error -match 'is inside the output folder' -and -not (Test-Path -LiteralPath $OutDir)
+}
+Test-Case "export: earlier pseudonym maps (*.anon-map.json, map_*.json) in an input folder are skipped, never exported" {
+    $D = Join-Path $LaRoot 'withmaps'; New-Item -ItemType Directory -Path $D -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $D 'run.log') -Value 'host uw-mor-acc01' -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $D 'run.anon-map.json') -Value '{"entries":[{"real":"uw-mor-acc01"}]}' -Encoding utf8
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D -OutFile (Join-Path $LaRoot 'withmapsout') -NoPrompt } 6>$null
+    $R.Ok -and (Test-Path (Join-Path $LaRoot 'withmapsout/withmaps/run.log')) -and -not (Test-Path (Join-Path $LaRoot 'withmapsout/withmaps/run.anon-map.json')) -and
+        @($R.Notes | Where-Object { $_ -match 'Skipped \(an anonymization output\).*anon-map' }).Count -eq 1
+}
+Test-Case "FastRegister (export pass 1) registers names and real subnets without building address pseudonyms" {
+    $M = New-LogPseudonymMap
+    $null = ConvertTo-AnonymizedText -Text 'host 10.77.1.5 mac 02:ab:64:c1:84:99' -Map $M -Options @{ RegisterOnly = $true; FastRegister = $true }
+    $Out = ConvertTo-AnonymizedText -Text 'host 10.77.1.5 mac 02:ab:64:c1:84:99' -Map $M
+    $Out -notmatch '10\.77|84:99' -and $Out -match '198\.1[89]\.\d+\.5'
 }
 Test-Case "export: -Since keeps only newer log lines; -Last keeps the newest N files of a folder" {
     $Z = Join-Path $LaRoot 'out/since.zip'
@@ -5116,6 +5444,356 @@ Test-Case "README leads 'Sharing logs safely' with .\Anonymize-Log.ps1 and lists
     $Sec -match 'Anonymize-Log\.ps1' -and $R -match '(?m)^- `Anonymize-Log\.ps1`'
 }
 Remove-Item -LiteralPath $AlRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+# ================================================================================================
+Write-Host "`n--- 26. PoE capability by model: skip 'show poe interface' on non-PoE switches ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'PoeHints.ps1')
+if (-not $env:TEMP) { $env:TEMP = [System.IO.Path]::GetTempPath() }
+
+# --- Classifier, family by family. Each row: model string as a switch or LLDP prints it -> answer.
+$PoeClassCases = [ordered]@{
+    'EX2200 / EX2200-C' = @(@('ex2200-24p-4g', 'Yes'), @('ex2200-48p-4g', 'Yes'), @('ex2200-24t-4g', 'No'), @('ex2200-48t-4g', 'No'), @('EX2200-24T-4G-DC', 'No'), @('ex2200-c-12p-2g', 'Yes'), @('ex2200-c-12t-2g', 'No'))
+    'EX2300 / EX2300-C' = @(@('ex2300-24p', 'Yes'), @('ex2300-48p', 'Yes'), @('ex2300-24mp', 'Yes'), @('ex2300-48mp', 'Yes'), @('ex2300-24t', 'No'), @('ex2300-48t', 'No'), @('ex2300-c-12p', 'Yes'), @('ex2300-c-12t', 'No'), @('EX2300-24T-VC', 'No'))
+    'EX3200 (8-port partial PoE on -T)' = @(@('ex3200-24t', 'Yes'), @('ex3200-48t', 'Yes'), @('ex3200-24p', 'Yes'), @('ex3200-48p', 'Yes'))
+    'EX3300 / EX3400' = @(@('ex3300-24p', 'Yes'), @('ex3300-48t', 'No'), @('ex3300-48t-bf', 'No'), @('ex3400-24p', 'Yes'), @('ex3400-48p', 'Yes'), @('ex3400-24t', 'No'), @('ex3400-48t-afi', 'No'))
+    'EX4000' = @(@('ex4000-8p', 'Yes'), @('ex4000-12mp', 'Yes'), @('ex4000-48p', 'Yes'), @('ex4000-12t', 'No'), @('ex4000-48t', 'No'))
+    'EX4100 / -F / -H' = @(@('ex4100-24p', 'Yes'), @('ex4100-48mp', 'Yes'), @('ex4100-24t', 'No'), @('ex4100-f-12p', 'Yes'), @('ex4100-f-48p', 'Yes'), @('ex4100-f-24t', 'No'), @('ex4100-h-12mp', 'Yes'), @('ex4100-h-24mp', 'Yes'), @('ex4100-h-24f', 'No'))
+    'EX4200 (8-port partial PoE on -T)' = @(@('ex4200-24t', 'Yes'), @('ex4200-48t', 'Yes'), @('ex4200-48px', 'Yes'), @('ex4200-24f', 'No'))
+    'EX4300 / EX4300-MP' = @(@('ex4300-48p', 'Yes'), @('EX4300-24P', 'Yes'), @('ex4300-48mp', 'Yes'), @('ex4300-48mp-s', 'Yes'), @('ex4300-48t', 'No'), @('EX4300-48T-AFI', 'No'), @('ex4300-32f', 'No'))
+    'EX4400 / EX4400-MP' = @(@('ex4400-48p', 'Yes'), @('ex4400-24mp', 'Yes'), @('ex4400-48mxp', 'Yes'), @('ex4400-48xp', 'Yes'), @('ex4400-48t', 'No'), @('ex4400-48f', 'No'), @('ex4400-24x', 'No'))
+    'EX4500 / EX4550 / EX4600 / EX4650 / EX9200' = @(@('ex4500-40f', 'No'), @('ex4550-32t', 'No'), @('ex4600-40f', 'No'), @('ex4650-48y-8c', 'No'), @('ex9208', 'No'), @('EX9200-40T', 'No'), @('ex9200-40f', 'No'), @('ex9200-mpc', 'No'))
+    'QFX5100 / QFX5110 / QFX5120' = @(@('qfx5100-48t-6q', 'No'), @('qfx5110-48s-4c', 'No'), @('qfx5120-48t-6c', 'No'), @('qfx5120-48y-8c', 'No'))
+    'SRX branch' = @(@('srx300', 'No'), @('srx320', 'Unknown'), @('SRX320-POE', 'Yes'), @('srx340', 'No'), @('srx345', 'No'), @('srx380', 'Yes'), @('srx380-p-sys-jb-ac', 'Yes'))
+    'line-card chassis and unknown/garbage' = @(@('ex8208', 'Unknown'), @('ex6210', 'Unknown'), @('ex9999-48p', 'Unknown'), @('Virtual Chassis', 'Unknown'), @('', 'Unknown'), @($null, 'Unknown'), @('garbage', 'Unknown'), @('cisco c9300-48p', 'Unknown'))
+}
+foreach ($Family in $PoeClassCases.Keys) {
+    $Rows = $PoeClassCases[$Family]
+    Test-Case "PoE classifier: $Family" {
+        $Bad = @($Rows | Where-Object { (Get-JunosPoeCapability -Model $_[0]) -ne $_[1] } | ForEach-Object { "$($_[0])=$(Get-JunosPoeCapability -Model $_[0])" })
+        if ($Bad.Count -gt 0) { Write-Host "    mismatched: $($Bad -join '; ')" -ForegroundColor Yellow }
+        $Bad.Count -eq 0
+    }
+}
+Test-Case "PoE classifier: a virtual chassis sends if ANY member is Yes or Unknown, skips only when all are No" {
+    (Get-JunosPoeCapabilityForModels -Models @('ex4300-48t', 'ex4300-48p')) -eq 'Yes' -and
+        (Get-JunosPoeCapabilityForModels -Models @('ex4300-48t', 'ex8208')) -eq 'Unknown' -and
+        (Get-JunosPoeCapabilityForModels -Models @('ex4300-48t', 'ex4600-40f')) -eq 'No' -and
+        (Get-JunosPoeCapabilityForModels -Models @()) -eq 'Unknown' -and
+        (Get-JunosPoeCapabilityForModels -Models @($null, '')) -eq 'Unknown'
+}
+
+# --- Hint extraction
+Test-Case "LLDP System Description: the Juniper model is read in both published formats" {
+    (Get-JunosModelFromText -Text 'Juniper Networks, Inc. ex2300-c-12p Ethernet Switch, kernel JUNOS 18.2R3-S2.9, Build date: 2019-10-12 01:47:22 UTC') -eq 'ex2300-c-12p' -and
+        (Get-JunosModelFromText -Text 'Juniper Networks, Inc. ex4300-48p , version 18.4R2-S3.4 Build date: 2019-09-01 00:00:00 UTC') -eq 'ex4300-48p' -and
+        (Get-JunosModelFromText -Text 'EX4300-48T') -eq 'ex4300-48t'
+}
+Test-Case "LLDP System Description: another vendor's text, or none, yields no model" {
+    $null -eq (Get-JunosModelFromText -Text 'Cisco IOS Software, C2960X Software, EX2300 lab') -and
+        $null -eq (Get-JunosModelFromText -Text 'Unknown') -and $null -eq (Get-JunosModelFromText -Text '')
+}
+$PoePrevVc = @{
+    DeviceIP = '10.9.0.5'
+    StackMembers = @([PSCustomObject]@{ FPC = '0'; Model = 'ex4300-48t' }, [PSCustomObject]@{ FPC = '1'; Model = 'ex4300-48p' })
+    ChassisInventory = @([PSCustomObject]@{ Item = 'Chassis'; Description = 'Virtual Chassis' }, [PSCustomObject]@{ Item = 'FPC 1'; Description = 'EX4300-48P' })
+    Interfaces = @([PSCustomObject]@{ Port = 'ge-1/0/0'; PoE = 'ON (6.4W)'; PoeOperStatus = 'ON'; PoeAdminStatus = 'Enabled' })
+    SectionErrors = @{}
+}
+Test-Case "previous-snapshot hint: every VC member's model, and whether PoE data came back" {
+    $R = ConvertTo-JunosPoeHintRecord -Node $PoePrevVc
+    (@($R.Models) -join ',') -eq 'ex4300-48t,ex4300-48p' -and $R.HadPoeData -and $R.Evidence -eq 'Data'
+}
+Test-Case "previous-snapshot hint: a pre-feature snapshot's 'syntax error' SectionError reads as a device refusal" {
+    # As ConvertFrom-Json hands it back: PSCustomObjects all the way down.
+    $Legacy = '{"DeviceIP":"10.9.0.6","StackMembers":[{"Model":"ex2300-24t"}],"Interfaces":[{"Port":"ge-0/0/0","PoE":"Unknown","PoeOperStatus":null}],"SectionErrors":{"POE":"syntax error, expecting <command>."}}' | ConvertFrom-Json
+    $R = ConvertTo-JunosPoeHintRecord -Node $Legacy
+    (@($R.Models) -join ',') -eq 'ex2300-24t' -and -not $R.HadPoeData -and $R.Evidence -eq 'Refused'
+}
+Test-Case "Resolve-JunosPoeHint: all-No models skip; a mixed VC, an unknown model and no model all send" {
+    $AllNo = Resolve-JunosPoeHint -Previous @{ Models = @('ex4300-48t', 'ex4300-24t'); HadPoeData = $false; Evidence = $null }
+    $Mixed = Resolve-JunosPoeHint -Previous @{ Models = @('ex4300-48t', 'ex4300-48p'); HadPoeData = $false; Evidence = $null }
+    $Unk = Resolve-JunosPoeHint -Previous @{ Models = @('ex4300-48t', 'ex8208'); HadPoeData = $false; Evidence = $null }
+    $None = Resolve-JunosPoeHint -Previous $null -LldpDescriptions @()
+    $AllNo.Skip -and $AllNo.Evidence -eq 'Model' -and -not $Mixed.Skip -and $Mixed.Capability -eq 'Yes' -and
+        -not $Unk.Skip -and $Unk.Capability -eq 'Unknown' -and -not $None.Skip -and $None.Source -eq 'none'
+}
+Test-Case "Resolve-JunosPoeHint: an LLDP description alone can skip, and pools with the snapshot toward sending" {
+    $L = Resolve-JunosPoeHint -Previous $null -LldpDescriptions @('Juniper Networks, Inc. ex2300-24t Ethernet Switch, kernel JUNOS 21.4R3')
+    $Pooled = Resolve-JunosPoeHint -Previous @{ Models = @('ex2300-24t'); HadPoeData = $false; Evidence = $null } -LldpDescriptions @('Juniper Networks, Inc. ex2300-24p Ethernet Switch')
+    $L.Skip -and $L.Source -eq 'LLDP' -and (@($L.Models) -join ',') -eq 'ex2300-24t' -and
+        -not $Pooled.Skip -and $Pooled.Source -eq 'previous snapshot + LLDP'
+}
+
+# --- The worker, end to end, behind a fake ssh that records every line written to its stdin.
+$PoeTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("poetest_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $PoeTmp -Force | Out-Null
+$PoeFakeSsh = Join-Path $PoeTmp 'FakeBatchSsh.ps1'
+Set-Content -LiteralPath $PoeFakeSsh -Encoding utf8 -Value @'
+$ScenarioPath = $null
+for ($I = 0; $I -lt $args.Count; $I++) { if ($args[$I] -eq '-Scenario') { $ScenarioPath = $args[$I + 1]; $I++ } }
+$Sc = [System.IO.File]::ReadAllText($ScenarioPath) | ConvertFrom-Json
+$Lines = New-Object System.Collections.Generic.List[string]
+while ($null -ne ($L = [Console]::In.ReadLine())) { $Lines.Add($L.TrimEnd("`r")) }
+[System.IO.File]::WriteAllLines($Sc.transcript, $Lines.ToArray())
+$Out = New-Object System.Text.StringBuilder
+foreach ($L in $Lines) {
+    [void]$Out.Append("admin@SW9> $L`n")
+    if ($L -eq 'quit') { break }
+    $B = $Sc.bodies.PSObject.Properties[$L]
+    if ($B) { [void]$Out.Append(([string]$B.Value).Replace("`r", '') + "`n") }
+    [void]$Out.Append("`n")
+}
+[Console]::Out.Write($Out.ToString()); [Console]::Out.Flush()
+exit 0
+'@
+$PoeEngine = (Get-Process -Id $PID).Path
+$PoeWorker = Join-Path $LibDir 'Get-JunosNodeData.ps1'
+function New-PoeTestBodies {
+    param([string]$Model, [string]$PoeBody)
+    return [ordered]@{
+        'show version' = "Hostname: SW9`nModel: $Model`nJunos: 21.4R3-S5.4"
+        'show virtual-chassis' = "Virtual Chassis ID: 1111.2222.3333`n                                                Mstr           Mixed Route Neighbor List`nMember ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface`n0 (FPC 0)  Prsnt    JW0000000001 $Model     128   Master*      N  VC"
+        'show chassis hardware' = "Hardware inventory:`nItem             Version  Part number  Serial number     Description`nChassis                                JW0000000001      $($Model.ToUpperInvariant())"
+        'show route 0/0 exact' = "inet.0: 3 destinations, 3 routes (3 active, 0 holddown, 0 hidden)`n0.0.0.0/0          *[Static/5] 1d 00:00:00`n                    >  to 10.9.0.254 via irb.10"
+        'show interfaces terse' = "Interface               Admin Link Proto    Local                 Remote`nge-0/0/0                up    up`nge-0/0/0.0              up    up   eth-switch`nge-0/0/1                up    down"
+        'show interfaces descriptions' = "Interface       Admin Link Description`nge-0/0/0        up    up   Desk-1"
+        'show spanning-tree interface' = ''
+        'show spanning-tree bridge' = ''
+        'show poe interface' = $PoeBody
+        'show dot1x interface detail' = ''
+        'show lldp neighbors detail' = ''
+        'show vlans extensive' = ''
+        'show ethernet-switching table' = ''
+        'show arp no-resolve expiration-time' = ''
+        'show system uptime' = "Current time: 2026-12-14 10:00:00 UTC`nSystem booted: 2026-12-01 10:00:00 UTC (1w6d 00:00 ago)`nLast configured: 2026-12-10 10:00:00 UTC (4d 00:00 ago) by admin"
+        'show chassis alarms' = 'No alarms currently active'
+        'show chassis routing-engine' = "Routing Engine status:`n    Memory utilization          40 percent`n    Idle                        90 percent"
+        'show configuration | display set' = 'set system host-name SW9'
+        'show interfaces extensive' = "Physical interface: ge-0/0/0, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 1514"
+    }
+}
+function Invoke-PoeTestWorker {
+    param([string]$Name, [System.Collections.Specialized.OrderedDictionary]$Bodies, $Hint)
+    $Transcript = Join-Path $PoeTmp "$Name.transcript"
+    $Scenario = Join-Path $PoeTmp "$Name.json"
+    [System.IO.File]::WriteAllText($Scenario, (@{ transcript = $Transcript; bodies = $Bodies } | ConvertTo-Json -Depth 5))
+    $WorkerArgs = @{
+        TargetIP = '192.0.2.9'; Username = 'admin'; Password = 'PoeTestPw-1'
+        SshExe = $PoeEngine; SshPrefixArgs = @('-NoProfile', '-NonInteractive', '-File', $PoeFakeSsh, '-Scenario', $Scenario)
+    }
+    if ($null -ne $Hint) { $WorkerArgs.PoeHint = $Hint }
+    $R = & $PoeWorker @WorkerArgs 3>$null
+    $Sent = if (Test-Path -LiteralPath $Transcript) { @(Get-Content -LiteralPath $Transcript) } else { @() }
+    return @{ Node = $R.Node; Logs = @($R.Logs); Sent = $Sent }
+}
+$PoeSyntaxError = "                ^`nsyntax error, expecting <command>."
+
+try {
+    # 1. No hint: the command is sent, refused with a syntax error, and that is "no PoE hardware".
+    $PoeRun1 = Invoke-PoeTestWorker -Name 'refused' -Bodies (New-PoeTestBodies -Model 'ex2300-24t' -PoeBody $PoeSyntaxError) -Hint $null
+    Test-Case "worker without a hint sends 'show poe interface' (the batch is unchanged)" {
+        $PoeRun1.Sent -contains 'show poe interface' -and $PoeRun1.Sent -contains 'show dot1x interface detail' -and $PoeRun1.Sent[-1] -eq 'quit'
+    }
+    Test-Case "a 'syntax error, expecting <command>.' PoE answer: PoeCapability No, no SectionError, status Ok" {
+        $N = $PoeRun1.Node
+        $N.ScanStatus -eq 'Ok' -and $N.PoeCapability -eq 'No' -and $N.PoeEvidence -eq 'Refused' -and $null -eq $N.PoeSkipped -and
+            -not $N.SectionErrors.ContainsKey('POE') -and @($N.SectionsCaptured) -contains 'POE'
+    }
+    Test-Case "the sections after the refused PoE command are still parsed" {
+        $N = $PoeRun1.Node
+        $N.Configuration -eq 'set system host-name SW9' -and $N.Uptime -ne 'Unknown' -and $N.MasterMemoryUtilization -eq '40%' -and
+            @($N.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count -and @($N.Interfaces).Count -eq 2
+    }
+    Test-Case "the refusal is logged as one plain line, not as an error" {
+        $PoeLines = @($PoeRun1.Logs | Where-Object { $_ -match 'PoE' })
+        $PoeLines.Count -eq 1 -and $PoeLines[0] -match 'ex2300-24t has no PoE hardware' -and
+            -not ($PoeRun1.Logs | Where-Object { $_ -match '(?i)syntax error|CRITICAL|PARTIAL' })
+    }
+
+    # 2. A skip hint: the command is not written at all, and the node reads "answered, no PoE ports".
+    $PoeSkipHint = Resolve-JunosPoeHint -Previous $null -LldpDescriptions @('Juniper Networks, Inc. ex2300-24t Ethernet Switch, kernel JUNOS 21.4R3')
+    $PoeRun2 = Invoke-PoeTestWorker -Name 'skipped' -Bodies (New-PoeTestBodies -Model 'ex2300-24t' -PoeBody 'NOT SENT') -Hint $PoeSkipHint
+    Test-Case "worker with a skip hint does NOT send 'show poe interface', and sends everything else" {
+        $PoeRun2.Sent -notcontains 'show poe interface' -and $PoeRun2.Sent -contains 'show spanning-tree bridge' -and
+            $PoeRun2.Sent -contains 'show dot1x interface detail' -and $PoeRun2.Sent.Count -eq ($PoeRun1.Sent.Count - 1)
+    }
+    Test-Case "a skipped capture is Ok, not Partial, with POE captured and attempted and the decision recorded" {
+        $N = $PoeRun2.Node
+        $N.ScanStatus -eq 'Ok' -and $null -eq $N.ScanError -and @($N.SectionsCaptured) -contains 'POE' -and @($N.SectionsAttempted) -contains 'POE' -and
+            $N.PoeCapability -eq 'No' -and $N.PoeSkipped -eq 'model ex2300-24t' -and $N.PoeEvidence -eq 'Model' -and $N.SectionErrors.Count -eq 0
+    }
+    Test-Case "a skipped capture's interfaces carry null PoE detail fields (every PoE rule's non-subject)" {
+        $Ports = @($PoeRun2.Node.Interfaces)
+        $Ports.Count -eq 2 -and -not ($Ports | Where-Object {
+            $null -ne $_.PoeOperStatus -or $null -ne $_.PoeAdminStatus -or $null -ne $_.PoeMaxPower -or $null -ne $_.PoePowerConsumption -or $null -ne $_.PoeClass })
+    }
+    Test-Case "the skip is one plain log line: 'PoE: skipped, <model> has no PoE hardware'" {
+        @($PoeRun2.Logs | Where-Object { $_ -match 'PoE' }).Count -eq 1 -and ($PoeRun2.Logs -match 'PoE: skipped, ex2300-24t has no PoE hardware')
+    }
+
+    # 3. A wrong hint (the LLDP model was a non-PoE master, the switch is PoE): not captured, not Partial.
+    $PoeRun3 = Invoke-PoeTestWorker -Name 'wronghint' -Bodies (New-PoeTestBodies -Model 'ex2300-24p' -PoeBody 'NOT SENT') -Hint $PoeSkipHint
+    Test-Case "a skip hint the switch contradicts: POE left uncaptured (unknown, not 'no ports'), status still Ok" {
+        $N = $PoeRun3.Node
+        $PoeRun3.Sent -notcontains 'show poe interface' -and $N.ScanStatus -eq 'Ok' -and @($N.SectionsCaptured) -notcontains 'POE' -and
+            $N.PoeCapability -eq 'Yes' -and ($PoeRun3.Logs -match 'the next scan will ask')
+    }
+    Test-Case "self-correction: the node a wrong skip left makes the next scan send the command" {
+        $Next = Get-JunosPoeHintForDevice -IP '192.0.2.9' -Table $null -Previous $PoeRun3.Node
+        -not $Next.Skip -and $Next.Capability -eq 'Yes'
+    }
+} finally {
+    Remove-Item -LiteralPath $PoeTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- Refusals that are NOT "no PoE hardware" keep their SectionError.
+function ConvertFrom-PoeTestCapture {
+    param([string]$Model, [string]$PoeBody)
+    $Raw = New-TestJunosCapture -Bodies (New-PoeTestBodies -Model $Model -PoeBody $PoeBody) -Prompt 'admin@SW9>'
+    $Log = [System.Collections.Generic.List[string]]::new()
+    $N = ConvertFrom-JunosCapture -RawOutput $Raw -TargetIP '192.0.2.9' -LogMessages $Log -ExitCode 0
+    return @{ Node = $N; Logs = @($Log) }
+}
+Test-Case "a 'permission denied' PoE answer stays a SectionError (a genuine refusal) and is still not Partial" {
+    $R = ConvertFrom-PoeTestCapture -Model 'ex4300-48p' -PoeBody 'permission denied'
+    $R.Node.SectionErrors['POE'] -eq 'permission denied' -and $R.Node.ScanStatus -eq 'Ok' -and $R.Node.PoeCapability -eq 'Yes'
+}
+Test-Case "a 'not supported' PoE answer is 'no PoE hardware' on a No model, but stays an error on a PoE model" {
+    $OnNo = ConvertFrom-PoeTestCapture -Model 'ex4300-48t' -PoeBody 'error: PoE is not supported on this platform'
+    $OnYes = ConvertFrom-PoeTestCapture -Model 'ex4300-48p' -PoeBody 'error: the poe subsystem is not running'
+    -not $OnNo.Node.SectionErrors.ContainsKey('POE') -and $OnNo.Node.PoeCapability -eq 'No' -and
+        $OnYes.Node.SectionErrors.ContainsKey('POE') -and $OnYes.Node.PoeCapability -eq 'Yes'
+}
+Test-Case "a non-PoE section's refusal is untouched by the PoE handling" {
+    $B = New-PoeTestBodies -Model 'ex2300-24t' -PoeBody $PoeSyntaxError
+    $B['show dot1x interface detail'] = "                ^`nsyntax error, expecting <command>."
+    $Log = [System.Collections.Generic.List[string]]::new()
+    $N = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $B -Prompt 'admin@SW9>') -TargetIP '192.0.2.9' -LogMessages $Log -ExitCode 0
+    $N.SectionErrors.ContainsKey('DOT1X') -and -not $N.SectionErrors.ContainsKey('POE')
+}
+Test-Case "PoE rows parsed: PoeCapability Yes with Data evidence, even on a model the table calls No" {
+    $Rows = "Interface    Admin       Oper    Pair/mode  Max        Priority  Power          Class`n                                             power               consumption`nge-0/0/0     Enabled     ON      2-pair     30.0W      Low       6.4W           4"
+    $R = ConvertFrom-PoeTestCapture -Model 'ex2300-24t' -PoeBody $Rows
+    $R.Node.PoeCapability -eq 'Yes' -and $R.Node.PoeEvidence -eq 'Data' -and (ConvertTo-JunosPoeHintRecord -Node $R.Node).HadPoeData
+}
+Test-Case "Get-JunosCaptureTruncation does not expect a deliberately skipped section" {
+    $AllButPoe = @(Get-JunosBatchSectionKeys | Where-Object { $_ -ne 'POE' })
+    $null -ne (Get-JunosCaptureTruncation -RawOutput "x> quit" -SectionsAttempted $AllButPoe -ExitCode 0) -and
+        $null -eq (Get-JunosCaptureTruncation -RawOutput "x> quit" -SectionsAttempted $AllButPoe -ExitCode 0 -SkippedSections @('POE'))
+}
+
+# --- Self-correction across scans when the table's "No" is wrong for a device.
+Test-Case "self-correction: a table-only skip is followed by a verifying send; PoE data then wins over the table" {
+    $Scan1 = Resolve-JunosPoeHint -Previous @{ Models = @('ex2300-24t'); HadPoeData = $false; Evidence = $null }
+    # Scan 1 skipped on the table alone, so its node carries Evidence 'Model'.
+    $Scan2 = Resolve-JunosPoeHint -Previous @{ Models = @('ex2300-24t'); HadPoeData = $false; Evidence = 'Model' }
+    # Scan 2 sent it and PoE rows came back.
+    $Scan3 = Resolve-JunosPoeHint -Previous @{ Models = @('ex2300-24t'); HadPoeData = $true; Evidence = 'Data' }
+    $Scan1.Skip -and -not $Scan2.Skip -and $Scan2.Reason -match 'verifying' -and -not $Scan3.Skip -and $Scan3.Capability -eq 'Yes'
+}
+Test-Case "self-correction: once the device itself refused, later scans skip and carry 'Refused' forward" {
+    $AfterRefusal = Resolve-JunosPoeHint -Previous @{ Models = @('ex2300-24t'); HadPoeData = $false; Evidence = 'Refused' }
+    $AfterCarry = Resolve-JunosPoeHint -Previous @{ Models = @('ex2300-24t'); HadPoeData = $false; Evidence = $AfterRefusal.Evidence }
+    $AfterRefusal.Skip -and $AfterRefusal.Evidence -eq 'Refused' -and $AfterCarry.Skip
+}
+Test-Case "a refusal on a model the table does not know does not by itself make later scans skip" {
+    -not (Resolve-JunosPoeHint -Previous @{ Models = @('ex8208'); HadPoeData = $false; Evidence = 'Refused' }).Skip
+}
+
+# --- The previous snapshot on disk: plain and encrypted.
+$PoeSnapDir = Join-Path ([System.IO.Path]::GetTempPath()) ("poesnap_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $PoeSnapDir -Force | Out-Null
+try {
+    $PoePrevTopology = @(
+        @{ DeviceIP = '10.9.0.1'; Hostname = 'core'; StackMembers = @(@{ FPC = '0'; Model = 'ex4300-48t' }); PoeEvidence = 'Refused'; Interfaces = @()
+           Neighbors = @(@{ ManagementIP = '10.9.0.3'; Description = 'Juniper Networks, Inc. ex2300-c-12t Ethernet Switch, kernel JUNOS 21.4R3' }) }
+        @{ DeviceIP = '10.9.0.2'; Hostname = 'acc'; StackMembers = @(@{ FPC = '0'; Model = 'ex2300-24t' }); Interfaces = @(@{ Port = 'ge-0/0/0'; PoeOperStatus = 'ON' }) }
+        # A placeholder for a device that never answered: no record.
+        @{ DeviceIP = '10.9.0.4'; StackMembers = @(); Interfaces = @(); ScanStatus = 'Timeout' }
+    )
+    $PoePlainJson = @{ Topology = $PoePrevTopology; ScanTimestamp = '2026-12-01T00:00:00Z' } | ConvertTo-Json -Depth 10 -Compress
+    [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-12-01_000000.json'), $PoePlainJson)
+    # An older file and a crawl's in-progress .tmp are never the one read.
+    [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-11-01_000000.json'), '{"Topology":[]}')
+    [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-12-02_000000.123.abc.tmp.json'), 'not json')
+    $PoeTable = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir
+    Test-Case "the newest finished snapshot is read: device records and the LLDP descriptions others saw" {
+        -not $PoeTable.Error -and $PoeTable.File -eq 'NetworkMap_2026-12-01_000000.json' -and $PoeTable.Records.Count -eq 2 -and
+            $PoeTable.Records['10.9.0.1'].Evidence -eq 'Refused' -and $PoeTable.Records['10.9.0.2'].HadPoeData -and
+            $PoeTable.Lldp['10.9.0.3'][0] -match 'ex2300-c-12t'
+    }
+    Test-Case "hints from the snapshot: confirmed non-PoE skips, PoE-data device sends, LLDP-only device skips on the table" {
+        $H1 = Get-JunosPoeHintForDevice -IP '10.9.0.1' -Table $PoeTable
+        $H2 = Get-JunosPoeHintForDevice -IP '10.9.0.2' -Table $PoeTable
+        $H3 = Get-JunosPoeHintForDevice -IP '10.9.0.3' -Table $PoeTable
+        $H4 = Get-JunosPoeHintForDevice -IP '10.9.0.4' -Table $PoeTable
+        $H1.Skip -and $H1.Evidence -eq 'Refused' -and -not $H2.Skip -and $H2.Capability -eq 'Yes' -and
+            $H3.Skip -and $H3.Evidence -eq 'Model' -and $H3.Source -eq 'LLDP' -and -not $H4.Skip -and $H4.Capability -eq 'Unknown'
+    }
+    $PoeSalt = [byte[]](1..16)
+    $PoeKeys = Get-TopologyKeyMaterial -Password 'snap-pw' -Salt $PoeSalt -Iterations 1000
+    $PoeEnv = Protect-TopologyPayload -PlainJson $PoePlainJson -EncKey $PoeKeys.EncKey -MacKey $PoeKeys.MacKey -Salt $PoeSalt -Iterations 1000
+    $PoeEncPath = Join-Path $PoeSnapDir 'NetworkMap_2026-12-03_000000.json.enc'
+    [System.IO.File]::WriteAllText($PoeEncPath, ($PoeEnv | ConvertTo-Json -Depth 5))
+    Test-Case "an encrypted previous snapshot is read with the snapshot password" {
+        $T = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir -Password 'snap-pw'
+        -not $T.Error -and $T.File -eq 'NetworkMap_2026-12-03_000000.json.enc' -and $T.Records.Count -eq 2
+    }
+    Test-Case "a wrong or missing snapshot password means no hints, never a throw" {
+        $Wrong = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir -Password 'nope'
+        $Missing = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir
+        $Wrong.Error -and $Wrong.Records.Count -eq 0 -and $Missing.Error -match 'encrypted' -and
+            (Get-JunosPoeHintTable -SnapshotDir (Join-Path $PoeSnapDir 'absent')).Error -eq 'no previous snapshot'
+    }
+    Remove-Item -LiteralPath $PoeEncPath -Force
+
+    # --- The CLI / web crawl: Invoke-FleetCrawl hands each worker its hint.
+    $PoeHintWorker = Join-Path $PoeSnapDir 'HintWorker.ps1'
+    Set-Content -LiteralPath $PoeHintWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath, [hashtable]$PoeHint)
+$Node = @{ DeviceIP = $TargetIP; Hostname = "h$TargetIP"; StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @()
+    ScanStatus = 'Ok'; ScanError = $null; ReceivedPoeHint = $PoeHint }
+if ($TargetIP -eq '10.9.0.1') {
+    $Node.Neighbors = @(
+        @{ ManagementIP = '10.9.0.2'; Description = 'Juniper Networks, Inc. ex2300-24t Ethernet Switch' }
+        @{ ManagementIP = '10.9.0.5'; Description = 'Juniper Networks, Inc. ex4400-48t Ethernet Switch, kernel JUNOS 23.4R2' }
+        @{ ManagementIP = '10.9.0.6'; Description = 'Juniper Networks, Inc. ex4400-48p Ethernet Switch, kernel JUNOS 23.4R2' })
+}
+return @{ Node = $Node; Logs = @() }
+'@
+    # --- The web rescan: the job resolves the hint itself, then runs the worker.
+    Test-Case "web rescan: the rescan job reads the snapshot hint and passes it to the worker" {
+        $Ps = [powershell]::Create().AddScript($script:RescanWithPoeHintScript).
+            AddArgument($PoeHintWorker).AddArgument('10.9.0.1').AddArgument('u').AddArgument('p').AddArgument('').
+            AddArgument($PoeSnapDir).AddArgument('').AddArgument((Join-Path $LibDir 'PoeHints.ps1'))
+        try { $Out = @($Ps.Invoke()) } finally { $Ps.Dispose() }
+        $Out.Count -eq 1 -and $Out[0].Node.DeviceIP -eq '10.9.0.1' -and $Out[0].Node.ReceivedPoeHint.Skip -and
+            $Out[0].Node.ReceivedPoeHint.Evidence -eq 'Refused'
+    }
+    $PoeCrawl = Invoke-FleetCrawl -StartIP '10.9.0.1' -AllowedScopes @('10.9.0.') -MaxConcurrent 4 -WorkerPath $PoeHintWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $PoeSnapDir -ProgressTable @{} 3>$null 6>$null
+    $PoeByIp = @{}; foreach ($N in $PoeCrawl.Topology) { $PoeByIp[$N.DeviceIP] = $N.ReceivedPoeHint }
+    Test-Case "CLI/web crawl: the snapshot hint reaches the worker (confirmed non-PoE skips; PoE data sends despite the table)" {
+        $PoeByIp['10.9.0.1'].Skip -and $PoeByIp['10.9.0.1'].Evidence -eq 'Refused' -and
+            -not $PoeByIp['10.9.0.2'].Skip -and $PoeByIp['10.9.0.2'].Capability -eq 'Yes'
+    }
+    Test-Case "CLI/web crawl: a device new to the snapshot is hinted from the LLDP description it was discovered through" {
+        $PoeByIp['10.9.0.5'].Skip -and $PoeByIp['10.9.0.5'].Source -eq 'LLDP' -and -not $PoeByIp['10.9.0.6'].Skip -and $PoeByIp['10.9.0.6'].Capability -eq 'Yes'
+    }
+    Test-Case "a worker without -PoeHint (an older or fake worker) is dispatched without it" {
+        -not (Test-JunosWorkerTakesPoeHint -WorkerPath (Join-Path $LibDir 'Connect-Switch.ps1')) -and (Test-JunosWorkerTakesPoeHint -WorkerPath $PoeWorker)
+    }
+
+    Test-Case "web scan passes the snapshot password into the crawl runspace; the CLI crawl passes it too" {
+        $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        $Web -match 'AddParameter\("SnapshotPassword", \[string\]\$script:MapperConsoleSnapshotPassword\)' -and
+            $Start -match '-SnapshotPassword \$SnapshotEncryptionPassword'
+    }
+} finally {
+    Remove-Item -LiteralPath $PoeSnapDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {

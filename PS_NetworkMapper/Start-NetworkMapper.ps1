@@ -241,7 +241,8 @@ $null = Invoke-FleetCrawl -StartIP $SwitchIP -AllowedScopes $AllowedScopes -MaxC
     -SnapshotDir $SnapshotDir -ProgressTable $CrawlProgress `
     -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS `
     -DebugLogPath $DebugLog -Log:$Log `
-    -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations
+    -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations `
+    -SnapshotPassword $SnapshotEncryptionPassword
 
 # Blocks serving requests until Ctrl+C.
 Start-MapperWebServer -NoEncryption:$NoEncryption -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath -ConnectScriptPath $ConnectScriptPath -WorkerPath $WorkerPath -Port $WebPort -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -JunosUsername $JunosUsername -JunosPassword $JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS -DebugLogPath $DebugLog -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations @WebServerExtraArgs

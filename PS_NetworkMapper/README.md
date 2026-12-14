@@ -170,8 +170,12 @@ keyboard to poll (input redirected, PowerShell ISE, run as a service), the serve
 without the prompt.
 
 Credentials from `Configuration.json` are never written, and secrets in config text (`secret`,
-`encrypted-password`, `authentication-key`, `community`, `pre-shared-key`, `$9$`/`$1$`/`$5$`/`$6$`
-hashes, ...) are redacted. The context file and dumps are still **plaintext internal topology** —
+`encrypted-password`, `authentication-key`, `community`, `pre-shared-key`, SNMPv3
+`authentication-password`/`privacy-password`, NTP key `value`, `chap-secret`, `hmac-key`, SSH public
+keys, `$9$`/`$1$`/`$5$`/`$6$` hashes, ...) are redacted. `-OutFile` must name a `.json` file and
+`-ContextPath` a `.md` file; a path outside the project folder is written but warned about.
+With `-Device`, a name or IP that several switches share exactly is reported as ambiguous in the
+dump's warnings (all of them are included), and an IP never matches by substring. The context file and dumps are still **plaintext internal topology** —
 treat them like `Network_Maps/` (both are git-ignored), and only share them with an assistant you are
 allowed to share that data with. A failure to write the context file is logged and never fails the
 crawl.
@@ -195,42 +199,60 @@ change -Device uw-mor-acc01 -Purpose "Re-authenticate the printer" -Command 'cle
 change -Device uw-mor-acc01 -Purpose "Label the port" -Command 'set interfaces ge-0/0/12 description "Printer room 101"'
 plan                 # show the staged plan; nothing is sent
 discard              # drop it
-apply                # review, then type yes yourself
+apply                # review, then type the one-time code it shows (yes-xxxx) yourself
 changes -Count 20    # the newest change-log entries
 ```
 
 `change` parameters:
 
-- `-Device`: one switch, or a comma list. It is matched against the newest snapshot like `diag`, but
-  it must resolve to exactly one switch. Unknown names, ambiguous names, wildcards and switches
-  outside the allowed scopes are refused, and nothing is staged.
+- `-Device`: one switch, or a comma list. Unlike `diag`, each value must match **exactly** one switch
+  in the newest snapshot by its full hostname, short name, serial or IP. Partial names (`sw1` for
+  `sw10`), a partial IP (`10.0.0.1` never matches `10.0.0.11`), a name two switches share, wildcards
+  and switches outside the allowed scopes are refused, and nothing is staged.
 - `-Purpose`: required.
 - `-Command`: one or more Junos lines. Wrap each line in single quotes; inside single quotes, `$`, `"`,
   `;` and `|` are literal. Double any embedded single quote (`''`).
 - `-Rollback`: free text that explains how to undo an operational command.
-- `-ConfirmMinutes`: 0–60, default 5.
+- `-ConfirmMinutes`: 0 or 3–60, default 5. 1 and 2 are refused: the fresh login and the checks around
+  the confirm need more time than that, and the tool will not confirm with less than a minute left.
 
 The tool owns the session flow. It refuses `configure`, `commit`, `rollback`, `exit`/`quit`/`top`/`up`,
-`edit`, `load`, `run` and `start` lines, and `plain-text-password` (it prompts). It also refuses
-multi-line input. Every other line is accepted:
+`edit`, `load`, `run`, `start`, `save` and `status` lines, and `plain-text-password` (it prompts). It
+also refuses multi-line input.
+
+**Every keyword must be spelled out in full.** Junos expands any unique prefix (`del` is `delete`, `comm`
+is `commit`, `req sys reb` is `request system reboot`), so an abbreviation could slip past the checks
+above. The tool therefore accepts only full keywords: the first word must be one of the verbs below,
+a configuration statement's second word must be a full top-level hierarchy (`interfaces`, `vlans`,
+`protocols`, ...), and `request` must be followed by a full area (`request system ...`, with
+`reboot`/`halt`/`power-off`/`zeroize`/`software`/... spelled out). An abbreviated or unknown word is
+refused with a message naming the full word. Accepted lines:
 
 - **Configuration statements** are lines that start with `set`, `delete`, `deactivate`, `activate`,
-  `insert`, `rename`, `annotate`, `copy`, `replace pattern`, `protect`, `unprotect` or `wildcard`. The
-  tool runs them as follows:
-  1. It enters `configure exclusive`. If someone else holds the lock, that switch is aborted and the
+  `insert`, `rename`, `annotate`, `copy`, `replace pattern`, `protect`, `unprotect` or
+  `wildcard delete`. Such a statement must print **nothing**: any output (a warning, a syntax error, a
+  "statement ignored") fails the switch before the commit. The tool runs them as follows:
+  1. After the login, the prompt's hostname must be the planned switch's (`admin@uw-mor-acc01>`);
+     otherwise nothing is sent and the switch fails (stale snapshot, re-addressed or replaced switch).
+     It enters `configure exclusive`. If someone else holds the lock, that switch is aborted and the
      lock holder is reported.
   2. It sends the lines, captures `show | compare`, and runs `commit check`.
-  3. It commits with `commit confirmed <N> comment "psnm <change id>: <purpose>"`, then exits.
+  3. It commits with `commit confirmed <N> comment "psnm <change id>: <purpose>"`, then exits. Only a
+     `commit complete` line counts as success (an error printed next to it, say by a VC member, is
+     kept as a warning). Without it the tool never assumes the outcome: it logs in again and reads
+     `show system commit`. A commit listed there is reported as committed (and left to roll back),
+     one that is not listed is "nothing committed", and anything unclear is `unknown-check-switch`.
   4. It opens a fresh SSH login, which proves the switch is still reachable. In that session it checks
-     that `show system commit` lists the commit as pending, then confirms it with
-     `commit comment "psnm <id> confirmed"`.
+     that entry 0 of `show system commit` is this change and still pending (`rollback in N mins`, at
+     least a minute left), then confirms it with `commit comment "psnm <id> confirmed"`. Then it
+     reads `show system commit` again and checks that entry 0 is the confirm and entry 1 the change.
   5. If that fresh login fails, nothing confirms the commit, and **Junos rolls it back by itself** after
      N minutes.
 
   An error before the commit sends `rollback 0` + `exit`, so nothing is committed.
   `-ConfirmMinutes 0` makes a plain commit with no automatic rollback. It is allowed, but the review
   warns about it.
-- **Anything else** (`clear ...`, `request ...`, `restart ...`, `show ...`) runs in operational mode
+- **Operational commands** (`show`, `clear`, `request`, `restart`, `ping`, `traceroute`, `test`) run in operational mode
   in the given order, after the configuration part. These commands are **not reversible**. The review
   shows them that way, with the `-Rollback` note. If a command asks for an interactive `[yes,no]`
   confirmation (for example `request system reboot`), the tool answers **no** and marks the switch
@@ -247,7 +269,7 @@ The review also contains these warnings:
 
 - a **WARNING block when more than one switch will be changed**;
 - **high-risk** warnings, which do not block the change:
-  - `request system reboot|halt|power-off|zeroize|software` and `restart`;
+  - `request system reboot|halt|power-off|power-cycle|zeroize|software|snapshot` and `restart`;
   - changes to `system`, `snmp`, `routing-options`, or `protocols lldp|rstp|stp|vstp|mstp`;
   - anything touching `me0`/`vme`/`em0`/`fxp0`/`irb`/`lo0`;
   - `delete interfaces`/`delete vlans`;
@@ -257,9 +279,11 @@ While a crawl or rescan is running, `apply` is **blocked**. The crawl's orphan c
 change session, and the snapshot would capture half-changed state.
 
 After the review, the console discards every key that is already buffered and waits a moment. Then it
-asks `Type yes to apply these changes to N device(s), or no to cancel:`. Only a freshly typed `yes`
-applies the plan. Pasted text never approves it, because a `yes` pasted together with `apply` is
-discarded. Any other answer, or no answer within 5 minutes, cancels the apply and keeps the plan.
+asks `Type yes-7f3a to apply these changes to N device(s), or no to cancel:`. The code (`yes-` and the
+last four characters of the change id) is new for every `apply`, so only a code typed after reading
+this review approves it: a canned or pasted `yes` cannot, and a `yes` pasted together with `apply` is
+discarded anyway. A plain `yes`, any other answer, or no answer within 5 minutes cancels the apply and
+keeps the plan. A console line longer than the input limit is refused as a whole, never run cut short.
 The web viewer keeps serving while the prompt waits. It does not serve while the changes run.
 
 The switches are changed one at a time, with the credentials the crawl uses. **The first failure stops
@@ -271,11 +295,14 @@ these states:
 | `applied-confirmed` | The configuration was committed and then confirmed from a fresh login. |
 | `applied` | A plain commit and/or operational commands ran without error. |
 | `applied-pending-auto-rollback` | The configuration was committed but **not** confirmed, so Junos reverts it at the time shown. Do not commit on that switch until then, because any commit confirms it. |
+| `unknown-check-switch` | The tool could not tell what the switch did (a commit that timed out, a confirm it could not verify, a crash). Check `show system commit` on the switch for `psnm <id>`. |
 | `failed` | Something went wrong. Nothing was committed unless the note says otherwise. |
 | `not-attempted` | An earlier switch failed, so this one was not tried. |
-| `cancelled` | You answered something other than `yes`, or the prompt timed out. |
+| `cancelled` | You answered something other than the `yes-xxxx` code, or the prompt timed out. |
 
 Every switch's result is appended to `ChangeLog\changes.jsonl`, which is append-only and git-ignored.
+A `started` record is written before anything is sent to a switch and its result right after it, so a
+crash or a closed window still leaves every touched switch in the log (the dump is written even then).
 An entry records:
 
 - the time, the change id and your Windows username;
@@ -290,8 +317,8 @@ The full result is also written to `AgentDumps\change_<id>.json` for the assista
 prints that path. Then rescan the changed switches and run the `diag -Device ...` line the console
 suggests to verify the change.
 
-Passwords are never printed or logged. Commands and device output in the log and the dump go through
-the same secret redaction as `diag`. Every commit carries the `psnm <id>` comment, so
+Passwords are never printed or logged. Commands and device output in the review, the log and the dump
+go through the same secret redaction as `diag`. Every commit carries the `psnm <id>` comment, so
 `show system commit` on the switch ties it back to the log.
 
 **The risks, plainly:**
@@ -364,9 +391,9 @@ so the logs still line up for debugging:
 
 | Real value | Becomes |
 |---|---|
-| IPv4 address | `198.18.x.y` (RFC 2544 range, never routed). Each real /24 gets its own fake /24 and the last octet is kept, so "same subnet" and ".1 is the gateway" survive. 0.0.0.0, 127.x, 169.254.x, multicast, 255.255.255.255 and netmasks are kept. |
+| IPv4 address | `198.18.x.y` (RFC 2544 range, never routed). Each real /24 gets its own fake /24 and the last octet is kept, so "same subnet" and ".1 is the gateway" survive. 0.0.0.0, 127.x, 169.254.x, multicast, 255.255.255.255 and netmasks are kept. Also caught: `a.b.c.d.port` (netstat, tcpdump), an address at the end of an SNMP OID, and dashed/underscore forms (`host10-40-1-10`, `ip_10_40_1_10`). |
 | IPv6 address | `2001:db8:<n>::<m>` (one fake /64 per real /64); link-local `fe80::<m>` |
-| MAC address | same notation (`aa:bb:..`, `AA-BB-..`, `aabb.ccdd.eeff`); the vendor prefix (OUI) is kept unless `-DropOui`, the rest is a counter |
+| MAC address | same notation (`aa:bb:..`, `AA-BB-..`, `aabb.ccdd.eeff`, and a MAC the snapshot knows also as bare `aabbccddeeff`, `0xaabb..` or after `Calling-Station-Id`/`ChassisMac`); the vendor prefix (OUI) is kept unless `-DropOui`, the rest is a counter |
 | Switch / host name, FQDN | `sw-0001` (a switch in the snapshot), `host-0001` (anything else), domain suffix `dom1.example`; e-mail `USER-0001@dom1.example` |
 | User name | `USER-0001`: dot1x users, `LastConfiguredBy`, commit "by", `login user`, `user@host` and `ssh -l`, the change log's operator (`NTDOM-01\USER-0001`), Windows profile paths (`C:\Users\USER-0001\...`). `root`/`admin` are kept. |
 | Serial number | `SERIAL-0001` (Juniper serial patterns, anything after "Serial", JSON serial fields) |
@@ -383,7 +410,10 @@ in an error message is caught even where no pattern would recognize it.
 **The map file.** The pseudonym-to-real mapping is written to `AnonymizedLogs\map_<time>.json`, never into
 the zip, and encrypted with the session password when encryption is on (`map_<time>.json.enc`; open it
 with `lib\Protect-MapperFile.ps1 -InputFile ... -Decrypt`). Keep it to translate the answer you get back
-(`sw-0003 ge-0/0/12`) into the real switch. **Never upload the map.**
+(`sw-0003 ge-0/0/12`) into the real switch. **Never upload the map.** An unencrypted map is announced
+with a red `!!!` banner; an explicit `-MapFile` inside a folder `-OutFile` is refused; earlier maps
+(`map_*.json`, `*.anon-map.json`) in an input folder are skipped. A large export prints its progress
+per file (`pass 1/2`, `pass 2/2`).
 
 **The leak check.** After anonymizing, the output is scanned for every real value that was registered,
 for IP/MAC-shaped strings that are neither pseudonyms nor in the kept set, for the session's passwords
@@ -585,7 +615,7 @@ invisible in it.
 
 The crawl, rescans and every diagnostics command are read-only. The one exception is opt-in:
 a server started with `-EnableChanges` can apply configuration and operational commands from its
-console after a review and a typed `yes`. See
+console after a review and a typed one-time `yes-xxxx` code. See
 [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant).
 Those sessions are just as legible. They use your login, every commit carries a `psnm <id>` comment,
 and every change is recorded in the local `ChangeLog\changes.jsonl`.
@@ -730,6 +760,9 @@ plan — is the entire reason this exists.
   commands (keys are read in `lib/WebServer.ps1`'s accept loop).
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
   commands (`-EnableChanges`) and the prompt-driven SSH session they use.
+- `lib/PoeHints.ps1` — per-device PoE hints read from the previous snapshot, so `show poe interface`
+  is not sent to a switch whose model has no PoE hardware (the model table is
+  `Get-JunosPoeCapability` in `lib/JunosParsers.ps1`).
 - `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
 - `lib/LogAnonymizer.ps1`, `lib/Export-AnonymizedLogs.ps1` — the console's `anonymize` command and its
   standalone twin: anonymized log exports for sharing, written to `AnonymizedLogs/`.

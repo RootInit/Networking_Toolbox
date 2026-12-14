@@ -41,13 +41,15 @@ function ConvertTo-JunosProcessArgument {
     return $Sb.ToString()
 }
 
-# Lines of CLI output that mean the step failed. "warning:" lines are not errors.
+# Lines of CLI output that mean the step failed. "warning:" lines are not errors. Every pattern is
+# anchored to the start of a line: an operational command's output (a log line, a description) that
+# merely CONTAINS "syntax error" or "permission denied" is not a failure.
 function Get-JunosCliErrorLines {
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return @() }
     $Out = @()
     foreach ($L in ($Text -split "`r?`n")) {
-        if ($L -match '(?i)^\s*error:|syntax error|unknown command|missing argument|is ambiguous|^\s*invalid\s|permission denied') { $Out += $L.Trim() }
+        if ($L -match '(?i)^\s*(?:error:|syntax error|unknown command|missing argument|invalid\s|permission denied)|^\s*''?[^\s'']+''?\s+is ambiguous') { $Out += $L.Trim() }
     }
     return $Out
 }
@@ -89,47 +91,70 @@ function Read-JunosCliChunk {
     $Piece = New-Object string ($Chars, 0, $C)
     [void]$Session.Buffer.Append($Piece)
     [void]$Session.Transcript.Append($Piece)
+    $Session.NewData = $true
     return $true
 }
 
-# Reads until the CLI prompt, the stream ends, or the timeout. Answers the pager with a space and any
-# "[yes,no]" question with "no" (the tool never agrees to an interactive confirmation on the
-# operator's behalf), and gives up on a password prompt. Returns
+# Reads until the CLI prompt, the stream ends, or the timeout. Answers the pager with a space and a
+# "[yes,no]" question with "no" - ONCE per question (the tool never agrees to an interactive
+# confirmation on the operator's behalf) - and gives up on a password prompt. Returns
 # @{ Output; Mode; TimedOut; Eof; Interactive }.
+# Only the last line(s) of the buffer are searched, and only after new data arrived: a multi-MB
+# `show` output must not be rescanned whole every 200 ms.
 function Wait-JunosCliPrompt {
     param([Parameter(Mandatory = $true)]$Session, [int]$TimeoutSec = 60)
     $Deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
     $Interactive = $null
+    $AnsweredUpTo = 0
+    $First = $true
     while ($true) {
         $Alive = Read-JunosCliChunk -Session $Session -WaitMs 200
-        $Text = $Session.Buffer.ToString()
-        $P = Get-JunosCliPromptMatch -Text $Text -PromptId $Session.PromptId
-        if ($P) {
-            [void]$Session.Buffer.Clear()
-            if (-not $Session.PromptId) { $Session.PromptId = $P.PromptId }
-            $Session.Mode = $P.Mode
-            return @{ Output = $P.Output; Mode = $P.Mode; TimedOut = $false; Eof = $false; Interactive = $Interactive }
-        }
-        $Tail = $Text.Replace("`r", '')
-        if ($Tail -match '---\(more[^)]*\)---\s*$') {
-            [void]$Session.Buffer.Clear(); [void]$Session.Buffer.Append(($Tail -replace '---\(more[^)]*\)---\s*$', ''))
-            try { $Session.Process.StandardInput.Write(' ') } catch {}
-            continue
-        }
-        if ($Tail -match '\[yes,no\][^\n]*$') {
-            $Interactive = 'confirmation'
-            [void]$Session.Buffer.Append("`n")
-            try { $Session.Process.StandardInput.WriteLine('no') } catch {}
-            continue
-        }
-        if ($Tail -match '(?i)(password|passphrase)[^\n]*:\s*$' -and $Session.PromptId) {
-            return @{ Output = $Tail; Mode = $Session.Mode; TimedOut = $false; Eof = $false; Interactive = 'password' }
+        if ($First -or $Session.NewData) {
+            $First = $false
+            $Session.NewData = $false
+            $Buf = $Session.Buffer
+            $Len = $Buf.Length
+            # The tail starts at a line start (or the buffer start), so '^' in the prompt pattern
+            # still means a line start.
+            $Start = [math]::Max(0, $Len - 4096)
+            $Tail = $Buf.ToString($Start, $Len - $Start)
+            if ($Start -gt 0) {
+                $Nl = $Tail.IndexOf("`n")
+                if ($Nl -ge 0) { $Start += $Nl + 1; $Tail = $Tail.Substring($Nl + 1) }
+            }
+            $P = Get-JunosCliPromptMatch -Text $Tail -PromptId $Session.PromptId
+            if ($P) {
+                $Output = $P.Output
+                if ($Start -gt 0) { $Output = $Buf.ToString(0, $Start).Replace("`r", '') + $Output }
+                [void]$Buf.Clear()
+                if (-not $Session.PromptId) { $Session.PromptId = $P.PromptId }
+                $Session.Mode = $P.Mode
+                return @{ Output = $Output; Mode = $P.Mode; TimedOut = $false; Eof = $false; Interactive = $Interactive }
+            }
+            $More = [regex]::Match($Tail, '---\(more[^)]*\)---\s*\z')
+            if ($More.Success) {
+                $Buf.Length = $Start + $More.Index
+                try { $Session.Process.StandardInput.Write(' ') } catch {}
+                continue
+            }
+            # \z, not $: after the answer's newline is appended the question must not match again.
+            $Yn = [regex]::Match($Tail, '\[yes,no\][^\n]*\z')
+            if ($Yn.Success -and ($Start + $Yn.Index) -ge $AnsweredUpTo) {
+                $Interactive = 'confirmation'
+                [void]$Buf.Append("`n")
+                $AnsweredUpTo = $Buf.Length
+                try { $Session.Process.StandardInput.WriteLine('no') } catch {}
+                continue
+            }
+            if ($Session.PromptId -and $Tail -match '(?i)(password|passphrase)[^\n]*:\s*\z') {
+                return @{ Output = $Buf.ToString().Replace("`r", ''); Mode = $Session.Mode; TimedOut = $false; Eof = $false; Interactive = 'password' }
+            }
         }
         if (-not $Alive) {
-            return @{ Output = $Tail; Mode = $Session.Mode; TimedOut = $false; Eof = $true; Interactive = $Interactive }
+            return @{ Output = $Session.Buffer.ToString().Replace("`r", ''); Mode = $Session.Mode; TimedOut = $false; Eof = $true; Interactive = $Interactive }
         }
         if ([DateTime]::UtcNow -ge $Deadline) {
-            return @{ Output = $Tail; Mode = $Session.Mode; TimedOut = $true; Eof = $false; Interactive = $Interactive }
+            return @{ Output = $Session.Buffer.ToString().Replace("`r", ''); Mode = $Session.Mode; TimedOut = $true; Eof = $false; Interactive = $Interactive }
         }
     }
 }
@@ -178,7 +203,7 @@ function Open-JunosCliSession {
             Stream = $Process.StandardOutput.BaseStream; ReadBuffer = (New-Object byte[] 8192)
             Decoder = ([System.Text.Encoding]::UTF8.GetDecoder()); PendingRead = $null; Eof = $false
             Buffer = (New-Object System.Text.StringBuilder); Transcript = (New-Object System.Text.StringBuilder)
-            ErrTask = $Process.StandardError.ReadToEndAsync(); PromptId = $null; Mode = $null; Closed = $false
+            ErrTask = $Process.StandardError.ReadToEndAsync(); PromptId = $null; Mode = $null; Closed = $false; NewData = $false
         }
         $First = Wait-JunosCliPrompt -Session $Session -TimeoutSec $LoginTimeoutSec
         if (-not $Session.PromptId) {

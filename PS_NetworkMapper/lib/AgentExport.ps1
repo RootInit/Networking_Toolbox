@@ -94,12 +94,15 @@ function Test-AgentIpInCidr {
 }
 
 # Lower-case hex digits only, or $null. Accepts aa:bb:cc:dd:ee:ff, AA-BB-.., aabb.ccdd.eeff,
-# aabbccddeeff, and prefixes of any of those (for an OUI search).
+# aabbccddeeff, and prefixes of any of those made of whole groups (for an OUI search).
 function ConvertTo-AgentMacKey {
     param($Mac)
     if ($null -eq $Mac) { return $null }
     $S = ([string]$Mac).Trim()
-    if ($S -notmatch '^[0-9A-Fa-f]{2}([:\-\.]?[0-9A-Fa-f]{1,2})*$' -and $S -notmatch '^[0-9A-Fa-f]{4}(\.[0-9A-Fa-f]{1,4}){0,2}$') { return $null }
+    # One notation per value, every group complete: aa:bb:cc (2-hex groups, ':' or '-'),
+    # aabb.ccdd.eeff (4-hex groups), or bare hex. '10.20.30' (an IP prefix) and 'a0:1:2b' (a
+    # 1-digit group that would shift every later digit) are refused.
+    if ($S -notmatch '^[0-9A-Fa-f]{2}(?:([:\-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2})*)?$' -and $S -notmatch '^[0-9A-Fa-f]{4}(?:\.[0-9A-Fa-f]{4}){0,2}$' -and $S -notmatch '^[0-9A-Fa-f]{6,12}$') { return $null }
     $Hex = ($S -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
     if ($Hex.Length -lt 6 -or $Hex.Length -gt 12) { return $null }
     return $Hex
@@ -321,7 +324,8 @@ function Get-AgentSnapshotFiles {
         $M = [regex]::Match($F.Name, '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
         if ($M.Success) {
             $Parsed = [datetime]::MinValue
-            if ([datetime]::TryParseExact($M.Groups[1].Value, 'yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$Parsed)) { $Stamp = $Parsed }
+            # The name carries local time; compared in UTC, like LastWriteTimeUtc of the odd names.
+            if ([datetime]::TryParseExact($M.Groups[1].Value, 'yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$Parsed)) { $Stamp = $Parsed.ToUniversalTime() }
         }
         [PSCustomObject]@{ File = $F; Stamp = $Stamp }
     }
@@ -414,6 +418,18 @@ function Format-AgentLocation {
 # Config redaction / relevance
 # ------------------------------------------------------------------------------------------------
 
+# Junos keywords whose next token is a secret. Hyphenated ones are listed whole: the lookbehind
+# keeps 'password' from matching inside 'authentication-password', which is listed itself. An NTP
+# 'authentication-key <id> type <t> value <secret>' keeps its key id; the value is redacted.
+# (One statement: tools\Build-AnonymizeLog.ps1 copies assignments that functions read, not the
+# variables those assignments read in turn.)
+$script:AgentSecretValueRx = [regex]::new('(?<p>(?<![\w-])(?:' + ((@('secret', 'chap-secret', 'shared-secret', 'encrypted-password', 'plain-text-password-value', 'authentication-password',
+                'privacy-password', 'authentication-key', 'privacy-key', 'hmac-key', 'community', 'pre-shared-key', 'simple-password', 'password', 'key-string',
+                'hello-authentication-key', 'passphrase', 'ssh-rsa', 'ssh-ed25519', 'ssh-ecdsa', 'ssh-dss') | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|') +
+    '|md5[ \t]+\d+[ \t]+key)[ \t]+(?:(?:ascii-text|hexadecimal)[ \t]+)?)(?!\d+[ \t]+type[ \t]|\])(?:"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)', 'IgnoreCase, Multiline, CultureInvariant')
+$script:AgentNtpKeyValueRx = [regex]::new('(?<p>(?<![\w-])authentication-key[ \t]+\S+[ \t]+type[ \t]+\S+[ \t]+value[ \t]+)(?:"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)', 'IgnoreCase, CultureInvariant')
+$script:AgentHashRx = [regex]::new('\$(?:1|5|6|8|9)\$[^\s";]*', 'CultureInvariant')
+
 # Every config string that leaves this module passes through here. Values after the secret-bearing
 # keywords are replaced, and any crypt/Junos hash ($1$ $5$ $6$ $8$ $9$) anywhere is replaced too.
 function Protect-AgentConfigText {
@@ -421,9 +437,9 @@ function Protect-AgentConfigText {
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
     # "md5 <n> key" (OSPF/BGP/VRRP auth) and the ascii-text/hexadecimal qualifier of pre-shared-key
     # put the secret one token later, so they are part of the keyword match.
-    $Keywords = 'secret|encrypted-password|authentication-key|community|pre-shared-key|simple-password|password|key-string|hello-authentication-key|shared-secret|passphrase|md5[ \t]+\d+[ \t]+key'
-    $Out = [regex]::Replace($Text, "(?im)((?<![\w-])(?:$Keywords)[ \t]+(?:(?:ascii-text|hexadecimal)[ \t]+)?)(""(?:[^""\\\r\n]|\\.)*""|[^\s;]+)", '$1"<REDACTED>"')
-    $Out = [regex]::Replace($Out, '\$(?:1|5|6|8|9)\$[^\s";]*', '<REDACTED>')
+    $Out = $script:AgentSecretValueRx.Replace($Text, '${p}"<REDACTED>"')
+    $Out = $script:AgentNtpKeyValueRx.Replace($Out, '${p}"<REDACTED>"')
+    $Out = $script:AgentHashRx.Replace($Out, '<REDACTED>')
     return $Out
 }
 
@@ -779,7 +795,25 @@ function Get-AgentDisplayName {
     return $Dev.Name
 }
 
-# Exact IP / hostname / short name / serial first, then wildcard (-like) or substring.
+# EVERY device whose management IP, any interface address, hostname, short name or serial equals
+# -Query (case-insensitive) - no wildcard, no substring. The By* dictionaries keep only the first
+# device per key, so a duplicate hostname or a shared (VRRP/anycast) address would silently pick one;
+# this walks all devices instead, so the caller can see the ambiguity.
+function Find-AgentDeviceExact {
+    param($Index, [string]$Query)
+    $Q = ([string]$Query).Trim()
+    if (-not $Q) { return }
+    foreach ($D in $Index.Devices) {
+        $Hit = ([string]$D.IP -ieq $Q) -or ($D.Name -and [string]$D.Name -ieq $Q) -or ($D.Short -and [string]$D.Short -ieq $Q)
+        if (-not $Hit) { foreach ($A in @($D.Addresses)) { if ([string]$A -ieq $Q) { $Hit = $true; break } } }
+        if (-not $Hit) { foreach ($S in @($D.Serials)) { if ([string]$S -ieq $Q) { $Hit = $true; break } } }
+        if ($Hit) { $D }
+    }
+}
+
+# Exact IP / hostname / short name / serial first (ALL exact matches - more than one means the query
+# is ambiguous, and the caller says so), then wildcard (-like) or substring. An IPv4 query never
+# falls back to a substring: 10.0.0.1 must not find 10.0.0.15.
 function Find-AgentDevice {
     param($Index, [string]$Query)
     $Q = $Query.Trim()
@@ -793,10 +827,9 @@ function Find-AgentDevice {
         }
         return
     }
-    if ($Index.ByIp.ContainsKey($Q)) { return $Index.ByIp[$Q] }
-    if ($Index.ByName.ContainsKey($L)) { return $Index.ByName[$L] }
-    if ($Index.ByShort.ContainsKey($L)) { return $Index.ByShort[$L] }
-    if ($Index.BySerial.ContainsKey($Q)) { return $Index.BySerial[$Q] }
+    $Exact = @(Find-AgentDeviceExact -Index $Index -Query $Q)
+    if ($Exact.Count -gt 0) { return $Exact }
+    if (Test-AgentIPv4 $Q) { return }
     foreach ($D in $Index.Devices) { if ($D.Name -and $D.Name.ToLowerInvariant().Contains($L)) { $D } }
 }
 
@@ -2033,24 +2066,24 @@ function Get-AgentChangeInstructions {
     $VlanJ = & $Sq (& $Bare $Vlan); $PortAJ = & $Sq (& $Bare $PortA); $PortBJ = & $Sq (& $Bare $PortB); $EdgeJ = & $Sq (& $Bare $EdgePort)
     $Lines = New-Object System.Collections.Generic.List[string]
     $Lines.Add("## Making changes$Nl")
-    $Lines.Add("The console can also change switches, but only when the operator started the server with ``.\Start-NetworkMapper.ps1 -EnableChanges`` (otherwise ``change`` and ``apply`` just say how to enable it). Each ``change`` line only STAGES Junos lines; ``apply`` prints a review and the operator must TYPE ``yes`` - pasted text never approves. Rules for you, the AI agent:$Nl")
+    $Lines.Add("The console can also change switches, but only when the operator started the server with ``.\Start-NetworkMapper.ps1 -EnableChanges`` (otherwise ``change`` and ``apply`` just say how to enable it). Each ``change`` line only STAGES Junos lines; ``apply`` prints a review and the operator must TYPE a one-time code (``yes-`` and four characters, shown only in the prompt) - pasted text never approves. Rules for you, the AI agent:$Nl")
     $Lines.Add("1. Propose a change only after you have diagnosed the problem from a ``diag`` dump. Prefer the smallest change that fixes it.")
     $Lines.Add("2. Before any console line, list EVERY change in plain words: the switch, the exact Junos command(s), and the purpose of each. If more than one switch will be changed, say so explicitly and name them all.")
     $Lines.Add("3. Prefer configuration statements (``set``/``delete``/...) over operational equivalents where one exists: the tool commits them with ``commit confirmed`` and Junos rolls them back automatically if the switch becomes unreachable. Leave ``-ConfirmMinutes`` at its default (5) unless there is a reason.")
     $Lines.Add("4. Operational commands (``clear ...``, ``request ...``, ``restart ...``) are NOT automatically reversible: say so, and give ``-Rollback`` text that tells the operator how to undo or recover.")
-    $Lines.Add("5. Never include ``configure``, ``commit``, ``rollback``, ``exit``, ``edit``, ``load`` or ``run`` lines - the tool does configure exclusive, show | compare, commit check, commit confirmed and the confirm itself, and refuses those lines.")
+    $Lines.Add("5. Never include ``configure``, ``commit``, ``rollback``, ``exit``, ``edit``, ``load`` or ``run`` lines - the tool does configure exclusive, show | compare, commit check, commit confirmed and the confirm itself, and refuses those lines. Spell every Junos keyword out in full (``delete interfaces``, never ``del int``; ``request system reboot``, never ``req sys reb``): abbreviations are refused. A configuration line starts with set/delete/deactivate/activate/insert/rename/annotate/copy/replace pattern/protect/unprotect and a full hierarchy name; an operational line with show/clear/request/restart/ping/traceroute/test.")
     $Lines.Add("6. Wrap every Junos line in single quotes (double any single quote inside it: ``'it''s'``). Junos double quotes, ```$``, ``;`` and ``|`` are fine inside single quotes. Separate several lines for one switch with commas. Put ``-Purpose`` text in double quotes without ```$``.")
-    $Lines.Add("7. End with ``plan`` and then ``apply``, and tell the operator that they must read the review and type ``yes`` themselves.")
+    $Lines.Add("7. End with ``plan`` and then ``apply``, and tell the operator that they must read the review and type the ``yes-xxxx`` code the prompt shows themselves.")
     $Lines.Add("8. After applying, ask the operator to rescan the changed switches (viewer: Rescan) and give the ``diag -Device ...`` line to verify; the console also writes ``AgentDumps\change_<id>.json`` with every line sent and its output - ask for that file if something failed.$Nl")
     $Lines.Add("### Change syntax$Nl")
     $Lines.Add("``````text")
-    $Lines.Add("change -Device <name|IP>[,...] -Purpose ""<why>"" -Command '<junos line>'[,'<junos line>'...] [-Rollback ""<how to undo>""] [-ConfirmMinutes <0-60>]")
+    $Lines.Add("change -Device <name|IP>[,...] -Purpose ""<why>"" -Command '<junos line>'[,'<junos line>'...] [-Rollback ""<how to undo>""] [-ConfirmMinutes <0 or 3-60>]")
     $Lines.Add("plan        show the staged plan (exact lines per switch, nothing is sent)")
     $Lines.Add("discard     drop the staged plan")
-    $Lines.Add("apply       review, then the operator types yes; switches run one at a time and the first failure stops the rest")
+    $Lines.Add("apply       review, then the operator types the yes-xxxx code; switches run one at a time and the first failure stops the rest")
     $Lines.Add("changes     show the newest change-log entries")
     $Lines.Add("``````$Nl")
-    $Lines.Add("-Device must name one switch exactly (name, short name or IP; no wildcards); a comma list stages the same lines on each. Several ``change`` lines build one plan. -ConfirmMinutes 0 is a plain commit with no automatic rollback; avoid it.$Nl")
+    $Lines.Add("-Device must name one switch exactly (full name, short name, serial or IP; no wildcards or partial names; a name two switches share is refused); a comma list stages the same lines on each. Several ``change`` lines build one plan. -ConfirmMinutes is 0 or 3-60; 0 is a plain commit with no automatic rollback; avoid it.$Nl")
     $Lines.Add("### Change examples$Nl")
     $Lines.Add("(a) Carry VLAN $(& $Plain $Vlan) on the link between $(& $Plain $DeviceA) and $(& $Plain $DeviceB) - two switches, one change each (both ends of a trunk must carry the VLAN):$Nl")
     $Lines.Add("``````text")
@@ -2356,6 +2389,8 @@ function New-AgentDiagnosticsDump {
             $Warnings.Add("-Device '$Q' matched no device. Similar: $($Close -join ', ')")
             continue
         }
+        $ExactCount = @(Find-AgentDeviceExact -Index $Index -Query $Q).Count
+        if ($ExactCount -gt 1) { $Warnings.Add("-Device '$Q' is ambiguous: $ExactCount devices have this exact name/IP/serial ($(@($Found | Select-Object -First 6 | ForEach-Object { "$($_.Name) ($($_.IP))" }) -join ', ')); all are included. Use a name or IP only one of them has.") }
         if ($Found.Count -gt 10) { $Warnings.Add("-Device '$Q' matched $($Found.Count) devices; only the first 10 are dumped. Narrow the pattern."); $Found = $Found[0..9] }
         foreach ($D in $Found) { if (-not ($SelectedDevs | Where-Object { $_.Id -eq $D.Id })) { $SelectedDevs.Add($D) } }
     }
@@ -2495,7 +2530,7 @@ function New-AgentDiagnosticsDump {
         }
         $D = @(Find-AgentDevice -Index $Index -Query $Text)
         if ($D.Count -eq 0) { $Warnings.Add("Endpoint '$Text' matched no device."); return $null }
-        if ($D.Count -gt 1) { $Warnings.Add("Endpoint '$Text' matched $($D.Count) devices; using $($D[0].Name).") }
+        if ($D.Count -gt 1) { $Warnings.Add("Endpoint '$Text' is ambiguous: it matched $($D.Count) devices ($(@($D | Select-Object -First 6 | ForEach-Object { "$($_.Name) ($($_.IP))" }) -join ', ')); using $($D[0].Name). Give a name or IP only one of them has.") }
         return @{ Dev = $D[0]; Port = $null; Label = $D[0].Name }
     }
 
@@ -3144,6 +3179,35 @@ Sharing logs safely:
 "@
 }
 
+# A console line may come from an AI assistant, so the paths it names for output are limited: the
+# file type must be the one the command writes (a dump is .json, a context file .md, an anonymized
+# export a .zip or a folder, a map .json), and a path outside the project folder gets a loud warning.
+# Throws when refused; returns the warning text or $null.
+function Test-AgentConsoleOutputPath {
+    param([string]$Path, [ValidateSet('json', 'md', 'zip-or-folder')][string]$Kind, [string]$ParamName, [string]$ProjectRoot)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $Full = [System.IO.Path]::GetFullPath((Resolve-AgentUserPath $Path))
+    $Ext = [System.IO.Path]::GetExtension($Full).ToLowerInvariant()
+    switch ($Kind) {
+        'json' { if ($Ext -ne '.json') { throw "$ParamName must name a .json file (got '$Path')." } }
+        'md' { if ($Ext -ne '.md') { throw "$ParamName must name a .md file (got '$Path')." } }
+        'zip-or-folder' {
+            if ($Ext -and $Ext -ne '.zip') { throw "$ParamName must name a .zip file or a folder (got '$Path')." }
+            if (-not $Ext -and (Test-Path -LiteralPath $Full -PathType Leaf)) { throw "$ParamName names an existing file that is not a .zip: '$Path'." }
+        }
+    }
+    if ($ProjectRoot) {
+        $Root = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
+        $Sep = [System.IO.Path]::DirectorySeparatorChar
+        if (-not $Full.StartsWith($Root + $Sep, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $Msg = "$ParamName '$Full' is OUTSIDE the project folder ($Root). Check that this is where you want the file written."
+            Write-Host "WARNING: $Msg" -ForegroundColor Yellow
+            return $Msg
+        }
+    }
+    return $null
+}
+
 # Runs one typed line. -Session: @{ SnapshotDir; DumpDir; ContextPath; Locations; Password;
 # ConfigPassword; ConfigFile } plus, for the change verbs, @{ ChangesEnabled; ChangeStore;
 # ChangeLogDir; JunosUsername; JunosPassword; AllowedScopes; CrawlBusy }. Never throws: errors are
@@ -3159,6 +3223,15 @@ function Invoke-AgentConsoleCommand {
         if ($Parsed.Error) { throw $Parsed.Error }
         if (-not $Parsed.Command) { $Res.Ok = $true; return $Res }
         $P = $Parsed.Parameters
+        $Root = [string]$Session.ProjectRoot
+        if (-not $Root -and $Session.SnapshotDir) { $Root = Split-Path -Parent (Resolve-AgentUserPath ([string]$Session.SnapshotDir)) }
+        if ($Parsed.Command -eq 'anonymize') {
+            if ($P.ContainsKey('OutFile')) { $null = Test-AgentConsoleOutputPath -Path $P.OutFile -Kind 'zip-or-folder' -ParamName '-OutFile' -ProjectRoot $Root }
+            if ($P.ContainsKey('MapFile')) { $null = Test-AgentConsoleOutputPath -Path $P.MapFile -Kind 'json' -ParamName '-MapFile' -ProjectRoot $Root }
+        } elseif ($Parsed.Command -in @('diag', 'context')) {
+            if ($P.ContainsKey('OutFile')) { $null = Test-AgentConsoleOutputPath -Path $P.OutFile -Kind 'json' -ParamName '-OutFile' -ProjectRoot $Root }
+            if ($P.ContainsKey('ContextPath')) { $null = Test-AgentConsoleOutputPath -Path $P.ContextPath -Kind 'md' -ParamName '-ContextPath' -ProjectRoot $Root }
+        }
         if ($Parsed.Command -in @('change', 'plan', 'discard', 'apply', 'changes')) {
             $C = Invoke-JunosChangeConsoleCommand -Command $Parsed.Command -Parameters $P -Session $Session
             $Res.Change = $C
