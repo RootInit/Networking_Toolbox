@@ -995,12 +995,15 @@ function Get-AgentInterfaceFindings {
     if ([string]$I.PoeAdminStatus -match '(?i)disabled' -and ($HasMed -or ($Dev.ClientCount.ContainsKey($Port)))) { New-AgentFinding 'medium' 'poe-disabled-with-endpoint' $Name $Port 'PoE is administratively disabled on a port with an endpoint (a phone/AP/camera may need power).' @{ PoeAdminStatus = $I.PoeAdminStatus; LldpMed = $HasMed } }
     $Used = ConvertTo-AgentNumber $I.PoePowerConsumption
     $Max = ConvertTo-AgentNumber $I.PoeMaxPower
-    if ($null -ne $Used -and $null -ne $Max -and $Max -gt 0 -and $Used -ge (0.98 * $Max)) { New-AgentFinding 'medium' 'poe-at-limit' $Name $Port "PoE draw $($I.PoePowerConsumption) is at the port limit $($I.PoeMaxPower)." @{ PoePowerConsumption = $I.PoePowerConsumption; PoeMaxPower = $I.PoeMaxPower; PoeClass = $I.PoeClass } }
+    if ($null -ne $Used -and $null -ne $Max -and $Max -gt 0 -and $Used -ge (0.98 * $Max)) { New-AgentFinding 'info' 'poe-at-limit' $Name $Port "PoE draw $($I.PoePowerConsumption) is at the port limit $($I.PoeMaxPower) (with LLDP power negotiation the limit IS the device's own request, so this is usually normal)." @{ PoePowerConsumption = $I.PoePowerConsumption; PoeMaxPower = $I.PoeMaxPower; PoeClass = $I.PoeClass } }
 
     foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) {
         $St = [string]$D.State
+        # Held is the quiet period after ANY failed attempt (wrong password, unknown BYOD device), and
+        # Connecting/Failed are a supplicant mid-way or refused. Per port that is routine; many ports at
+        # once on one switch is not, and Get-AgentDeviceFindings reports that (dot1x-widespread-failure).
         if ($St -and $St -notmatch '^(?i)(authenticated|initialize|initializing|disabled|)$') {
-            New-AgentFinding 'medium' 'dot1x-not-authenticated' $Name $Port "802.1X state '$St' for user '$($D.User)' mac $($D.MacAddress) - the supplicant is not authorized." @{ State = $D.State; User = $D.User; MacAddress = $D.MacAddress; AuthenticatedVlan = $D.AuthenticatedVlan; GuestVlan = $D.GuestVlan }
+            New-AgentFinding 'info' 'dot1x-not-authenticated' $Name $Port "802.1X state '$St' for user '$($D.User)' mac $($D.MacAddress) - this supplicant is not authorized (routine for one port: a failed login or an unknown device; see dot1x-widespread-failure for a switch-wide pattern)." @{ State = $D.State; User = $D.User; MacAddress = $D.MacAddress; AuthenticatedVlan = $D.AuthenticatedVlan; GuestVlan = $D.GuestVlan }
         }
         # GuestVlan alone is configuration; the client is IN it when it was authorized into that VLAN.
         if ($D.GuestVlan -and $D.AuthenticatedVlan -and [string]$D.AuthenticatedVlan -eq [string]$D.GuestVlan) { New-AgentFinding 'medium' 'dot1x-guest-vlan' $Name $Port "802.1X placed client $($D.MacAddress) (user '$($D.User)') in the guest/fallback VLAN '$($D.GuestVlan)' - it failed or skipped authentication and lands in a restricted VLAN." @{ State = $D.State; User = $D.User; MacAddress = $D.MacAddress; AuthenticatedVlan = $D.AuthenticatedVlan; GuestVlan = $D.GuestVlan } }
@@ -1010,17 +1013,34 @@ function Get-AgentInterfaceFindings {
         $InE = $I.InputErrors; $OutE = $I.OutputErrors
         $InErr = $(if ($InE) { $InE.Errors } else { $null })
         $OutErr = $(if ($OutE) { $OutE.Errors } else { $null })
-        $Crc = $null
+        $Crc = $null; $RxFrames = $null
         if ($I.MacStatistics -and $I.MacStatistics.'CRC/Align errors') { $Crc = $I.MacStatistics.'CRC/Align errors'.Receive }
+        if ($I.MacStatistics -and $I.MacStatistics.'Total packets') { $RxFrames = ConvertTo-AgentNumber $I.MacStatistics.'Total packets'.Receive }
         $Framing = $(if ($InE) { $InE.'Framing errors' } else { $null })
-        if (($null -ne $InErr -and $InErr -gt 0) -or ($null -ne $Crc -and $Crc -gt 0) -or ($null -ne $Framing -and $Framing -gt 0)) { New-AgentFinding 'medium' 'input-errors' $Name $Port "Input errors on an up port (errors=$InErr, CRC/align=$Crc, framing=$Framing) - suspect cabling, optics, or a duplex mismatch. Counters are cumulative since $($I.StatisticsLastCleared)." @{ InputErrors = $InE; CrcAlign = $Crc } }
-        if ($null -ne $OutErr -and $OutErr -gt 0) { New-AgentFinding 'medium' 'output-errors' $Name $Port "Output errors on an up port (errors=$OutErr)." @{ OutputErrors = $OutE } }
+        # Error counters are cumulative since boot or the last clear: a cable reseated months ago keeps
+        # its count forever. They are info here; Add-AgentHistoryToDump raises one to medium when the
+        # counter grew between snapshots. A single snapshot only rates medium when errors are a large
+        # share of everything received.
+        $Since = if (Get-AgentKnown $I.StatisticsLastCleared) { "since $($I.StatisticsLastCleared)" } else { 'since boot/clear' }
+        $Worst = 0
+        foreach ($X in @($InErr, $Crc, $Framing)) { $Xn = ConvertTo-AgentNumber $X; if ($null -ne $Xn -and $Xn -gt $Worst) { $Worst = $Xn } }
+        if ($Worst -gt 0) {
+            $Ratio = if ($null -ne $RxFrames -and $RxFrames -gt 0) { $Worst / $RxFrames } else { $null }
+            $Heavy = ($null -ne $Ratio -and $Ratio -ge 0.001 -and $Worst -ge 100)
+            $Sev = if ($Heavy) { 'medium' } else { 'info' }
+            $RateText = if ($null -ne $Ratio) { " = $([math]::Round($Ratio * 100, 4))% of $RxFrames received frames" } else { '' }
+            $Tail = if ($Heavy) { 'The error share is high enough to matter even without a trend; suspect cabling, optics, or a duplex mismatch.' } else { 'Not evidence of a CURRENT fault by itself: compare with an older snapshot (history-errors-rising) before acting.' }
+            New-AgentFinding $Sev 'input-errors' $Name $Port "Input errors cumulative $Since (errors=$InErr, CRC/align=$Crc, framing=$Framing$RateText). $Tail" @{ cumulative = $true; statisticsLastCleared = $I.StatisticsLastCleared; InputErrors = $InE; CrcAlign = $Crc; receivedFrames = $RxFrames }
+        }
+        if ($null -ne $OutErr -and $OutErr -gt 0) { New-AgentFinding 'info' 'output-errors' $Name $Port "Output errors cumulative $Since (errors=$OutErr). Compare with an older snapshot before acting." @{ cumulative = $true; statisticsLastCleared = $I.StatisticsLastCleared; OutputErrors = $OutE } }
         if ($Selected -and $OutE -and $null -ne $OutE.Drops -and $OutE.Drops -gt 0) { New-AgentFinding 'info' 'output-drops' $Name $Port "Output drops=$($OutE.Drops): congestion/queue drops, not a physical error." @{ Drops = $OutE.Drops } }
         $Duplex = Get-AgentFirstValue @($I.DuplexNegotiated, $I.Duplex)
         if ([string]$Duplex -match '(?i)half') { New-AgentFinding 'medium' 'half-duplex-up' $Name $Port "Link is up at half duplex ($Duplex) - likely an autonegotiation/duplex mismatch with the endpoint." @{ Duplex = $I.Duplex; DuplexNegotiated = $I.DuplexNegotiated; AutoNegotiation = $I.AutoNegotiation; Speed = (Get-AgentFirstValue @($I.SpeedNegotiated, $I.SpeedConfigured)) } }
         if ([string]$I.NegotiationStatus -match '(?i)incomplete') { New-AgentFinding 'medium' 'autoneg-incomplete-up' $Name $Port 'Autonegotiation incomplete on an UP link (on a down copper port this is normal noise).' @{ NegotiationStatus = $I.NegotiationStatus; AutoNegotiation = $I.AutoNegotiation } }
         if (-not (Test-AgentNoneish $I.ActiveAlarms) -or -not (Test-AgentNoneish $I.ActiveDefects)) { New-AgentFinding 'medium' 'link-alarm-on-up-port' $Name $Port "Active alarms/defects '$($I.ActiveAlarms)'/'$($I.ActiveDefects)' on an UP port." @{ ActiveAlarms = $I.ActiveAlarms; ActiveDefects = $I.ActiveDefects } }
-        if ($I.RemoteFault -and $I.RemoteFault -ne 'Online') { New-AgentFinding 'medium' 'remote-fault' $Name $Port "Remote fault '$($I.RemoteFault)' - the far end reports a link problem." @{ RemoteFault = $I.RemoteFault } }
+        # The Link-level 'Remote fault' value is the CONFIGURED remote-fault option (Online/Offline), not a
+        # detected fault, so it is context only.
+        if ($I.RemoteFault -and $I.RemoteFault -ne 'Online') { New-AgentFinding 'info' 'remote-fault' $Name $Port "Remote-fault option is '$($I.RemoteFault)' (this is the configured link-level option, not a detected far-end fault)." @{ RemoteFault = $I.RemoteFault } }
         # An access port going down/up within a day is usually just an endpoint sleeping or rebooting;
         # an uplink doing it is not.
         if ($null -ne $I.LastFlappedSeconds -and $I.LastFlappedSeconds -lt 86400) {
@@ -1030,14 +1050,23 @@ function Get-AgentInterfaceFindings {
         if ($I.STP -eq 'BLK' -and -not $Uplink) { New-AgentFinding 'medium' 'stp-blocking-edge-port' $Name $Port 'STP is BLOCKING an up port with no switch neighbor - a client here cannot pass traffic (look for a loop or rogue switch).' @{ STP = $I.STP; StpDetail = $I.StpDetail } }
         elseif ($I.STP -and $I.STP -notmatch '^(FWD|BLK|Unknown)$') { New-AgentFinding 'medium' 'stp-not-forwarding' $Name $Port "STP state '$($I.STP)' on an up port - not converged (learning/listening/discarding)." @{ STP = $I.STP; StpDetail = $I.StpDetail } }
         elseif ($I.STP -eq 'BLK' -and $Uplink -and $Selected) { New-AgentFinding 'info' 'stp-blocking-uplink' $Name $Port 'STP is blocking this uplink (normal for a redundant ALT/BKUP link; abnormal if it is the only uplink).' @{ StpDetail = $I.StpDetail } }
-        if ($I.FecStatistics -and $I.FecStatistics.'FEC Uncorrected Errors' -and $I.FecStatistics.'FEC Uncorrected Errors'.Errors -gt 0) { New-AgentFinding 'medium' 'fec-uncorrected' $Name $Port 'FEC uncorrected errors on an up port - optics/fiber problem.' @{ FecStatistics = $I.FecStatistics } }
-        if ($I.PcsStatistics -and $I.PcsStatistics.'Bit errors' -and $I.PcsStatistics.'Bit errors'.Seconds -gt 0) { New-AgentFinding 'medium' 'pcs-bit-errors' $Name $Port 'PCS bit-error seconds on an up port - optics/fiber problem.' @{ PcsStatistics = $I.PcsStatistics } }
+        # Link bring-up and optic insertion add to both, so a non-zero cumulative value is context only.
+        if ($I.FecStatistics -and $I.FecStatistics.'FEC Uncorrected Errors' -and $I.FecStatistics.'FEC Uncorrected Errors'.Errors -gt 0) { New-AgentFinding 'info' 'fec-uncorrected' $Name $Port "FEC uncorrected errors cumulative $Since ($($I.FecStatistics.'FEC Uncorrected Errors'.Errors)); every link bring-up adds some. A count that grows between snapshots points at optics/fiber." @{ cumulative = $true; FecStatistics = $I.FecStatistics } }
+        if ($I.PcsStatistics -and $I.PcsStatistics.'Bit errors' -and $I.PcsStatistics.'Bit errors'.Seconds -gt 0) { New-AgentFinding 'info' 'pcs-bit-errors' $Name $Port "PCS bit-error seconds cumulative $Since ($($I.PcsStatistics.'Bit errors'.Seconds)); every link bring-up or far-end reboot adds some. A count that grows between snapshots points at optics/fiber." @{ cumulative = $true; PcsStatistics = $I.PcsStatistics } }
         if ($null -ne $I.InputBytes -and $null -ne $I.OutputBytes -and $I.InputBytes -eq 0 -and $I.OutputBytes -gt 0 -and -not $Uplink) { New-AgentFinding 'info' 'transmit-only' $Name $Port 'Port transmits but has never received a byte - the endpoint may be powered off, misconfigured, or the cable is one-way.' @{ InputBytes = $I.InputBytes; OutputBytes = $I.OutputBytes } }
-        foreach ($C in @(ConvertTo-AgentList $Dev.Node.Clients)) {
-            if ((Get-AgentPortBase ([string]$C.Port)) -ne $Port -or -not $C.VLAN_Name) { continue }
-            $PortVlans = @(ConvertTo-AgentList $I.Vlans)
-            if ($PortVlans.Count -gt 0 -and -not ($PortVlans | Where-Object { $_.Name -eq $C.VLAN_Name })) {
-                New-AgentFinding 'medium' 'client-vlan-not-on-port' $Name $Port "Client $($C.MAC) was learned in VLAN '$($C.VLAN_Name)' but the port's VLAN membership does not include it." @{ ClientVlan = $C.VLAN_Name; PortVlans = (@(Format-AgentVlanMembership $I) -join ' ') }
+        $PortVlans = @(ConvertTo-AgentList $I.Vlans)
+        if ($PortVlans.Count -gt 0) {
+            $Use = Get-AgentVlanUse $Dev
+            $PortKeys = @{}
+            foreach ($V in $PortVlans) { $K = Get-AgentVlanKey $V.Name $V.Tag $Use.TagByName; if ($K) { $PortKeys[$K] = $true } }
+            # RADIUS can place a client in a VLAN the port is not statically a member of.
+            foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) { $K = Get-AgentVlanKey $D.AuthenticatedVlan $null $Use.TagByName; if ($K) { $PortKeys[$K] = $true } }
+            foreach ($C in @(ConvertTo-AgentList $Dev.Node.Clients)) {
+                if ((Get-AgentPortBase ([string]$C.Port)) -ne $Port) { continue }
+                $K = Get-AgentVlanKey $C.VLAN_Name $C.VLAN_Tag $Use.TagByName
+                if ($K -and -not $PortKeys.ContainsKey($K)) {
+                    New-AgentFinding 'medium' 'client-vlan-not-on-port' $Name $Port "Client $($C.MAC) was learned in VLAN '$($C.VLAN_Name)' but neither the port's VLAN membership nor an 802.1X-assigned VLAN includes it." @{ ClientVlan = $C.VLAN_Name; ClientVlanTag = $C.VLAN_Tag; PortVlans = (@(Format-AgentVlanMembership $I) -join ' ') }
+                }
             }
         }
     } elseif ($Selected -and $I.Admin -eq 'up' -and $I.Link -eq 'down') {
@@ -1045,6 +1074,24 @@ function Get-AgentInterfaceFindings {
     } elseif ($Selected -and $I.Admin -eq 'down') {
         New-AgentFinding 'medium' 'admin-down' $Name $Port 'Port is administratively disabled.' @{ Admin = $I.Admin }
     }
+}
+
+# Major alarms are high and Minor ones info, except: a known standing/informational alarm is info
+# whatever its class, and a Minor alarm naming failing hardware (fan, PSU, temperature) is medium.
+function Get-AgentChassisAlarmSeverity {
+    param($Alarm, $Alarms)
+    $Desc = [string]$Alarm.Description
+    if ($Desc -match '(?i)management ethernet.*(link down|down)|licen[cs]e|not supported|rescue configuration|boot from backup|backup root|recovery snapshot|autorecovery|loopback') { return 'info' }
+    if ($Desc -match '(?i)^(PEM|PSU|Power Supply)\s*\d*.*(not present|removed|absent|not powered)') {
+        # On a single-PSU design the empty slot alarms forever. Several PSU alarms at once are not that.
+        $Others = @(ConvertTo-AgentList $Alarms | Where-Object { [string]$_.Description -match '(?i)^(PEM|PSU|Power Supply)' })
+        if ($Others.Count -gt 1) { return 'high' }
+        if ($Desc -match '(?i)not powered') { return 'medium' }
+        return 'info'
+    }
+    if ([string]$Alarm.Class -match '(?i)major') { return 'high' }
+    if ($Desc -match '(?i)fan|pem|psu|power supply|temperature|over ?temp|fpc .*(fail|offline)|failure|failed') { return 'medium' }
+    return 'info'
 }
 
 function Get-AgentDeviceFindings {
@@ -1056,8 +1103,9 @@ function Get-AgentDeviceFindings {
         New-AgentFinding 'high' 'scan-not-ok' $Name $null "Scan status '$($N.ScanStatus)'$Note - its data in this snapshot is missing or partial. $($N.ScanError)" @{ ScanStatus = $N.ScanStatus; ScanError = $N.ScanError }
     }
     foreach ($A in @(ConvertTo-AgentList $N.Alarms)) {
-        $Sev = if ([string]$A.Class -match '(?i)major') { 'high' } else { 'medium' }
-        New-AgentFinding $Sev 'chassis-alarm' $Name $null "Chassis alarm [$($A.Class)] $($A.Description) since $($A.Time)." $A
+        $Sev = Get-AgentChassisAlarmSeverity -Alarm $A -Alarms $N.Alarms
+        $Note = if ($Sev -eq 'info') { ' Usually a standing, informational alarm (unused management port, single-PSU design, licence or boot-media notice).' } else { '' }
+        New-AgentFinding $Sev 'chassis-alarm' $Name $null "Chassis alarm [$($A.Class)] $($A.Description) since $($A.Time).$Note" $A
     }
     foreach ($M in @(ConvertTo-AgentList $N.StackMembers)) {
         if ($M.Status -and $M.Status -ne 'Prsnt') { New-AgentFinding 'high' 'stack-member-not-present' $Name $null "Virtual-chassis member FPC $($M.FPC) status '$($M.Status)' (its ports are gone)." $M }
@@ -1066,7 +1114,9 @@ function Get-AgentDeviceFindings {
     if ($Errs) { foreach ($E in $Errs) { New-AgentFinding 'info' 'section-error' $Name $null "Capture section $($E[0]) returned an error: $($E[1])" $null } }
     if ($null -ne $N.UptimeSeconds -and $N.UptimeSeconds -lt 86400) { New-AgentFinding 'medium' 'recently-rebooted' $Name $null "Device booted $([int]$N.UptimeSeconds)s before capture (Uptime $($N.Uptime))." @{ UptimeSeconds = $N.UptimeSeconds; Uptime = $N.Uptime } }
     foreach ($B in @(ConvertTo-AgentList $N.StpBridge)) {
-        if ($null -ne $B.TimeSinceLastChangeSeconds -and $B.TimeSinceLastChangeSeconds -lt 3600) { New-AgentFinding 'medium' 'stp-recent-topology-change' $Name $null "STP topology change $($B.TimeSinceLastChangeSeconds)s before capture in $($B.Scope) (count $($B.TopologyChangeCount)) - something flapped or a loop is forming." $B }
+        # A topology change floods the whole tree, and every non-edge port coming up (a user plugging
+        # in) makes one, so a recent one is context; a fast-growing count between snapshots is not.
+        if ($null -ne $B.TimeSinceLastChangeSeconds -and $B.TimeSinceLastChangeSeconds -lt 3600) { New-AgentFinding 'info' 'stp-recent-topology-change' $Name $null "STP topology change $($B.TimeSinceLastChangeSeconds)s before capture in $($B.Scope) (count $($B.TopologyChangeCount)). Any port coming up in the tree causes one; compare the count with an older snapshot before suspecting a loop." $B }
     }
     $Cpu = ConvertTo-AgentNumber $N.MasterCpuUtilization
     if ($null -ne $Cpu -and $Cpu -ge 85) { New-AgentFinding 'medium' 'high-cpu' $Name $null "Routing-engine CPU at $($N.MasterCpuUtilization)." $null }
@@ -1081,7 +1131,36 @@ function Get-AgentDeviceFindings {
         if ($Dev.L3Units.Count -gt 0 -and -not $OnLink) { New-AgentFinding 'medium' 'gateway-off-subnet' $Name $null "Default next hop $NextHop is not inside any of this device's own inet subnets ($(@($Dev.L3Units | ForEach-Object { "$($_.Parent).$($_.Unit)=$($_.LocalAddress)" }) -join ', '))." $Route }
     }
     foreach ($U in $Dev.L3Units) {
-        if ($U.Link -eq 'down' -or $U.Admin -eq 'down') { New-AgentFinding 'medium' 'routed-unit-down' $Name "$($U.Parent).$($U.Unit)" "L3 unit $($U.Parent).$($U.Unit) ($($U.LocalAddress)) is admin $($U.Admin) / link $($U.Link)." $U }
+        if ($U.Link -ne 'down' -and $U.Admin -ne 'down') { continue }
+        $Addr = ([string]$U.LocalAddress).Split('/')[0]
+        $Carries = @()
+        if ($Dev.IP -and $Addr -eq $Dev.IP) { $Carries += 'the management address' }
+        $Egress = if ($N.DefaultRoute) { Get-AgentKnown $N.DefaultRoute.NextHop } else { $null }
+        if ($Egress -and (Test-AgentIPv4 ([string]$Egress)) -and (Test-AgentIpInCidr -IP ([string]$Egress) -Cidr ([string]$U.LocalAddress))) { $Carries += 'the default next hop' }
+        # Out-of-band and internal units (me0/em0 with no cable, bme/jsrv/em1 chassis-internal, Junos'
+        # 128.0.0.x internal range) are down or odd by design, unless they carry the device's own
+        # management address or default route.
+        if ($Carries.Count -eq 0 -and ([string]$U.Parent -match '^(?i)(me\d|em\d|fxp\d|vme|bme\d|jsrv|lo\d|pime|pimd|dsc|gre|ipip|tap|lsi|mtun)$' -or $Addr -match '^128\.0\.' -or $Addr -match '^169\.254\.')) {
+            continue
+        }
+        if ($Carries.Count -gt 0) { $Sev = 'high' }
+        elseif ([string]$U.Parent -match '^(?i)(irb|vlan)$') { $Sev = 'info' }
+        else { $Sev = 'medium' }
+        $Why = if ($Carries.Count -gt 0) { " It carries $($Carries -join ' and ')." } elseif ($Sev -eq 'info') { ' An irb whose VLAN has no up port on this switch goes down by design.' } else { '' }
+        New-AgentFinding $Sev 'routed-unit-down' $Name "$($U.Parent).$($U.Unit)" "L3 unit $($U.Parent).$($U.Unit) ($($U.LocalAddress)) is admin $($U.Admin) / link $($U.Link).$Why" $U
+    }
+    # One port's failed 802.1X is routine; most of a switch's 802.1X ports failing at once is the
+    # pattern of an unreachable RADIUS server.
+    $DxTotal = 0; $DxBad = 0
+    foreach ($I in $Dev.Ifaces) {
+        $States = @(foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) { [string]$D.State })
+        $States = @($States | Where-Object { $_ -and $_ -notmatch '^(?i)(initialize|initializing|disabled)$' })
+        if ($States.Count -eq 0) { continue }
+        $DxTotal++
+        if (@($States | Where-Object { $_ -match '^(?i)(held|connecting|failed|authenticating)$' }).Count -gt 0) { $DxBad++ }
+    }
+    if ($DxBad -ge 5 -and ($DxBad * 2) -gt $DxTotal) {
+        New-AgentFinding 'high' 'dot1x-widespread-failure' $Name $null "$DxBad of $DxTotal ports with an 802.1X session are Held/Connecting/Failed - most supplicants on this switch fail at once, which points at RADIUS reachability or the authentication server, not at the clients." @{ failing = $DxBad; withSession = $DxTotal }
     }
     foreach ($Nb in $Dev.ExternalNeighbors) {
         if ($Nb.ManagementIP -or ([string]$Nb.Description -match '(?i)juniper|switch|router')) {
@@ -1090,11 +1169,137 @@ function Get-AgentDeviceFindings {
     }
 }
 
-function Get-AgentVlanNameSet {
-    param($Iface)
+# ---- Which VLANs a device USES, port by port (the trunk comparison in Get-AgentLinkFindings).
+#
+# A distribution trunk routinely carries far more VLANs than the closet below it needs (`vlan members
+# all`, or a long list). Comparing the two ends' sets alone reads every pruned uplink as a fault. What
+# separates the fault from the pruning is whether the end that lacks the VLAN has any use for it away
+# from this link, so each device's use is indexed by port once and the link check asks "anywhere but
+# this link?". Same semantics as the viewer's rules (web-src/rules.js vlanSplit).
+#
+# The default VLAN (tag 1) is different: on non-ELS platforms every unconfigured port is a member of
+# it, so membership is not evidence of use. Only learned traffic in it counts.
+
+function Get-AgentVlanKey {
+    param($Name, $Tag, $TagByName)
+    if ($null -ne $Tag -and ([string]$Tag) -match '^\d+$') { return "t:$([int]$Tag)" }
+    $N = Get-AgentKnown $Name
+    if ($N) {
+        $L = ([string]$N).ToLowerInvariant()
+        if ($TagByName -and $TagByName.ContainsKey($L)) { return "t:$($TagByName[$L])" }
+        return "n:$L"
+    }
+    return $null
+}
+
+function Test-AgentDefaultVlanKey {
+    param([string]$Key)
+    return ($Key -eq 't:1' -or $Key -eq 'n:default')
+}
+
+function Add-AgentVlanUse {
+    param([hashtable]$Map, [string]$Key, [string]$Port)
+    if (-not $Key -or -not $Port) { return }
+    if (-not $Map.ContainsKey($Key)) { $Map[$Key] = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    [void]$Map[$Key].Add($Port)
+}
+
+# Cached on the device record: @{ TagByName; Members = key -> ports; Traffic = key -> ports }.
+function Get-AgentVlanUse {
+    param($Dev)
+    if ($Dev.ContainsKey('VlanUse') -and $null -ne $Dev.VlanUse) { return $Dev.VlanUse }
+    $N = $Dev.Node
+    $TagByName = @{}
+    foreach ($V in @(ConvertTo-AgentList $N.Vlans)) {
+        if ($V.Name -and $null -ne $V.Tag -and ([string]$V.Tag) -match '^\d+$') { $TagByName[([string]$V.Name).ToLowerInvariant()] = [int]$V.Tag }
+    }
+    $Members = @{}; $Traffic = @{}
+    foreach ($I in $Dev.Ifaces) {
+        if (-not $I.Port) { continue }
+        foreach ($V in @(ConvertTo-AgentList $I.Vlans)) { Add-AgentVlanUse $Members (Get-AgentVlanKey $V.Name $V.Tag $TagByName) ([string]$I.Port) }
+    }
+    foreach ($V in @(ConvertTo-AgentList $N.Vlans)) {
+        $K = Get-AgentVlanKey $V.Name $V.Tag $TagByName
+        foreach ($M in @(ConvertTo-AgentList $V.Interfaces)) { if ($M.Port) { Add-AgentVlanUse $Members $K (Get-AgentPortBase ([string]$M.Port)) } }
+    }
+    foreach ($R in @(ConvertTo-AgentList $N.MacTable)) {
+        $P = if ($R.PhysicalPort) { [string]$R.PhysicalPort } else { Get-AgentPortBase ([string]$R.Interface) }
+        Add-AgentVlanUse $Traffic (Get-AgentVlanKey $R.VlanName $R.VlanTag $TagByName) $P
+    }
+    foreach ($C in @(ConvertTo-AgentList $N.Clients)) {
+        Add-AgentVlanUse $Traffic (Get-AgentVlanKey $C.VLAN_Name $C.VLAN_Tag $TagByName) (Get-AgentPortBase ([string]$C.Port))
+    }
+    $Use = @{ TagByName = $TagByName; Members = $Members; Traffic = $Traffic }
+    $Dev.VlanUse = $Use
+    return $Use
+}
+
+# The ports that ARE this link at one end: the LLDP port, its ae parent, and the ae's members. A
+# member's own rows and MACs are the link, not "somewhere else on the device".
+function Get-AgentLinkPortSet {
+    param($Dev, [string]$Port)
     $Set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($V in @(ConvertTo-AgentList $Iface.Vlans)) { if ($V.Name) { [void]$Set.Add([string]$V.Name) } }
+    $Base = Get-AgentPortBase $Port
+    [void]$Set.Add($Base)
+    $Logical = Get-AgentLogicalPort -Dev $Dev -Port $Base
+    [void]$Set.Add($Logical)
+    foreach ($I in $Dev.Ifaces) { if ($I.Bundle -and [string]$I.Bundle -eq $Logical) { [void]$Set.Add([string]$I.Port) } }
     return , $Set
+}
+
+function Test-AgentUsedOutside {
+    param([hashtable]$Map, [string]$Key, $Exclude)
+    if (-not $Map.ContainsKey($Key)) { return $false }
+    foreach ($P in $Map[$Key]) { if (-not $Exclude.Contains($P)) { return $true } }
+    return $false
+}
+
+function Test-AgentVlanUsedElsewhere {
+    param($Use, $Exclude, [string]$Key)
+    if (Test-AgentUsedOutside $Use.Traffic $Key $Exclude) { return $true }
+    if (Test-AgentDefaultVlanKey $Key) { return $false }
+    return (Test-AgentUsedOutside $Use.Members $Key $Exclude)
+}
+
+# A port the interface listing reports down has no forwarding membership to compare (a dark trunk
+# prints no members at all on some releases). Unknown Link is not down.
+function Test-AgentPortDown {
+    param($Iface)
+    if ($null -eq $Iface) { return $false }
+    $L = Get-AgentKnown $Iface.Link
+    return ($null -ne $L -and [string]$L -ne 'up')
+}
+
+# key -> "NAME(tag)" for one logical port's VLAN membership.
+function Get-AgentPortVlanKeys {
+    param($Dev, $Iface)
+    $Use = Get-AgentVlanUse $Dev
+    $Out = [ordered]@{}
+    foreach ($V in @(ConvertTo-AgentList $Iface.Vlans)) {
+        $K = Get-AgentVlanKey $V.Name $V.Tag $Use.TagByName
+        if (-not $K -or $Out.Contains($K)) { continue }
+        $T = if ($K.StartsWith('t:')) { $K.Substring(2) } else { '?' }
+        $Out[$K] = "$($V.Name)($T)"
+    }
+    return $Out
+}
+
+# The VLANs only the far end carries, split three ways from the near end's side. Only a VLAN BOTH
+# devices use away from this link is a fault: frames in it exist on both sides and cannot cross. One
+# the near device has no use for is pruning; one the far device carries here and uses nowhere else is
+# over-trunking. Neither strands anything.
+function Split-AgentLinkVlans {
+    param($NearDev, [string]$NearPort, $FarDev, [string]$FarPort, $OnlyFarKeys)
+    $NearUse = Get-AgentVlanUse $NearDev; $FarUse = Get-AgentVlanUse $FarDev
+    $NearEx = Get-AgentLinkPortSet -Dev $NearDev -Port $NearPort
+    $FarEx = Get-AgentLinkPortSet -Dev $FarDev -Port $FarPort
+    $Split = @{ MissingHere = (New-Object System.Collections.Generic.List[string]); UnusedHere = (New-Object System.Collections.Generic.List[string]); UnusedFar = (New-Object System.Collections.Generic.List[string]) }
+    foreach ($K in $OnlyFarKeys) {
+        if (-not (Test-AgentVlanUsedElsewhere $NearUse $NearEx $K)) { $Split.UnusedHere.Add($K) }
+        elseif (-not (Test-AgentVlanUsedElsewhere $FarUse $FarEx $K)) { $Split.UnusedFar.Add($K) }
+        else { $Split.MissingHere.Add($K) }
+    }
+    return $Split
 }
 
 # Cross-checks both ends of one LLDP link.
@@ -1125,15 +1330,31 @@ function Get-AgentLinkFindings {
     # VLANs: compare the logical (bundle) ports.
     $LA = Get-AgentInterface -Dev $A -Port (Get-AgentLogicalPort -Dev $A -Port $Link.APort)
     $LB = Get-AgentInterface -Dev $B -Port (Get-AgentLogicalPort -Dev $B -Port $Link.BPort)
-    if ($LA -and $LB -and $A.Captured.Contains('VLANS') -and $B.Captured.Contains('VLANS')) {
-        $VA = Get-AgentVlanNameSet $LA; $VB = Get-AgentVlanNameSet $LB
-        if ($VA.Count -gt 0 -or $VB.Count -gt 0) {
-            $OnlyA = @($VA | Where-Object { -not $VB.Contains($_) } | Sort-Object)
-            $OnlyB = @($VB | Where-Object { -not $VA.Contains($_) } | Sort-Object)
-            if ($OnlyA.Count -gt 0 -or $OnlyB.Count -gt 0) {
-                $Queried = @(foreach ($Q in @($QueryVlans)) { if ($Q -and (($OnlyA -contains $Q.Name) -or ($OnlyB -contains $Q.Name))) { $Q.Name } })
-                $Sev = if ($Queried.Count -gt 0) { 'high' } else { 'medium' }
-                New-AgentFinding $Sev 'vlan-mismatch-on-link' $A.Name ([string]$LA.Port) "VLAN membership differs across $Where. Only on $($A.Name):$($LA.Port): [$($OnlyA -join ', ')]; only on $($B.Name):$($LB.Port): [$($OnlyB -join ', ')]. Traffic in those VLANs cannot cross this link." @{ onlyOnA = $OnlyA; onlyOnB = $OnlyB; queriedVlansAffected = $Queried }
+    # A down link has no forwarding membership to compare (and the link-state checks report it).
+    $LinkDown = (Test-AgentPortDown $IA) -or (Test-AgentPortDown $IB) -or (Test-AgentPortDown $LA) -or (Test-AgentPortDown $LB)
+    if ($LA -and $LB -and -not $LinkDown -and $A.Captured.Contains('VLANS') -and $B.Captured.Contains('VLANS')) {
+        $VA = Get-AgentPortVlanKeys -Dev $A -Iface $LA; $VB = Get-AgentPortVlanKeys -Dev $B -Iface $LB
+        $QueriedKeys = @{}
+        foreach ($Q in @($QueryVlans)) {
+            if (-not $Q) { continue }
+            foreach ($Use in @((Get-AgentVlanUse $A), (Get-AgentVlanUse $B))) { $Qk = Get-AgentVlanKey $Q.Name $Q.Tag $Use.TagByName; if ($Qk) { $QueriedKeys[$Qk] = $true } }
+        }
+        # One pass per direction: Near is the end that LACKS the VLANs the other end carries.
+        foreach ($Dir in @(@{ Near = $A; NearPort = $Link.APort; NearL = $LA; NearSet = $VA; Far = $B; FarPort = $Link.BPort; FarL = $LB; FarSet = $VB },
+                           @{ Near = $B; NearPort = $Link.BPort; NearL = $LB; NearSet = $VB; Far = $A; FarPort = $Link.APort; FarL = $LA; FarSet = $VA })) {
+            $OnlyFar = @($Dir.FarSet.Keys | Where-Object { -not $Dir.NearSet.Contains($_) })
+            if ($OnlyFar.Count -eq 0) { continue }
+            $Split = Split-AgentLinkVlans -NearDev $Dir.Near -NearPort $Dir.NearPort -FarDev $Dir.Far -FarPort $Dir.FarPort -OnlyFarKeys $OnlyFar
+            $Names = { param($Keys) @(foreach ($K in $Keys) { $Dir.FarSet[$K] }) }
+            $Missing = @(& $Names $Split.MissingHere); $UnusedHere = @(& $Names $Split.UnusedHere); $UnusedFar = @(& $Names $Split.UnusedFar)
+            $Queried = @(foreach ($K in $OnlyFar) { if ($QueriedKeys.ContainsKey($K)) { $Dir.FarSet[$K] } })
+            $NearName = "$($Dir.Near.Name):$($Dir.NearL.Port)"; $FarName = "$($Dir.Far.Name):$($Dir.FarL.Port)"
+            $Ev = [ordered]@{ missingHere = $Missing; unusedHere = $UnusedHere; unusedFar = $UnusedFar; queriedVlansAffected = $Queried; here = $NearName; far = $FarName }
+            if ($Missing.Count -gt 0) {
+                New-AgentFinding 'high' 'vlan-mismatch-on-link' $Dir.Near.Name ([string]$Dir.NearL.Port) "VLAN(s) [$($Missing -join ', ')] are carried by $FarName but not by $NearName on $Where, and BOTH switches use them on other ports or have traffic in them - frames in those VLANs cannot cross this link." $Ev
+            }
+            if ($UnusedHere.Count + $UnusedFar.Count -gt 0) {
+                New-AgentFinding 'info' 'trunk-carries-unused-vlans' $Dir.Near.Name ([string]$Dir.NearL.Port) "$FarName carries VLAN(s) that $NearName does not, but nothing is stranded: unusedHere=[$($UnusedHere -join ', ')] ($($Dir.Near.Name) has no other port or traffic in them - normal pruning), unusedFar=[$($UnusedFar -join ', ')] ($($Dir.Far.Name) carries them only on this link - over-trunking). A queried VLAN listed here is judged per path hop by queried-vlan-not-carried." $Ev
             }
         }
         $NatA = @(ConvertTo-AgentList $LA.Vlans | Where-Object { $_.Mode -eq 'trunk' -and $_.Tagged -eq $false } | ForEach-Object { $_.Name })
@@ -1145,6 +1366,13 @@ function Get-AgentLinkFindings {
     if ($IA.Link -eq 'up' -and $IB.Link -eq 'up' -and $StA -and $StB -and $StA -ne 'BLK' -and $StB -ne 'BLK' -and ($StA -notmatch '^(FWD|Unknown)$' -or $StB -notmatch '^(FWD|Unknown)$')) {
         New-AgentFinding 'medium' 'stp-link-not-converged' $A.Name $Link.APort "STP states across $Where are $StA / $StB - not converged." $null
     }
+}
+
+function Add-AgentIpClaim {
+    param([hashtable]$Map, [string]$Ip, [string]$MacKey, [string]$DevName)
+    if (-not $Map.ContainsKey($Ip)) { $Map[$Ip] = @{} }
+    if (-not $Map[$Ip].ContainsKey($MacKey)) { $Map[$Ip][$MacKey] = @{} }
+    $Map[$Ip][$MacKey][[string]$DevName] = $true
 }
 
 # Fleet-wide: one MAC on access ports of several switches, one IP answered by several MACs.
@@ -1162,14 +1390,14 @@ function Get-AgentFleetDuplicateFindings {
                 $MacEdges[$K]["$($D.Name):$P"] = $D.Name
             }
             $Ip = Get-AgentKnown $C.IP
-            if ($Ip) { if (-not $IpMacs.ContainsKey([string]$Ip)) { $IpMacs[[string]$Ip] = @{} }; $IpMacs[[string]$Ip][$K] = $true }
+            if ($Ip) { Add-AgentIpClaim $IpMacs ([string]$Ip) $K $D.Name }
         }
         foreach ($A in @(ConvertTo-AgentList $D.Node.ArpEntries)) {
-            if ([string]$A.Interface -match '^bme') { continue }
+            # Chassis-internal interfaces and Junos' internal 128.0.0.x range repeat on every switch.
+            if ([string]$A.Interface -match '^(?i)(bme|em1|jsrv)') { continue }
             $K = Get-AgentMacFieldKey $A.MAC
             if (-not $K -or -not $A.IP) { continue }
-            if (-not $IpMacs.ContainsKey([string]$A.IP)) { $IpMacs[[string]$A.IP] = @{} }
-            $IpMacs[[string]$A.IP][$K] = $true
+            Add-AgentIpClaim $IpMacs ([string]$A.IP) $K $D.Name
         }
     }
     foreach ($K in $MacEdges.Keys) {
@@ -1180,8 +1408,18 @@ function Get-AgentFleetDuplicateFindings {
         }
     }
     foreach ($Ip in $IpMacs.Keys) {
-        if ($IpMacs[$Ip].Count -gt 1) {
-            New-AgentFinding 'high' 'ip-on-multiple-macs' $null $null "IP $Ip is claimed by $($IpMacs[$Ip].Count) MACs ($(@($IpMacs[$Ip].Keys | Sort-Object | ForEach-Object { ConvertTo-AgentMac $_ }) -join ', ')) - duplicate IP / IP conflict." $null
+        if ($IpMacs[$Ip].Count -lt 2 -or $Ip -match '^(128\.0\.|169\.254\.|127\.)') { continue }
+        # Switches are captured minutes apart and ARP/DHCP entries outlive a re-lease, so two MACs seen
+        # by DIFFERENT switches may be one address handed over. Both claims on ONE switch is not.
+        $SameDev = $null
+        $PerDev = @{}
+        foreach ($Mk in $IpMacs[$Ip].Keys) { foreach ($Dn in $IpMacs[$Ip][$Mk].Keys) { if ($PerDev.ContainsKey($Dn)) { $PerDev[$Dn]++ } else { $PerDev[$Dn] = 1 } } }
+        foreach ($Dn in $PerDev.Keys) { if ($PerDev[$Dn] -gt 1) { $SameDev = $Dn } }
+        $MacText = @($IpMacs[$Ip].Keys | Sort-Object | ForEach-Object { "$(ConvertTo-AgentMac $_) (seen by $(@($IpMacs[$Ip][$_].Keys | Sort-Object) -join ', '))" }) -join '; '
+        if ($SameDev) {
+            New-AgentFinding 'high' 'ip-on-multiple-macs' $SameDev $null "IP $Ip is claimed by $($IpMacs[$Ip].Count) MACs at once on $SameDev - duplicate IP / IP conflict. $MacText" @{ ip = $Ip; sameDevice = $true }
+        } else {
+            New-AgentFinding 'medium' 'ip-on-multiple-macs' $null $null "IP $Ip is claimed by $($IpMacs[$Ip].Count) MACs, each seen by a different switch - an IP conflict, or one address re-leased during the crawl (stale ARP/DHCP). $MacText" @{ ip = $Ip; sameDevice = $false }
         }
     }
 }
@@ -1605,6 +1843,10 @@ function Get-AgentPortHistorySlice {
     }
     $Crc = $null
     if ($I.MacStatistics -and $I.MacStatistics.'CRC/Align errors') { $Crc = $I.MacStatistics.'CRC/Align errors'.Receive }
+    $Fec = $null
+    if ($I.FecStatistics -and $I.FecStatistics.'FEC Uncorrected Errors') { $Fec = $I.FecStatistics.'FEC Uncorrected Errors'.Errors }
+    $Pcs = $null
+    if ($I.PcsStatistics -and $I.PcsStatistics.'Bit errors') { $Pcs = $I.PcsStatistics.'Bit errors'.Seconds }
     return [ordered]@{
         present = $true; admin = $I.Admin; link = $I.Link
         speed = (Get-AgentFirstValue @($I.SpeedNegotiated, $I.SpeedConfigured)); duplex = (Get-AgentFirstValue @($I.DuplexNegotiated, $I.Duplex))
@@ -1614,6 +1856,8 @@ function Get-AgentPortHistorySlice {
         lastFlappedSeconds = $I.LastFlappedSeconds; carrierTransitions = $I.CarrierTransitions
         inErrors = $(if ($I.InputErrors) { $I.InputErrors.Errors } else { $null }); crcErrors = $Crc
         outErrors = $(if ($I.OutputErrors) { $I.OutputErrors.Errors } else { $null }); outDrops = $(if ($I.OutputErrors) { $I.OutputErrors.Drops } else { $null })
+        framingErrors = $(if ($I.InputErrors) { $I.InputErrors.'Framing errors' } else { $null })
+        fecUncorrected = $Fec; pcsBitErrorSeconds = $Pcs
         dot1x = (@(foreach ($D in @(ConvertTo-AgentList $I.Dot1x)) { if ($D.User -or $D.MacAddress -or ($D.State -and $D.State -notmatch '^(?i)initiali[sz]e$')) { "$($D.State) $($D.User) $($D.MacAddress)".Trim() } }) -join ' | ')
         bpduError = $I.BpduError; loopDetectError = $I.LoopDetectPduError
     }
@@ -1630,12 +1874,18 @@ function Get-AgentDeviceHistorySlice {
     }
 }
 
-# -Targets: list of @{ Ip; Name; Ports = string[] }. -Snapshots: list of @{ Label; ScanTimestamp;
+# -Targets: list of @{ Ip; Name; Ports = string[]; Uplinks = string[] (optional) }. -Snapshots: list of @{ Label; ScanTimestamp;
 # Topology } providers, newest first, via -ReadSnapshot { param($File) } so only one is in memory.
 function Get-AgentHistory {
     param($Targets, $Files, [scriptblock]$ReadSnapshot, $Current)
     $DevHist = [ordered]@{}
     $PortHist = [ordered]@{}
+    $UplinkKeys = @{}
+    $CountersOnly = @{}
+    foreach ($T in $Targets) {
+        foreach ($U in @($T.Uplinks)) { if ($U) { $UplinkKeys["$($T.Name) $U"] = $true } }
+        if ($T.CountersOnly) { $CountersOnly[[string]$T.Name] = $true }
+    }
     $Labels = New-Object System.Collections.Generic.List[object]
     $Sources = New-Object System.Collections.Generic.List[object]
     $Sources.Add(@{ Label = $Current.Label; Loaded = $Current })
@@ -1672,6 +1922,8 @@ function Get-AgentHistory {
     # Changes between consecutive snapshots (newest first in each list).
     $Findings = New-Object System.Collections.Generic.List[object]
     foreach ($Name in $DevHist.Keys) {
+        # A fleet overview pulls history only to judge error counters on a few ports.
+        if ($CountersOnly.ContainsKey([string]$Name)) { continue }
         $Rows = $DevHist[$Name]
         for ($X = 0; $X -lt $Rows.Count - 1; $X++) {
             $New = $Rows[$X]; $Old = $Rows[$X + 1]
@@ -1692,12 +1944,21 @@ function Get-AgentHistory {
         for ($X = 0; $X -lt $Rows.Count - 1; $X++) {
             $New = $Rows[$X]; $Old = $Rows[$X + 1]
             if (-not ($New.present -and $Old.present)) { continue }
+            $CountersOnlyPort = $CountersOnly.ContainsKey($DevName)
+            # Only a rise WITHIN one counter epoch counts: a lower value means a reboot or clear.
+            foreach ($F in @('inErrors', 'crcErrors', 'framingErrors', 'outErrors', 'fecUncorrected', 'pcsBitErrorSeconds')) {
+                if ($null -ne $New[$F] -and $null -ne $Old[$F] -and $New[$F] -gt $Old[$F]) { $Findings.Add((New-AgentFinding 'medium' 'history-errors-rising' $DevName $PortName "$F rose $($Old[$F]) -> $($New[$F]) between $($Old.snapshot) and $($New.snapshot) - errors are current, not historical." @{ counter = $F; from = $Old[$F]; to = $New[$F]; olderSnapshot = $Old.snapshot; newerSnapshot = $New.snapshot })) }
+            }
+            if ($CountersOnlyPort) { continue }
             if ($New.link -ne $Old.link) { $Findings.Add((New-AgentFinding 'medium' 'history-link-changed' $DevName $PortName "Link went $($Old.link) -> $($New.link) between $($Old.snapshot) and $($New.snapshot)." $null)) }
             if ($New.vlans -ne $Old.vlans) { $Findings.Add((New-AgentFinding 'medium' 'history-vlans-changed' $DevName $PortName "VLAN membership changed between $($Old.snapshot) and $($New.snapshot): [$($Old.vlans)] -> [$($New.vlans)]." $null)) }
             if ($New.stp -ne $Old.stp) { $Findings.Add((New-AgentFinding 'medium' 'history-stp-changed' $DevName $PortName "STP state $($Old.stp) -> $($New.stp) between $($Old.snapshot) and $($New.snapshot)." $null)) }
-            if ($null -ne $New.carrierTransitions -and $null -ne $Old.carrierTransitions -and $New.carrierTransitions -gt $Old.carrierTransitions) { $Findings.Add((New-AgentFinding 'medium' 'history-flapped' $DevName $PortName "Carrier transitions rose $($Old.carrierTransitions) -> $($New.carrierTransitions) between $($Old.snapshot) and $($New.snapshot) (the port flapped)." $null)) }
-            foreach ($F in @('inErrors', 'crcErrors', 'outErrors')) {
-                if ($null -ne $New[$F] -and $null -ne $Old[$F] -and $New[$F] -gt $Old[$F]) { $Findings.Add((New-AgentFinding 'medium' 'history-errors-rising' $DevName $PortName "$F rose $($Old[$F]) -> $($New[$F]) between $($Old.snapshot) and $($New.snapshot) - errors are current, not historical." $null)) }
+            if ($null -ne $New.carrierTransitions -and $null -ne $Old.carrierTransitions -and $New.carrierTransitions -gt $Old.carrierTransitions) {
+                # A host port going down/up between daily crawls is a laptop undocking or a PC sleeping.
+                $Up = $UplinkKeys.ContainsKey($Key)
+                $FlapSev = if ($Up) { 'medium' } else { 'info' }
+                $What = if ($Up) { 'this uplink flapped' } else { 'normal for an endpoint that sleeps, reboots or is unplugged; a large jump is worth a look' }
+                $Findings.Add((New-AgentFinding $FlapSev 'history-flapped' $DevName $PortName "Carrier transitions rose $($Old.carrierTransitions) -> $($New.carrierTransitions) between $($Old.snapshot) and $($New.snapshot) ($What)." @{ uplink = $Up; from = $Old.carrierTransitions; to = $New.carrierTransitions }))
             }
             if ($New.poeOper -ne $Old.poeOper) { $Findings.Add((New-AgentFinding 'info' 'history-poe-changed' $DevName $PortName "PoE status $($Old.poeOper) -> $($New.poeOper) between $($Old.snapshot) and $($New.snapshot)." $null)) }
             if ($New.dot1x -ne $Old.dot1x) { $Findings.Add((New-AgentFinding 'info' 'history-dot1x-changed' $DevName $PortName "802.1X changed between $($Old.snapshot) and $($New.snapshot): [$($Old.dot1x)] -> [$($New.dot1x)]." $null)) }
@@ -1719,7 +1980,8 @@ function Get-AgentInterpretationTraps {
         'SectionsCaptured lists which CLI sections the scan got. A missing/empty field (MacTable, Vlans, ArpEntries, PoE...) whose section is NOT in SectionsCaptured means "not collected", not "absent on the switch". SectionErrors says why (e.g. PoE unsupported on the platform).',
         'ScanStatus AuthFailed means the device WAS reachable (SSH answered) but login failed - not a network outage. Timeout/Unreachable/Aborted mean no or partial data for that device.',
         'Snapshot JSON quirks: an empty list can be serialized as null and a single item as a bare object instead of a one-element array; treat both as lists.',
-        'Counters (errors, carrier transitions, bytes) are cumulative since StatisticsLastCleared/boot; compare snapshots in "history" to see whether they are still rising.',
+        'Counters (errors, carrier transitions, bytes) are cumulative since StatisticsLastCleared/boot; compare snapshots in "history" to see whether they are still rising. Counter findings carry evidence.cumulative=true and are info unless the counter grew between snapshots (then medium, with evidence.increasedBetweenSnapshots) or errors are a large share of received frames.',
+        'A trunk that carries more VLANs than the switch at the other end uses (`vlan members all`, pruning) is normal: vlan-mismatch-on-link (high) lists only VLANs used on BOTH switches away from the link (evidence.missingHere); pruned or over-trunked VLANs are the info finding trunk-carries-unused-vlans (unusedHere/unusedFar). Down links are not compared.',
         'STP BLK on a redundant uplink (role ALT/BKUP) is normal. BLK on an edge/access port with a client is not.',
         'Client MACs starting with a locally administered octet (2nd hex digit 2, 6, A or E) are randomized/virtual and have no vendor.',
         'Client "IP" comes from fleet ARP correlation and can be "Unknown"/null for silent or L2-only devices; Clients lists edge-learned endpoints, MacTable lists every learned MAC including uplink-learned ones.',
@@ -2383,13 +2645,31 @@ function New-AgentDiagnosticsDump {
         $Detail_ = Get-AgentDeviceDetail -Index $Index -Dev $D -Role $E.Role -PortFilter $PortFilter -FocusPorts $E.Focus -VlanFilter $VlanNameFilter -MacFilter $MacArg -Detail $Detail -Config $(if ($E.Role -eq 'path' -and $Config -eq 'Full') { 'Relevant' } else { $Config })
         $Detail_.Insert(1, 'selectedBecause', $E.Reasons.ToArray())
         $DevOut.Add($Detail_)
-        $HPorts = @($E.Focus | Select-Object -First 40)
-        $HistoryTargets.Add(@{ Ip = $D.IP; Name = $D.Name; Ports = $HPorts })
+        $HPorts = New-Object System.Collections.Generic.List[string]
+        foreach ($P in $E.Focus) { if ($HPorts.Count -lt 40) { $HPorts.Add([string]$P) } }
+        # Ports with a cumulative counter finding get history too, so a counter that grew between
+        # snapshots is raised (Add-AgentHistoryToDump).
+        foreach ($F in $Sorted) { if ($F.evidence -is [System.Collections.IDictionary] -and $F.evidence.Contains('cumulative') -and $F.port -and -not $HPorts.Contains([string]$F.port) -and $HPorts.Count -lt 60) { $HPorts.Add([string]$F.port) } }
+        $HistoryTargets.Add(@{ Ip = $D.IP; Name = $D.Name; Ports = $HPorts.ToArray(); Uplinks = @($HPorts | Where-Object { $D.UplinkPorts.Contains($_) }) })
     }
     if ($Overview) {
+        $OverviewCounterPorts = 0
         foreach ($D in $Index.Devices) {
             foreach ($F in @(Get-AgentDeviceFindings -Index $Index -Dev $D)) { if ($F.severity -ne 'info') { $Findings.Add($F) } }
-            foreach ($I in $D.Ifaces) { foreach ($F in @(Get-AgentInterfaceFindings -Dev $D -Iface $I)) { if ($F.severity -ne 'info') { $Findings.Add($F) } } }
+            $CounterPorts = New-Object System.Collections.Generic.List[string]
+            foreach ($I in $D.Ifaces) {
+                foreach ($F in @(Get-AgentInterfaceFindings -Dev $D -Iface $I)) {
+                    if ($F.severity -ne 'info') { $Findings.Add($F) }
+                    # Cumulative counters stay out of the overview unless history shows them growing:
+                    # those ports are compared with the older snapshots (history-errors-rising).
+                    if ($F.evidence -is [System.Collections.IDictionary] -and $F.evidence.Contains('cumulative') -and -not $CounterPorts.Contains([string]$F.port)) { $CounterPorts.Add([string]$F.port) }
+                }
+            }
+            if ($CounterPorts.Count -gt 0 -and $OverviewCounterPorts -lt 400) {
+                $Take = @($CounterPorts | Select-Object -First 40)
+                $OverviewCounterPorts += $Take.Count
+                $HistoryTargets.Add(@{ Ip = $D.IP; Name = $D.Name; Ports = $Take; Uplinks = @($Take | Where-Object { $D.UplinkPorts.Contains($_) }); CountersOnly = $true })
+            }
         }
         foreach ($L in $Index.Links) { foreach ($F in @(Get-AgentLinkFindings -Index $Index -Link $L -QueryVlans @())) { if ($F.severity -ne 'info') { $Findings.Add($F) } } }
         foreach ($F in @(Get-AgentFleetDuplicateFindings -Index $Index)) { $Findings.Add($F) }
@@ -2428,7 +2708,7 @@ function New-AgentDiagnosticsDump {
     }
     $Dump.snapshot = $SnapshotInfo
     $Dump.findings = [ordered]@{
-        note = 'HEURISTIC hints computed by PowerShell from the snapshot - not conclusions. Each names the evidence; verify it in devices/paths/history. Severity: high = likely service-affecting, medium = worth checking, info = context.'
+        note = 'HEURISTIC hints computed by PowerShell from the snapshot - not conclusions. Each names the evidence; verify it in devices/paths/history. Severity: high = likely service-affecting, medium = worth checking, info = context (routine on a healthy fleet: one port''s 802.1X failure, cumulative error counters, pruned trunk VLANs, standing chassis alarms). The fleet overview lists high and medium only.'
         counts = [ordered]@{ high = @($FinalF | Where-Object { $_.severity -eq 'high' }).Count; medium = @($FinalF | Where-Object { $_.severity -eq 'medium' }).Count; info = @($FinalF | Where-Object { $_.severity -eq 'info' }).Count; truncated = $Truncated }
         items = $FinalF.ToArray()
     }
@@ -2453,7 +2733,24 @@ function Add-AgentHistoryToDump {
     if ($History.Findings.Count -gt 0) {
         $Items = New-Object System.Collections.Generic.List[object]
         foreach ($F in $Dump.findings.items) { $Items.Add($F) }
-        foreach ($F in $History.Findings) { $Items.Add($F) }
+        # A cumulative counter finding whose counter grew between snapshots is a current fault: raise
+        # it to medium in place and say so, rather than listing the same port twice.
+        $CounterCodes = @{ 'input-errors' = @('inErrors', 'crcErrors', 'framingErrors'); 'output-errors' = @('outErrors'); 'fec-uncorrected' = @('fecUncorrected'); 'pcs-bit-errors' = @('pcsBitErrorSeconds') }
+        foreach ($H in $History.Findings) {
+            $Merged = $false
+            if ($H.code -eq 'history-errors-rising' -and $H.evidence) {
+                foreach ($F in $Items) {
+                    if ($F.device -ne $H.device -or [string]$F.port -ne [string]$H.port -or -not $CounterCodes.ContainsKey([string]$F.code)) { continue }
+                    if (@($CounterCodes[[string]$F.code]) -notcontains $H.evidence.counter) { continue }
+                    if ((Get-AgentSeverityRank $F.severity) -gt (Get-AgentSeverityRank 'medium')) { $F.severity = 'medium' }
+                    if (([string]$F.message).StartsWith('INCREASED')) { $F.message = "$($F.message) Also: $($H.message)" }
+                    else { $F.message = "INCREASED between snapshots: $($H.message) $($F.message)" }
+                    if ($F.evidence -is [System.Collections.IDictionary] -and -not $F.evidence.Contains('increasedBetweenSnapshots')) { $F.evidence['increasedBetweenSnapshots'] = $H.evidence }
+                    $Merged = $true
+                }
+            }
+            if (-not $Merged) { $Items.Add($H) }
+        }
         $Dump.findings.items = @($Items | Sort-Object -Property @{ Expression = { Get-AgentSeverityRank $_.severity } }, @{ Expression = { [string]$_.device } }, @{ Expression = { [string]$_.port } })
         $Dump.findings.counts.high = @($Dump.findings.items | Where-Object { $_.severity -eq 'high' }).Count
         $Dump.findings.counts.medium = @($Dump.findings.items | Where-Object { $_.severity -eq 'medium' }).Count

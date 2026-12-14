@@ -2972,6 +2972,146 @@ Test-Case "the 5.1 node shape (Dictionary[string,object] + object[]) indexes the
     $I.Devices.Count -eq 1 -and $I.Devices[0].Short -eq 'dict' -and $I.Devices[0].IfMap.ContainsKey('ge-0/0/0')
 }
 
+# --- trunk VLAN comparison: pruning and over-trunking are not faults, a VLAN used on both sides is
+# dist trunks 1/10/20/500 to acc1, which uses only 10 and 20 (and has an idle default-VLAN port):
+# that is `vlan members all` pruning. acc2's uplink lacks 20 although acc2 has a client in 20 and
+# dist uses 20 on other trunks: that is the real fault. acc2 also trunks LAB (600), which it uses
+# nowhere else: over-trunking toward dist. acc3's link is down.
+$AgTkDefault = @{ Name = 'default'; Tag = 1; Tagged = $false; Mode = 'access' }
+$AgTkMgmt = @{ Name = 'MGMT'; Tag = 10; Tagged = $true; Mode = 'trunk' }
+$AgTkStaff = @{ Name = 'STAFF'; Tag = 20; Tagged = $true; Mode = 'trunk' }
+$AgTkCam = @{ Name = 'CAM'; Tag = 500; Tagged = $true; Mode = 'trunk' }
+$AgTkLab = @{ Name = 'LAB'; Tag = 600; Tagged = $true; Mode = 'trunk' }
+$AgTkDefTrunk = @{ Name = 'default'; Tag = 1; Tagged = $false; Mode = 'trunk' }
+$AgTkStaffAccess = @{ Name = 'STAFF'; Tag = 20; Tagged = $false; Mode = 'access' }
+$AgTkTopology = @(
+    (New-AgTestNode '10.8.0.1' 'dist.example.net' @(
+        (New-AgTestPort 'xe-0/0/1' -Vlans @($AgTkDefTrunk, $AgTkMgmt, $AgTkStaff, $AgTkCam)),
+        (New-AgTestPort 'xe-0/0/2' -Vlans @($AgTkMgmt, $AgTkStaff, $AgTkCam)),
+        (New-AgTestPort 'xe-0/0/3' -Link 'down' -Vlans @($AgTkMgmt, $AgTkStaff, $AgTkCam)),
+        (New-AgTestPort 'xe-0/0/4' -Vlans @($AgTkDefTrunk, $AgTkMgmt, $AgTkStaff, $AgTkCam, $AgTkLab)),
+        (New-AgTestPort 'ge-0/0/9' -Vlans @($AgTkDefault))
+    ) @((New-AgTestNeighbor 'xe-0/0/1' 'xe-0/1/0' 'acc1.example.net' '10.8.0.2'), (New-AgTestNeighbor 'xe-0/0/2' 'xe-0/1/0' 'acc2.example.net' '10.8.0.3'), (New-AgTestNeighbor 'xe-0/0/3' 'xe-0/1/0' 'acc3.example.net' '10.8.0.4'))),
+    (New-AgTestNode '10.8.0.2' 'acc1.example.net' @(
+        (New-AgTestPort 'xe-0/1/0' -Vlans @($AgTkMgmt, $AgTkStaff)),
+        (New-AgTestPort 'ge-0/0/1' -Vlans @($AgTkStaffAccess)),
+        (New-AgTestPort 'ge-0/0/9' -Vlans @($AgTkDefault))
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/0/1' 'dist.example.net' '10.8.0.1'))),
+    (New-AgTestNode '10.8.0.3' 'acc2.example.net' @(
+        (New-AgTestPort 'xe-0/1/0' -Vlans @($AgTkMgmt, $AgTkCam, $AgTkLab)),
+        (New-AgTestPort 'ge-0/0/1' -Vlans @($AgTkStaffAccess))
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/0/2' 'dist.example.net' '10.8.0.1')) `
+      @{ IP = '10.8.20.5'; MAC = 'aa:bb:cc:00:20:05'; Port = 'ge-0/0/1.0'; VLAN_Name = 'STAFF'; VLAN_Tag = 20 }),
+    (New-AgTestNode '10.8.0.4' 'acc3.example.net' @(
+        (New-AgTestPort 'xe-0/1/0' -Link 'down' -Vlans @()),
+        (New-AgTestPort 'ge-0/0/1' -Vlans @($AgTkStaffAccess))
+    ) @((New-AgTestNeighbor 'xe-0/1/0' 'xe-0/0/3' 'dist.example.net' '10.8.0.1')))
+)
+$AgTkIndex = New-AgentFleetIndex -Topology $AgTkTopology
+$AgTkLinkFindings = { param($Ip) foreach ($L in $AgTkIndex.Links) { if ($L.A.IP -eq $Ip -or $L.B.IP -eq $Ip) { Get-AgentLinkFindings -Index $AgTkIndex -Link $L -QueryVlans @() } } }
+Test-Case "trunk VLANs: an over-trunked uplink (dist carries VLANs the access switch never uses) gives no high finding, only info" {
+    $F = @(& $AgTkLinkFindings '10.8.0.2')
+    $Info = @($F | Where-Object { $_.code -eq 'trunk-carries-unused-vlans' })
+    @($F | Where-Object { $_.severity -eq 'high' }).Count -eq 0 -and $Info.Count -eq 1 -and $Info[0].severity -eq 'info' -and
+        $Info[0].device -eq 'acc1.example.net' -and (@($Info[0].evidence.unusedHere) -join ',') -eq 'default(1),CAM(500)' -and @($Info[0].evidence.missingHere).Count -eq 0
+}
+Test-Case "trunk VLANs: a VLAN both switches use, missing on one end of their link, is a high finding on the end that lacks it" {
+    $F = @(& $AgTkLinkFindings '10.8.0.3')
+    $High = @($F | Where-Object { $_.severity -eq 'high' })
+    $High.Count -eq 1 -and $High[0].code -eq 'vlan-mismatch-on-link' -and $High[0].device -eq 'acc2.example.net' -and $High[0].port -eq 'xe-0/1/0' -and
+        (@($High[0].evidence.missingHere) -join ',') -eq 'STAFF(20)' -and
+        @($F | Where-Object { $_.code -eq 'trunk-carries-unused-vlans' -and $_.severity -eq 'info' -and $_.device -eq 'dist.example.net' -and (@($_.evidence.unusedFar) -join ',') -eq 'LAB(600)' }).Count -eq 1
+}
+Test-Case "trunk VLANs: a down link is not compared (a dark trunk lists no members)" {
+    @(& $AgTkLinkFindings '10.8.0.4' | Where-Object { $_.code -in @('vlan-mismatch-on-link', 'trunk-carries-unused-vlans', 'native-vlan-mismatch') }).Count -eq 0
+}
+Test-Case "trunk VLANs: the path check still flags a hop lacking the queried client's VLAN" {
+    $Steps = (Find-AgentPath -Index $AgTkIndex -FromDev $AgTkIndex.ByIp['10.8.0.3'] -ToDev $AgTkIndex.ByIp['10.8.0.1']).Steps
+    $V = @{ Name = 'STAFF'; Tag = 20 }
+    $Hop = Get-AgentHopView -Index $AgTkIndex -Step $Steps[0] -Number 1 -QueryVlans @($V)
+    $Hop.queriedVlans[0].carriedOnFromPort -eq $false -and $Hop.queriedVlans[0].carriedOnToPort -eq $true
+}
+
+# --- cumulative counters: info alone, medium once they grew between snapshots
+$AgCtNew = New-AgTestNode '10.8.1.1' 'ctr.example.net' @(
+    (New-AgTestPort 'ge-0/0/1' -InputErrors @{ Errors = 50; Drops = 0 }),
+    (New-AgTestPort 'ge-0/0/2' -InputErrors @{ Errors = 50; Drops = 0 })
+) $null
+$AgCtOld = New-AgTestNode '10.8.1.1' 'ctr.example.net' @(
+    (New-AgTestPort 'ge-0/0/1' -InputErrors @{ Errors = 10; Drops = 0 }),
+    (New-AgTestPort 'ge-0/0/2' -InputErrors @{ Errors = 50; Drops = 0 })
+) $null
+$AgCtIndex = New-AgentFleetIndex -Topology @($AgCtNew)
+$AgCtDev = $AgCtIndex.Devices[0]
+$AgCtFindings = @(foreach ($I in $AgCtDev.Ifaces) { Get-AgentInterfaceFindings -Dev $AgCtDev -Iface $I })
+Test-Case "counters: a non-zero cumulative error counter alone is info and labelled cumulative since boot/clear" {
+    $E = @($AgCtFindings | Where-Object { $_.code -eq 'input-errors' })
+    $E.Count -eq 2 -and @($E | Where-Object { $_.severity -ne 'info' }).Count -eq 0 -and $E[0].evidence.cumulative -eq $true -and $E[0].message -match 'cumulative since boot/clear'
+}
+Test-Case "counters: errors that are a large share of received frames rate medium even without history" {
+    $P = New-AgTestPort 'ge-0/0/3' -InputErrors @{ Errors = 5000; Drops = 0 }
+    $P.MacStatistics = @{ 'Total packets' = @{ Receive = 100000; Transmit = 100000 } }
+    $F = @(Get-AgentInterfaceFindings -Dev $AgCtDev -Iface $P | Where-Object { $_.code -eq 'input-errors' })
+    $F.Count -eq 1 -and $F[0].severity -eq 'medium'
+}
+$AgCtHist = Get-AgentHistory -Targets @(@{ Ip = '10.8.1.1'; Name = 'ctr.example.net'; Ports = @('ge-0/0/1', 'ge-0/0/2') }) -Files @([PSCustomObject]@{ Name = 'old.json' }) `
+    -ReadSnapshot { param($File) @{ Topology = @($AgCtOld); ScanTimestamp = '2026-01-01T00:00:00Z' } } -Current @{ Label = 'new.json'; ScanTimestamp = '2026-01-02T00:00:00Z'; Topology = @($AgCtNew) }
+$AgCtDump = [ordered]@{ findings = [ordered]@{ counts = [ordered]@{ high = 0; medium = 0; info = 2; truncated = 0 }; items = @($AgCtFindings | Where-Object { $_.code -eq 'input-errors' }) }; history = $null }
+Add-AgentHistoryToDump -Dump $AgCtDump -History $AgCtHist
+Test-Case "counters: the counter that grew between snapshots is raised to medium in place; the flat one stays info" {
+    $Grew = @($AgCtDump.findings.items | Where-Object { $_.port -eq 'ge-0/0/1' -and $_.code -eq 'input-errors' })
+    $Flat = @($AgCtDump.findings.items | Where-Object { $_.port -eq 'ge-0/0/2' -and $_.code -eq 'input-errors' })
+    $Grew.Count -eq 1 -and $Grew[0].severity -eq 'medium' -and $Grew[0].message -match '^INCREASED between snapshots' -and $Grew[0].evidence.increasedBetweenSnapshots.from -eq 10 -and
+        $Flat.Count -eq 1 -and $Flat[0].severity -eq 'info' -and
+        @($AgCtDump.findings.items | Where-Object { $_.code -eq 'history-errors-rising' }).Count -eq 0 -and $AgCtDump.findings.counts.medium -eq 1
+}
+
+# --- 802.1X: one Held port is routine; most of a switch's 802.1X ports failing is the RADIUS pattern
+$AgDxPorts = @(foreach ($N in 1..7) {
+    $P = New-AgTestPort "ge-0/0/$N"
+    $P.Dot1x = @{ State = $(if ($N -le 6) { 'Held' } else { 'Authenticated' }); User = "u$N"; MacAddress = "aa:bb:cc:00:00:0$N" }
+    $P
+})
+$AgDxIndex = New-AgentFleetIndex -Topology @((New-AgTestNode '10.8.2.1' 'dx.example.net' $AgDxPorts $null), (New-AgTestNode '10.8.2.2' 'dx1.example.net' @($AgDxPorts[0], $AgDxPorts[6]) $null))
+Test-Case "dot1x: a Held supplicant on one port is info, not high" {
+    $D = $AgDxIndex.ByIp['10.8.2.2']
+    $F = @(Get-AgentInterfaceFindings -Dev $D -Iface $D.IfMap['ge-0/0/1'] | Where-Object { $_.code -eq 'dot1x-not-authenticated' })
+    $F.Count -eq 1 -and $F[0].severity -eq 'info' -and @(Get-AgentDeviceFindings -Index $AgDxIndex -Dev $D | Where-Object { $_.code -eq 'dot1x-widespread-failure' }).Count -eq 0
+}
+Test-Case "dot1x: most 802.1X ports Held on one switch is one high device finding (RADIUS pattern)" {
+    $F = @(Get-AgentDeviceFindings -Index $AgDxIndex -Dev $AgDxIndex.ByIp['10.8.2.1'] | Where-Object { $_.code -eq 'dot1x-widespread-failure' })
+    $F.Count -eq 1 -and $F[0].severity -eq 'high' -and $F[0].evidence.failing -eq 6 -and $F[0].evidence.withSession -eq 7
+}
+
+# --- standing chassis alarms and management units
+Test-Case "chassis alarms: Major is high, a Minor fan failure medium, standing/informational alarms info" {
+    (Get-AgentChassisAlarmSeverity -Alarm @{ Class = 'Major'; Description = 'FPC 0 Major Errors' } -Alarms $null) -eq 'high' -and
+        (Get-AgentChassisAlarmSeverity -Alarm @{ Class = 'Minor'; Description = 'Fan tray 1 failure' } -Alarms $null) -eq 'medium' -and
+        (Get-AgentChassisAlarmSeverity -Alarm @{ Class = 'Major'; Description = 'Management Ethernet 0 Link Down' } -Alarms $null) -eq 'info' -and
+        (Get-AgentChassisAlarmSeverity -Alarm @{ Class = 'Minor'; Description = 'Rescue configuration is not set' } -Alarms $null) -eq 'info' -and
+        (Get-AgentChassisAlarmSeverity -Alarm @{ Class = 'Major'; Description = 'PEM 1 Not Present' } -Alarms @(@{ Class = 'Major'; Description = 'PEM 1 Not Present' })) -eq 'info'
+}
+Test-Case "routed units: a down me0 is skipped, a down irb is info, the unit carrying the management address is high" {
+    $N = New-AgTestNode '10.8.3.1' 'l3.example.net' @((New-AgTestPort 'ge-0/0/1')) $null
+    $N.LogicalUnits = @(
+        @{ Parent = 'vme'; Unit = 0; Family = 'inet'; LocalAddress = '10.8.3.1/24'; Admin = 'up'; Link = 'down' },
+        @{ Parent = 'me0'; Unit = 0; Family = 'inet'; LocalAddress = '192.168.1.1/24'; Admin = 'up'; Link = 'down' },
+        @{ Parent = 'irb'; Unit = 30; Family = 'inet'; LocalAddress = '10.8.30.1/24'; Admin = 'up'; Link = 'down' })
+    $I = New-AgentFleetIndex -Topology @($N)
+    $F = @(Get-AgentDeviceFindings -Index $I -Dev $I.Devices[0] | Where-Object { $_.code -eq 'routed-unit-down' })
+    $F.Count -eq 2 -and @($F | Where-Object { $_.port -eq 'vme.0' -and $_.severity -eq 'high' }).Count -eq 1 -and @($F | Where-Object { $_.port -eq 'irb.30' -and $_.severity -eq 'info' }).Count -eq 1
+}
+Test-Case "client VLAN check: a client in its RADIUS-assigned VLAN is not reported as off the port's VLANs" {
+    $P = New-AgTestPort 'ge-0/0/1' -Vlans @(@{ Name = 'STAFF'; Tag = 20; Tagged = $false; Mode = 'access' })
+    $P.Dot1x = @{ State = 'Authenticated'; User = 'u'; MacAddress = 'aa:bb:cc:00:00:01'; AuthenticatedVlan = 'GUEST' }
+    $N = New-AgTestNode '10.8.4.1' 'rad.example.net' @($P) $null @(
+        @{ IP = '10.8.40.5'; MAC = 'aa:bb:cc:00:00:01'; Port = 'ge-0/0/1.0'; VLAN_Name = 'GUEST'; VLAN_Tag = $null },
+        @{ IP = '10.8.40.6'; MAC = 'aa:bb:cc:00:00:02'; Port = 'ge-0/0/1.0'; VLAN_Name = 'OTHER'; VLAN_Tag = $null })
+    $I = New-AgentFleetIndex -Topology @($N)
+    $F = @(Get-AgentInterfaceFindings -Dev $I.Devices[0] -Iface $I.Devices[0].IfMap['ge-0/0/1'] | Where-Object { $_.code -eq 'client-vlan-not-on-port' })
+    $F.Count -eq 1 -and $F[0].evidence.ClientVlan -eq 'OTHER'
+}
+
 # --- null stays null
 Test-Case "a null (unmeasured) counter stays null in the port summary and in the JSON" {
     $Row = Get-AgentPortSummary -Dev $AgA -Iface $AgA.IfMap['ge-0/0/2']
