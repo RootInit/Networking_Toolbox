@@ -66,6 +66,17 @@ test('findings group by severity then rule, and the bands hold every finding exa
     assert.ok(bands.every(b => b.rules.length > 0));
 });
 
+// A rule's findings can differ in severity now (a counter that rose since the previous snapshot is an
+// error, the same counter standing still is information). Grouping on the rule alone put every one of
+// them in the band of whichever came first - an error listed under info, or the reverse.
+test('one rule with findings of two severities lands in two bands', () => {
+    const { groupFindings } = load();
+    const finding = (key, severity) => ({ key, ruleId: 'input-errors-present', severity, title: 't', layer: 'L1' });
+    const bands = groupFindings({ findings: [finding('a', 'info'), finding('b', 'error'), finding('c', 'info')] });
+    assert.deepEqual(bands.map(b => [b.severity, b.count]), [['error', 1], ['info', 2]]);
+    assert.deepEqual(bands[0].rules[0].findings.map(f => f.key), ['b']);
+});
+
 test('the missing histogram reports the silence the findings cannot', () => {
     const { missingHistogram } = load();
     const result = evaluated();
@@ -447,7 +458,9 @@ test('the exposed helpers answer the three device readings from one memoised eva
     handed.length = 0;
     assert.equal(win.diagnosticsFindingsFor({ topology: [] }, '10.30.3.10').length, 2);
 
-    assert.deepEqual(win.diagnosticsCounts({ topology: [] }), { error: 2, warning: 0, info: 1 });
+    // Warnings, not errors: the bundle is still up on its other member, which is lost redundancy
+    // rather than lost service.
+    assert.deepEqual(win.diagnosticsCounts({ topology: [] }), { error: 0, warning: 2, info: 1 });
     // Every answer above came out of one evaluation - the per-snapshot memoisation is the whole point.
     assert.equal(evaluations() > 0, true);
 

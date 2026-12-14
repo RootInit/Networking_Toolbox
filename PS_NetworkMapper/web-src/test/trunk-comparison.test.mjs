@@ -12,8 +12,12 @@ const { evaluate, OUTCOME } = Rules;
 const snapshot = (devices) => ({ Topology: devices, ScanTimestamp: SCAN_TIMESTAMP });
 const TRUNK_RULES = ['vlan-absent-on-one-trunk-end', 'trunk-carries-unused-vlans', 'stp-scope-drift', 'stp-protocol-differs'];
 const run = (devices, rules = TRUNK_RULES) => evaluate(snapshot(devices), { rules });
+const only = (list) => { assert.equal(list.length, 1, `expected exactly one, got ${list.length}`); return list[0]; };
 const located = (f) => `${f.ruleId} ${f.severity} ${f.deviceIp} ${f.port}`;
 const named = (result, id) => result.findings.filter(f => f.ruleId === id);
+// The pruning rule is one finding per switch since the rules audit, its links listed in the evidence;
+// each link carries what a per-link finding used to.
+const prunedLinks = (result) => named(result, 'trunk-carries-unused-vlans').flatMap(f => f.evidence.links);
 
 const DIST = '10.30.0.10';
 const ACC = '10.30.0.20';
@@ -53,12 +57,13 @@ test('an over-trunked uplink is pruning: info on the closet end, never the F11 e
         distTrunk: [10, 20, 30, 40, 50], accTrunk: [10, 20], accAccess: [10, 20], distElsewhere: [30, 40, 50],
     });
     const result = run([dist, acc]);
-    assert.deepEqual(result.findings.map(located), [`trunk-carries-unused-vlans info ${ACC} xe-0/2/0`]);
-    const info = result.findings[0];
-    assert.deepEqual(info.evidence.missingHere, []);
-    assert.deepEqual(info.evidence.unusedHere, [30, 40, 50]);
-    assert.deepEqual(info.evidence.far, [10, 20, 30, 40, 50]);
-    assert.equal(info.evidence.farIp, DIST);
+    assert.deepEqual(result.findings.map(located), [`trunk-carries-unused-vlans info ${ACC} null`]);
+    const info = only(prunedLinks(result));
+    assert.equal(info.port, 'xe-0/2/0');
+    assert.deepEqual(info.missingHere, []);
+    assert.deepEqual(info.unusedHere, [30, 40, 50]);
+    assert.deepEqual(info.far, [10, 20, 30, 40, 50]);
+    assert.equal(info.farIp, DIST);
     // The error rule evaluated the edge and passed it - not skipped, not unevaluated.
     const records = result.records.filter(r => r.ruleId === 'vlan-absent-on-one-trunk-end' && r.deviceIp === ACC);
     assert.deepEqual(records.map(r => r.outcome), [OUTCOME.PASSED]);
@@ -75,7 +80,7 @@ test('a VLAN the closet uses on its access ports and its uplink does not carry i
     assert.deepEqual(error[0].evidence.missingHere, [30]);
     assert.deepEqual(error[0].evidence.unusedHere, [40]);
     // The pruned VLAN is still visible, on the info rule, without being part of the error.
-    assert.deepEqual(named(result, 'trunk-carries-unused-vlans')[0].evidence.unusedHere, [40]);
+    assert.deepEqual(prunedLinks(result)[0].unusedHere, [40]);
 });
 
 test('a client learned in the VLAN counts as use even with no configured member elsewhere', () => {
@@ -92,7 +97,8 @@ test('a VLAN the far end trunks here and uses nowhere else is over-trunking, not
     const result = run([dist, acc]);
     assert.deepEqual(named(result, 'vlan-absent-on-one-trunk-end'), []);
     const info = named(result, 'trunk-carries-unused-vlans');
-    assert.deepEqual(info.map(f => [f.deviceIp, f.evidence.unusedHere, f.evidence.unusedFar]), [[ACC, [], [30]]]);
+    assert.deepEqual(info.map(f => [f.deviceIp, f.evidence.links.map(l => [l.port, l.unusedHere, l.unusedFar])]),
+        [[ACC, [['xe-0/2/0', [], [30]]]]]);
 });
 
 test('default-VLAN membership alone is not use: on some platforms every unconfigured port is in it', () => {
@@ -138,13 +144,17 @@ test('a LAG is compared on its bundle, and its members are part of the link', ()
         return [dist, acc];
     };
     const pruned = run(build(false));
-    assert.deepEqual(pruned.findings.map(located), [`trunk-carries-unused-vlans info ${ACC} ae0`]);
+    assert.deepEqual(pruned.findings.map(located), [`trunk-carries-unused-vlans info ${ACC} null`]);
+    assert.deepEqual(prunedLinks(pruned).map(l => l.port), ['ae0']);
     const fault = run(build(true));
     const error = named(fault, 'vlan-absent-on-one-trunk-end');
     assert.deepEqual(error.map(located), [`vlan-absent-on-one-trunk-end error ${ACC} ae0`]);
     assert.deepEqual(error[0].evidence.missingHere, [30]);
-    // No member port is ever a subject: the members carry no membership of their own.
-    assert.ok(fault.records.every(r => r.port === 'ae0'), JSON.stringify(fault.records.map(r => r.port)));
+    // No member port is ever a subject: the members carry no membership of their own. (The pruning rule
+    // is device-scoped, so its records carry no port at all.)
+    assert.ok(fault.records.every(r => r.port === 'ae0' || (r.ruleId === 'trunk-carries-unused-vlans' && r.port === null)),
+        JSON.stringify(fault.records.map(r => r.port)));
+    assert.ok(prunedLinks(fault).every(l => l.port === 'ae0'));
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -189,7 +199,9 @@ test('two ends running different protocols are one protocol finding, not a list 
     dist.StpBridge = ['VLAN 10', 'VLAN 20', 'VLAN 30'].map(Scope => ({ Scope, EnabledProtocol: 'VSTP' }));
     acc.StpBridge = [{ Scope: 'instance 0', EnabledProtocol: 'RSTP' }];
     const result = run([dist, acc], ['stp-scope-drift', 'stp-protocol-differs']);
-    assert.deepEqual(result.findings.map(located), [`stp-protocol-differs warning ${DIST} xe-0/1/0`]);
+    // Info since the rules audit: two protocols interoperate through the CST, so the difference is a
+    // design fact to know about; only spanning tree OFF at one end stays a warning.
+    assert.deepEqual(result.findings.map(located), [`stp-protocol-differs info ${DIST} xe-0/1/0`]);
     const { here, far } = result.findings[0].evidence;
     assert.deepEqual([here.ip, here.protocols, here.enabledProtocol], [DIST, ['VSTP'], ['VSTP']]);
     assert.deepEqual([far.ip, far.protocols, far.enabledProtocol], [ACC, ['RSTP'], ['RSTP']]);
@@ -202,7 +214,7 @@ test('MSTP and RSTP both print instance 0, and the bridge view is what tells the
     dist.StpBridge = [{ Scope: 'instance 0', EnabledProtocol: 'RSTP' }];
     acc.StpBridge = [{ Scope: 'CIST', EnabledProtocol: 'MSTP' }];
     const result = run([dist, acc], ['stp-scope-drift', 'stp-protocol-differs']);
-    assert.deepEqual(result.findings.map(located), [`stp-protocol-differs warning ${DIST} xe-0/1/0`]);
+    assert.deepEqual(result.findings.map(located), [`stp-protocol-differs info ${DIST} xe-0/1/0`]);
     assert.deepEqual(result.findings[0].evidence.far.protocols, ['MSTP']);
 });
 

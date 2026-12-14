@@ -157,6 +157,38 @@
         return !sections.length || sections.indexOf(name) !== -1;
     }
 
+    // Every error counter a rule compares across two snapshots, null where unmeasured. PCS is summed
+    // over its rows: each is a count of seconds, so the sum only grows within an epoch as each does.
+    function emptyErrorCounters() {
+        return { inputErrors: null, framingErrors: null, crcAlignErrors: null, outputErrors: null,
+            pcsSeconds: null, fecUncorrected: null };
+    }
+
+    function tableCell(table, label, column) {
+        var entry = table && Object.prototype.hasOwnProperty.call(table, label) ? table[label] : null;
+        return entry && typeof entry === 'object' ? num(entry[column]) : null;
+    }
+
+    function errorCountersOf(row) {
+        var input = row.InputErrors || {};
+        var output = row.OutputErrors || {};
+        var pcs = null;
+        var pcsTable = row.PcsStatistics || {};
+        for (var label in pcsTable) {
+            if (!Object.prototype.hasOwnProperty.call(pcsTable, label)) continue;
+            var seconds = tableCell(pcsTable, label, 'Seconds');
+            if (seconds !== null) pcs = (pcs || 0) + seconds;
+        }
+        return {
+            inputErrors: num(input.Errors),
+            framingErrors: num(input['Framing errors']),
+            crcAlignErrors: tableCell(row.MacStatistics, 'CRC/Align errors', 'Receive'),
+            outputErrors: num(output.Errors),
+            pcsSeconds: pcs,
+            fecUncorrected: tableCell(row.FecStatistics, 'FEC Uncorrected Errors', 'Errors'),
+        };
+    }
+
     function observationFor(device, row, tsMs, sections) {
         var port = String(row.Port);
         var hasExt = sectionPresent(sections, 'INTERFACES_EXT');
@@ -181,6 +213,10 @@
             uptimeSeconds: sectionPresent(sections, 'UPTIME') ? uptimeForPort(device, port) : null,
             lldpAgeSeconds: sectionPresent(sections, 'LLDP') ? lldpAgeForPort(device, port) : null,
             macs: sectionPresent(sections, 'MAC_TABLE') ? macsForPort(device, port) : { dynamic: 0, total: 0 },
+            // The cumulative error counters the rule engine's delta rules read (diagnostics-spec 2.4).
+            // Carried here so a reset is judged by one function for both consumers, and so a counter
+            // that went backwards closes the epoch even when the byte counter did not.
+            errors: hasExt ? errorCountersOf(row) : emptyErrorCounters(),
         };
         var needed = ['INTERFACES_EXT', 'UPTIME', 'LLDP', 'MAC_TABLE'];
         for (var i = 0; i < needed.length; i++) {
@@ -355,6 +391,16 @@
         // that Number is exact to 2^53, not 2^64.
         if (prev.inputBytes !== null && obs.inputBytes !== null && obs.inputBytes < prev.inputBytes) {
             return 'counter-decreased';
+        }
+        // The error counters are cleared by the same events, and a platform can reset one table (a
+        // transceiver swap restarts FEC and PCS) without the byte counter moving.
+        var errorsBefore = prev.errors || {};
+        var errorsAfter = obs.errors || {};
+        for (var key in errorsAfter) {
+            if (!Object.prototype.hasOwnProperty.call(errorsAfter, key)) continue;
+            var a = num(errorsBefore[key]);
+            var b = num(errorsAfter[key]);
+            if (a !== null && b !== null && b < a) return 'counter-decreased';
         }
         return null;
     }
@@ -733,6 +779,10 @@
         // counter-delta rule lands; until then plumbing it into the engine would be a gate with nothing
         // behind it.
         splitOnResets: splitOnResets,
+        // The rule engine's counter-delta rules build their two observations with this, so the reset
+        // test they gate on reads exactly the fields it reads here.
+        observationFor: observationFor,
+        errorCountersOf: errorCountersOf,
         deviceKeysOf: deviceKeysOf,
         preferredKey: preferredKey,
         uptimeForPort: uptimeForPort,

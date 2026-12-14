@@ -17,6 +17,40 @@ import Chassis from '../chassis.js';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const argv = process.argv.slice(2);
+
+// Checked before anything is generated: the default --out is the repo's own Network_Maps directory, so
+// an unrecognised flag (or --help) that fell through to a normal run would write three fleet-sized maps
+// and a Configuration.json beside them.
+const USAGE = `Usage: node tools/generate-fixture.mjs [options]
+
+  --out <dir>        output directory (default: ../Network_Maps beside web-src)
+  --devices <n>      fleet size, at least 4 (default 350)
+  --seed <n>         PRNG seed (default 1)
+  --snapshots <n>    successive daily crawls of one fleet (default 3)
+  --faults <n>       deliberate faults injected per snapshot, with a manifest (default 0)
+  --stp rstp|vstp    spanning-tree mode (default rstp)
+  --now              stamp the newest snapshot as a scan that just ran
+  -h, --help         print this help and exit
+`;
+const VALUE_FLAGS = ['--out', '--devices', '--seed', '--snapshots', '--faults', '--stp'];
+const BARE_FLAGS = ['--now'];
+if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(USAGE);
+    process.exit(0);
+}
+for (let i = 0; i < argv.length; i++) {
+    if (VALUE_FLAGS.includes(argv[i])) {
+        if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('--')) {
+            process.stderr.write(`${argv[i]} needs a value\n\n${USAGE}`);
+            process.exit(2);
+        }
+        i++;
+        continue;
+    }
+    if (BARE_FLAGS.includes(argv[i])) continue;
+    process.stderr.write(`unrecognised argument: ${argv[i]}\n\n${USAGE}`);
+    process.exit(2);
+}
 const flag = (name, fallback) => {
     const i = argv.indexOf('--' + name);
     return i === -1 ? fallback : argv[i + 1];
@@ -300,6 +334,9 @@ function blankNode(deviceIp) {
         // Section 4.3. Attempted-but-not-captured is "the command printed nothing"; an entry in
         // SectionErrors is "the CLI refused it"; in neither is "the session never got that far".
         SectionsAttempted: [], SectionErrors: {}, StpBridge: [],
+        // PoE capability as the crawler records it (JunosParsers.ps1 Update-JunosPoeCapability): null
+        // until a capture answers the question.
+        PoeCapability: null, PoeSkipped: null, PoeEvidence: null,
         // R9/R8. A node that never answered has no route and no inventory to report.
         DefaultRoute: {}, ChassisInventory: [], LogicalUnits: [],
         // P1. null, not 0: zero uptime reads as "booted this second", which is a reset against every
@@ -494,7 +531,9 @@ function stampCapture(node, scanTime, fpcBooted) {
     if (noPoeHardware && node.SectionsCaptured.includes('POE')) {
         // The section arrived and its content is the refusal, so the key stays in SectionsCaptured -
         // that is what the switch did. What changes is that a reader can now tell why it is empty.
-        node.SectionErrors.POE = 'error: PoE is not supported on this platform';
+        // The crawler now records a "no PoE hardware" refusal as PoeCapability rather than a SectionError.
+        node.PoeCapability = 'No';
+        node.PoeEvidence = 'Refused';
         SECTION_SUPPLIES.POE(node);
     }
 }
@@ -868,7 +907,9 @@ function addClients(node, gatewayNode, vlanTags) {
 }
 
 // Anything but "Unknown"/"Authenticated" counts as a violation, so all three must appear.
-const DOT1X_FAILURES = ['Held', 'Connecting', 'Failed', 'Force-Unauthorized'];
+// Held twice rather than a fourth state: "Force-Unauthorized" is a port-control MODE, never a supplicant
+// state the parser produces, and keeping four entries keeps the main PRNG's draws where they were.
+const DOT1X_FAILURES = ['Held', 'Connecting', 'Failed', 'Held'];
 
 function addClient(node, gatewayNode, row, tag, macOverride) {
     const vlan = VLANS.find(v => v.tag === tag);
@@ -1584,7 +1625,12 @@ function applyPortDetail(fleet, snapshotIndex, scanTime) {
             // Section 3.4's first trap: Drops is the output queue's RED mechanism, not an error. The
             // healthiest port in the measured capture carries 14,635 of them against zero errors, so a
             // rule reading Drops as an error flags every busy uplink - and here it would have to.
-            if (live && (h % 3) === 0) row.OutputErrors.Drops = 500 + (h % 30000);
+            // The stale-error hash below is a property of the port; a port that carries old errors takes
+            // no drops, so the trap stays "drops beside zero errors" in every snapshot without making
+            // the error counters come and go with the snapshot-dependent drops.
+            const stale = detailHash(`${node.DeviceIP}|${row.Port}|stale-errors`);
+            const staleErrors = !bundle && ((stale % 19) === 0 || (stale % 47) === 3);
+            if (live && !staleErrors && (h % 3) === 0) row.OutputErrors.Drops = 500 + (h % 30000);
 
             row.MacStatistics = {};
             for (const label of MAC_STAT_LABELS) {
@@ -1599,6 +1645,39 @@ function applyPortDetail(fleet, snapshotIndex, scanTime) {
             // Only the optical ports report these tables at all.
             row.PcsStatistics = fibre && !bundle ? { 'Bit errors': { Seconds: 0 }, 'Errored blocks': { Seconds: 0 } } : {};
             row.FecStatistics = fibre && !bundle ? { 'FEC Corrected Errors': { Errors: 0 }, 'FEC Uncorrected Errors': { Errors: 0 } } : {};
+
+            // A long-lived fleet's error counters are NOT all zero: a cable reseated months ago, a far end
+            // that rebooted, every link bring-up's PCS errored seconds - all stay on the counter until
+            // the next boot or clear. A fixture of zeros said nothing about how quiet a counter rule is
+            // on a real fleet. The value is a property of the PORT (hashed without the snapshot index),
+            // so it is the same in every snapshot: history that does not grow, which is what a healthy
+            // port's counter looks like between two crawls. Kept on down ports too - a port going dark
+            // does not clear its counters.
+            if (!bundle && (stale % 19) === 0) {
+                const bad = 1 + (stale % 700);
+                // Junos EX counts one bad frame in all three places.
+                row.InputErrors.Errors = bad;
+                row.InputErrors['Framing errors'] = bad;
+                row.MacStatistics['CRC/Align errors'].Receive = bad;
+            }
+            if (!bundle && (stale % 47) === 3) row.OutputErrors.Errors = 1 + (stale % 40);
+            if (fibre && !bundle && (stale % 5) === 1) {
+                row.PcsStatistics['Errored blocks'].Seconds = 1 + (stale % 30);
+                row.PcsStatistics['Bit errors'].Seconds = stale % 4;
+            }
+            if (fibre && !bundle && (stale % 11) === 2) {
+                row.FecStatistics['FEC Corrected Errors'].Errors = 1000 + (stale % 90000);
+                row.FecStatistics['FEC Uncorrected Errors'].Errors = 1 + (stale % 9);
+            }
+            // Host ports flap all day - a dock, a sleeping PC renegotiating for wake-on-LAN, a phone
+            // rebooting - so a healthy crawl catches some within the hour. Snapshot-dependent (h), as
+            // the users are. Never on a switch link: there it would be a fault the injector owns.
+            const hostPort = live && !bundle && !row.Bundle && !(row.Desc || '').startsWith('TRUNK')
+                && !(row.Desc || '').startsWith('UPLINK') && !node.Neighbors.some(n => String(n.LocalPort).replace(/\.\d+$/, '') === row.Port);
+            if (hostPort && (h % 29) === 0) {
+                row.LastFlappedSeconds = 60 + (h % 3300);
+                row.LastFlappedState = 'Parsed';
+            }
 
             // R7. The PoE row behind the display string, which has to agree with it.
             if (row.PoE === 'Unknown') {
@@ -1873,6 +1952,8 @@ function claimEntry(entry) {
     // An aggregate's fault is on the bundle, but it is the MEMBER that was touched - and a second
     // injector landing on that member would change what the first one's finding reports.
     if (p.memberPort) CLAIMED_PORTS.add(portKey(entry.deviceIp, p.memberPort));
+    // A device-scope fault that rewrote several ports owns all of them.
+    for (const port of p.ports || []) CLAIMED_PORTS.add(portKey(entry.deviceIp, port));
     if (p.peerIp && p.peerMemberPort) CLAIMED_PORTS.add(portKey(p.peerIp, p.peerMemberPort));
 }
 const fHexByte = (rng) => fInt(rng, 0, 255).toString(16).padStart(2, '0');
@@ -1933,7 +2014,12 @@ function injectDuplicateMac(rng, fleet) {
     const donor = fPick(rng, donors);
     // A supplicant in a failed state carries a finding of its own; copying it would put two findings
     // under one manifest entry and blunt the oracle.
-    const donorClients = donor.Clients.filter(c => c.Dot1x_State === 'Unknown' || c.Dot1x_State === 'Authenticated');
+    // Both places have to be host ports, as the rule defines them: no LLDP-MED endpoint (an AP's
+    // clients roam between switches all day) and not a crowd of MACs behind one port.
+    const hostPort = (d, port) => !d.MedNeighbors.some(m => physical(m.LocalPort) === port)
+        && d.MacTable.filter(r => r.PhysicalPort === port).length < 8;
+    const donorClients = donor.Clients.filter(c => (c.Dot1x_State === 'Unknown' || c.Dot1x_State === 'Authenticated')
+        && hostPort(donor, physical(c.Port)));
     if (!donorClients.length) return null;
     const client = fPick(rng, donorClients);
     // The second switch has to configure the same VLAN: one MAC cannot appear twice in a VLAN that only
@@ -1942,15 +2028,22 @@ function injectDuplicateMac(rng, fleet) {
         && d.Vlans.some(v => v.Tag === client.VLAN_Tag));
     if (!hosts.length) return null;
     const host = fPick(rng, hosts);
-    const row = fPick(rng, clientPorts(host));
+    const rows = clientPorts(host).filter(r => hostPort(host, r.Port));
+    if (!rows.length) return null;
+    const row = fPick(rng, rows);
     const copy = { ...client, Port: `${row.Port}.0`, PortDesc: row.Desc };
     host.Clients.push(copy);
     host.MacTable.push(macRow(copy, row.Port));
     claimMembership(host, row, copy.VLAN_Tag);
+    const donorPort = String(client.Port).replace(/\.\d+$/, '');
+    // The rule reports the pair once, on the lower of its two "ip|port" locations as strings, so either
+    // switch's scan names the same finding.
+    const anchor = `${host.DeviceIP}|${row.Port}` <= `${donor.DeviceIP}|${donorPort}`
+        ? { deviceIp: host.DeviceIP, port: row.Port } : { deviceIp: donor.DeviceIP, port: donorPort };
     return {
         kind: 'duplicate-mac', failureModes: ['F1'], deviceIp: host.DeviceIP, port: row.Port, mac: copy.MAC,
-        params: { alsoOn: donor.DeviceIP, alsoOnPort: String(client.Port).replace(/\.\d+$/, '') },
-        expected: { finding: 'duplicate-mac-across-devices', deviceIp: host.DeviceIP, port: row.Port },
+        params: { alsoOn: donor.DeviceIP, alsoOnPort: donorPort },
+        expected: { finding: 'duplicate-mac-across-devices', ...anchor },
     };
 }
 
@@ -1972,29 +2065,48 @@ function injectDuplicateIp(rng, fleet) {
     };
 }
 
-// A resolved client address outside every allowedScopes prefix. 192.0.2.0/24 is documentation space and
-// is not one of the fleet's 10.<zone>. nets, so it cannot collide with a legitimate client.
+// A client whose address is outside every subnet routed for its VLAN. The rule infers which VLAN an irb
+// routes from the gateway's own tables (an ARP entry learned on irb.N, and the VLAN the same device's MAC
+// table has that MAC in), so the injector builds the whole shape on one switch: a VLAN of its own, an
+// irb routing 192.0.2.0/24 for it, a correctly addressed host anchoring the inference, and the client
+// with an address from 203.0.113.0/24. A fresh tag keeps every other client in the fleet out of it.
+const ISOLATED_VLAN = { name: 'LAB-ISOLATED', tag: 3999 };
 function injectOffSubnetClient(rng, fleet) {
-    const hosts = scanned(fleet).filter(d => clientPorts(d).length && d.Vlans.length);
+    const hosts = scanned(fleet).filter(d => clientPorts(d).length
+        && ['MAC_TABLE', 'ARP_TABLE', 'INTERFACES_TERSE', 'VLANS'].every(x => d.SectionsCaptured.includes(x))
+        && !d.Vlans.some(v => v.Tag === ISOLATED_VLAN.tag));
     if (!hosts.length) return null;
     const host = fPick(rng, hosts);
-    const row = fPick(rng, clientPorts(host));
-    // One of the host's own VLANs: a client in a VLAN the switch does not carry is a different fault.
-    const vlan = fPick(rng, host.Vlans);
+    const med = new Set(host.MedNeighbors.map(m => physical(m.LocalPort)));
+    const ports = clientPorts(host).filter(r => !med.has(r.Port) && portIsFree(host.DeviceIP, r.Port));
+    if (!ports.length) return null;
+    const row = fPick(rng, ports);
+    const unit = `${row.Port}.0`;
+    host.Vlans.push({
+        RoutingInstance: 'default-switch', Name: ISOLATED_VLAN.name, Tag: ISOLATED_VLAN.tag,
+        Interfaces: [{ Port: row.Port, Unit: unit, Active: true, Tagged: true, Mode: 'trunk' }],
+    });
+    row.Vlans = row.Vlans || [];
+    row.Vlans.push({ Name: ISOLATED_VLAN.name, Tag: ISOLATED_VLAN.tag, Unit: unit, Active: true, Tagged: true, Mode: 'trunk' });
+    host.LogicalUnits.push({ Parent: 'irb', Unit: ISOLATED_VLAN.tag, Family: 'inet', LocalAddress: '192.0.2.1/24', Remote: null, Admin: 'up', Link: 'up' });
+    const anchorMac = faultClientMac(rng);
+    host.MacTable.push({ RoutingInstance: 'default-switch', VlanName: ISOLATED_VLAN.name, MacAddress: anchorMac, Flags: 'D', Age: null, Interface: unit, PhysicalPort: row.Port });
+    host.ArpEntries.push({ MAC: anchorMac, IP: `192.0.2.${fInt(rng, 10, 99)}`, Interface: `irb.${ISOLATED_VLAN.tag}`, Tte: 600 });
     const client = {
-        IP: `192.0.2.${fInt(rng, 2, 250)}`, MAC: faultClientMac(rng), Port: `${row.Port}.0`,
-        PortDesc: row.Desc, VLAN_Name: vlan.Name, VLAN_Tag: vlan.Tag, Type: 'Dynamic',
+        IP: `203.0.113.${fInt(rng, 2, 250)}`, MAC: faultClientMac(rng), Port: unit,
+        PortDesc: row.Desc, VLAN_Name: ISOLATED_VLAN.name, VLAN_Tag: ISOLATED_VLAN.tag, Type: 'Dynamic',
         Dot1x_User: 'Unknown', Dot1x_State: 'Unknown',
     };
     host.Clients.push(client);
     host.MacTable.push(macRow(client, row.Port));
-    host.ArpEntries.push({ MAC: client.MAC, IP: client.IP, Tte: 30 + (detailHash(client.MAC) % 1171) });
-    claimMembership(host, row, vlan.Tag);
+    // The switch answers ARP for the client on the IRB it routes the VLAN through, whatever the
+    // client's address - which is how the address reached the client list in the first place.
+    host.ArpEntries.push({ MAC: client.MAC, IP: client.IP, Interface: `irb.${ISOLATED_VLAN.tag}`, Tte: 600 });
     return {
-        // No section 7 row: an address outside every scope is a section 6.4 gateway question.
+        // No section 7 row: an address outside its VLAN's subnet is a section 6.4 gateway question.
         kind: 'off-subnet-client', failureModes: [], deviceIp: host.DeviceIP, port: row.Port, mac: client.MAC,
-        params: { ip: client.IP, vlanTag: vlan.Tag },
-        expected: { finding: 'client-outside-scope', deviceIp: host.DeviceIP, port: row.Port },
+        params: { ip: client.IP, vlanTag: ISOLATED_VLAN.tag, vlanPrefix: '192.0.2.1/24' },
+        expected: { finding: 'client-outside-vlan-subnet', deviceIp: host.DeviceIP, port: row.Port },
     };
 }
 
@@ -2012,6 +2124,9 @@ function injectDot1xState({ state, kind, finding, sole = false }) {
             // the only one on its port: with a second authenticated client the port is still fine.
             if (!sole) return true;
             const port = physical(c.Port);
+            // A host port, as the rule has it: not a phone or AP (LLDP-MED), not a port facing LLDP.
+            if (d.MedNeighbors.some(m => physical(m.LocalPort) === port)) return false;
+            if (d.Neighbors.some(n => physical(n.LocalPort) === port)) return false;
             return d.Clients.filter(o => physical(o.Port) === port && o.Dot1x_State !== 'Unknown').length === 1;
         });
         const hosts = scanned(fleet).filter(d => movable(d).length);
@@ -2139,7 +2254,8 @@ function injectAutonegAsymmetric(rng, fleet) {
         kind: 'autoneg-asymmetric', failureModes: [], deviceIp: link.device.DeviceIP,
         port: link.nearPort, mac: null,
         params: { peerIp: link.peer.DeviceIP, peerPort: link.farPort },
-        expected: { finding: 'autoneg-mismatch', deviceIp: link.device.DeviceIP, port: link.nearPort },
+        // Both ends see the disagreement; the rule reports it once per link, on the lower end.
+        expected: { finding: 'autoneg-mismatch', deviceIp: lowerEnd(link)[0], port: lowerEnd(link)[1] },
     };
 }
 
@@ -2156,7 +2272,7 @@ function injectMtuMismatch(rng, fleet) {
     return {
         kind: 'mtu-mismatch', failureModes: [], deviceIp: link.device.DeviceIP, port: link.nearPort, mac: null,
         params: { peerIp: link.peer.DeviceIP, peerPort: link.farPort, localMtu: link.nearRow.Mtu, farMtu: raised },
-        expected: { finding: 'mtu-mismatch', deviceIp: link.device.DeviceIP, port: link.nearPort },
+        expected: { finding: 'mtu-mismatch', deviceIp: lowerEnd(link)[0], port: lowerEnd(link)[1] },
     };
 }
 
@@ -2272,15 +2388,19 @@ const L1_PORT_DEFECTS = [
         where: (row) => row.AutoNegotiation === 'Enabled',
         apply: (row) => { row.AutoNegotiation = 'Disabled'; },
     },
+    // The three views of one bad frame are one rule (input-errors-present) since the CRC and framing
+    // counters stopped being findings of their own; the kinds keep their names so a given --faults N
+    // still plants what it planted. Values above any the healthy fleet carries (it holds at most 700).
     {
-        finding: 'crc-align-errors',
+        kind: 'crc-align-errors', finding: 'input-errors-present',
         where: (row) => !!(row.MacStatistics || {})['CRC/Align errors'],
-        apply: (row, rng) => { row.MacStatistics['CRC/Align errors'].Receive = fInt(rng, 11, 9000); },
+        apply: (row, rng) => { row.MacStatistics['CRC/Align errors'].Receive = fInt(rng, 1100, 9000); },
     },
-    { finding: 'input-errors-present', apply: (row, rng) => { row.InputErrors.Errors = fInt(rng, 1, 40000); } },
-    { finding: 'output-errors-present', apply: (row, rng) => { row.OutputErrors.Errors = fInt(rng, 1, 40000); } },
-    { finding: 'framing-errors-present', apply: (row, rng) => { row.InputErrors['Framing errors'] = fInt(rng, 1, 900); } },
-    { finding: 'remote-fault', needs: 'RemoteFault', apply: (row) => { row.RemoteFault = 'Offline'; } },
+    { finding: 'input-errors-present', apply: (row, rng) => { row.InputErrors.Errors = fInt(rng, 1100, 40000); } },
+    { finding: 'output-errors-present', apply: (row, rng) => { row.OutputErrors.Errors = fInt(rng, 1100, 40000); } },
+    { kind: 'framing-errors-present', finding: 'input-errors-present', apply: (row, rng) => { row.InputErrors['Framing errors'] = fInt(rng, 1100, 9000); } },
+    // remote-fault has no injector: the detected value it reads is not parsed yet (see rules.js), so
+    // the rule reports NOT_EVALUATED on every partner stanza and a planted value would be fixture-only.
     {
         finding: 'link-alarm-on-up-port',
         apply: (row) => { row.ActiveAlarms = 'LINK'; row.ActiveDefects = 'LINK'; },
@@ -2290,7 +2410,12 @@ const L1_PORT_DEFECTS = [
     { finding: 'ethernet-switching-error', apply: (row) => { row.EthernetSwitchingError = 'Detected'; } },
     { finding: 'mac-rewrite-error', apply: (row) => { row.MacRewriteError = 'Detected'; } },
     {
-        finding: 'port-flapped-recently',
+        finding: 'port-flapped-recently', free: true,
+        // A switch-to-switch port: the rule no longer judges host ports, where flaps are ordinary.
+        // Not a bundle member, whose flap the rule would report on the member and whose wire is shared.
+        ports: (node) => node.Interfaces.filter(r => String(r.Link).toLowerCase() === 'up' && !r.Bundle
+            && !(r.BundleMembers || []).length
+            && node.Neighbors.some(n => n.Reachable !== false && physical(n.LocalPort) === r.Port)),
         // Not on a device that booted within the hour: the rule suppresses there, correctly, and the
         // manifest would be claiming a finding the engine is right to withhold.
         host: (node) => {
@@ -2360,7 +2485,11 @@ const L1_RETAINED_DEFECTS = [
         where: (row) => row.OutputPackets > 0,
         apply: (row) => {
             row.InputPackets = 0; row.InputBytes = 0; row.InputBps = 0;
-            for (const stat of Object.values(row.MacStatistics || {})) if ('Receive' in stat) stat.Receive = 0;
+            // The traffic rows only: an error counter is a separate fact, and zeroing it would read as a
+            // counter reset to a delta rule comparing this crawl with the next.
+            for (const [label, stat] of Object.entries(row.MacStatistics || {})) {
+                if ('Receive' in stat && /octets|packets/i.test(label)) stat.Receive = 0;
+            }
         },
     },
     {
@@ -2418,12 +2547,12 @@ function injectPortDefect(defect) {
         defect.apply(row, rng);
         return {
             // No section 7 row: these are single-device L1 defects, not path failure modes.
-            kind: `l1-${defect.finding}`, failureModes: [], deviceIp: host.DeviceIP, port: row.Port, mac: null,
+            kind: `l1-${defect.kind || defect.finding}`, failureModes: [], deviceIp: host.DeviceIP, port: row.Port, mac: null,
             params: {},
             expected: { finding: defect.finding, deviceIp: host.DeviceIP, port: row.Port },
         };
     };
-    Object.defineProperty(injector, 'name', { value: `inject_${defect.finding.replace(/-/g, '_')}` });
+    Object.defineProperty(injector, 'name', { value: `inject_${(defect.kind || defect.finding).replace(/-/g, '_')}` });
     return injector;
 }
 
@@ -2931,19 +3060,29 @@ function injectGatewayOffSubnet(rng, fleet) {
     };
 }
 
-// The device's own L3 presence in a VLAN, enabled and down. No physical port's state says this.
+// The device's own L3 presence in a VLAN, enabled and down while the VLAN has live members here - no
+// physical port's state says this. The management unit is not a candidate: an unplugged me0/vme is the
+// common case and the rule ignores it, so the fault is an irb for a VLAN with a live member port.
+// 198.51.100.0/24 is documentation space no other injector uses, so the prefix collides with nothing.
 function injectRoutedUnitDown(rng, fleet) {
-    const hosts = scanned(fleet).filter(d => d.LogicalUnits.some(u => u.Family === 'inet' && u.Link === 'up'));
+    const liveTag = (d) => (d.Vlans || []).filter(v => v.Tag !== DEFAULT_TAG_FOR_IRB && v.Interfaces.some(m => {
+        const row = d.Interfaces.find(r => r.Port === m.Port);
+        return row && String(row.Link).toLowerCase() === 'up';
+    })).map(v => v.Tag);
+    const hosts = scanned(fleet).filter(d => d.SectionsCaptured.includes('INTERFACES_TERSE') && liveTag(d).length
+        && !d.LogicalUnits.some(u => u.Parent === 'irb'));
     if (!hosts.length) return null;
     const host = fPick(rng, hosts);
-    const unit = fPick(rng, host.LogicalUnits.filter(u => u.Family === 'inet' && u.Link === 'up'));
-    unit.Link = 'down';
+    const tag = fPick(rng, liveTag(host));
+    const unit = { Parent: 'irb', Unit: tag, Family: 'inet', LocalAddress: `198.51.100.${fInt(rng, 1, 254)}/24`, Remote: null, Admin: 'up', Link: 'down' };
+    host.LogicalUnits.push(unit);
     return {
         kind: 'routed-unit-down', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
-        params: { parent: unit.Parent, unit: unit.Unit, address: unit.LocalAddress },
+        params: { parent: unit.Parent, unit: unit.Unit, address: unit.LocalAddress, vlanTag: tag },
         expected: { finding: 'routed-unit-down', deviceIp: host.DeviceIP, port: null },
     };
 }
+const DEFAULT_TAG_FOR_IRB = 1;
 
 // A neighbour naming a management address no device in the snapshot carries: a coverage gap, and the
 // reason a path stops (F8) rather than crossing.
@@ -3002,7 +3141,9 @@ function injectInferredSegment(rng, fleet) {
     const row = fPick(rng, clientPorts(host).filter(r => !medPorts.has(r.Port)));
     const vlan = (row.Vlans || [])[0] || host.Vlans[0];
     const macs = [];
-    for (let i = 0; i < 4; i++) {
+    // Six: the rule's threshold is five MACs behind one port, because a PC with a couple of VMs or a
+    // dock's NIC beside the laptop's reaches three on its own.
+    for (let i = 0; i < 6; i++) {
         const mac = faultClientMac(rng);
         macs.push(mac);
         host.MacTable.push({
@@ -3039,7 +3180,8 @@ function injectSwitchLinkSlow(rng, fleet) {
     return {
         kind: 'switch-link-slow', failureModes: [], deviceIp: link.device.DeviceIP, port: link.nearPort, mac: null,
         params: { peerIp: link.peer.DeviceIP, peerPort: link.farPort, speed: '100 Mbps' },
-        expected: { finding: 'switch-link-below-gigabit', deviceIp: link.device.DeviceIP, port: link.nearPort },
+        // One finding per link, on the lower end, as the rule anchors it.
+        expected: { finding: 'switch-link-below-gigabit', deviceIp: lowerEnd(link)[0], port: lowerEnd(link)[1] },
     };
 }
 
@@ -3087,7 +3229,10 @@ function injectChassisAlarm(rng, fleet) {
     const hosts = scanned(fleet).filter(d => d.SectionsCaptured.includes('ALARMS') && !(d.Alarms || []).length);
     if (!hosts.length) return null;
     const host = fPick(rng, hosts);
-    const alarm = { Time: '2026-01-01 03:14:07 UTC', Class: 'Major', Description: 'FPC 0 PEM 1 is not powered' };
+    // Raised an hour before this device's capture: a fresh Major alarm, which is the error case. (A
+    // Major that has stood for over a week is reported one step lower.)
+    const raised = new Date(Date.parse(host.CaptureTimestamp) - 3600000);
+    const alarm = { Time: raised.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC'), Class: 'Major', Description: 'FPC 0 PEM 1 is not powered' };
     host.Alarms = [alarm];
     return {
         kind: 'chassis-alarm', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
@@ -3112,6 +3257,103 @@ function injectAbsentStackMember(rng, fleet) {
         kind: 'stack-member-absent', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
         params: { fpc: fpc },
         expected: { finding: 'stack-member-not-present', deviceIp: host.DeviceIP, port: null },
+    };
+}
+
+// The authentication server is unreachable: every supplicant on one switch fails at once. Each port also
+// reports its own Held (info) and, on a host port, MACs learned with nothing authenticated - so the
+// manifest names every port it touched.
+function injectDot1xOutage(rng, fleet) {
+    const portsOf = (d) => {
+        const rows = new Map(d.Interfaces.map(r => [r.Port, r]));
+        const ports = [...new Set(d.Clients.map(c => physical(c.Port)))].filter(port => {
+            const row = rows.get(port);
+            return row && String(row.Link).toLowerCase() === 'up' && portIsFree(d.DeviceIP, port)
+                && !d.Neighbors.some(n => physical(n.LocalPort) === port);
+        });
+        return ports.sort();
+    };
+    const hosts = scanned(fleet).filter(d => d.SectionsCaptured.includes('DOT1X') && portsOf(d).length >= 6);
+    if (!hosts.length) return null;
+    const host = fPick(rng, hosts);
+    const ports = portsOf(host);
+    const rows = new Map(host.Interfaces.map(r => [r.Port, r]));
+    for (const port of ports) {
+        const row = rows.get(port);
+        row.Dot1x = [];
+        host.Clients.filter(c => physical(c.Port) === port).forEach((client, i) => {
+            // Held after the first timeout, Connecting while the next attempt is pending.
+            client.Dot1x_State = i % 2 === 0 ? 'Held' : 'Connecting';
+            if (client.Dot1x_User === 'Unknown') client.Dot1x_User = `staff\\user${fInt(rng, 100, 999)}`;
+            row.Dot1x.push({
+                Interface: `${port}.0`, Role: i === 0 ? 'Authenticator' : null, State: client.Dot1x_State,
+                MacAddress: client.MAC, User: client.Dot1x_User, AuthenticatedVlan: null, GuestVlan: null,
+            });
+        });
+    }
+    return {
+        kind: 'dot1x-authentication-outage', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
+        params: { ports: ports },
+        expected: { finding: 'dot1x-authentication-outage', deviceIp: host.DeviceIP, port: null },
+    };
+}
+
+// A second root in one spanning-tree domain: one bridge believes it is root while its neighbours still
+// name the real one (a BPDU filter on its uplinks, or a unidirectional link). Only its own bridge view
+// changes. A bridge with two scanned STP neighbours, so its domain is large enough that the real root
+// is unambiguously the majority's.
+function injectStpMultipleRoots(rng, fleet) {
+    const byIp = new Map(fleet.map(d => [String(d.DeviceIP), d]));
+    const stanzaOf = (d) => (d.StpBridge || []).find(b => b.Scope === 'instance 0');
+    const eligible = (d) => {
+        const own = stanzaOf(d);
+        if (!d.SectionsCaptured.includes('STP_BRIDGE') || !own || own.RootId === own.BridgeId) return false;
+        const peers = new Set(d.Neighbors.map(n => byIp.get(String(n.ManagementIP)))
+            .filter(p => p && p.ScanStatus === 'Ok' && stanzaOf(p)).map(p => p.DeviceIP));
+        return peers.size >= 2;
+    };
+    const hosts = scanned(fleet).filter(eligible);
+    if (!hosts.length) return null;
+    const host = fPick(rng, hosts);
+    const stanza = stanzaOf(host);
+    const previous = stanza.RootId;
+    stanza.RootId = stanza.BridgeId;
+    stanza.RootCost = 0;
+    stanza.RootPort = null;
+    return {
+        kind: 'stp-multiple-roots', failureModes: [], deviceIp: host.DeviceIP, port: null, mac: null,
+        params: { scope: 'instance 0', rootId: stanza.RootId, realRootId: previous },
+        expected: { finding: 'stp-multiple-roots', deviceIp: host.DeviceIP, port: null },
+    };
+}
+
+// A counter that GROWS between snapshots - the only shape the counter rules call an error. Every other
+// injector places afresh per snapshot, so this one picks its port by a hash of the port's identity
+// rather than by the per-snapshot rng: the same port is chosen in every snapshot it is eligible in,
+// and its input errors climb by 2,000 each time. Not on a device up for under two days, so a reboot
+// between two snapshots (which ends the counter epoch) does not land on it.
+const GROWTH_PER_SNAPSHOT = 2000;
+function injectCounterIncrease(rng, fleet, snapshotIndex) {
+    let best = null;
+    for (const node of scanned(fleet)) {
+        if (!node.SectionsCaptured.includes('INTERFACES_EXT') || !node.SectionsCaptured.includes('UPTIME')) continue;
+        if (typeof node.UptimeSeconds !== 'number' || node.UptimeSeconds < 2 * 86400) continue;
+        for (const row of plainPorts(node)) {
+            if (!portIsFree(node.DeviceIP, row.Port) || typeof (row.InputErrors || {}).Errors !== 'number') continue;
+            const rank = detailHash(`${node.DeviceIP}|${row.Port}|growing-errors`);
+            if (!best || rank < best.rank) best = { rank, node, row };
+        }
+    }
+    if (!best) return null;
+    const { node, row } = best;
+    const errors = row.InputErrors.Errors + GROWTH_PER_SNAPSHOT * (snapshotIndex + 1);
+    row.InputErrors.Errors = errors;
+    row.InputErrors['Framing errors'] = errors;
+    if ((row.MacStatistics || {})['CRC/Align errors']) row.MacStatistics['CRC/Align errors'].Receive = errors;
+    return {
+        kind: 'counter-increase', failureModes: [], deviceIp: node.DeviceIP, port: row.Port, mac: null,
+        params: { errors: errors, growthPerSnapshot: GROWTH_PER_SNAPSHOT },
+        expected: { finding: 'input-errors-present', deviceIp: node.DeviceIP, port: row.Port },
     };
 }
 
@@ -3147,6 +3389,8 @@ const INJECTORS = [
     ...L1_RETAINED_DEFECTS.map(injectPortDefect),
     // The protocol half of the old scope-drift rule, split out once per-VLAN pruning stopped counting.
     injectStpProtocolDiffers,
+    // The rules audit (2026-12): the fault forms of three rules that are now quiet on a healthy fleet.
+    injectDot1xOutage, injectStpMultipleRoots, injectCounterIncrease,
 ];
 
 // G1's evidence, which the fixture did not have. A switch learns every MAC it FORWARDS, so a host three
@@ -3229,7 +3473,7 @@ function injectFaults(fleet, snapshotIndex, count) {
     CLAIMED_PORTS.clear();
     for (let n = 0; n < count; n++) {
         const injector = INJECTORS[n % INJECTORS.length];
-        const entry = injector(rng, fleet);
+        const entry = injector(rng, fleet, snapshotIndex);
         // A fleet too small to hold the fault, not an error: a 4-device run has no second host for a
         // duplicate MAC, and a manifest that claims one would be the lie this whole file avoids.
         if (entry) {

@@ -1452,9 +1452,11 @@ test('ARP entries carry seconds-to-expiry', () => {
 });
 
 test('a chassis with no PoE hardware says the command was refused, not that the capture stopped', () => {
-    const refused = topology.filter(d => d.SectionErrors && d.SectionErrors.POE);
+    // The crawler records a "no PoE hardware" refusal as PoeCapability, not as a SectionError.
+    const refused = topology.filter(d => d.PoeCapability === 'No' && d.PoeEvidence === 'Refused');
     assert.ok(refused.length > 0, 'no non-PoE chassis in the fleet, so R15s third state is untested');
     for (const d of refused) {
+        assert.ok(!(d.SectionErrors && d.SectionErrors.POE), `${d.DeviceIP}: a PoE refusal is not a SectionError`);
         // The section IS captured - the refusal is its content - so a reader that only checks
         // SectionsCaptured sees no gap, which is exactly why the error map has to exist.
         assert.ok(d.SectionsCaptured.includes('POE'));

@@ -92,9 +92,6 @@ test('a field is declared against the section that supplies it, and the fixture 
     const UNREAD_BY_RULES = [
         'MasterCpuUtilization', 'MasterMemoryUtilization', 'LastConfigured', 'LastConfiguredBy',
         'Dot1x_State', 'Dot1x_User',
-        // P1's fields. Read by port-last-used.js, which is not the rule engine - the first counter-delta
-        // rule is what moves them into FIELD_SECTION, and it does not exist yet (spec 3.1).
-        'UptimeSeconds', 'FpcUptimes',
     ];
     for (const [section, lines] of bodies) {
         const text = lines.join('\n');
@@ -123,13 +120,14 @@ test('a truncated section and an unreported field are different missing datums',
         assert.equal(record.outcome, OUTCOME.NOT_EVALUATED);
         assert.equal(record.missing, 'section:INTERFACES_EXT');
     }
-    // The healthy node captured every section; its micro rows simply carry no extensive values.
+    assert.ok(recordsFor(result, 'duplex-half-on-up-link', micro.partialIp).length, 'the truncated node is still a subject');
+    // The healthy node captured every section; its micro rows simply carry no extensive values. A field
+    // the delivered section does not report is hardware absence (an optic has no duplex), so those
+    // rows are not subjects at all - counting them as unevaluated is what buried the histogram under
+    // every optical port in the fleet.
     const healthy = recordsFor(result, 'duplex-half-on-up-link').filter(r => r.deviceIp !== micro.partialIp);
-    assert.ok(healthy.length);
-    for (const record of healthy) {
-        assert.equal(record.outcome, OUTCOME.NOT_EVALUATED);
-        assert.equal(record.missing, 'Interfaces[].Duplex');
-    }
+    assert.deepEqual(healthy, []);
+    assert.ok(result.stats['duplex-half-on-up-link'].skipped > 0);
     assert.deepEqual(result.findings, []);
     assert.equal(result.stats['duplex-half-on-up-link'].evaluated, 0);
     assert.equal(result.stats['duplex-half-on-up-link'].notEvaluated, result.records.length);
@@ -279,24 +277,57 @@ test('a suppressor names itself on the record, and an unevaluable one leaves the
     }
 });
 
-test('a device that booted within the hour suppresses its own flap findings', () => {
-    const rows = [detailRow('ge-0/0/0', { LastFlappedSeconds: 600, LastFlappedState: 'Parsed' })];
-    const settled = ruleOn(clone(rows), 'port-flapped-recently');
-    assert.equal(settled.record.outcome, OUTCOME.FIRED);
+// Two scanned switches joined on ge-0/0/0, so a port rule restricted to switch links has its subject.
+// `extra` lands on the first switch, whose records the flap tests read.
+function flapPair(row, extra = {}, farRow = detailRow('ge-0/0/0')) {
+    const a = microNode('10.30.9.10', 'micro-flap-a.example.net', { ports: [row] });
+    const b = microNode('10.30.9.11', 'micro-flap-b.example.net', { ports: [farRow] });
+    for (const node of [a, b]) {
+        node.CaptureTimestamp = SCAN_TIMESTAMP;
+        node.Uptime = '2026-06-01 03:14:00 UTC';
+    }
+    Object.assign(a, extra);
+    link(a, 'ge-0/0/0', b, 'ge-0/0/0');
+    return snapshot([a, b]);
+}
+const flapRecordOf = (result) => only(recordsFor(result, 'port-flapped-recently', '10.30.9.10'));
 
-    const justBooted = evaluate(oneSwitch(clone(rows), { Uptime: '2026-09-08 14:22:07 UTC' }), { rules: ['port-flapped-recently'] });
-    const record = only(justBooted.records);
+test('a device that booted within the hour suppresses its own flap findings', () => {
+    const flapped = () => detailRow('ge-0/0/0', { LastFlappedSeconds: 600, LastFlappedState: 'Parsed' });
+    const settled = evaluate(flapPair(flapped()), { rules: ['port-flapped-recently'] });
+    assert.equal(flapRecordOf(settled).outcome, OUTCOME.FIRED);
+
+    const justBooted = evaluate(flapPair(flapped(), { Uptime: '2026-09-08 14:22:07 UTC' }), { rules: ['port-flapped-recently'] });
+    const record = flapRecordOf(justBooted);
     assert.equal(record.outcome, OUTCOME.SUPPRESSED);
     assert.deepEqual(record.by, ['recently-rebooted']);
 
     // Uptime is fifth-from-last in the batch, so its absence is a real state and G-BASELINE's answer to
     // it is "cannot tell", not "assume a long uptime".
-    const noUptime = evaluate(oneSwitch(clone(rows), { Uptime: 'Unknown' }), { rules: ['port-flapped-recently'] });
-    assert.deepEqual(only(noUptime.findings).suppressors.unevaluated, ['recently-rebooted']);
+    const noUptime = evaluate(flapPair(flapped(), { Uptime: 'Unknown' }), { rules: ['port-flapped-recently'] });
+    assert.deepEqual(only(noUptime.findings.filter(f => f.deviceIp === '10.30.9.10')).suppressors.unevaluated, ['recently-rebooted']);
+
+    // The parsed boot age wins over the timestamp: a switch the worker read as up for 300 seconds booted
+    // within the hour whatever its Uptime string says.
+    const bySeconds = evaluate(flapPair(flapped(), { UptimeSeconds: 300, SectionsCaptured: [...CAPTURE_SECTIONS] }),
+        { rules: ['port-flapped-recently'] });
+    assert.equal(flapRecordOf(bySeconds).outcome, OUTCOME.SUPPRESSED);
 
     // "Never" is the healthy state C5 kept a separate field for, and it is not a missing duration.
-    const never = ruleOn([detailRow('ge-0/0/0', { LastFlappedSeconds: null, LastFlappedState: 'Never' })], 'port-flapped-recently');
-    assert.equal(never.record.outcome, OUTCOME.PASSED);
+    const never = evaluate(flapPair(detailRow('ge-0/0/0', { LastFlappedSeconds: null, LastFlappedState: 'Never' })),
+        { rules: ['port-flapped-recently'] });
+    assert.equal(flapRecordOf(never).outcome, OUTCOME.PASSED);
+});
+
+// Host ports flap all day (docks, sleeping PCs, phones rebooting), so a flap is only news on a link
+// between switches.
+test('a flap on a host port is not a subject; on a switch link it is', () => {
+    const row = detailRow('ge-0/0/0', { LastFlappedSeconds: 600, LastFlappedState: 'Parsed' });
+    const host = evaluate(oneSwitch([clone(row)]), { rules: ['port-flapped-recently'] });
+    assert.deepEqual(host.records, []);
+    assert.equal(host.stats['port-flapped-recently'].skipped, 1);
+    const uplink = evaluate(flapPair(clone(row)), { rules: ['port-flapped-recently'] });
+    assert.equal(flapRecordOf(uplink).outcome, OUTCOME.FIRED);
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -318,13 +349,34 @@ test('the neighbour advertisement is compared against the local row, in the real
     const mismatch = only(result.findings.filter(f => f.ruleId === 'autoneg-mismatch'));
     assert.equal(mismatch.deviceIp, '10.30.9.10');
     assert.deepEqual([mismatch.evidence.local, mismatch.evidence.advertised], ['Disabled', 'Enabled']);
-    // The micro TLV advertises 9216 against a local 1514, which is G5's whole point.
-    assert.equal(result.findings.filter(f => f.ruleId === 'mtu-mismatch').length, 2);
+    // The micro TLV advertises 9216, but both ends were scanned and both rows say 1514: the far end's
+    // own interface row is the measurement, and the TLV is only the fallback for an unscanned peer.
+    assert.equal(result.findings.filter(f => f.ruleId === 'mtu-mismatch').length, 0);
 
     // No neighbour on the port is not a missing datum: the rule has no subject there.
     const alone = evaluate(oneSwitch([detailRow('ge-0/0/9')]), { rules: ['autoneg-mismatch'] });
     assert.deepEqual(alone.records, []);
     assert.equal(alone.stats['autoneg-mismatch'].skipped, 1);
+});
+
+// G5, as the audit left it: one warning per link, compared row to row, with the four spellings of a
+// standard Ethernet MTU treated as one value.
+test('an MTU mismatch is one warning per link, and 1500/1514/1518/1522 are the same MTU', () => {
+    const pair = (mtuA, mtuB) => {
+        const a = microNode('10.30.9.10', 'micro-mtu-a.example.net', { ports: [detailRow('xe-0/0/0', { Mtu: mtuA })] });
+        const b = microNode('10.30.9.11', 'micro-mtu-b.example.net', { ports: [detailRow('xe-0/0/0', { Mtu: mtuB })] });
+        link(a, 'xe-0/0/0', b, 'xe-0/0/0');
+        return evaluate(snapshot([a, b]), { rules: ['mtu-mismatch'] });
+    };
+    const jumbo = pair(1514, 9216);
+    const finding = only(jumbo.findings);
+    assert.equal(finding.severity, 'warning');
+    // Anchored on the lower ip|port of the two ends, so either end's scan names the same finding.
+    assert.equal(finding.deviceIp, '10.30.9.10');
+    for (const [x, y] of [[1514, 1518], [1500, 1522], [1518, 1514]]) {
+        assert.deepEqual(pair(x, y).findings, [], `${x} and ${y} are the same payload`);
+    }
+    assert.ok(Rules.STANDARD_MTUS.includes(1522));
 });
 
 test('an aggregate with a down member is one finding on the bundle', () => {
@@ -376,7 +428,7 @@ const ARGS = ['--devices', '60', '--seed', '5', '--snapshots', '2'];
 const FLEET = { allowedScopes: ['10.'] };
 const clean = generate(ARGS);
 // One fault per injector plus a wrap, so every injector places at least once in every snapshot.
-const faulted = generate([...ARGS, '--faults', '64']);
+const faulted = generate([...ARGS, '--faults', '72']);
 
 test('the clean fleet holds no disagreement between two ends of one wire', () => {
     for (const snap of clean.snapshots) {
@@ -417,8 +469,13 @@ test('every rule reaches the fleet, and the counts add up per subject', () => {
     // every frame, and only the down member is injected. `unmanaged-segment-inferred` joined it going
     // the other way - seed 5's fleet used to grow one by chance and now does not (seed 7 still does),
     // which also means the clean fleet no longer reports two warnings with no fault behind them.
+    //
+    // client-outside-vlan-subnet joined it with the rules audit: the clean fleet routes nothing on its
+    // switches (its only inet units are vme management addresses), so there is no IRB prefix for a
+    // client to be outside of. The injector adds the IRB together with the client.
     assert.deepEqual(idle,
-        ['shared-segment-not-a-link', 'unmanaged-segment-inferred', 'neighbour-never-scanned']);
+        ['shared-segment-not-a-link', 'unmanaged-segment-inferred', 'neighbour-never-scanned',
+            'client-outside-vlan-subnet']);
 
     for (const rule of RULES) {
         const stats = result.stats[rule.id];
@@ -459,7 +516,7 @@ test('a truncated node in the fleet explains its silence by section, not by fiel
 const EXT_DEPENDENT = RULES.filter(rule => rule.layer === 'L1').map(rule => rule.id)
     .filter(id => ['poe-admin-disabled-with-endpoint', 'poe-denied', 'lag-member-down',
         'dot1x-held', 'dot1x-auth-failed', 'dot1x-unauthenticated-traffic',
-        'dot1x-fallback-vlan', 'poe-draw-at-limit',
+        'dot1x-fallback-vlan', 'poe-draw-at-limit', 'dot1x-authentication-outage',
         // Chassis scope: neither reads a port at all.
         'chassis-alarm-active', 'stack-member-not-present'].indexOf(id) === -1);
 const NO_EXT_DEPENDENCE = RULES.map(rule => rule.id).filter(id => EXT_DEPENDENT.indexOf(id) === -1);
@@ -503,6 +560,8 @@ const SECTION_SUBJECTS = [
     ['ROUTE', ['default-route-unreadable', 'gateway-not-on-a-local-subnet']],
     ['INTERFACES_TERSE', ['routed-unit-down']],
 ];
+// client-outside-vlan-subnet only has subjects where some IRB in the snapshot routes a client's VLAN,
+// which the one-switch shape above does not have; its MAC_TABLE case is in its own test below.
 
 test('a lost section is NOT_EVALUATED for every rule that reads it', () => {
     for (const [section, rules] of SECTION_SUBJECTS) {
@@ -525,18 +584,44 @@ test('a lost section is NOT_EVALUATED for every rule that reads it', () => {
     }
 });
 
-test('the scopes are the caller\'s, and without them the scope rule says so rather than guessing', () => {
-    const rows = [detailRow('ge-0/0/4')];
-    const node = oneSwitch(rows, {
-        Clients: [{ IP: '192.0.2.7', MAC: 'AA:BB:00:00:00:09', Port: 'ge-0/0/4.0', PortDesc: 'Unknown',
+// client-outside-scope compared clients with the CRAWL scopes - the switches' management prefixes - and
+// so fired on nearly every client port of a real campus. Its replacement compares a client with the
+// prefixes routed for its own VLAN, which the IRB's ARP entries tie to a tag.
+function irbSwitch(clientIp, extra = {}) {
+    const row = detailRow('ge-0/0/4', { Vlans: [{ Name: 'VLAN_STAFF', Tag: 20, Unit: 'ge-0/0/4.0', Active: true }] });
+    return oneSwitch([row], {
+        Vlans: [{ RoutingInstance: 'default-switch', Name: 'VLAN_STAFF', Tag: 20,
+            Interfaces: [{ Port: 'ge-0/0/4', Unit: 'ge-0/0/4.0', Active: true }] }],
+        LogicalUnits: [{ Parent: 'irb', Unit: 20, Family: 'inet', LocalAddress: '10.20.0.1/24', Remote: null, Admin: 'up', Link: 'up' }],
+        MacTable: [
+            { RoutingInstance: 'default-switch', VlanName: 'VLAN_STAFF', MacAddress: 'AA:BB:00:00:00:01', Flags: 'D', Age: null, Interface: 'ge-0/0/4.0', PhysicalPort: 'ge-0/0/4' },
+            { RoutingInstance: 'default-switch', VlanName: 'VLAN_STAFF', MacAddress: 'AA:BB:00:00:00:09', Flags: 'D', Age: null, Interface: 'ge-0/0/4.0', PhysicalPort: 'ge-0/0/4' },
+        ],
+        ArpEntries: [{ MAC: 'AA:BB:00:00:00:01', IP: '10.20.0.50', Interface: 'irb.20' }],
+        Clients: [{ IP: clientIp, MAC: 'AA:BB:00:00:00:09', Port: 'ge-0/0/4.0', PortDesc: 'Unknown',
             VLAN_Name: 'VLAN_STAFF', VLAN_Tag: 20, Type: 'Dynamic', Dot1x_User: 'Unknown', Dot1x_State: 'Unknown' }],
+        ...extra,
     });
-    const blind = evaluate(node, { rules: ['client-outside-scope'] });
-    assert.equal(blind.records[0].outcome, OUTCOME.NOT_EVALUATED);
-    assert.equal(blind.records[0].missing, 'option:allowedScopes');
-    const told = evaluate(node, { rules: ['client-outside-scope'], allowedScopes: ['10.'] });
-    assert.equal(told.records[0].outcome, OUTCOME.FIRED);
-    assert.equal(told.findings[0].evidence.clients[0].ip, '192.0.2.7');
+}
+
+test('a client is judged against the subnets routed for its VLAN, not against the crawl scopes', () => {
+    const rules = ['client-outside-vlan-subnet'];
+    const outside = evaluate(irbSwitch('192.0.2.7'), { rules });
+    const finding = only(outside.findings);
+    assert.equal(finding.severity, 'warning');
+    assert.deepEqual(finding.evidence.clients.map(c => [c.ip, c.vlanTag]), [['192.0.2.7', 20]]);
+    assert.deepEqual(finding.evidence.clients[0].vlanPrefixes, ['10.20.0.1/24']);
+    // Inside the IRB's prefix: evaluated and clean, whatever the crawl scopes say.
+    const inside = evaluate(irbSwitch('10.20.0.77'), { rules, allowedScopes: ['172.16.'] });
+    assert.equal(only(inside.records).outcome, OUTCOME.PASSED);
+    // Link-local and Junos-internal addresses are not client addresses at all.
+    assert.deepEqual(evaluate(irbSwitch('169.254.3.4'), { rules }).records, []);
+    // No IRB anywhere in the snapshot: no subject, rather than every client port unevaluated.
+    const unrouted = evaluate(irbSwitch('192.0.2.7', { LogicalUnits: [] }), { rules });
+    assert.deepEqual(unrouted.records, []);
+    // A lost MAC table is a section gap, not an empty client list.
+    const blind = evaluate(irbSwitch('192.0.2.7', { SectionsCaptured: CAPTURE_SECTIONS.filter(x => x !== 'MAC_TABLE') }), { rules });
+    assert.equal(only(blind.records).missing, 'section:MAC_TABLE');
 });
 
 test('one-sided LLDP is a finding between two live switches and a missing section on a truncated one', () => {
@@ -616,7 +701,18 @@ test('a prefix contains the addresses inside it and nothing else', () => {
 test('the reboot suppressor is evaluable on a real fixture device', () => {
     // Uptime is a boot timestamp string, so this is really an assertion that the format parses at all:
     // an unparseable one would silently turn every reboot suppressor into "cannot tell".
-    const result = evaluate(clean.snapshots[0], { rules: ['port-flapped-recently'] });
+    // Every port flapped ten minutes ago, so the rule fires on every switch link and the suppressor is
+    // asked everywhere: a clean fleet's switch links do not flap, and suppressors are only consulted on
+    // a firing subject.
+    const snap = clone(clean.snapshots[0]);
+    for (const device of snap.Topology) {
+        for (const row of device.Interfaces || []) {
+            if (row.LastFlappedState !== undefined && row.LastFlappedState !== null) {
+                row.LastFlappedSeconds = 600; row.LastFlappedState = 'Parsed';
+            }
+        }
+    }
+    const result = evaluate(snap, { rules: ['port-flapped-recently'] });
     const decided = result.records.filter(r => r.suppressors && r.suppressors.evaluated.includes('recently-rebooted'));
     assert.ok(decided.length > 0, 'no device in the fleet had an Uptime this engine could read');
 });
@@ -675,8 +771,10 @@ test('a trunk end whose untagged VLAN differs from its peer is one finding on th
     // One finding, not two: the rule anchors on the lower end of the wire, whichever end the engine
     // reached first.
     assert.equal(after.findings.length, 1, JSON.stringify(after.findings.map(f => `${f.deviceIp} ${f.port}`)));
-    const ends = [String(device.DeviceIP), String(after.findings[0].evidence.farIp)];
-    assert.ok(ends.includes(String(after.findings[0].deviceIp)));
+    // The evidence is told from the anchor's side, so the device edited is one of the two ends it names.
+    const ends = [String(after.findings[0].deviceIp), String(after.findings[0].evidence.farIp)];
+    assert.ok(ends.includes(String(device.DeviceIP)));
+    assert.equal(after.findings[0].evidence.oneEnded, false);
     assert.notEqual(after.findings[0].evidence.here, after.findings[0].evidence.far);
 });
 
@@ -796,13 +894,26 @@ test('a speed the parser cannot read is NOT_EVALUATED, and only a switch link is
     for (const text of ['Auto', 'Unspecified', '1000', '', null]) assert.equal(Rules.speedMbps(text), null, String(text));
 
     const id = 'switch-link-below-gigabit';
-    const neighbor = { LocalPort: 'ge-0/0/0', ManagementIP: '10.30.9.11', RemotePort: 'ge-0/0/1', Reachable: true };
+    // The far end was not scanned, so what makes it a switch is its own system description (the
+    // fallback while the parser does not store the LLDP capability list).
+    const neighbor = { LocalPort: 'ge-0/0/0', ManagementIP: '10.30.9.11', RemotePort: 'ge-0/0/1', Reachable: true,
+        Description: 'Juniper Networks, Inc. ex2300-24p Ethernet Switch, kernel JUNOS 21.4R3' };
     const on = (speed, extra = {}) => ruleOn([detailRow('ge-0/0/0', { SpeedNegotiated: speed })], id, { Neighbors: [neighbor], ...extra });
     assert.equal(on('100 Mbps').record.outcome, OUTCOME.FIRED);
+    assert.equal(on('100 Mbps').finding.evidence.source, 'link-partner');
     assert.equal(on('1000 Mbps').record.outcome, OUTCOME.PASSED);
     assert.equal(on('fast').record.outcome, OUTCOME.NOT_EVALUATED);
     // The same 100 Mbps on a port with no switch behind it is a printer.
     assert.equal(on('100 Mbps', { Neighbors: [] }).record, null);
+    // An LLDP speaker with a management address is not a switch by that alone: a server, a UPS card.
+    const server = { ...neighbor, Description: 'HPE ProLiant DL380 Gen10 iLO 5' };
+    assert.equal(on('100 Mbps', { Neighbors: [server] }).record, null);
+    // A stored capability list decides over the description, either way.
+    assert.equal(on('100 Mbps', { Neighbors: [{ ...server, Capabilities: 'Bridge Router' }] }).record.outcome, OUTCOME.FIRED);
+    assert.equal(on('100 Mbps', { Neighbors: [{ ...neighbor, Capabilities: ['Station'] }] }).record, null);
+    // A configured 100 Mbps is the measurement when the partner prints nothing.
+    const configured = ruleOn([detailRow('ge-0/0/0', { SpeedNegotiated: null, SpeedConfigured: '100m' })], id, { Neighbors: [neighbor] });
+    assert.equal(configured.record.outcome, OUTCOME.FIRED);
 });
 
 test('output with no input is reported; an unmeasured counter is neither a finding nor a pass', () => {
@@ -906,7 +1017,9 @@ const located = (finding) => `${finding.ruleId} ${finding.deviceIp} ${finding.po
 // real aggregate for the fault to land on. `trunk-carries-unused-vlans` has none because it is not a
 // fault: it is what every frame-to-closet uplink in the clean fleet looks like, and the test after this
 // one holds it to that.
-const NO_INJECTOR = ['trunk-carries-unused-vlans'];
+// `remote-fault` has none since it moved to the DETECTED remote-fault values, which the parser does not
+// store yet (a PARSER FOLLOW-UP): the fixture mirrors the parser, so there is no field to set.
+const NO_INJECTOR = ['trunk-carries-unused-vlans', 'remote-fault'];
 
 test('one injector per rule, and the manifest says which rule each fault is for', () => {
     const promised = new Set(faulted.faults.flatMap(m => m.Faults)
@@ -917,13 +1030,20 @@ test('one injector per rule, and the manifest says which rule each fault is for'
 test('the clean fleet\'s pruned closet uplinks are info, never the F11 error', () => {
     for (const snap of clean.snapshots) {
         const result = evaluate(snap, { records: false, rules: ['vlan-absent-on-one-trunk-end', 'trunk-carries-unused-vlans'] });
+        // One finding per switch since the rules audit, listing its pruned links: per link, it was the
+        // single largest block of info on a healthy fleet.
         const info = result.findings.filter(f => f.ruleId === 'trunk-carries-unused-vlans');
-        assert.ok(info.length > 10, `only ${info.length} pruned uplinks reported`);
+        const links = info.flatMap(f => f.evidence.links);
+        assert.ok(info.length > 3 && links.length > 10, `only ${info.length} switches, ${links.length} pruned uplinks reported`);
         assert.deepEqual(result.findings.filter(f => f.severity === 'error').map(located), []);
         for (const finding of info) {
             assert.equal(finding.severity, 'info');
-            assert.deepEqual(finding.evidence.missingHere, []);
-            assert.ok(finding.evidence.unusedHere.length + finding.evidence.unusedFar.length > 0);
+            assert.equal(finding.port, null);
+            assert.equal(finding.evidence.linkCount, finding.evidence.links.length);
+            for (const link of finding.evidence.links) {
+                assert.deepEqual(link.missingHere, []);
+                assert.ok(link.unusedHere.length + link.unusedFar.length > 0);
+            }
         }
     }
 });
@@ -954,6 +1074,9 @@ test('the findings a faulted fleet grows are exactly the faults the manifest nam
             // An aggregate's fault is reported on the bundle and applied to a member, at both ends.
             if (params.memberPort) touched.add(`${fault.deviceIp} ${params.memberPort}`);
             if (params.peerIp && params.peerMemberPort) touched.add(`${params.peerIp} ${params.peerMemberPort}`);
+            // An authentication outage is every failing port on the switch, each of which still reports
+            // its own (info) dot1x state beside the one device-wide error.
+            for (const port of params.ports || []) touched.add(`${fault.deviceIp} ${port}`);
         }
         for (const fault of manifest) {
             if (!fault.expected || !RULE_IDS.includes(fault.expected.finding)) continue;

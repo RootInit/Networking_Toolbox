@@ -32,6 +32,16 @@ var L2Path = (typeof module !== 'undefined' && module.exports)
     ? require('./l2-path.js')
     : (typeof window !== 'undefined' ? window.L2Path : null);
 
+// G-BASELINE's reset test and observation shape (diagnostics-spec 2.4). The counter rules compare two
+// snapshots, and a delta taken across a reboot or a statistics clear is not a delta, so they read the
+// one implementation port-last-used.js already has rather than a second one. In the browser this file
+// loads before port-last-used.js, so the reference is resolved when an evaluation runs, not here.
+var PortLastUsedModule = (typeof module !== 'undefined' && module.exports) ? require('./port-last-used.js') : null;
+function portLastUsedLib() {
+    if (PortLastUsedModule) return PortLastUsedModule;
+    return (typeof window !== 'undefined' && window.PortLastUsed) ? window.PortLastUsed : null;
+}
+
 var OUTCOME = { FIRED: 'FIRED', PASSED: 'PASSED', SUPPRESSED: 'SUPPRESSED', NOT_EVALUATED: 'NOT_EVALUATED' };
 
 // G-NOSCAN (section 2.4). The device contributed nothing, so no rule may read its blank fields as
@@ -62,6 +72,12 @@ var FIELD_SECTION = {
     ActiveAlarms: 'INTERFACES_EXT', ActiveDefects: 'INTERFACES_EXT',
     StatisticsLastCleared: 'INTERFACES_EXT', InputPackets: 'INTERFACES_EXT', OutputPackets: 'INTERFACES_EXT',
     RemoteFault: 'INTERFACES_EXT', InterfaceFlags: 'INTERFACES_EXT', DeviceFlags: 'INTERFACES_EXT',
+    // PARSER FOLLOW-UP, deliberately NOT declared here yet: the detected remote-fault values ("Link
+    // partner: ... Remote fault: OK" and "Local resolution: ... Remote fault: Link OK", as
+    // RemoteFaultPartner/RemoteFaultLocal) and the resolved speed ("Local resolution: ... Local link
+    // Speed", as SpeedResolved). The worker does not store them, so the fixture cannot carry them either
+    // (its rows mirror the worker's initializer). The rules reading them check INTERFACES_EXT
+    // themselves; when the parser emits them they move in here beside RemoteFault.
     BpduError: 'INTERFACES_EXT', LoopDetectPduError: 'INTERFACES_EXT',
     EthernetSwitchingError: 'INTERFACES_EXT', MacRewriteError: 'INTERFACES_EXT',
     MacStatistics: 'INTERFACES_EXT', PcsStatistics: 'INTERFACES_EXT', FecStatistics: 'INTERFACES_EXT',
@@ -76,6 +92,9 @@ var FIELD_SECTION = {
     // Device-level.
     Neighbors: 'LLDP', MedNeighbors: 'LLDP', MacTable: 'MAC_TABLE', ArpEntries: 'ARP_TABLE',
     Uptime: 'UPTIME', Alarms: 'ALARMS', Configuration: 'CONFIG',
+    // P1. The relative uptime, master and per member: what the boot age is read from, because the
+    // absolute Uptime stamp carries a zone abbreviation Date.parse rejects outside a few US zones.
+    UptimeSeconds: 'UPTIME', FpcUptimes: 'UPTIME',
     // R11. Status is only ever MEASURED by "show virtual-chassis": the worker's chassis-hardware fallback
     // writes "Prsnt" on a box it could not ask, which is an assumption and must not pass as a reading.
     StackMembers: 'VIRTUAL_CHASSIS',
@@ -322,6 +341,27 @@ function usedOutside(map, key, exclude) {
     return hit;
 }
 
+// A MAC-table row that was LEARNED, not configured. ELS prints "D" in any combination ("DL", "DLR"),
+// pre-ELS the word "Learned"; static, persistent and bypass entries say nothing about traffic. A row
+// whose flags were not printed is kept: unmeasured is not the same as static.
+function learnedEntry(row) {
+    var flags = row ? row.Flags : null;
+    if (flags === null || flags === undefined || flags === '') return true;
+    return /D/.test(String(flags)) || /^learned$/i.test(String(flags)) || /^dynamic$/i.test(String(flags));
+}
+
+// Seconds since boot, read from the relative uptime the worker records (P1). The absolute "System
+// booted" stamp is only a fallback: it carries a zone abbreviation, and Date.parse returns NaN for
+// CET, CEST, AEST, IST, BST, JST and most others, so outside a few US zones it never evaluated.
+function bootAgeOf(device, referenceMs) {
+    var seconds = device ? device.UptimeSeconds : null;
+    if (typeof seconds === 'number' && isFinite(seconds)) return seconds;
+    var booted = Date.parse(device ? device.Uptime : null);
+    var reference = Date.parse(device ? device.CaptureTimestamp : null);
+    if (!isFinite(reference)) reference = referenceMs;
+    return (isFinite(booted) && isFinite(reference)) ? (reference - booted) / 1000 : null;
+}
+
 function deviceFacts(device, referenceMs) {
     var sections = asList(device.SectionsCaptured).map(String);
     var rowsByPort = new Map();
@@ -334,23 +374,29 @@ function deviceFacts(device, referenceMs) {
         neighborsByPort.get(port).push(neighbor);
     });
     var macsByPort = new Map();
+    var learnedByPort = new Map();
     asList(device.MacTable).forEach(function (row) {
         var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
         if (!port) return;
         if (!macsByPort.has(port)) macsByPort.set(port, new Set());
         macsByPort.get(port).add(String(row.MacAddress).toUpperCase());
+        if (!learnedEntry(row)) return;
+        if (!learnedByPort.has(port)) learnedByPort.set(port, new Set());
+        learnedByPort.get(port).add(String(row.MacAddress).toUpperCase());
     });
-    // Uptime is a boot TIMESTAMP, not a duration (and it is fifth-from-last in the batch, so a Partial
-    // node can lose it - G-BASELINE reports NOT_EVALUATED rather than assuming a long uptime).
-    var booted = Date.parse(device.Uptime);
-    var reference = Date.parse(device.CaptureTimestamp);
-    if (!isFinite(reference)) reference = referenceMs;
-    var bootAgeSeconds = (isFinite(booted) && isFinite(reference)) ? (reference - booted) / 1000 : null;
+    // Fifth-from-last in the batch, so a Partial node can lose it - G-BASELINE reports NOT_EVALUATED
+    // rather than assuming a long uptime.
+    var bootAgeSeconds = bootAgeOf(device, referenceMs);
+    var captured = Date.parse(device.CaptureTimestamp);
     var use = vlanAndScopeUse(device);
     return {
         sections: sections, rowsByPort: rowsByPort, medPorts: medPorts,
-        neighborsByPort: neighborsByPort, macsByPort: macsByPort,
+        neighborsByPort: neighborsByPort, macsByPort: macsByPort, learnedByPort: learnedByPort,
         bootAgeSeconds: bootAgeSeconds,
+        capturedMs: isFinite(captured) ? captured : referenceMs,
+        // Filled by evaluate() when a previous snapshot is supplied and holds this device.
+        history: null,
+        memo: new Map(),
         vlanMembers: use.vlanMembers, vlanTraffic: use.vlanTraffic,
         scopePorts: use.scopePorts, stpProtocols: use.stpProtocols,
         contributes: NO_CONTRIBUTION.indexOf(String(device.ScanStatus)) === -1,
@@ -371,6 +417,173 @@ var cidrContains = L2.cidrContains;
 var vridOf = L2.vridOf;
 var VRRP_MAC_PREFIX = L2.VRRP_MAC_PREFIX;
 
+// MACs that are shared BY DESIGN and so are learned wherever the active member of a group is: VRRPv2
+// (vridOf, from l2-graph.js), HSRPv1 and v2, VRRPv3 for IPv6, and Microsoft NLB in unicast and
+// multicast mode. Two locations for one of these is a failover, not a duplicate.
+var SHARED_MAC_PREFIXES = ['00:00:0C:07:AC', '00:00:0C:9F:F', '00:00:5E:00:02', '03:BF', '02:BF'];
+function sharedByDesign(mac) {
+    if (vridOf(mac) !== null) return true;
+    return SHARED_MAC_PREFIXES.some(function (prefix) { return mac.indexOf(prefix) === 0; });
+}
+
+// A port with more MACs than this behind it is a bridge of some kind (an AP, a hypervisor, a desk
+// switch): a client roaming off it, or a VM moving, is ordinary, so it is not a duplicate LOCATION.
+var DUPLICATE_MAC_MAX_PORT_MACS = 8;
+
+// Addresses no conflict between two hosts can be about. Junos numbers its internal interfaces (em, bme,
+// jsrv) out of 128.0.0.0/2, but the /2 itself also covers 172.16.0.0/12 and a quarter of the public
+// space, so the address test is the /16 the internal hosts actually sit in plus the interface name; a
+// unit configured with the /2 itself (routed-unit-down) is matched on its prefix.
+var INTERNAL_INTERFACE_RE = /^(?:bme|em\d|em$|jsrv|vcp|vme-internal|pfe|pfh|cbp|lsi|tap|dsc|gre|ipip|mtun|pime|pimd|lo0\.16)/i;
+function internalOrLinkLocal(address, iface) {
+    var text = String(address);
+    if (/^169\.254\./.test(text) || /^128\.0\./.test(text)) return true;
+    return iface !== null && iface !== undefined && INTERNAL_INTERFACE_RE.test(String(iface));
+}
+
+function normaliseScope(scope) {
+    return /^CIST$/i.test(String(scope)) ? 'instance 0' : String(scope);
+}
+
+// The bridge MAC out of "32768.00:19:e2:50:9e:80". On Junos it is the chassis base MAC, which is also the
+// LLDP chassis ID the device advertises - the one identity a neighbour entry and a device share.
+function bridgeMacOf(device) {
+    var found = null;
+    asList(device && device.StpBridge).forEach(function (stanza) {
+        if (found || !stanza || !stanza.BridgeId) return;
+        var match = /((?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})/i.exec(String(stanza.BridgeId));
+        if (match) found = match[1].replace(/-/g, ':').toUpperCase();
+    });
+    return found;
+}
+
+function shortHostname(name) {
+    if (name === null || name === undefined || name === 'Unknown' || name === '') return null;
+    return String(name).toLowerCase().split('.')[0];
+}
+
+// VLAN tag -> the IRB prefixes routing it, fleet-wide (client-outside-vlan-subnet, routed-unit-down).
+// The snapshot does not carry the VLAN -> l3-interface binding directly (PARSER FOLLOW-UP: "show vlans
+// extensive" names it on some releases); an explicit Vlans[].L3Interface is used when present, and is
+// otherwise inferred from the gateway's own tables: an ARP entry learned on irb.N names a MAC, and the
+// same device's MAC table says which VLAN that MAC is in. The majority VLAN per unit wins.
+function irbVlanMap(devices, factsByIp) {
+    var unitTag = new Map();       // ip|irb.N -> tag
+    var vlanPrefixes = new Map();  // tag -> [cidr]
+    devices.forEach(function (device) {
+        var ip = String(device.DeviceIP);
+        var facts = factsByIp.get(ip);
+        if (!facts || !facts.contributes) return;
+        var byName = vlanTagIndex(device);
+        asList(device.Vlans).forEach(function (vlan) {
+            var l3 = vlan && (vlan.L3Interface || vlan.Layer3Interface);
+            if (l3 && vlan.Tag !== null && vlan.Tag !== undefined) unitTag.set(ip + '|' + String(l3), Number(vlan.Tag));
+        });
+        var tagOfMac = new Map();
+        asList(device.MacTable).forEach(function (row) {
+            var tag = row.VlanTag !== null && row.VlanTag !== undefined && isFinite(Number(row.VlanTag))
+                ? Number(row.VlanTag) : tagOfEntry(row.VlanName, byName);
+            if (tag !== null) tagOfMac.set(String(row.MacAddress).toUpperCase(), tag);
+        });
+        var votes = new Map();
+        asList(device.ArpEntries).forEach(function (entry) {
+            var iface = entry && entry.Interface ? String(entry.Interface) : '';
+            if (!/^(?:irb|vlan)\.\d+$/i.test(iface)) return;
+            var tag = tagOfMac.get(String(entry.MAC).toUpperCase());
+            if (tag === undefined) return;
+            var key = ip + '|' + iface.toLowerCase();
+            if (!votes.has(key)) votes.set(key, new Map());
+            votes.get(key).set(tag, (votes.get(key).get(tag) || 0) + 1);
+        });
+        votes.forEach(function (tally, key) {
+            if (unitTag.has(key)) return;
+            var best = null;
+            tally.forEach(function (count, tag) { if (best === null || count > tally.get(best)) best = tag; });
+            unitTag.set(key, best);
+        });
+        asList(device.LogicalUnits).forEach(function (unit) {
+            if (!unit || lower(unit.Family) !== 'inet' || !unit.LocalAddress) return;
+            if (!/^(?:irb|vlan)$/i.test(String(unit.Parent))) return;
+            var tag = unitTag.get(ip + '|' + lower(unit.Parent) + '.' + unit.Unit);
+            if (tag === undefined || tag === null) return;
+            if (!vlanPrefixes.has(tag)) vlanPrefixes.set(tag, []);
+            if (vlanPrefixes.get(tag).indexOf(String(unit.LocalAddress)) === -1) vlanPrefixes.get(tag).push(String(unit.LocalAddress));
+        });
+    });
+    return { unitTag: unitTag, vlanPrefixes: vlanPrefixes };
+}
+
+// Spanning-tree domains (stp-multiple-roots). Per scope, the bridges that report a root for it, joined
+// wherever both ends of a link run an instance of that scope - a link with spanning tree off on either
+// port is a domain boundary, and two roots either side of it are two trees, not a fault. Within one
+// domain every bridge has to name the same root; each root id beyond the majority's is one finding,
+// anchored on the lowest address that names it.
+function stpRootAnomalies(devices, factsByIp, graph) {
+    var byAnchor = new Map();
+    if (!graph) return byAnchor;
+    var rootsByScope = new Map();  // scope -> Map ip -> rootId
+    devices.forEach(function (device) {
+        var ip = String(device.DeviceIP);
+        var facts = factsByIp.get(ip);
+        if (!facts || !facts.contributes || facts.sections.indexOf('STP_BRIDGE') === -1) return;
+        asList(device.StpBridge).forEach(function (stanza) {
+            if (!stanza || !stanza.RootId) return;
+            var scope = normaliseScope(stanza.Scope);
+            if (!rootsByScope.has(scope)) rootsByScope.set(scope, new Map());
+            rootsByScope.get(scope).set(ip, String(stanza.RootId));
+        });
+    });
+    rootsByScope.forEach(function (roots, scope) {
+        var parent = new Map();
+        var find = function (x) { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+        roots.forEach(function (_, ip) { parent.set(ip, ip); });
+        asList(graph.edges).forEach(function (edge) {
+            var a = edge.a;
+            var b = edge.b;
+            if (!roots.has(a.ip) || !roots.has(b.ip)) return;
+            var runs = function (end) {
+                var row = factsByIp.get(end.ip).rowsByPort.get(String(end.port));
+                var keys = Object.keys((row && row.StpDetail) || {}).map(normaliseScope);
+                return keys.indexOf(scope) !== -1;
+            };
+            if (!runs(a) || !runs(b)) return;
+            var x = find(a.ip);
+            var y = find(b.ip);
+            if (x !== y) parent.set(x, y);
+        });
+        var components = new Map();
+        roots.forEach(function (_, ip) {
+            var c = find(ip);
+            if (!components.has(c)) components.set(c, []);
+            components.get(c).push(ip);
+        });
+        components.forEach(function (members) {
+            if (members.length < 2) return;
+            var byRoot = new Map();
+            members.sort().forEach(function (ip) {
+                var root = roots.get(ip);
+                if (!byRoot.has(root)) byRoot.set(root, []);
+                byRoot.get(root).push(ip);
+            });
+            if (byRoot.size < 2) return;
+            var ranked = Array.from(byRoot.keys()).sort(function (x, y) {
+                return byRoot.get(y).length - byRoot.get(x).length || (x < y ? -1 : 1);
+            });
+            var summary = ranked.map(function (root) { return { rootId: root, bridges: byRoot.get(root).length }; });
+            ranked.slice(1).forEach(function (root) {
+                var named = byRoot.get(root);
+                var anchor = named[0];
+                if (!byAnchor.has(anchor)) byAnchor.set(anchor, []);
+                byAnchor.get(anchor).push({
+                    scope: scope, rootId: root, majorityRootId: ranked[0], bridges: named.slice(0, 20),
+                    bridgeCount: named.length, domainSize: members.length, roots: summary,
+                });
+            });
+        });
+    });
+    return byAnchor;
+}
+
 function fleetFacts(devices, factsByIp, graph, allowedScopes) {
     // MAC -> the places it was learned that are LOCATIONS rather than sightings in passing. A MAC on an
     // uplink is the same frame seen a second time (R3, F4), so counting those would report every client
@@ -380,10 +593,18 @@ function fleetFacts(devices, factsByIp, graph, allowedScopes) {
     // IP -> the MACs claiming it, across every ARP table in the snapshot (C2's order-independence made
     // visible: two claims are an ambiguity to report, never a winner to pick).
     var ipClaims = new Map();
+    var deviceIps = new Set();
+    var hostnames = new Map();
+    var bridgeMacs = new Map();
     devices.forEach(function (device) {
         var ip = String(device.DeviceIP);
+        deviceIps.add(ip);
         var facts = factsByIp.get(ip);
         if (!facts.contributes) return;
+        var name = shortHostname(device.Hostname);
+        if (name) hostnames.set(name, ip);
+        var bridgeMac = bridgeMacOf(device);
+        if (bridgeMac) bridgeMacs.set(bridgeMac, ip);
         var transit = graph && graph.transitPorts ? (graph.transitPorts.get(ip) || new Set()) : new Set();
         asList(device.MacTable).forEach(function (row) {
             var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
@@ -391,7 +612,10 @@ function fleetFacts(devices, factsByIp, graph, allowedScopes) {
             var mac = String(row.MacAddress).toUpperCase();
             if (vridOf(mac) !== null) return;   // a VIP is learned wherever the master is, by design
             if (!macLocations.has(mac)) macLocations.set(mac, []);
-            macLocations.get(mac).push({ ip: ip, port: port, vlan: row.VlanName, tag: row.VlanTag });
+            macLocations.get(mac).push({
+                ip: ip, port: port, vlan: row.VlanName,
+                tag: row.VlanTag === undefined ? null : row.VlanTag, learned: learnedEntry(row),
+            });
             // The same join read the other way round. Without it every port subject would walk the whole
             // fleet's MAC map, which the measured switch alone fills with a thousand entries.
             var key = ip + '|' + port;
@@ -401,8 +625,9 @@ function fleetFacts(devices, factsByIp, graph, allowedScopes) {
         asList(device.ArpEntries).forEach(function (entry) {
             var address = String(entry.IP);
             if (!address || address === 'Unknown') return;
+            if (internalOrLinkLocal(address, entry.Interface)) return;
             if (!ipClaims.has(address)) ipClaims.set(address, []);
-            ipClaims.get(address).push({ ip: ip, mac: String(entry.MAC).toUpperCase() });
+            ipClaims.get(address).push({ ip: ip, mac: String(entry.MAC).toUpperCase(), iface: entry.Interface || null });
         });
     });
     // Terminals and shared segments, keyed the way a port-scope rule asks for them.
@@ -422,6 +647,14 @@ function fleetFacts(devices, factsByIp, graph, allowedScopes) {
         macLocations: macLocations, macsByLocation: macsByLocation, ipClaims: ipClaims,
         terminalsByPort: terminalsByPort, segmentEnds: segmentEnds,
         allowedScopes: asList(allowedScopes).map(String),
+        deviceIps: deviceIps, hostnames: hostnames, bridgeMacs: bridgeMacs,
+        transitPorts: graph && graph.transitPorts ? graph.transitPorts : new Map(),
+        irb: irbVlanMap(devices, factsByIp),
+        stpRoots: stpRootAnomalies(devices, factsByIp, graph),
+        // Filled by evaluate() once the subjects exist.
+        edgeEndsByIp: new Map(),
+        hasHistory: false,
+        options: {},
     };
 }
 
@@ -469,14 +702,36 @@ var SUPPRESSORS = {
         guard: function (ctx) { return needPort(ctx, 'Link'); },
         test: function (ctx) { return lower(ctx.row.Link) !== 'up'; },
     },
+    // Flap times and traffic-silence only. NOT on the error counters: right after a reboot a non-zero
+    // counter is the freshest evidence there is, and the delta rules already end the epoch at a boot.
     'recently-rebooted': {
-        why: 'the device booted within the hour, so counters and flap times start from there',
+        why: 'the device (or this port\'s virtual-chassis member) booted within the hour, so flap times start from there',
         guard: function (ctx) {
-            return firstGap(needDevice(ctx, 'Uptime'), ctx.facts.bootAgeSeconds === null ? 'Device.Uptime' : null);
+            if (!hasSection(ctx, 'UPTIME')) return 'section:UPTIME';
+            return portBootAgeSeconds(ctx) === null ? 'Device.UptimeSeconds' : null;
         },
-        test: function (ctx) { return ctx.facts.bootAgeSeconds < RECENT_BOOT_SECONDS; },
+        test: function (ctx) { return portBootAgeSeconds(ctx) < RECENT_BOOT_SECONDS; },
+    },
+    // A duplicate MAC seen in one crawl and not the one before is most often a host that moved while the
+    // crawl was running (the captures are minutes apart and MAC aging is five). Only evaluable when a
+    // previous snapshot was supplied; without one the finding stands and says so.
+    'not-persistent': {
+        why: 'the same MAC was not learned at both places in the previous snapshot, so a host that moved during the crawl is the likelier story',
+        guard: function (ctx) { return ctx.fleet.hasHistory ? null : 'option:previous'; },
+        test: function (ctx) { return !duplicatedMacs(ctx).some(function (entry) { return entry.persisted; }); },
     },
 };
+
+// Per port where the port names its virtual-chassis member: a non-master member reboots its own ports
+// without moving the master's uptime (P1), which the device-level figure cannot see.
+function portBootAgeSeconds(ctx) {
+    var lib = portLastUsedLib();
+    if (lib && ctx.port && hasSection(ctx, 'UPTIME')) {
+        var seconds = lib.uptimeForPort(ctx.device, ctx.port);
+        if (seconds !== null) return seconds;
+    }
+    return ctx.facts.bootAgeSeconds;
+}
 
 function applySuppressors(rule, ctx) {
     var by = [];
@@ -518,16 +773,206 @@ var poeCapable = function (ctx) { return reports(ctx, 'PoeOperStatus'); };
 // has arrived. An empty Dot1x[] on a node that lost DOT1X is truncation.
 var dot1xConfigured = function (ctx) { return !hasSection(ctx, 'DOT1X') || asList(ctx.row.Dot1x).length > 0; };
 var neighborsHere = function (ctx) { return asList(ctx.facts.neighborsByPort.get(ctx.port)); };
+
+// The capabilities an LLDP neighbour has ENABLED ("Enabled : Bridge, Router"). PARSER FOLLOW-UP: the
+// worker computes $IsSwitchOrRouter from exactly this line and does not store it; once it stores the list
+// as Neighbors[].Capabilities, the rules below read it. Until then null, and the fallback applies.
+function neighborCapabilities(neighbor) {
+    var caps = neighbor ? (neighbor.Capabilities !== undefined ? neighbor.Capabilities : neighbor.EnabledCapabilities) : null;
+    if (caps === null || caps === undefined) return null;
+    var list = [];
+    asList(caps).forEach(function (entry) {
+        String(entry).split(/[,\s]+/).forEach(function (token) { if (token) list.push(token); });
+    });
+    return list;
+}
+
+// A neighbour that is a switch or a router, rather than any LLDP speaker with a management address:
+// servers, printers, BMS controllers and UPS cards all advertise one, and treating their ports as
+// switch links is what made the negotiation and MTU rules fire on every closet's odd device. With the
+// capability list stored, Bridge or Router decides. Without it the fallback is conservative: the far end
+// is a device this snapshot scanned, or describes itself as Junos.
+function isSwitchNeighbor(ctx, neighbor) {
+    var caps = neighborCapabilities(neighbor);
+    if (caps !== null) return caps.some(function (cap) { return /^(?:bridge|router)$/i.test(cap); });
+    if (ctx.fleet && ctx.fleet.deviceIps && ctx.fleet.deviceIps.has(String(neighbor.ManagementIP))) return true;
+    return /\bjunos\b|juniper networks/i.test(String(neighbor.Description || ''));
+}
+
 var switchNeighbor = function (ctx) {
     var found = null;
     neighborsHere(ctx).forEach(function (neighbor) {
         if (found) return;
         if (neighbor.Reachable === false) return;              // R5: a bridge nobody can scan
         if (ctx.facts.medPorts.has(ctx.port)) return;           // an endpoint, not a wire between switches
+        if (!isSwitchNeighbor(ctx, neighbor)) return;
         found = neighbor;
     });
     return found;
 };
+
+// A port that carries the network rather than one user's device: a switch neighbour on it, an
+// aggregate or a member of one, or a port the graph already knows is transit. A laptop undocking is
+// a flap on a host port and is ordinary; the same flap on one of these moves every user behind it.
+function infrastructurePort(ctx) {
+    if (!ctx.row) return false;
+    if (asList(ctx.row.BundleMembers).length > 0 || ctx.row.Bundle) return true;
+    if (switchNeighbor(ctx)) return true;
+    var transit = ctx.fleet && ctx.fleet.transitPorts ? ctx.fleet.transitPorts.get(ctx.ip) : null;
+    return !!(transit && transit.has(ctx.port));
+}
+
+// The far end of the wire a port-scope LLDP rule reads, when that far end is a device in this
+// snapshot: what lets a link-property rule report once per link rather than once per end.
+function farEndOf(ctx, neighbor) {
+    if (!neighbor || !ctx.fleet || !ctx.fleet.deviceIps.has(String(neighbor.ManagementIP))) return null;
+    var farFacts = ctx.fleet.factsByIp ? ctx.fleet.factsByIp.get(String(neighbor.ManagementIP)) : null;
+    if (!farFacts) return null;
+    var port = stripUnit(neighbor.RemotePort);
+    var row = farFacts.rowsByPort.get(port) || null;
+    return row ? { ip: String(neighbor.ManagementIP), port: port, row: row, facts: farFacts } : null;
+}
+
+function linkAnchor(ctx) {
+    var far = farEndOf(ctx, switchNeighbor(ctx));
+    if (!far) return { ip: ctx.ip, port: ctx.port };
+    var here = ctx.ip + '|' + ctx.port;
+    var there = far.ip + '|' + far.port;
+    return here <= there ? { ip: ctx.ip, port: ctx.port } : { ip: far.ip, port: far.port };
+}
+
+// Ethernet MTUs that describe the same 1500-byte payload: Junos counts the 14-byte header (1514), other
+// vendors advertise the frame with FCS (1518) or with a tag as well (1522), and some the payload alone.
+var STANDARD_MTUS = [1500, 1514, 1518, 1522];
+function mtuClass(value) {
+    if (typeof value !== 'number' || !isFinite(value)) return null;
+    return STANDARD_MTUS.indexOf(value) !== -1 ? 1500 : value;
+}
+
+function adminUp(ctx) {
+    if (!hasSection(ctx, 'INTERFACES_TERSE')) return true;
+    var admin = ctx.row ? ctx.row.Admin : null;
+    return admin === null || admin === undefined || lower(admin) === 'up';
+}
+
+function memoOf(ctx, key, compute) {
+    var memo = ctx.facts.memo;
+    var full = key + '|' + ctx.port;
+    if (!memo.has(full)) memo.set(full, compute());
+    return memo.get(full);
+}
+
+// ---- Counter deltas (G-BASELINE). A cumulative counter is history since the last boot or clear: a
+// cable reseated a year ago stays non-zero for good, so the value alone is info. What makes it an error
+// is GROWTH since the previous snapshot inside one counter epoch - no reboot (per FPC), no statistics
+// clear, no counter that went backwards between the two readings.
+function priorFor(ctx) {
+    return memoOf(ctx, 'prior', function () {
+        var history = ctx.facts.history;
+        var lib = portLastUsedLib();
+        if (!history || !lib) return { status: 'no-previous', reason: null, row: null };
+        var prevRow = history.rowsByPort.get(ctx.port);
+        if (!prevRow) return { status: 'port-absent-before', reason: null, row: null };
+        if (!(history.capturedMs < ctx.facts.capturedMs)) return { status: 'no-previous', reason: null, row: null };
+        var before = lib.observationFor(history.device, prevRow, history.capturedMs, history.sections);
+        var after = lib.observationFor(ctx.device, ctx.row, ctx.facts.capturedMs, ctx.facts.sections);
+        var split = lib.splitOnResets([before, after]);
+        if (split.boundaries.length) return { status: 'reset', reason: split.boundaries[0].reason, row: prevRow };
+        return { status: 'comparable', reason: null, row: prevRow };
+    });
+}
+
+function counterReading(ctx, key, counters) {
+    return memoOf(ctx, 'counter:' + key, function () {
+        var prior = priorFor(ctx);
+        var current = {};
+        var previous = null;
+        var delta = null;
+        var increased = [];
+        counters.forEach(function (counter) {
+            var value = counter.read(ctx.row);
+            current[counter.name] = typeof value === 'number' && isFinite(value) ? value : null;
+        });
+        if (prior.row) {
+            previous = {};
+            delta = {};
+            counters.forEach(function (counter) {
+                var value = counter.read(prior.row);
+                previous[counter.name] = typeof value === 'number' && isFinite(value) ? value : null;
+                var now = current[counter.name];
+                var then = previous[counter.name];
+                delta[counter.name] = now !== null && then !== null ? now - then : null;
+                if (prior.status === 'comparable' && delta[counter.name] !== null && delta[counter.name] > 0) increased.push(counter.name);
+            });
+        }
+        var basis;
+        if (increased.length) basis = 'increased';
+        else if (prior.status === 'comparable') {
+            basis = Object.keys(delta).some(function (name) { return delta[name] !== null; }) ? 'unchanged' : 'previous-unmeasured';
+        } else if (prior.status === 'reset') basis = 'reset:' + prior.reason;
+        else basis = prior.status;
+        return {
+            current: current, previous: previous, delta: prior.status === 'comparable' ? delta : null,
+            increased: increased, basis: basis,
+        };
+    });
+}
+
+function cell(table, label, column) {
+    var entry = table && Object.prototype.hasOwnProperty.call(table, label) ? table[label] : null;
+    return entry && typeof entry === 'object' ? entry[column] : null;
+}
+
+// One error-counter rule: fires on a non-zero cumulative value, and its severity says whether that value
+// GREW since the previous snapshot (error) or is only known to be non-zero (info).
+function counterRule(spec) {
+    var counters = spec.counters;
+    var primary = counters[0];
+    var rule = {
+        id: spec.id, layer: 'L1', severity: 'error', scope: 'port', title: spec.title,
+        only: spec.only, guard: spec.guard, datum: spec.datum,
+        when: function (ctx) {
+            var reading = counterReading(ctx, spec.id, counters);
+            if (reading.current[primary.name] === null) return null;
+            return counters.some(function (counter) {
+                var value = reading.current[counter.name];
+                return value !== null && value > 0;
+            });
+        },
+        severityOf: function (ctx) { return counterReading(ctx, spec.id, counters).basis === 'increased' ? 'error' : 'info'; },
+        evidence: function (ctx) {
+            var reading = counterReading(ctx, spec.id, counters);
+            var evidence = {
+                value: reading.current[primary.name], counters: reading.current,
+                previous: reading.previous, delta: reading.delta, increased: reading.increased,
+                basis: reading.basis, statisticsLastCleared: ctx.row.StatisticsLastCleared === undefined ? null : ctx.row.StatisticsLastCleared,
+            };
+            if (spec.extraEvidence) spec.extraEvidence(ctx, evidence);
+            return evidence;
+        },
+        suppressors: ['link-not-up'],
+    };
+    return rule;
+}
+
+var INPUT_ERROR_COUNTERS = [
+    { name: 'errors', read: function (row) { return (row.InputErrors || {}).Errors; } },
+    // Junos EX counts one bad frame in all three places, so one cable used to be three findings.
+    { name: 'framing', read: function (row) { return (row.InputErrors || {})['Framing errors']; } },
+    { name: 'crcAlign', read: function (row) { return cell(row.MacStatistics, 'CRC/Align errors', 'Receive'); } },
+];
+var OUTPUT_ERROR_COUNTERS = [
+    { name: 'errors', read: function (row) { return (row.OutputErrors || {}).Errors; } },
+];
+var FEC_COUNTERS = [
+    { name: 'uncorrected', read: function (row) { return cell(row.FecStatistics, 'FEC Uncorrected Errors', 'Errors'); } },
+];
+function pcsCounters(row) {
+    var labels = Object.keys((row && row.PcsStatistics) || {}).sort();
+    return labels.map(function (label) {
+        return { name: label, read: function (r) { return cell(r.PcsStatistics, label, 'Seconds'); } };
+    });
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Readers for the L2 and L3 rules. Each one answers a question the rule states, so the rule table stays
@@ -552,11 +997,58 @@ function learnedHere(ctx) {
     return ctx.fleet.macsByLocation.get(ctx.ip + '|' + ctx.port) || [];
 }
 
+// A place a MAC can be said to LIVE: not an LLDP-MED endpoint's port (an AP's clients roam between APs on
+// different switches all day) and not a port with a crowd behind it.
+function hostLocation(fleet, ip, port) {
+    var facts = fleet.factsByIp ? fleet.factsByIp.get(ip) : null;
+    if (facts && facts.medPorts.has(port)) return false;
+    return (fleet.macsByLocation.get(ip + '|' + port) || []).length <= DUPLICATE_MAC_MAX_PORT_MACS;
+}
+
+function sameVlan(a, b) {
+    var x = a.tag === null || a.tag === undefined ? null : Number(a.tag);
+    var y = b.tag === null || b.tag === undefined ? null : Number(b.tag);
+    if (x !== null && y !== null && isFinite(x) && isFinite(y)) return x === y;
+    return lower(a.vlan) === lower(b.vlan);
+}
+
+function learnedBefore(facts, mac, port) {
+    var history = facts && facts.history;
+    return !!(history && history.macPorts.has(mac + '|' + port));
+}
+
 function duplicatedMacs(ctx) {
-    return learnedHere(ctx).map(function (mac) {
-        var elsewhere = ctx.fleet.macLocations.get(mac).filter(function (place) { return place.ip !== ctx.ip; });
-        return { mac: mac, elsewhere: elsewhere };
-    }).filter(function (entry) { return entry.elsewhere.length > 0; });
+    return memoOf(ctx, 'dupmac', function () {
+        var out = [];
+        learnedHere(ctx).forEach(function (mac) {
+            if (sharedByDesign(mac)) return;
+            if (out.some(function (entry) { return entry.mac === mac; })) return;
+            var places = ctx.fleet.macLocations.get(mac) || [];
+            var mine = places.filter(function (place) { return place.ip === ctx.ip && place.port === ctx.port && place.learned; });
+            if (!mine.length) return;
+            var elsewhere = places.filter(function (place) {
+                return place.ip !== ctx.ip && place.learned && hostLocation(ctx.fleet, place.ip, place.port)
+                    && mine.some(function (here) { return sameVlan(here, place); });
+            });
+            if (!elsewhere.length) return;
+            var persisted = learnedBefore(ctx.facts, mac, ctx.port) && elsewhere.some(function (place) {
+                return learnedBefore(ctx.fleet.factsByIp.get(place.ip), mac, place.port);
+            });
+            out.push({ mac: mac, elsewhere: elsewhere, persisted: persisted });
+        });
+        return out.sort(function (x, y) { return x.mac < y.mac ? -1 : 1; });
+    });
+}
+
+// One finding per duplicated MAC pair, not one per end: anchored on the lowest of the locations.
+function duplicateMacAnchor(ctx) {
+    var first = duplicatedMacs(ctx)[0];
+    var best = { ip: ctx.ip, port: ctx.port };
+    if (!first) return best;
+    first.elsewhere.forEach(function (place) {
+        if ((place.ip + '|' + place.port) < (best.ip + '|' + best.port)) best = { ip: place.ip, port: place.port };
+    });
+    return best;
 }
 
 function portVlanNames(ctx) {
@@ -670,11 +1162,20 @@ function nativeVlanOf(end) {
     return untagged.length === 1 ? untagged[0].Tag : null;
 }
 
+function untaggedCount(end) {
+    return vlanMembersOf(end).filter(function (m) { return m.Tagged === false; }).length;
+}
+
+// Two shapes: the ends name different native VLANs (error - untagged frames cross into another
+// broadcast domain), or one end has a native VLAN and the other none (warning - untagged frames from
+// that end are dropped at the other, or land in whatever it does with untagged traffic).
 function nativeVlanMismatch(ctx) {
     var here = nativeVlanOf(ctx.near);
     var there = nativeVlanOf(ctx.far);
-    if (here === null || there === null) return null;
-    return here === there ? null : { here: here, far: there };
+    if (here !== null && there !== null) return here === there ? null : { here: here, far: there, oneEnded: false };
+    if (here !== null && untaggedCount(ctx.far) === 0) return { here: here, far: null, oneEnded: true };
+    if (there !== null && untaggedCount(ctx.near) === 0) return { here: null, far: there, oneEnded: true };
+    return null;
 }
 
 // ---- Topology-change churn (G4). "show spanning-tree bridge" carries a change count and a time since
@@ -694,6 +1195,38 @@ function recentTopologyChanges(ctx) {
             changes: stanza.TopologyChangeCount, ports: portsInScope(ctx, stanza.Scope),
         };
     });
+}
+
+// With a previous snapshot the COUNT becomes usable: changes per hour between the two readings, inside
+// one boot. A change in the last ten minutes is ordinary on a campus where every user plug-in on a
+// non-edge port sends one; a sustained rate is churn worth a warning.
+var TOPOLOGY_CHANGE_RATE_WARN_PER_HOUR = 20;
+
+function topologyChangeRates(ctx) {
+    return memoOf(ctx, 'tcrate', function () {
+        var history = ctx.facts.history;
+        if (!history) return [];
+        var hours = (ctx.facts.capturedMs - history.capturedMs) / 3600000;
+        var now = ctx.device.UptimeSeconds;
+        var then = history.device.UptimeSeconds;
+        if (!(hours > 0) || typeof now !== 'number' || typeof then !== 'number' || now + 120 < then) return [];
+        var before = new Map();
+        asList(history.device.StpBridge).forEach(function (stanza) {
+            if (stanza && typeof stanza.TopologyChangeCount === 'number') before.set(normaliseScope(stanza.Scope), stanza.TopologyChangeCount);
+        });
+        var out = [];
+        bridgeStanzas(ctx).forEach(function (stanza) {
+            var count = stanza.TopologyChangeCount;
+            var prior = before.get(normaliseScope(stanza.Scope));
+            if (typeof count !== 'number' || prior === undefined || count < prior) return;
+            out.push({ scope: stanza.Scope, changes: count - prior, hours: Math.round(hours * 10) / 10, perHour: Math.round((count - prior) / hours * 10) / 10 });
+        });
+        return out;
+    });
+}
+
+function churningScopes(ctx) {
+    return topologyChangeRates(ctx).filter(function (rate) { return rate.perHour > TOPOLOGY_CHANGE_RATE_WARN_PER_HOUR; });
 }
 
 // The bridge view names the scope and nothing else; the per-port view names the ports. Joined on the
@@ -815,18 +1348,33 @@ function lowestEnd(ctx) {
     return here <= there ? { ip: ctx.near.ip, port: ctx.near.port } : { ip: ctx.far.ip, port: ctx.far.port };
 }
 
+// Each contested address is reported ONCE, on the lowest-addressed device that holds a claim to it,
+// rather than on every device whose ARP table carries one. Two claims in ONE table are a conflict that
+// device saw itself; two claims on two devices were captured minutes apart, and a DHCP re-lease or a
+// reused private range in another VRF reads the same, so that is a warning.
 function contestedAddresses(ctx) {
-    var contested = [];
-    asList(ctx.device.ArpEntries).forEach(function (entry) {
-        var address = String(entry.IP);
-        var claims = ctx.fleet.ipClaims.get(address) || [];
-        var macs = [];
-        claims.forEach(function (claim) { if (macs.indexOf(claim.mac) === -1) macs.push(claim.mac); });
-        if (macs.length < 2) return;
-        if (contested.some(function (row) { return row.ip === address; })) return;
-        contested.push({ ip: address, macs: macs.sort(), claimedBy: claims.map(function (c) { return c.ip; }).sort() });
+    return memoOf(ctx, 'dupip', function () {
+        var contested = [];
+        asList(ctx.device.ArpEntries).forEach(function (entry) {
+            var address = String(entry.IP);
+            var claims = ctx.fleet.ipClaims.get(address) || [];
+            var macs = [];
+            claims.forEach(function (claim) { if (macs.indexOf(claim.mac) === -1) macs.push(claim.mac); });
+            if (macs.length < 2) return;
+            if (contested.some(function (row) { return row.ip === address; })) return;
+            var claimers = [];
+            claims.forEach(function (claim) { if (claimers.indexOf(claim.ip) === -1) claimers.push(claim.ip); });
+            claimers.sort();
+            if (claimers[0] !== ctx.ip) return;
+            var sameDevice = claimers.some(function (ip) {
+                var mine = [];
+                claims.forEach(function (claim) { if (claim.ip === ip && mine.indexOf(claim.mac) === -1) mine.push(claim.mac); });
+                return mine.length > 1;
+            });
+            contested.push({ ip: address, macs: macs.sort(), claimedBy: claimers, sameDevice: sameDevice });
+        });
+        return contested;
     });
-    return contested;
 }
 
 function nextHopOf(ctx) {
@@ -844,11 +1392,49 @@ function inetPrefixes(ctx) {
     return inetUnits(ctx).map(function (unit) { return String(unit.LocalAddress); });
 }
 
+// Management and chassis-internal units: an unplugged me0/em0/vme is the common case, and bme/jsrv and
+// the 128.0.0.0/2 internal addressing are the chassis talking to itself.
+var NON_SERVICE_PARENT_RE = /^(?:me|em|vme|fxp|bme|jsrv|pfe|pfh|lsi|dsc|cbp)\d*$/i;
+function serviceUnit(unit) {
+    if (NON_SERVICE_PARENT_RE.test(String(unit.Parent))) return false;
+    var address = String(unit.LocalAddress || '');
+    if (/^128\.\d+\.\d+\.\d+\/2$/.test(address) || /^128\.0\./.test(address)) return false;
+    return true;
+}
+
+// The VLAN an irb/vlan unit routes, and how many of that VLAN's member ports on this device are up. An
+// irb goes down exactly when its VLAN has no live member here, which is design (a VLAN routed on a
+// switch that serves nobody in it), so only an irb whose VLAN DOES have live members is an error.
+function irbVlanTag(ctx, unit) {
+    var key = ctx.ip + '|' + lower(unit.Parent) + '.' + unit.Unit;
+    if (ctx.fleet.irb.unitTag.has(key)) return ctx.fleet.irb.unitTag.get(key);
+    var number = Number(unit.Unit);
+    // The near-universal convention, irb.N routing VLAN tag N, and only where the device has that tag.
+    return asList(ctx.device.Vlans).some(function (vlan) { return vlan && Number(vlan.Tag) === number; }) ? number : null;
+}
+
 function downUnits(ctx) {
-    return inetUnits(ctx).filter(function (unit) {
-        return lower(unit.Admin) === 'up' && lower(unit.Link) === 'down';
-    }).map(function (unit) {
-        return { parent: unit.Parent, unit: unit.Unit, address: unit.LocalAddress };
+    return memoOf(ctx, 'downunits', function () {
+        return inetUnits(ctx).filter(function (unit) {
+            return serviceUnit(unit) && lower(unit.Admin) === 'up' && lower(unit.Link) === 'down';
+        }).map(function (unit) {
+            var out = { parent: unit.Parent, unit: unit.Unit, address: unit.LocalAddress, vlanTag: null, liveMembers: null, severity: 'error' };
+            if (/^(?:irb|vlan)$/i.test(String(unit.Parent))) {
+                var tag = irbVlanTag(ctx, unit);
+                out.vlanTag = tag;
+                if (tag !== null) {
+                    var ports = ctx.facts.vlanMembers.get(tag) || new Set();
+                    var live = 0;
+                    ports.forEach(function (port) {
+                        var row = ctx.facts.rowsByPort.get(port);
+                        if (row && lower(row.Link) === 'up') live += 1;
+                    });
+                    out.liveMembers = live;
+                }
+                out.severity = out.liveMembers ? 'error' : 'info';
+            }
+            return out;
+        });
     });
 }
 
@@ -858,12 +1444,147 @@ function clientsHere(ctx) {
     });
 }
 
-function offScopeClients(ctx) {
+function addressedClientsHere(ctx) {
     return clientsHere(ctx).filter(function (client) {
         var address = String(client.IP);
-        if (!address || address === 'Unknown') return false;
-        return !ctx.fleet.allowedScopes.some(function (scope) { return address.indexOf(scope) === 0; });
-    }).map(function (client) { return { ip: client.IP, mac: client.MAC, vlanTag: client.VLAN_Tag }; });
+        return address && address !== 'Unknown' && !internalOrLinkLocal(address, null);
+    });
+}
+
+function clientVlanTag(ctx, client) {
+    if (client.VLAN_Tag !== null && client.VLAN_Tag !== undefined && isFinite(Number(client.VLAN_Tag))) return Number(client.VLAN_Tag);
+    return tagOfEntry(client.VLAN_Name, vlanTagIndex(ctx.device));
+}
+
+// A client whose address is in none of the prefixes routing its VLAN: a static address from another
+// subnet, or a VLAN leak that put the host in a broadcast domain it was not addressed for. Only VLANs
+// some IRB in the snapshot is known to route are judged.
+function offSubnetClients(ctx) {
+    return memoOf(ctx, 'offsubnet', function () {
+        var judged = 0;
+        var off = [];
+        addressedClientsHere(ctx).forEach(function (client) {
+            var tag = clientVlanTag(ctx, client);
+            var prefixes = tag === null ? null : ctx.fleet.irb.vlanPrefixes.get(tag);
+            if (!prefixes || !prefixes.length) return;
+            judged += 1;
+            if (prefixes.some(function (cidr) { return cidrContains(cidr, String(client.IP)) === true; })) return;
+            off.push({ ip: client.IP, mac: client.MAC, vlanTag: tag, vlanPrefixes: prefixes.slice().sort() });
+        });
+        return { judged: judged, off: off };
+    });
+}
+
+// ---- LLDP identity. A switch that advertises a management address other than the one it was crawled
+// on (me0, an out-of-band network, another irb) lands on the far side as an unscanned neighbour and its
+// link as one-sided. Its hostname or chassis MAC still matches, and that match is the whole diagnosis.
+function identityMatches(entry, device) {
+    if (!entry || !device) return false;
+    var name = shortHostname(device.Hostname);
+    var mac = bridgeMacOf(device);
+    if (mac && entry.MacAddress && String(entry.MacAddress).toUpperCase() === mac) return true;
+    return !!(name && shortHostname(entry.Hostname) === name);
+}
+
+function entriesOnEnd(facts, end) {
+    var out = [];
+    linkPorts(end).forEach(function (port) { out = out.concat(asList(facts.neighborsByPort.get(port))); });
+    return out;
+}
+
+// Either end holding an LLDP entry for the other under an address the other was not crawled on.
+function seenUnderOtherAddress(ctx) {
+    var check = function (facts, end, other) {
+        return entriesOnEnd(facts, end).filter(function (entry) {
+            return String(entry.ManagementIP) !== String(other.DeviceIP) && identityMatches(entry, other);
+        }).map(function (entry) { return { seenOn: end.ip + '|' + end.port, advertised: entry.ManagementIP, hostname: entry.Hostname }; });
+    };
+    return check(ctx.facts, ctx.near, ctx.farDevice).concat(check(ctx.farFacts, ctx.far, ctx.device));
+}
+
+// The scanned device an unscanned neighbour actually is, by hostname or chassis MAC, if any.
+function scannedAs(ctx, terminal) {
+    var byMac = terminal.mac ? ctx.fleet.bridgeMacs.get(String(terminal.mac).toUpperCase()) : null;
+    if (byMac) return byMac;
+    var name = shortHostname(terminal.farHostname);
+    return name && ctx.fleet.hostnames.has(name) ? ctx.fleet.hostnames.get(name) : null;
+}
+
+function terminalNeighbor(ctx, terminal) {
+    var found = null;
+    asList(ctx.facts.neighborsByPort.get(stripUnit(terminal.memberPort || terminal.port))).forEach(function (entry) {
+        if (!found && String(entry.ManagementIP) === String(terminal.farIp)) found = entry;
+    });
+    return found;
+}
+
+function unscannedNeighbours(ctx) {
+    return memoOf(ctx, 'unscanned', function () {
+        return terminalsAt(ctx, 'unscanned').filter(function (terminal) {
+            var caps = neighborCapabilities(terminalNeighbor(ctx, terminal));
+            return caps === null || caps.some(function (cap) { return /^(?:bridge|router)$/i.test(cap); });
+        });
+    });
+}
+
+// ---- dot1x. Held is the quiet period after ANY failed attempt (a wrong password, an unknown BYOD
+// device), so one port in it is ordinary. Most of a switch's active ports failing at once is the
+// pattern a RADIUS server that cannot be reached produces, and that is the fault.
+var DOT1X_FAILING_STATES = ['held', 'connecting', 'failed', 'authenticating', 'aborting'];
+var DOT1X_IDLE_STATES = ['initialize', 'disconnected', 'auto'];
+var DOT1X_OUTAGE_MIN_PORTS = 5;
+var DOT1X_OUTAGE_RATIO = 0.5;
+
+function dot1xPortStates(ctx) {
+    return memoOf(ctx, 'dot1xstates', function () {
+        var active = [];
+        var failing = [];
+        asList(ctx.device.Interfaces).forEach(function (row) {
+            var entries = asList(row && row.Dot1x);
+            if (!entries.length) return;
+            var live = entries.filter(function (e) { return e.MacAddress || DOT1X_IDLE_STATES.indexOf(lower(e.State)) === -1; });
+            if (!live.length) return;
+            active.push(row.Port);
+            var authenticated = live.some(function (e) { return lower(e.State) === 'authenticated'; });
+            if (!authenticated && live.some(function (e) { return DOT1X_FAILING_STATES.indexOf(lower(e.State)) !== -1; })) failing.push(row.Port);
+        });
+        return { active: active, failing: failing };
+    });
+}
+
+function dot1xOutage(ctx) {
+    var states = dot1xPortStates(ctx);
+    var min = ctx.fleet.options.dot1xOutageMinPorts || DOT1X_OUTAGE_MIN_PORTS;
+    return states.failing.length >= min && states.failing.length > DOT1X_OUTAGE_RATIO * states.active.length;
+}
+
+// MACs LEARNED on a dot1x port that is a host port: not an uplink or trunk (with "authenticator
+// interface all" a trunk can carry an Initialize row and hundreds of transit MACs), not an LLDP-MED
+// phone or AP, and not static or persistent entries, which a bypass list or a sticky MAC puts there.
+function unauthenticatedHostPort(ctx) {
+    if (ctx.facts.medPorts.has(ctx.port)) return false;
+    if (neighborsHere(ctx).length > 0) return false;
+    if (asList(ctx.row.BundleMembers).length > 0 || ctx.row.Bundle) return false;
+    var transit = ctx.fleet.transitPorts ? ctx.fleet.transitPorts.get(ctx.ip) : null;
+    return !(transit && transit.has(ctx.port));
+}
+
+// ---- The edge-level VLAN comparison, collapsed per device: with "vlan members all" nearly every
+// distribution-to-access trunk carries VLANs the closet never uses, so one finding per link was a list
+// as long as the closet count. The device lacking the VLANs is the one named, as the per-link rule did.
+function unusedVlanLinks(ctx) {
+    return memoOf(ctx, 'unusedvlans', function () {
+        return asList(ctx.fleet.edgeEndsByIp.get(ctx.ip)).filter(function (end) {
+            if (!end.farFacts.contributes) return false;
+            if (end.facts.sections.indexOf('VLANS') === -1 || end.farFacts.sections.indexOf('VLANS') === -1) return false;
+            return vlansComparable(end) && bothEndsUp(end);
+        }).map(function (end) {
+            var evidence = vlanEvidence(end);
+            evidence.port = end.near.port;
+            return evidence;
+        }).filter(function (link) { return link.unusedHere.length + link.unusedFar.length > 0; })
+            .sort(function (x, y) { return x.port < y.port ? -1 : 1; });
+    });
 }
 
 // ---- The fields R7 and R10 retained and nothing read (Appendix A, audited 2026-09-16).
@@ -884,9 +1605,12 @@ function speedMbps(text) {
     return parseFloat(match[1]) * scale;
 }
 
-// "15.4W", "3.2 W". The PoE table prints watts with the unit attached.
+// "15.4W", "3.2 W", and the bare "15.4" some releases print: the parser's own pattern is [\d.]+W?, so a
+// value with no unit is a value, not an unmeasured field.
 function watts(text) {
-    var match = /(\d+(?:\.\d+)?)\s*W\b/i.exec(text === null || text === undefined ? '' : String(text));
+    if (typeof text === 'number') return isFinite(text) ? text : null;
+    var value = text === null || text === undefined ? '' : String(text);
+    var match = /(\d+(?:\.\d+)?)\s*W\b/i.exec(value) || /^\s*(\d+(?:\.\d+)?)\s*$/.exec(value);
     return match ? parseFloat(match[1]) : null;
 }
 
@@ -949,6 +1673,55 @@ function endsEvidence(ctx, field, name) {
     return { near: near, far: far, confirmation: ctx.edge.confirmation };
 }
 
+// ---- Chassis alarms. Severity is the alarm's own Class, not one value for both. A short ignore list
+// covers standing alarms a healthy EX/QFX fleet carries by design: an uncabled management port, an empty
+// power-supply slot on a single-feed design, licence and "not supported" notices. A Major alarm that has
+// stood for over a week is a known condition rather than news, and is reported one step lower.
+var BENIGN_ALARMS = [
+    /management ethernet.*(?:link )?down/i,
+    /\bPEM \d+ (?:removed|not present|absent)/i,
+    /power supply \d+ (?:removed|not present|absent)/i,
+    /licen[cs]e/i,
+    /not supported/i,
+];
+var STANDING_ALARM_DAYS = 7;
+
+function alarmTimeMs(text) {
+    var ms = Date.parse(text);
+    if (isFinite(ms)) return ms;
+    // "2026-09-01 03:14:07 CEST" - the zone abbreviation defeats Date.parse; read the wall clock as UTC,
+    // which is close enough for "older than a week".
+    var m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(text || ''));
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
+}
+
+function classifiedAlarms(ctx) {
+    return memoOf(ctx, 'alarms', function () {
+        return asList(ctx.device.Alarms).map(function (alarm) {
+            var description = alarm && typeof alarm === 'object' ? alarm.Description : alarm;
+            var cls = alarm && typeof alarm === 'object' ? lower(alarm.Class) : '';
+            var benign = BENIGN_ALARMS.some(function (re) { return re.test(String(description || '')); });
+            var severity = cls === 'major' ? 'error' : cls === 'minor' ? 'warning' : 'warning';
+            var at = alarm && typeof alarm === 'object' ? alarmTimeMs(alarm.Time) : null;
+            var ageDays = at === null || !isFinite(ctx.facts.capturedMs) ? null : (ctx.facts.capturedMs - at) / 86400000;
+            var standing = ageDays !== null && ageDays > STANDING_ALARM_DAYS;
+            if (standing) severity = severity === 'error' ? 'warning' : 'info';
+            return {
+                time: alarm && alarm.Time !== undefined ? alarm.Time : null, 'class': alarm && alarm.Class !== undefined ? alarm.Class : null,
+                description: description === undefined ? null : description, benign: benign,
+                ageDays: ageDays === null ? null : Math.round(ageDays * 10) / 10, severity: severity,
+            };
+        });
+    });
+}
+
+var SEVERITY_RANK = { info: 0, warning: 1, error: 2 };
+function worstSeverity(list, fallback) {
+    var worst = null;
+    list.forEach(function (sev) { if (worst === null || SEVERITY_RANK[sev] > SEVERITY_RANK[worst]) worst = sev; });
+    return worst || fallback;
+}
+
 // ---- Chassis scope (R11). A stack member the switch lists and does not have.
 function stackMembers(ctx) { return asList(ctx.device.StackMembers); }
 
@@ -957,12 +1730,71 @@ function absentMembers(ctx) {
         .map(function (member) { return { fpc: member.FPC, status: member.Status, role: member.Role, serial: member.Serial }; });
 }
 
+// ---- Readers for the reworked L1 rules.
+
+var UNMANAGED_SEGMENT_MIN_MACS = 5;
+
+// The duplex damage an autonegotiation mismatch causes, visible on this port alone.
+function duplexDamage(ctx) {
+    if (lower(ctx.row.Duplex) === 'half-duplex') return true;
+    var partner = ctx.row.DuplexNegotiated;
+    return partner !== null && partner !== undefined && ctx.row.Duplex !== null && ctx.row.Duplex !== undefined
+        && lower(partner) !== lower(ctx.row.Duplex);
+}
+
+// The far end's MTU: its own configured value when it was scanned, the frame size it advertises when not.
+function farMtu(ctx) {
+    var neighbor = switchNeighbor(ctx);
+    var far = farEndOf(ctx, neighbor);
+    if (far && far.facts.contributes && far.facts.sections.indexOf('INTERFACES_EXT') !== -1
+        && typeof far.row.Mtu === 'number' && isFinite(far.row.Mtu)) {
+        return { value: far.row.Mtu, source: 'far-port' };
+    }
+    var advertised = advertisedFrameSize(orgInfo(neighbor, 'Maximum Frame Size'));
+    return { value: advertised, source: advertised === null ? null : 'lldp' };
+}
+
+// "OK" from the partner and "Link OK" from the local resolution are the healthy values; anything else
+// either of them reports is a detected fault. Unmeasured halves are skipped, not read as healthy.
+function remoteFaults(ctx) {
+    var out = [];
+    var partner = ctx.row.RemoteFaultPartner;
+    var local = ctx.row.RemoteFaultLocal;
+    if (partner !== null && partner !== undefined && !/^ok$/i.test(String(partner).trim())) out.push({ side: 'link-partner', value: partner });
+    if (local !== null && local !== undefined && !/^(?:link )?ok$/i.test(String(local).trim())) out.push({ side: 'local-resolution', value: local });
+    return out;
+}
+
+function lagMembers(ctx) {
+    return asList(ctx.row.BundleMembers).map(function (port) {
+        var member = ctx.facts.rowsByPort.get(String(port)) || {};
+        var admin = member.Admin === undefined ? null : member.Admin;
+        return { port: port, link: member.Link === undefined ? null : member.Link, admin: admin, enabled: lower(admin) !== 'down' };
+    });
+}
+
+// The speed a live port is actually running at, and where that came from (switch-link-below-gigabit).
+// In order of authority: the local resolution (a PARSER FOLLOW-UP, absent today), a fixed configured
+// rate, then the link partner's advertised speed. The partner's figure is what it offers rather than what
+// the wire resolved to, so a partner offering less than a gigabit caps the link there, and one offering
+// a gigabit or more is read as the link's speed - a gigabit switch port cannot resolve faster.
+function linkSpeed(ctx) {
+    var resolved = speedMbps(ctx.row.SpeedResolved);
+    if (resolved !== null) return { mbps: resolved, source: 'resolved' };
+    var configured = speedMbps(ctx.row.SpeedConfigured);
+    if (configured !== null) return { mbps: configured, source: 'configured' };
+    var partner = speedMbps(ctx.row.SpeedNegotiated);
+    if (partner !== null) return { mbps: partner, source: 'link-partner' };
+    return { mbps: null, source: null };
+}
+
 var RULES = [
     // --- Negotiation and duplex -------------------------------------------------------------------
     {
         id: 'duplex-half-on-up-link', layer: 'L1', severity: 'warning', scope: 'port',
         title: 'Port is up and running half-duplex',
-        only: live,
+        // An optic prints no Link-mode at all: hardware absence, not a datum the capture lost.
+        only: function (ctx) { return live(ctx) && reports(ctx, 'Duplex'); },
         guard: function (ctx) { return needPort(ctx, 'Duplex'); },
         field: 'Duplex', cmp: 'eqi', value: 'Half-duplex',
     },
@@ -985,16 +1817,18 @@ var RULES = [
     {
         id: 'autoneg-disabled', layer: 'L1', severity: 'info', scope: 'port',
         title: 'Autonegotiation is disabled on a live port',
-        only: live,
+        only: function (ctx) { return live(ctx) && reports(ctx, 'AutoNegotiation'); },
         guard: function (ctx) { return needPort(ctx, 'AutoNegotiation'); },
         field: 'AutoNegotiation', cmp: 'eqi', value: 'Disabled',
         suppressors: ['faces-med-endpoint'],
     },
     {
         // R2's own purpose: the far end's autoneg state without scanning the far end.
+        // A warning on its own: a link that is up and full duplex with autonegotiation forced at one end
+        // works. It is an error when this port also shows the duplex damage the mismatch causes.
         id: 'autoneg-mismatch', layer: 'L1', severity: 'error', scope: 'port',
         title: 'Local autonegotiation state disagrees with what the neighbour advertises',
-        only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx); },
+        only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx) && reports(ctx, 'AutoNegotiation'); },
         guard: function (ctx) {
             var gap = firstGap(needDevice(ctx, 'Neighbors'), needPort(ctx, 'AutoNegotiation'));
             if (gap) return gap;
@@ -1007,38 +1841,47 @@ var RULES = [
             var far = advertisedAutoneg(orgInfo(switchNeighbor(ctx), 'MAC/PHY'));
             return lower(ctx.row.AutoNegotiation) !== lower(far);
         },
+        severityOf: function (ctx) { return duplexDamage(ctx) ? 'error' : 'warning'; },
+        anchor: linkAnchor,
         evidence: function (ctx) {
             var neighbor = switchNeighbor(ctx);
             return {
                 local: ctx.row.AutoNegotiation,
                 advertised: advertisedAutoneg(orgInfo(neighbor, 'MAC/PHY')),
                 farIp: neighbor.ManagementIP, farPort: neighbor.RemotePort,
+                localDevice: ctx.ip, localPort: ctx.port, duplex: ctx.row.Duplex === undefined ? null : ctx.row.Duplex,
+                duplexDamage: duplexDamage(ctx),
             };
         },
     },
     {
-        // G5, which the spec listed as described nowhere. This is where R2's Maximum Frame Size TLV is
-        // compared with something.
-        id: 'mtu-mismatch', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Local MTU disagrees with the frame size the neighbour advertises',
+        // G5, which the spec listed as described nowhere. Warning, not error: a 9216 core trunk against a
+        // 1514 access end is a common design that campus traffic never notices. 1500/1514/1518/1522 are
+        // one payload size counted four ways. When the far end was scanned its configured MTU is read
+        // directly; otherwise R2's Maximum Frame Size TLV is. Reported once per link.
+        id: 'mtu-mismatch', layer: 'L1', severity: 'warning', scope: 'port',
+        title: 'The two ends of a switch link use different MTUs',
         only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx); },
         guard: function (ctx) {
             var gap = firstGap(needDevice(ctx, 'Neighbors'), needPort(ctx, 'Mtu'));
             if (gap) return gap;
-            if (advertisedFrameSize(orgInfo(switchNeighbor(ctx), 'Maximum Frame Size')) === null) {
-                return 'Neighbors[].OrgInfo[Maximum Frame Size]';
-            }
+            if (farMtu(ctx).value === null) return 'Neighbors[].OrgInfo[Maximum Frame Size]';
             return null;
         },
         when: function (ctx) {
-            var far = advertisedFrameSize(orgInfo(switchNeighbor(ctx), 'Maximum Frame Size'));
-            return COMPARATORS.ne(Number(ctx.row.Mtu), far);
+            var here = mtuClass(Number(ctx.row.Mtu));
+            var there = mtuClass(farMtu(ctx).value);
+            if (here === null || there === null) return null;
+            return here !== there;
         },
+        anchor: linkAnchor,
         evidence: function (ctx) {
             var neighbor = switchNeighbor(ctx);
+            var far = farMtu(ctx);
             return {
-                local: ctx.row.Mtu,
+                local: ctx.row.Mtu, far: far.value, farSource: far.source,
                 advertised: advertisedFrameSize(orgInfo(neighbor, 'Maximum Frame Size')),
+                localDevice: ctx.ip, localPort: ctx.port,
                 farIp: neighbor.ManagementIP, farPort: neighbor.RemotePort,
             };
         },
@@ -1053,14 +1896,20 @@ var RULES = [
             // An end that contributed nothing stays a subject so G-NOSCAN is the thing that answers for
             // it; skipping here would let a blank far end read as "no mismatch".
             if (!ctx.facts.contributes || !ctx.farFacts.contributes) return true;
-            return lower(ctx.nearRow && ctx.nearRow.Link) === 'up' && lower(ctx.farRow && ctx.farRow.Link) === 'up';
+            if (lower(ctx.nearRow && ctx.nearRow.Link) !== 'up' || lower(ctx.farRow && ctx.farRow.Link) !== 'up') return false;
+            // Optics print no Link-mode: both ends must report one to be compared at all.
+            return bothEndsReport(ctx, 'Duplex');
         },
         guard: function (ctx) {
             return firstGap(
                 missingOn(ctx.facts.sections, ctx.nearRow, 'Interfaces[].', 'Duplex'),
                 missingOn(ctx.farFacts.sections, ctx.farRow, 'far.Interfaces[].', 'Duplex'));
         },
-        when: function (ctx) { return lower(ctx.nearRow.Duplex) !== lower(ctx.farRow.Duplex); },
+        when: function (ctx) {
+            // A release that prints "Link-mode: Auto" has resolved nothing yet: unmeasured, not a mode.
+            if (lower(ctx.nearRow.Duplex) === 'auto' || lower(ctx.farRow.Duplex) === 'auto') return null;
+            return lower(ctx.nearRow.Duplex) !== lower(ctx.farRow.Duplex);
+        },
         // The half-duplex end is the one an operator has to go and look at.
         anchor: function (ctx) {
             return lower(ctx.nearRow.Duplex) === 'half-duplex' ? ctx.near : ctx.far;
@@ -1075,51 +1924,49 @@ var RULES = [
     },
 
     // --- Error counters and link-level error flags -------------------------------------------------
-    {
+    // Cumulative since boot or clear, so the value alone is history: info. GROWTH since the previous
+    // snapshot inside one counter epoch (no reboot, no clear, no counter going backwards - G-BASELINE)
+    // is the error. The finding's severity says which one it is, and `basis` in the evidence says why.
+    counterRule({
         // R4's own purpose: the one non-zero CRC value in the measured capture sits in a fixed-width
-        // table the error-counter parser structurally could not reach.
-        id: 'crc-align-errors', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'MAC statistics report CRC/Align errors',
-        guard: function (ctx) { return needPortKey(ctx, 'MacStatistics', 'CRC/Align errors'); },
-        read: function (ctx) { return ctx.row.MacStatistics['CRC/Align errors'].Receive; },
-        datum: 'Interfaces[].MacStatistics[CRC/Align errors].Receive',
-        cmp: 'gt', value: 0,
-        suppressors: ['link-not-up', 'recently-rebooted'],
-    },
-    {
-        id: 'input-errors-present', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Input error counter is non-zero',
+        // table the error-counter parser structurally could not reach. Junos EX counts one bad frame as
+        // an input error, a framing error and a CRC/Align error, so the three are ONE finding.
+        id: 'input-errors-present',
+        title: 'Input errors (CRC/align, framing) on this port',
         guard: function (ctx) { return needPortKey(ctx, 'InputErrors', 'Errors'); },
-        read: function (ctx) { return ctx.row.InputErrors.Errors; },
         datum: 'Interfaces[].InputErrors[Errors]',
-        cmp: 'gt', value: 0,
-        suppressors: ['link-not-up', 'recently-rebooted'],
-    },
-    {
-        id: 'output-errors-present', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Output error counter is non-zero',
+        counters: INPUT_ERROR_COUNTERS,
+    }),
+    counterRule({
         // Errors, never Drops: see the note above the table.
+        id: 'output-errors-present',
+        title: 'Output error counter is non-zero',
         guard: function (ctx) { return needPortKey(ctx, 'OutputErrors', 'Errors'); },
-        read: function (ctx) { return ctx.row.OutputErrors.Errors; },
         datum: 'Interfaces[].OutputErrors[Errors]',
-        cmp: 'gt', value: 0,
-        suppressors: ['link-not-up', 'recently-rebooted'],
-    },
+        counters: OUTPUT_ERROR_COUNTERS,
+    }),
     {
-        id: 'framing-errors-present', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'Framing error counter is non-zero',
-        guard: function (ctx) { return needPortKey(ctx, 'InputErrors', 'Framing errors'); },
-        read: function (ctx) { return ctx.row.InputErrors['Framing errors']; },
-        datum: 'Interfaces[].InputErrors[Framing errors]',
-        cmp: 'gt', value: 0,
-        suppressors: ['link-not-up', 'recently-rebooted'],
-    },
-    {
+        // The DETECTED remote fault, from the autonegotiation exchange: "Link partner: ... Remote fault:
+        // OK" and "Local resolution: ... Remote fault: Link OK". The Link-level line's "Remote fault:
+        // Online" this used to read is the CONFIGURED option, not a detection. The worker does not
+        // store the detected pair yet (PARSER FOLLOW-UP), so until it does every copper port with a
+        // partner stanza reports NOT_EVALUATED here rather than a clean bill it never measured.
         id: 'remote-fault', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Link-level remote fault reported',
-        only: live,
-        guard: function (ctx) { return needPort(ctx, 'RemoteFault'); },
-        field: 'RemoteFault', cmp: 'nei', value: 'Online',
+        title: 'The link partner or the local resolution reports a remote fault',
+        only: function (ctx) { return live(ctx) && reports(ctx, 'DuplexNegotiated'); },
+        guard: function (ctx) {
+            if (!hasSection(ctx, 'INTERFACES_EXT')) return 'section:INTERFACES_EXT';
+            var partner = ctx.row.RemoteFaultPartner;
+            var local = ctx.row.RemoteFaultLocal;
+            var none = (partner === null || partner === undefined) && (local === null || local === undefined);
+            return none ? 'Interfaces[].RemoteFaultPartner' : null;
+        },
+        when: function (ctx) { return remoteFaults(ctx).length > 0; },
+        datum: 'Interfaces[].RemoteFaultPartner',
+        evidence: function (ctx) {
+            return { partner: ctx.row.RemoteFaultPartner === undefined ? null : ctx.row.RemoteFaultPartner,
+                local: ctx.row.RemoteFaultLocal === undefined ? null : ctx.row.RemoteFaultLocal, faults: remoteFaults(ctx) };
+        },
     },
     {
         // Section 3.4's third trap, the one revision 1 got backwards: LINK on a port reporting up is a
@@ -1133,39 +1980,50 @@ var RULES = [
     {
         id: 'bpdu-error', layer: 'L1', severity: 'error', scope: 'port',
         title: 'BPDU error on the link-level line',
+        // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
+        // DOWN, and that port is exactly what this rule exists to find.
+        only: adminUp,
         guard: function (ctx) { return needPort(ctx, 'BpduError'); },
         field: 'BpduError', cmp: 'nei', value: 'None',
-        suppressors: ['link-not-up'],
     },
     {
         id: 'loop-detect-pdu-error', layer: 'L1', severity: 'error', scope: 'port',
         title: 'Loop-detect PDU error on the link-level line',
+        // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
+        // DOWN, and that port is exactly what this rule exists to find.
+        only: adminUp,
         guard: function (ctx) { return needPort(ctx, 'LoopDetectPduError'); },
         field: 'LoopDetectPduError', cmp: 'nei', value: 'None',
-        suppressors: ['link-not-up'],
     },
     {
         id: 'ethernet-switching-error', layer: 'L1', severity: 'error', scope: 'port',
         title: 'Ethernet-switching error on the link-level line',
+        // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
+        // DOWN, and that port is exactly what this rule exists to find.
+        only: adminUp,
         guard: function (ctx) { return needPort(ctx, 'EthernetSwitchingError'); },
         field: 'EthernetSwitchingError', cmp: 'nei', value: 'None',
-        suppressors: ['link-not-up'],
     },
     {
         id: 'mac-rewrite-error', layer: 'L1', severity: 'warning', scope: 'port',
         title: 'MAC-rewrite error on the link-level line',
+        // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
+        // DOWN, and that port is exactly what this rule exists to find.
+        only: adminUp,
         guard: function (ctx) { return needPort(ctx, 'MacRewriteError'); },
         field: 'MacRewriteError', cmp: 'nei', value: 'None',
-        suppressors: ['link-not-up'],
     },
 
     // --- Stability ---------------------------------------------------------------------------------
     {
         // C5's reason for keeping the state separate: "Never" is the healthy case and an undecodable
         // duration is a parser gap, and both used to read as the same null.
-        id: 'port-flapped-recently', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'Port last changed state within the hour',
-        only: live,
+        // Switch-to-switch ports only. On a host port a docking laptop, a sleeping PC renegotiating for
+        // wake-on-LAN or a rebooting phone is "flapped within the hour" all day long; on a link between
+        // switches the same flap moved every user behind it.
+        id: 'port-flapped-recently', layer: 'L1', severity: 'warning', scope: 'port', usesGraph: true,
+        title: 'A switch-to-switch link last changed state within the hour',
+        only: function (ctx) { return live(ctx) && infrastructurePort(ctx); },
         guard: function (ctx) {
             return firstGap(needPort(ctx, 'LastFlappedState'),
                 lower(ctx.row.LastFlappedState) === 'never' ? null : needPort(ctx, 'LastFlappedSeconds'));
@@ -1181,8 +2039,10 @@ var RULES = [
     {
         // Section 5.3: an aggregate reporting fewer members than it has is exactly the capacity loss
         // worth noticing, and the bundle keeps the whole member list whether or not a member advertises.
+        // A member that is administratively disabled is a spare, not a loss. While the bundle is up the
+        // loss is capacity (warning); a bundle down, or with no member up, is an outage (error).
         id: 'lag-member-down', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Aggregate has a member whose link is down',
+        title: 'Aggregate has an enabled member whose link is down',
         only: function (ctx) { return asList(ctx.row.BundleMembers).length > 0; },
         guard: function (ctx) {
             var gap = needPort(ctx, 'BundleMembers');
@@ -1196,19 +2056,13 @@ var RULES = [
             });
             return unseen;
         },
-        when: function (ctx) {
-            return asList(ctx.row.BundleMembers).some(function (port) {
-                return lower(ctx.facts.rowsByPort.get(String(port)).Link) !== 'up';
-            });
+        when: function (ctx) { return lagMembers(ctx).some(function (m) { return m.enabled && lower(m.link) !== 'up'; }); },
+        severityOf: function (ctx) {
+            var anyUp = lagMembers(ctx).some(function (m) { return lower(m.link) === 'up'; });
+            var bundleDown = ctx.row.Link !== null && ctx.row.Link !== undefined && lower(ctx.row.Link) !== 'up';
+            return anyUp && !bundleDown ? 'warning' : 'error';
         },
-        evidence: function (ctx) {
-            return {
-                members: asList(ctx.row.BundleMembers).map(function (port) {
-                    var member = ctx.facts.rowsByPort.get(String(port));
-                    return { port: port, link: member.Link, admin: member.Admin };
-                }),
-            };
-        },
+        evidence: function (ctx) { return { bundleLink: ctx.row.Link === undefined ? null : ctx.row.Link, members: lagMembers(ctx) }; },
     },
 
     // --- Power and access control ------------------------------------------------------------------
@@ -1241,7 +2095,9 @@ var RULES = [
     },
     {
         // R6 exists because the MAC-keyed parse could not represent a port with nothing authenticated.
-        id: 'dot1x-held', layer: 'L1', severity: 'error', scope: 'port',
+        // Info: Held is the quiet period after ANY failed attempt - a wrong password, an unknown BYOD
+        // device - so one port in it is routine. dot1x-authentication-outage is the fault form.
+        id: 'dot1x-held', layer: 'L1', severity: 'info', scope: 'port',
         title: 'A supplicant on this port is in the Held state',
         only: dot1xConfigured,
         guard: function (ctx) { return needPort(ctx, 'Dot1x'); },
@@ -1252,35 +2108,53 @@ var RULES = [
         evidence: function (ctx) { return { supplicants: asList(ctx.row.Dot1x) }; },
     },
     {
-        id: 'dot1x-auth-failed', layer: 'L1', severity: 'error', scope: 'port',
+        // The parser's state vocabulary has no Force-Unauthorized (that is a port-control MODE, not a
+        // supplicant state), so the branch that matched it only ever fired on the fixture and is gone.
+        id: 'dot1x-auth-failed', layer: 'L1', severity: 'info', scope: 'port',
         title: 'A supplicant on this port failed authentication',
         only: dot1xConfigured,
         guard: function (ctx) { return needPort(ctx, 'Dot1x'); },
         when: function (ctx) {
-            return asList(ctx.row.Dot1x).some(function (entry) {
-                return ['failed', 'force-unauthorized'].indexOf(lower(entry.State)) !== -1;
-            });
+            return asList(ctx.row.Dot1x).some(function (entry) { return lower(entry.State) === 'failed'; });
         },
         datum: 'Interfaces[].Dot1x[].State',
         evidence: function (ctx) { return { supplicants: asList(ctx.row.Dot1x) }; },
     },
     {
-        // Traffic is being learned on a port where dot1x is configured and nobody authenticated. An
-        // Initialize row with no MAC-table entry behind it is a quiet port, not this.
-        id: 'dot1x-unauthenticated-traffic', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'MACs are learned on a dot1x port with nothing authenticated',
-        only: function (ctx) { return live(ctx) && dot1xConfigured(ctx); },
+        // Most of a switch's active dot1x ports failing or held at once: the authentication server is
+        // unreachable (or rejecting everything), which no single port's Held state says on its own.
+        id: 'dot1x-authentication-outage', layer: 'L1', severity: 'error', scope: 'device',
+        title: 'Most active dot1x ports on this switch are failing authentication',
+        only: function (ctx) { return !hasSection(ctx, 'DOT1X') || dot1xPortStates(ctx).active.length > 0; },
+        guard: function (ctx) { return hasSection(ctx, 'DOT1X') ? null : 'section:DOT1X'; },
+        when: function (ctx) { return dot1xOutage(ctx); },
+        datum: 'Interfaces[].Dot1x[].State',
+        evidence: function (ctx) {
+            var states = dot1xPortStates(ctx);
+            return {
+                failingPorts: states.failing.length, activePorts: states.active.length,
+                ports: states.failing.slice(0, 48), threshold: { minPorts: ctx.fleet.options.dot1xOutageMinPorts || DOT1X_OUTAGE_MIN_PORTS, ratio: DOT1X_OUTAGE_RATIO },
+            };
+        },
+    },
+    {
+        // Traffic is being LEARNED on a host port where dot1x is configured and nobody authenticated.
+        // An Initialize row with no MAC-table entry behind it is a quiet port, not this; an uplink, a
+        // phone or AP port, and static or persistent entries are not subjects (see the reader).
+        id: 'dot1x-unauthenticated-traffic', layer: 'L1', severity: 'warning', scope: 'port', usesGraph: true,
+        title: 'MACs are learned on a dot1x host port with nothing authenticated',
+        only: function (ctx) { return live(ctx) && dot1xConfigured(ctx) && unauthenticatedHostPort(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'Dot1x'), needDevice(ctx, 'MacTable')); },
         when: function (ctx) {
             var authenticated = asList(ctx.row.Dot1x).some(function (entry) { return lower(entry.State) === 'authenticated'; });
-            var learned = ctx.facts.macsByPort.get(ctx.port);
+            var learned = ctx.facts.learnedByPort.get(ctx.port);
             return !authenticated && !!learned && learned.size > 0;
         },
         datum: 'Interfaces[].Dot1x[].State',
         evidence: function (ctx) {
             return {
                 states: asList(ctx.row.Dot1x).map(function (entry) { return entry.State; }),
-                learned: (ctx.facts.macsByPort.get(ctx.port) || new Set()).size,
+                learned: (ctx.facts.learnedByPort.get(ctx.port) || new Set()).size,
             };
         },
     },
@@ -1351,20 +2225,33 @@ var RULES = [
         evidence: function (ctx) { return { local: ctx.row.Duplex, linkPartner: ctx.row.DuplexNegotiated }; },
     },
     {
-        // A wire between two switches whose partner signals 10 or 100 Mbps. On an access port that is a
-        // printer; between switches it is two working pairs out of four. Scoped to switch neighbours for
-        // that reason, and not compared with SpeedConfigured: "Auto" is not a rate, and a fixed rate the
-        // partner does not match is a link that never comes up, so that comparison has no live subject.
+        // A wire between two switches running at 10 or 100 Mbps: on an access port that is a printer;
+        // between switches it is two working pairs out of four. What is compared is the RESOLVED speed:
+        // "Local resolution ... Local link Speed" (SpeedResolved, a PARSER FOLLOW-UP), or the configured
+        // rate when the port is forced. "Link partner Speed" is only what the partner advertised, so it
+        // can prove a slow link (resolution never exceeds it) but cannot prove a fast one - a 4-pair to
+        // 2-pair downshift advertises 1000 and resolves 100 - and a fast advertisement with nothing else
+        // known is NOT_EVALUATED rather than a pass.
         id: 'switch-link-below-gigabit', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'A link between switches negotiated below 1 Gbps',
-        only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx) && reports(ctx, 'SpeedNegotiated'); },
-        guard: function (ctx) { return firstGap(needDevice(ctx, 'Neighbors'), needPort(ctx, 'SpeedNegotiated')); },
-        read: function (ctx) { return speedMbps(ctx.row.SpeedNegotiated); },
-        datum: 'Interfaces[].SpeedNegotiated',
+        title: 'A link between switches is running below 1 Gbps',
+        only: function (ctx) {
+            // An aggregate's speed is its members' sum; the members are the wires, and each is a subject.
+            if (!live(ctx) || !switchNeighbor(ctx) || asList(ctx.row.BundleMembers).length > 0) return false;
+            return reports(ctx, 'SpeedResolved') || reports(ctx, 'SpeedNegotiated') || speedMbps(ctx.row.SpeedConfigured) !== null;
+        },
+        guard: function (ctx) {
+            return firstGap(needDevice(ctx, 'Neighbors'), hasSection(ctx, 'INTERFACES_EXT') ? null : 'section:INTERFACES_EXT');
+        },
+        read: function (ctx) { return linkSpeed(ctx).mbps; },
+        datum: 'Interfaces[].SpeedResolved',
         cmp: 'lt', value: 1000,
+        anchor: linkAnchor,
         evidence: function (ctx) {
             var neighbor = switchNeighbor(ctx);
+            var speed = linkSpeed(ctx);
             return {
+                mbps: speed.mbps, source: speed.source,
+                resolved: ctx.row.SpeedResolved === undefined ? null : ctx.row.SpeedResolved,
                 linkPartner: ctx.row.SpeedNegotiated, configured: ctx.row.SpeedConfigured,
                 farIp: neighbor.ManagementIP, farPort: neighbor.RemotePort,
             };
@@ -1396,41 +2283,51 @@ var RULES = [
     },
     {
         // R4's other two tables. Seconds in which the PCS saw bit errors or errored blocks: the optic or
-        // the fibre, before any frame is formed.
+        // the fibre, before any frame is formed. Every link bring-up and every far-end reboot adds some,
+        // so on a long-lived fleet most uplinks are non-zero: cumulative is info, growth is the error.
         id: 'pcs-errors-present', layer: 'L1', severity: 'error', scope: 'port',
         title: 'PCS statistics report errored seconds',
         only: function (ctx) { return reportsTable(ctx, 'PcsStatistics'); },
         guard: function (ctx) { return needPort(ctx, 'PcsStatistics'); },
-        read: function (ctx) { return worstStatistic(ctx.row.PcsStatistics, 'Seconds'); },
+        when: function (ctx) {
+            var worst = worstStatistic(ctx.row.PcsStatistics, 'Seconds');
+            return COMPARATORS.gt(worst, 0);
+        },
+        severityOf: function (ctx) { return counterReading(ctx, 'pcs', pcsCounters(ctx.row)).basis === 'increased' ? 'error' : 'info'; },
         datum: 'Interfaces[].PcsStatistics[].Seconds',
-        cmp: 'gt', value: 0,
-        evidence: function (ctx) { return { pcs: ctx.row.PcsStatistics, media: ctx.row.MediaType }; },
-        suppressors: ['link-not-up', 'recently-rebooted'],
+        evidence: function (ctx) {
+            var reading = counterReading(ctx, 'pcs', pcsCounters(ctx.row));
+            return {
+                pcs: ctx.row.PcsStatistics, media: ctx.row.MediaType, previous: reading.previous,
+                delta: reading.delta, increased: reading.increased, basis: reading.basis,
+            };
+        },
+        suppressors: ['link-not-up'],
     },
-    {
+    counterRule({
         // UNCORRECTED only. Corrected errors are forward error correction doing its job, and a rule
         // reading them would flag every healthy 25G and 100G link in the estate - the Drops trap again.
-        id: 'fec-uncorrected-errors', layer: 'L1', severity: 'error', scope: 'port',
+        id: 'fec-uncorrected-errors',
         title: 'FEC reports errors it could not correct',
         only: function (ctx) { return reportsTable(ctx, 'FecStatistics'); },
         guard: function (ctx) { return needPortKey(ctx, 'FecStatistics', 'FEC Uncorrected Errors'); },
-        read: function (ctx) { return ctx.row.FecStatistics['FEC Uncorrected Errors'].Errors; },
         datum: 'Interfaces[].FecStatistics[FEC Uncorrected Errors].Errors',
-        cmp: 'gt', value: 0,
-        suppressors: ['link-not-up', 'recently-rebooted'],
-    },
+        counters: FEC_COUNTERS,
+    }),
     {
         // R7's detail columns. A device drawing all the port will give it is the one a brown-out or a
         // budget cut drops first. Class, priority and pair mode ride along as evidence: none of them
         // is a condition on its own without the chassis power budget, which the crawl does not collect.
-        id: 'poe-draw-at-limit', layer: 'L1', severity: 'warning', scope: 'port',
+        // Info: with LLDP power negotiation the maximum IS the device's own request, and an AP drawing
+        // right at it is normal. Kept visible because it is the port a budget cut drops first.
+        id: 'poe-draw-at-limit', layer: 'L1', severity: 'info', scope: 'port',
         title: 'A powered device is drawing the port\'s full PoE allocation',
         only: function (ctx) { return poeCapable(ctx) && poeOn(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'PoePowerConsumption'), needPort(ctx, 'PoeMaxPower')); },
         when: function (ctx) {
             var limit = watts(ctx.row.PoeMaxPower);
             var positive = COMPARATORS.gt(limit, 0);
-            var reached = COMPARATORS.gte(watts(ctx.row.PoePowerConsumption), limit);
+            var reached = COMPARATORS.gte(watts(ctx.row.PoePowerConsumption), typeof limit === 'number' ? limit - 0.1 : limit);
             if (positive === null || reached === null) return null;
             return positive && reached;
         },
@@ -1468,12 +2365,23 @@ var RULES = [
     {
         // Three views already display these; nothing evaluated them. The section guard is the point:
         // an empty list is a healthy chassis only once "show chassis alarms" has answered.
-        id: 'chassis-alarm-active', layer: 'L1', severity: 'warning', scope: 'device',
+        // Severity is the alarm's Class (Major error, Minor warning), a week-old standing alarm one step
+        // lower, and the known-benign ones (BENIGN_ALARMS) do not count at all.
+        id: 'chassis-alarm-active', layer: 'L1', severity: 'error', scope: 'device',
         title: 'The chassis is reporting an active alarm',
         guard: function (ctx) { return needDevice(ctx, 'Alarms'); },
-        when: function (ctx) { return asList(ctx.device.Alarms).length > 0; },
+        when: function (ctx) { return classifiedAlarms(ctx).some(function (alarm) { return !alarm.benign; }); },
+        severityOf: function (ctx) {
+            return worstSeverity(classifiedAlarms(ctx).filter(function (a) { return !a.benign; }).map(function (a) { return a.severity; }), 'warning');
+        },
         datum: 'Device.Alarms',
-        evidence: function (ctx) { return { alarms: asList(ctx.device.Alarms) }; },
+        evidence: function (ctx) {
+            var all = classifiedAlarms(ctx);
+            return {
+                alarms: all.filter(function (a) { return !a.benign; }),
+                ignored: all.filter(function (a) { return a.benign; }),
+            };
+        },
     },
     {
         // R11. A member the virtual chassis lists and does not have: a stack running on fewer boxes
@@ -1498,11 +2406,18 @@ var RULES = [
     {
         // F9. A port mid-transition is neither forwarding nor blocking, and a path computer reading only
         // FWD and BLK has no answer for it. Reported per port, naming the scope it is unconverged in.
-        id: 'stp-port-not-converged', layer: 'L2', severity: 'warning', scope: 'port',
+        // A host port someone just plugged into spends about 30 s in LRN when it is not an edge port, so
+        // a port that came up under a minute ago is not a subject, and a host port is info.
+        id: 'stp-port-not-converged', layer: 'L2', severity: 'warning', scope: 'port', usesGraph: true,
         title: 'A spanning-tree port is still learning or listening',
-        only: function (ctx) { return hasStpRow(ctx); },
+        only: function (ctx) {
+            if (!hasStpRow(ctx)) return false;
+            var since = ctx.row.LastFlappedSeconds;
+            return !(typeof since === 'number' && since < 60);
+        },
         guard: function (ctx) { return needPort(ctx, 'StpDetail'); },
         when: function (ctx) { return unconvergedScopes(ctx).length > 0; },
+        severityOf: function (ctx) { return infrastructurePort(ctx) ? 'warning' : 'info'; },
         datum: 'Interfaces[].StpDetail[].State',
         evidence: function (ctx) { return { scopes: unconvergedScopes(ctx) }; },
     },
@@ -1510,19 +2425,28 @@ var RULES = [
         // F1/F4. One MAC learned as a LOCATION on two devices: a loop, a spoof, or a host that moved
         // between two captures. Sightings on transit ports are excluded upstream - every client in the
         // fleet is visible on its uplink, and counting those would report the whole estate as duplicated.
-        id: 'duplicate-mac-across-devices', layer: 'L2', severity: 'error', scope: 'port',
+        //
+        // A warning: the crawl is not atomic, and a host roaming during it reads the same. Only learned
+        // (not static) entries in the same VLAN, on host ports at both places (no LLDP-MED endpoint, no
+        // crowd of MACs), and not a MAC that is shared by design (VRRP, HSRP, NLB). With a previous
+        // snapshot supplied it must have been duplicated there too, or it is suppressed as transient.
+        // One finding per pair, on the lower of the two locations.
+        id: 'duplicate-mac-across-devices', layer: 'L2', severity: 'warning', scope: 'port',
         title: 'A MAC is learned on access ports of two different switches',
-        only: function (ctx) { return learnedHere(ctx).length > 0; },
+        only: function (ctx) { return learnedHere(ctx).length > 0 && hostLocation(ctx.fleet, ctx.ip, ctx.port); },
         guard: function (ctx) { return needDevice(ctx, 'MacTable'); },
         when: function (ctx) { return duplicatedMacs(ctx).length > 0; },
+        anchor: duplicateMacAnchor,
         datum: 'Device.MacTable[].MacAddress',
         evidence: function (ctx) {
             return {
                 macs: duplicatedMacs(ctx).map(function (entry) {
-                    return { mac: entry.mac, alsoOn: entry.elsewhere };
+                    return { mac: entry.mac, alsoOn: entry.elsewhere, persisted: entry.persisted };
                 }),
+                seenFrom: { ip: ctx.ip, port: ctx.port },
             };
         },
+        suppressors: ['not-persistent'],
     },
     {
         // A MAC learned in a VLAN the port is not a member of. The switch answers both questions and
@@ -1540,7 +2464,8 @@ var RULES = [
     {
         // F14. Two ports facing one address-less bridge are a shared segment, and chaining them would
         // invent a link across a device that is not in the snapshot. Reported, never traversed.
-        id: 'shared-segment-not-a-link', layer: 'L2', severity: 'warning', scope: 'port', usesGraph: true,
+        // Info: a dual-homed server (bonded NICs, an lldpd advertising Bridge) looks exactly like this.
+        id: 'shared-segment-not-a-link', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
         title: 'This port shares a segment with another through an unmanaged bridge',
         only: function (ctx) { return ctx.fleet.segmentEnds.has(ctx.ip + '|' + ctx.port); },
         guard: function (ctx) { return needDevice(ctx, 'Neighbors'); },
@@ -1554,7 +2479,9 @@ var RULES = [
     {
         // R5/F6. A bridge that advertises Bridge or Router capability and no management address is a
         // switch nothing can scan. One end only - two ends of the same bridge are the segment above.
-        id: 'bridge-without-management-address', layer: 'L2', severity: 'warning', scope: 'port', usesGraph: true,
+        // Info: a coverage gap, not user impact - and the parser reads IPv4 management addresses only, so
+        // an IPv6-only switch lands here too.
+        id: 'bridge-without-management-address', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
         title: 'The neighbour here is a bridge with no management address',
         only: function (ctx) {
             return terminalsAt(ctx, 'addressless-bridge').length > 0
@@ -1571,9 +2498,14 @@ var RULES = [
     {
         // Section 5.3's fourth fleet edge: several client MACs behind a port with no LLDP neighbour and
         // no MED endpoint. Something is bridging there that nobody has recorded.
-        id: 'unmanaged-segment-inferred', layer: 'L2', severity: 'warning', scope: 'port', usesGraph: true,
+        // Info, and five MACs rather than the graph's three: a PC with a couple of VMs, or a dock's NIC
+        // beside the laptop's, reaches three on its own.
+        id: 'unmanaged-segment-inferred', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
         title: 'Several MACs sit behind a port with no neighbour of any kind',
-        only: function (ctx) { return terminalsAt(ctx, 'inferred-segment').length > 0; },
+        only: function (ctx) {
+            var min = ctx.fleet.options.unmanagedSegmentMinMacs || UNMANAGED_SEGMENT_MIN_MACS;
+            return terminalsAt(ctx, 'inferred-segment').some(function (t) { return t.macCount >= min; });
+        },
         guard: function (ctx) { return firstGap(needDevice(ctx, 'MacTable'), needDevice(ctx, 'Neighbors')); },
         when: function () { return true; },
         datum: 'Device.MacTable[].MacAddress',
@@ -1585,14 +2517,19 @@ var RULES = [
     {
         // A neighbour that named a management address no device in the snapshot carries. Not a device
         // fault - a coverage gap, and the reason a path stops at F8 rather than crossing.
+        // A neighbour whose hostname or chassis MAC matches a device that WAS scanned (under another
+        // address) is not a coverage gap, so it passes. With capabilities stored, only a Bridge or
+        // Router neighbour is a subject at all.
         id: 'neighbour-never-scanned', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
         title: 'The neighbour on this port is not in the snapshot',
-        only: function (ctx) { return terminalsAt(ctx, 'unscanned').length > 0; },
+        only: function (ctx) { return unscannedNeighbours(ctx).length > 0; },
         guard: function (ctx) { return needDevice(ctx, 'Neighbors'); },
-        when: function () { return true; },
+        when: function (ctx) {
+            return unscannedNeighbours(ctx).some(function (terminal) { return scannedAs(ctx, terminal) === null; });
+        },
         datum: 'Neighbors[].ManagementIP',
         evidence: function (ctx) {
-            var here = terminalsAt(ctx, 'unscanned')[0];
+            var here = unscannedNeighbours(ctx).filter(function (t) { return scannedAs(ctx, t) === null; })[0];
             return { farIp: here.farIp, farHostname: here.farHostname, scopesKnown: here.scopesKnown };
         },
     },
@@ -1615,18 +2552,15 @@ var RULES = [
     {
         // The other half of the split: VLANs on one end of a trunk that this end has no use for, or that
         // the far end trunks here and uses nowhere else. Nothing is stranded - this is what pruning and
-        // `vlan members all` look like - so it is info, kept visible without marking the switch red.
-        id: 'trunk-carries-unused-vlans', layer: 'L2', severity: 'info', scope: 'edge',
-        title: 'The far end trunks VLANs across this link that are not used on both sides',
-        only: function (ctx) { return vlansComparable(ctx) && bothEndsUp(ctx); },
-        guard: function (ctx) { return firstGap(needPort(ctx, 'Vlans'), needFarPort(ctx, 'Vlans')); },
-        when: function (ctx) {
-            var split = vlanSplit(ctx);
-            return split.unusedHere.length + split.unusedFar.length > 0;
-        },
-        anchor: function (ctx) { return { ip: ctx.near.ip, port: ctx.near.port }; },
+        // `vlan members all` look like - so it is info, and ONE finding per device listing its links:
+        // per link it was as long as the closet count on every distribution switch.
+        id: 'trunk-carries-unused-vlans', layer: 'L2', severity: 'info', scope: 'device', usesGraph: true,
+        title: 'Trunks on this switch carry VLANs that are not used on both sides',
+        only: function (ctx) { return asList(ctx.fleet.edgeEndsByIp.get(ctx.ip)).length > 0; },
+        guard: function (ctx) { return hasSection(ctx, 'VLANS') ? null : 'section:VLANS'; },
+        when: function (ctx) { return unusedVlanLinks(ctx).length > 0; },
         datum: 'Interfaces[].Vlans',
-        evidence: vlanEvidence,
+        evidence: function (ctx) { var links = unusedVlanLinks(ctx); return { linkCount: links.length, links: links.slice(0, 64) }; },
     },
     {
         // Section 6.3. Within a converged instance exactly one end of a link is designated; two ends
@@ -1669,11 +2603,18 @@ var RULES = [
         // their scope keys cannot match, and listing every per-VLAN instance as "missing" would describe
         // a design difference as dozens of drifts. Interoperation between them is defined but lossy -
         // VSTP and MSTP fall back to the common instance at the boundary - so it is worth a look.
+        //
+        // Info: VSTP or MSTP at the core with RSTP at the access is a supported Junos interop design.
+        // A warning only when one end runs no spanning tree at all.
         id: 'stp-protocol-differs', layer: 'L2', severity: 'warning', scope: 'edge',
         title: 'The two ends of this link run different spanning-tree protocols',
         only: function (ctx) { return stpBothReport(ctx) && bothEndsUp(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'StpDetail'), needFarPort(ctx, 'StpDetail')); },
         when: function (ctx) { return protocolDifference(ctx) !== null; },
+        severityOf: function (ctx) {
+            var differ = protocolDifference(ctx) || { here: [], far: [] };
+            return differ.here.indexOf('none') !== -1 || differ.far.indexOf('none') !== -1 ? 'warning' : 'info';
+        },
         anchor: function (ctx) { return lowestEnd(ctx); },
         datum: 'Interfaces[].StpDetail',
         evidence: function (ctx) {
@@ -1703,11 +2644,18 @@ var RULES = [
                 taggingGap(ctx.near, ''), taggingGap(ctx.far, 'far.'));
         },
         when: function (ctx) { return nativeVlanMismatch(ctx) !== null; },
+        severityOf: function (ctx) { return (nativeVlanMismatch(ctx) || {}).oneEnded ? 'warning' : 'error'; },
         anchor: function (ctx) { return lowestEnd(ctx); },
         datum: 'Interfaces[].Vlans[].Tagged',
         evidence: function (ctx) {
             var mismatch = nativeVlanMismatch(ctx) || {};
-            return { here: mismatch.here, far: mismatch.far, farPort: ctx.far.port, farIp: ctx.far.ip };
+            // Named from the anchor's side, whichever end the engine reached first.
+            var nearIsAnchor = lowestEnd(ctx).ip === ctx.near.ip && lowestEnd(ctx).port === ctx.near.port;
+            return {
+                here: nearIsAnchor ? mismatch.here : mismatch.far, far: nearIsAnchor ? mismatch.far : mismatch.here,
+                oneEnded: !!mismatch.oneEnded,
+                farPort: nearIsAnchor ? ctx.far.port : ctx.near.port, farIp: nearIsAnchor ? ctx.far.ip : ctx.near.ip,
+            };
         },
     },
     {
@@ -1720,19 +2668,27 @@ var RULES = [
         // so a truncated switch whose peer stopped seeing it is a real one-sided link. G-NOSCAN answers
         // for an end that contributed nothing and the guards answer for a missing section; a filter on
         // ScanStatus would only turn those answers back into silence.
+        // Before concluding, the far port's own entries are matched by hostname and chassis MAC: a
+        // switch advertising a management address other than the one it was crawled on is one-sided
+        // only in address, and that is info naming the address it does advertise.
         guard: function (ctx) { return firstGap(needDevice(ctx, 'Neighbors'), needFarDevice(ctx, 'Neighbors')); },
         when: function (ctx) { return ctx.edge.reciprocal === false; },
+        severityOf: function (ctx) { return seenUnderOtherAddress(ctx).length ? 'info' : 'warning'; },
         anchor: function (ctx) { return lowestEnd(ctx); },
         datum: 'Neighbors[].ManagementIP',
-        evidence: function (ctx) { return { confirmation: ctx.edge.confirmation }; },
+        evidence: function (ctx) {
+            var other = seenUnderOtherAddress(ctx);
+            return { confirmation: ctx.edge.confirmation, managementAddressDiffers: other.length > 0, seenAs: other };
+        },
     },
 
     {
         // G4. A scope that reconverged in the last few minutes explains "why is this broken NOW" better
-        // than which bridge is root. Device-scope because the bridge view is per bridge, not per port;
-        // the ports are joined on in the evidence. Reads a section 4.3 command, UNVERIFIED (4.3.1).
+        // than which bridge is root. Info: a topology change floods the whole tree, and with non-edge
+        // access ports every user plug-in sends one, so whole domains match at once. With a previous
+        // snapshot the change COUNT gives a rate, and a sustained rate is the warning.
         id: 'stp-topology-change-recent', layer: 'L2', severity: 'warning', scope: 'device',
-        title: 'A spanning-tree instance reconverged in the last few minutes',
+        title: 'A spanning-tree instance reconverged recently or keeps reconverging',
         only: function (ctx) { return !hasSection(ctx, 'STP_BRIDGE') || bridgeStanzas(ctx).length > 0; },
         guard: function (ctx) {
             var gap = needDevice(ctx, 'StpBridge');
@@ -1744,11 +2700,28 @@ var RULES = [
             // ago" (section 2.5) - so a bridge view with no age at all is NOT_EVALUATED, not clean.
             return measured ? null : 'Device.StpBridge[].TimeSinceLastChangeSeconds';
         },
-        when: function (ctx) { return recentTopologyChanges(ctx).length > 0; },
+        when: function (ctx) { return recentTopologyChanges(ctx).length > 0 || churningScopes(ctx).length > 0; },
+        severityOf: function (ctx) { return churningScopes(ctx).length ? 'warning' : 'info'; },
         datum: 'Device.StpBridge[].TimeSinceLastChangeSeconds',
         evidence: function (ctx) {
-            return { withinSeconds: RECENT_TOPOLOGY_CHANGE_SECONDS, scopes: recentTopologyChanges(ctx) };
+            return {
+                withinSeconds: RECENT_TOPOLOGY_CHANGE_SECONDS, scopes: recentTopologyChanges(ctx),
+                rates: topologyChangeRates(ctx), warnPerHour: TOPOLOGY_CHANGE_RATE_WARN_PER_HOUR,
+            };
         },
+    },
+    {
+        // One spanning-tree domain, more than one root: the bridges joined by links that run the same
+        // instance do not agree which bridge is root, so the tree is split (a BPDU filter, a
+        // unidirectional link, a mis-set priority) or still converging. One finding per extra root,
+        // on the lowest-addressed bridge that names it.
+        id: 'stp-multiple-roots', layer: 'L2', severity: 'error', scope: 'device', usesGraph: true,
+        title: 'Bridges in one spanning-tree domain name different roots',
+        only: function (ctx) { return !hasSection(ctx, 'STP_BRIDGE') || bridgeStanzas(ctx).length > 0; },
+        guard: function (ctx) { return needDevice(ctx, 'StpBridge'); },
+        when: function (ctx) { return asList(ctx.fleet.stpRoots.get(ctx.ip)).length > 0; },
+        datum: 'Device.StpBridge[].RootId',
+        evidence: function (ctx) { return { domains: asList(ctx.fleet.stpRoots.get(ctx.ip)) }; },
     },
 
     // -----------------------------------------------------------------------------------------------
@@ -1756,11 +2729,16 @@ var RULES = [
     {
         // C2. Two MACs claiming one address, anywhere in the fleet. The crawler's ARP map picks one to
         // resolve a client with; the ambiguity is the finding, and picking is what it must not do.
+        // Error only when one ARP table holds both claims; across two devices, captured minutes apart,
+        // a warning. Each address once, on the lowest-addressed claimant (contestedAddresses).
         id: 'duplicate-ip-two-macs', layer: 'L3', severity: 'error', scope: 'device',
         title: 'One address is claimed by two MACs',
         only: function (ctx) { return asList(ctx.device.ArpEntries).length > 0; },
         guard: function (ctx) { return needDevice(ctx, 'ArpEntries'); },
         when: function (ctx) { return contestedAddresses(ctx).length > 0; },
+        severityOf: function (ctx) {
+            return contestedAddresses(ctx).some(function (row) { return row.sameDevice; }) ? 'error' : 'warning';
+        },
         datum: 'Device.ArpEntries[].MAC',
         evidence: function (ctx) { return { addresses: contestedAddresses(ctx) }; },
     },
@@ -1793,29 +2771,40 @@ var RULES = [
     {
         // A routed interface administratively up with no link: the device's own L3 presence in that
         // VLAN is down, which no physical port's state says on its own.
+        // Management and chassis-internal units are not subjects; an irb whose VLAN has no live member
+        // on this switch is down by design and info (see downUnits).
         id: 'routed-unit-down', layer: 'L3', severity: 'error', scope: 'device',
         title: 'A routed interface is enabled and down',
-        only: function (ctx) { return inetUnits(ctx).length > 0; },
+        // A lost INTERFACES_TERSE leaves no units to filter on, so the device stays a subject and the
+        // guard names the section rather than the filter turning a truncation into silence.
+        only: function (ctx) { return !hasSection(ctx, 'INTERFACES_TERSE') || inetUnits(ctx).some(serviceUnit); },
         guard: function (ctx) { return needDevice(ctx, 'LogicalUnits'); },
         when: function (ctx) { return downUnits(ctx).length > 0; },
+        severityOf: function (ctx) { return worstSeverity(downUnits(ctx).map(function (u) { return u.severity; }), 'info'); },
         datum: 'Device.LogicalUnits[].Link',
         evidence: function (ctx) { return { units: downUnits(ctx) }; },
     },
     {
-        // A client resolved to an address outside every scope the crawl was told about. Section 6.4's
-        // gateway question, surfaced as a finding rather than swallowed by endpoint resolution.
-        id: 'client-outside-scope', layer: 'L3', severity: 'warning', scope: 'port',
-        title: 'A client on this port has an address outside every scanned scope',
-        only: function (ctx) { return clientsHere(ctx).length > 0; },
-        guard: function (ctx) {
-            // The scopes are the caller's, not the device's: without them the question has no answer,
-            // and answering it anyway would report every address as out of scope.
-            if (!ctx.fleet.allowedScopes.length) return 'option:allowedScopes';
-            return needDevice(ctx, 'Clients');
+        // A client whose address is in none of the prefixes routing its VLAN (offSubnetClients). This
+        // replaced client-outside-scope, which compared clients with the CRAWL scopes - switch
+        // management prefixes - and so fired on nearly every client port of a real campus. Only VLANs
+        // the snapshot's IRBs are known to route are judged; a snapshot holding no routed VLAN at all
+        // has no subject for it.
+        id: 'client-outside-vlan-subnet', layer: 'L3', severity: 'warning', scope: 'port',
+        title: 'A client on this port has an address outside every subnet routed for its VLAN',
+        // A subject only where a client's VLAN is one the snapshot's IRBs are known to route: a VLAN whose
+        // gateway was not scanned has no subnet to be outside of, and reporting every such port as
+        // unevaluated would bury the histogram on any fleet whose routing lives off the switches.
+        // A lost MAC_TABLE leaves no clients to judge, so there the port stays a subject for the guard.
+        only: function (ctx) {
+            if (ctx.fleet.irb.vlanPrefixes.size === 0) return false;
+            if (!hasSection(ctx, 'MAC_TABLE')) return live(ctx);
+            return offSubnetClients(ctx).judged > 0;
         },
-        when: function (ctx) { return offScopeClients(ctx).length > 0; },
+        guard: function (ctx) { return needDevice(ctx, 'Clients'); },
+        when: function (ctx) { return offSubnetClients(ctx).off.length > 0; },
         datum: 'Device.Clients[].IP',
-        evidence: function (ctx) { return { clients: offScopeClients(ctx) }; },
+        evidence: function (ctx) { return { clients: offSubnetClients(ctx).off }; },
     },
 ];
 
@@ -1883,6 +2872,48 @@ function noScanGate(ctx) {
     return null;
 }
 
+// G-BASELINE's input: the snapshot before this one, `{ Topology, ScanTimestamp }` or a bare device list.
+// Each current device is matched to its earlier self by the same identity keys port-last-used.js merges
+// histories on - serial, then hostname, then address - so a re-addressed switch keeps its history. A
+// device that contributed nothing then is no history at all. Returns whether any device matched.
+function attachHistory(devices, factsByIp, previous) {
+    var lib = portLastUsedLib();
+    if (!previous || !lib) return false;
+    var prevSnapshot = previous.Topology ? previous : null;
+    var prevDevices = asList(prevSnapshot ? prevSnapshot.Topology : previous);
+    var prevScanMs = Date.parse(prevSnapshot ? prevSnapshot.ScanTimestamp : null);
+    var byKey = new Map();
+    prevDevices.forEach(function (device) {
+        if (!device || NO_CONTRIBUTION.indexOf(String(device.ScanStatus)) !== -1) return;
+        lib.deviceKeysOf(device).forEach(function (key) { if (!byKey.has(key)) byKey.set(key, device); });
+    });
+    var matched = false;
+    devices.forEach(function (device) {
+        var facts = factsByIp.get(String(device.DeviceIP));
+        if (!facts || !facts.contributes) return;
+        var earlier = null;
+        lib.deviceKeysOf(device).some(function (key) { earlier = byKey.get(key) || null; return !!earlier; });
+        if (!earlier) return;
+        var captured = Date.parse(earlier.CaptureTimestamp);
+        if (!isFinite(captured)) captured = prevScanMs;
+        if (!isFinite(captured)) return;
+        var rowsByPort = new Map();
+        asList(earlier.Interfaces).forEach(function (row) { if (row && row.Port) rowsByPort.set(String(row.Port), row); });
+        var macPorts = new Set();
+        asList(earlier.MacTable).forEach(function (row) {
+            if (!learnedEntry(row)) return;
+            var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
+            macPorts.add(String(row.MacAddress).toUpperCase() + '|' + port);
+        });
+        facts.history = {
+            device: earlier, capturedMs: captured, sections: asList(earlier.SectionsCaptured).map(String),
+            rowsByPort: rowsByPort, macPorts: macPorts,
+        };
+        matched = true;
+    });
+    return matched;
+}
+
 function evaluate(input, options) {
     var opts = options || {};
     var snapshot = (input && input.Topology) ? input : null;
@@ -1902,7 +2933,16 @@ function evaluate(input, options) {
     var needsGraph = rules.some(function (rule) { return rule.scope === 'edge' || rule.usesGraph; });
     var graph = opts.graph || (needsGraph && L2 ? L2.buildPortGraph(devices, { allowedScopes: opts.allowedScopes }) : null);
     var fleet = fleetFacts(devices, factsByIp, graph, opts.allowedScopes);
+    fleet.factsByIp = factsByIp;
+    fleet.options = {
+        dot1xOutageMinPorts: opts.dot1xOutageMinPorts, unmanagedSegmentMinMacs: opts.unmanagedSegmentMinMacs,
+    };
+    fleet.hasHistory = attachHistory(devices, factsByIp, opts.previous);
     var subjects = buildSubjects(devices, factsByIp, graph, fleet);
+    subjects.edge.forEach(function (ctx) {
+        if (!fleet.edgeEndsByIp.has(ctx.ip)) fleet.edgeEndsByIp.set(ctx.ip, []);
+        fleet.edgeEndsByIp.get(ctx.ip).push(ctx);
+    });
 
     var findings = [];
     var records = [];
@@ -1965,6 +3005,9 @@ function evaluate(input, options) {
             }
 
             var anchor = rule.anchor ? rule.anchor(ctx) : { ip: ctx.ip, port: ctx.port };
+            // A rule's declared severity is its ceiling; severityOf says what THIS subject earned (a
+            // counter that grew versus one only known to be non-zero, a Major alarm versus a Minor).
+            var severity = rule.severityOf ? rule.severityOf(ctx) : rule.severity;
             var key = rule.id + '|' + anchor.ip + '|' + (anchor.port === null ? '' : anchor.port);
             record.outcome = OUTCOME.FIRED;
             record.anchor = key;
@@ -1975,7 +3018,7 @@ function evaluate(input, options) {
             anchored.add(key);
             counts.fired += 1;
             findings.push({
-                key: key, ruleId: rule.id, layer: rule.layer, severity: rule.severity, title: rule.title,
+                key: key, ruleId: rule.id, layer: rule.layer, severity: severity, title: rule.title,
                 scope: rule.scope, deviceIp: anchor.ip,
                 hostname: (graph && graph.deviceByIp.get(anchor.ip) || ctx.device).Hostname,
                 port: anchor.port === undefined ? null : anchor.port,
@@ -2012,6 +3055,8 @@ var Rules = {
     COMPARATORS: COMPARATORS,
     NO_CONTRIBUTION: NO_CONTRIBUTION,
     RECENT_BOOT_SECONDS: RECENT_BOOT_SECONDS,
+    STANDARD_MTUS: STANDARD_MTUS,
+    BENIGN_ALARMS: BENIGN_ALARMS,
     advertisedAutoneg: advertisedAutoneg,
     cidrContains: cidrContains,
     vridOf: vridOf,

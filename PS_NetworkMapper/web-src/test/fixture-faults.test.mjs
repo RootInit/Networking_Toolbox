@@ -26,10 +26,10 @@ function generate(args) {
     };
 }
 
-const ARGS = ['--devices', '60', '--seed', '5', '--snapshots', '2'];
+const ARGS = ['--devices', '80', '--seed', '5', '--snapshots', '2'];
 // More than the injector count, so every injector places once and the cycle wraps: a second instance
 // of a kind has to place as well.
-const faulted = generate([...ARGS, '--faults', '64']);
+const faulted = generate([...ARGS, '--faults', '72']);
 const clean = generate(ARGS);
 
 const byIp = (snapshot) => new Map(snapshot.Topology.map(d => [String(d.DeviceIP), d]));
@@ -65,8 +65,8 @@ test('a manifest is written per snapshot and names the map it describes', () => 
     assert.equal(faulted.manifests.length, faulted.names.length);
     for (const [i, m] of faulted.faults.entries()) {
         assert.equal(m.Map, faulted.names[i], 'the manifest and the map must pair by timestamp');
-        assert.equal(m.Requested, 64);
-        assert.ok(m.Faults.length > 0, 'a 60-device fleet is large enough to place every kind');
+        assert.equal(m.Requested, 72);
+        assert.ok(m.Faults.length > 0, 'an 80-device fleet is large enough to place every kind');
     }
 });
 
@@ -104,7 +104,7 @@ test('every fault kind places, and each entry carries an oracle a rule can be ch
         'l1-input-errors-present', 'l1-link-alarm-on-up-port', 'l1-loop-detect-pdu-error',
         'l1-mac-rewrite-error', 'l1-negotiation-incomplete', 'l1-output-errors-present',
         'l1-poe-admin-disabled-with-endpoint', 'l1-poe-denied', 'l1-port-flapped-recently',
-        'l1-remote-fault', 'mtu-mismatch', 'off-subnet-client', 'stp-unconverged',
+        'mtu-mismatch', 'off-subnet-client', 'stp-unconverged',
         'unmanaged-bridge-shared-segment', 'vlan-missing-from-trunk',
         // The L2 and L3 family (item 13), appended for the same reason.
         'bridge-without-address', 'gateway-off-subnet', 'lldp-one-sided', 'mac-in-unconfigured-vlan',
@@ -127,6 +127,11 @@ test('every fault kind places, and each entry carries an oracle a rule can be ch
         'switch-link-slow', 'l1-defect-without-alarm', 'l1-duplex-disagrees-with-link-partner',
         'l1-fec-uncorrected-errors', 'l1-link-layer-down', 'l1-loop-on-port', 'l1-pcs-errors-present',
         'l1-poe-draw-at-limit', 'l1-transmits-but-never-received',
+        // The rules audit (2026-12): the RADIUS-outage pattern, two roots in one L2 domain, and a
+        // cumulative error counter that rises between snapshots - the one fault only history can see.
+        // l1-remote-fault left with the rule's move to the detected values, which the parser does not
+        // store yet: there is nothing for an injector to set.
+        'dot1x-authentication-outage', 'stp-multiple-roots', 'counter-increase',
     ].sort());
     const ids = entries.map(f => f.id);
     assert.equal(new Set(ids).size, ids.length, 'ids must be unique across snapshots');
@@ -144,7 +149,8 @@ test('every fault kind places, and each entry carries an oracle a rule can be ch
         // Usually the device the fault was planted on. A two-ended fault is one finding anchored on the
         // lower end of the wire, which may be the peer - so the expectation has to name an end of the
         // fault, not a third device.
-        const ends = [String(f.deviceIp), String((f.params || {}).peerIp)];
+        // A duplicated MAC is the same shape, its second place named alsoOn.
+        const ends = [String(f.deviceIp), String((f.params || {}).peerIp), String((f.params || {}).alsoOn)];
         assert.ok(ends.includes(String(f.expected.deviceIp)),
             `${f.id} expects a finding on ${f.expected.deviceIp}, which is neither end of the fault`);
     }
@@ -413,8 +419,9 @@ test('injection does not perturb the main PRNG: untouched devices are byte-ident
         }
     }
     // Every device a manifest entry names ANYWHERE is excluded, and 50 faults across two snapshots name
-    // most of a 60-device fleet - so the bar is "a real part of the fleet", not a fixed count, and it
-    // falls as kinds are added. Each survivor is still compared whole, in every snapshot.
+    // most of the fleet - so the bar is "a real part of the fleet", not a fixed count. The fleet grew
+    // from 60 to 80 devices when the audit's three kinds pushed the request past 64 and left only ten
+    // survivors. Each survivor is still compared whole, in every snapshot.
     assert.ok(compared > 15, `only ${compared} devices compared; the guard is not covering the fleet`);
 });
 

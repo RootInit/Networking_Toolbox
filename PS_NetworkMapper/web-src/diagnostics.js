@@ -33,15 +33,19 @@ function diagList(value) {
 // Findings by severity, then by rule, each rule keeping its own findings. Order is fixed rather than
 // insertion-dependent so two renders of one snapshot cannot differ.
 function groupFindings(result) {
+    // Keyed on severity as well as rule: a rule's findings can differ in severity (a counter that rose
+    // since the last snapshot is an error, the same counter standing still is information), and each
+    // belongs in its own band rather than in whichever band the first finding happened to pick.
     var byRule = new Map();
     (result.findings || []).forEach(function (finding) {
-        if (!byRule.has(finding.ruleId)) {
-            byRule.set(finding.ruleId, {
+        var key = finding.severity + '|' + finding.ruleId;
+        if (!byRule.has(key)) {
+            byRule.set(key, {
                 ruleId: finding.ruleId, title: finding.title, layer: finding.layer,
                 severity: finding.severity, findings: [],
             });
         }
-        byRule.get(finding.ruleId).findings.push(finding);
+        byRule.get(key).findings.push(finding);
     });
     return DIAG_SEVERITY_ORDER.map(function (severity) {
         var rules = Array.from(byRule.values())
@@ -426,20 +430,30 @@ function allowedScopesNow() {
 function diagnosticsCached(snapshot) {
     if (!snapshot) return false;
     var cached = diagnosticsCache.get(snapshot);
-    return !!(cached && cached.allowedScopes.join(',') === allowedScopesNow().join(','));
+    return !!(cached && cached.allowedScopes.join(',') === allowedScopesNow().join(',')
+        && cached.previous === previousSnapshotOf(snapshot));
 }
 
 function diagnosticsFor(snapshot) {
     if (!snapshot) return null;
     var scopes = allowedScopesNow();
+    var previous = previousSnapshotOf(snapshot);
     var cached = diagnosticsCache.get(snapshot);
     // Keyed on the scopes too: editing the allowed scopes in Settings changes which neighbours are in
     // the fleet at all, so a cached evaluation from before the edit is an answer to a different question.
-    if (cached && cached.allowedScopes.join(',') === scopes.join(',')) return cached;
+    // And on the snapshot before it: loading an earlier capture turns a cumulative error counter from
+    // "nonzero since the last clear" into "rising since then", which is a different severity.
+    if (cached && cached.allowedScopes.join(',') === scopes.join(',') && cached.previous === previous) return cached;
     var result = window.Rules.evaluate(
         { Topology: snapshot.topology, ScanTimestamp: snapshot.scanTimestamp },
-        { records: false, allowedScopes: scopes.length ? scopes : null });
-    var bundle = { result: result, graph: result.graph, allowedScopes: scopes, byDevice: null, counts: null };
+        {
+            records: false, allowedScopes: scopes.length ? scopes : null,
+            previous: previous ? { Topology: previous.topology, ScanTimestamp: previous.scanTimestamp } : null,
+        });
+    var bundle = {
+        result: result, graph: result.graph, allowedScopes: scopes, previous: previous,
+        byDevice: null, counts: null,
+    };
     diagnosticsCache.set(snapshot, bundle);
     return bundle;
 }

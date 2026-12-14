@@ -362,7 +362,7 @@ device in the fleet, which says "the capture stopped early" about something nobo
 | `default-route-unreadable` | `DefaultRoute.State` | R9's `Unparsed` sentinel surfaced: no default route, or a shape the regex misses — both want a human |
 | `gateway-not-on-a-local-subnet` | `DefaultRoute.NextHop` + R1's units | The device cannot ARP for a next hop on no subnet it holds an address on |
 | `routed-unit-down` | `LogicalUnits[].Admin/Link` | The device's own L3 presence in a VLAN, enabled and down — no physical port's state says this |
-| `client-outside-scope` | `Clients[].IP` + the caller's scopes | The scopes are an **option**, so without them the guard reports `option:allowedScopes` rather than calling every address out of scope |
+| `client-outside-scope` | `Clients[].IP` + the caller's scopes | The scopes are an **option**, so without them the guard reports `option:allowedScopes` rather than calling every address out of scope. **Replaced 2026-12-14** by `client-outside-vlan-subnet`, see Appendix A |
 
 **Not built, and why.** ~~`show spanning-tree bridge` carries the topology-change count and time since last
 change per scope (**G4**), which is the "why is this broken *now*" datum; it needs the §4.3 command and
@@ -1952,6 +1952,56 @@ end the terse listing reports down. Rule ids changed or added (`RULES.length` is
 | `trunk-carries-unused-vlans` | info | **New.** The pruned and over-trunked VLANs. No injector: every frame-to-closet uplink in the clean fixture is one |
 | `stp-scope-drift` | warning | Same split; scopes of a protocol the near switch does not run move to the rule below |
 | `stp-protocol-differs` | warning | **New.** Injector: a single-homed closet whose bridge view says MSTP under an RSTP frame |
+
+### Rules audit - noise on a real fleet, 2026-12-14
+
+A production crawl reported most switches with a red border. Nearly all of it was four shapes: cumulative
+error counters read as live faults, host-port flaps, one user's dot1x state, and per-link info. The
+engine now takes an optional `previous` snapshot (`Rules.evaluate(snapshot, { previous })`, wired from
+`diagnostics.js` via `previousSnapshotOf`), matched per device by `port-last-used.js`'s identity keys and
+split on its resets (reboot, statistics cleared, a counter going backwards, unknown uptime). A rule's
+`severity` is now its ceiling; a rule may carry `severityOf(ctx)` and the Diagnostics bands group by
+severity and rule. `RULES.length` is **57**.
+
+| Rule | Severity now | Change |
+|---|---|---|
+| `input-errors-present` | error / info | Absorbs `crc-align-errors` and `framing-errors-present` (one bad frame, three counters). **error** only when a counter grew since the previous snapshot with no reset between; otherwise info, with `evidence.basis` saying why |
+| `output-errors-present`, `pcs-errors-present`, `fec-uncorrected-errors` | error / info | The same delta rule |
+| `remote-fault` | error | Reads the DETECTED values (`RemoteFaultPartner`/`RemoteFaultLocal`). NOT_EVALUATED until the parser stores them (follow-up); the old reading was the configured option |
+| `recently-rebooted` (suppressor) | - | Boot age from `UptimeSeconds`/`FpcUptimes` (per member), the timestamp only as fallback; the direction is "booted within the hour" |
+| `port-flapped-recently` | warning | Switch links, aggregates and transit ports only. Host ports flap all day |
+| `bpdu-error`, `loop-detect-pdu-error`, `ethernet-switching-error`, `mac-rewrite-error` | unchanged | Subjects are admin-up ports; the link-not-up suppressor hid exactly the ports these errors disable |
+| `lag-member-down` | error / warning | Admin-disabled members ignored; warning while the bundle and another member are up |
+| `dot1x-held`, `dot1x-auth-failed` | info | One user's supplicant. The Force-Unauthorized branch is gone (it read a configured mode as a fault) |
+| `dot1x-authentication-outage` | error | **New**, device scope: at least 5 dot1x ports failing and more than half of the active ones - the RADIUS-down pattern |
+| `dot1x-unauthenticated-traffic` | warning | Host ports only: no LLDP neighbour, not LLDP-MED, not an aggregate or transit port; static/persistent MAC entries do not count |
+| `duplicate-mac-across-devices` | warning | One finding per pair (lowest location). Excludes VRRP/HSRP/GLBP and other shared MACs, LLDP-MED ports and ports with more than 8 MACs, and needs the same VLAN. With history, suppressed (`not-persistent`) unless both places held it in the previous snapshot too |
+| `duplicate-ip-two-macs` | error / warning | One finding per address (lowest claimer). error when one device's ARP holds both MACs; warning across devices (usually ARP aging). 169.254/16, 128.0/16 and internal interfaces excluded |
+| `routed-unit-down` | error / info | Management and internal units (me, em, vme, fxp, bme, jsrv and the other internal parents; the 128.x.x.x/2 internal address and 128.0/16) excluded; an irb whose VLAN has no live member here is info |
+| `client-outside-scope` | - | **Replaced** by `client-outside-vlan-subnet` (warning): a client outside every IRB prefix routing its VLAN. IRB-to-VLAN comes from `Vlans[].L3Interface` when present, else from the IRB's ARP entries and the MAC table. No routed VLAN in the snapshot, no subject |
+| `chassis-alarm-active` | error ceiling | Major error, Minor warning, one step lower when older than 7 days. `BENIGN_ALARMS` ignores management-Ethernet down, an absent PSU/PEM, licence and not-supported alarms |
+| `stp-topology-change-recent` | info / warning | A change in the last 10 minutes is info. warning only with history, at 20 or more changes per hour between the two snapshots within one boot |
+| `stp-multiple-roots` | error | **New**, device scope: bridges joined by links where both ends run the scope name different roots; one finding per minority root on its lowest-addressed bridge |
+| `stp-protocol-differs` | info / warning | info (VSTP/MSTP over RSTP is a supported design); warning when one end runs none |
+| `stp-port-not-converged` | warning / info | Skipped within 60 s of a flap; info on host ports |
+| `mtu-mismatch` | warning | One finding per link; 1500/1514/1518/1522 are one MTU; the far end's interface row when it was scanned, the LLDP TLV only otherwise |
+| `autoneg-mismatch` | warning / error | error only with duplex damage; one finding per link |
+| `switch-link-below-gigabit` | warning | Resolved speed (follow-up), else a fixed configured rate, else the partner's; bundles skipped; one finding per link |
+| Switch detection | - | LLDP Bridge/Router capability when stored (follow-up); otherwise a scanned fleet device or a Junos system description. Servers, UPS cards and BMS controllers with management addresses are no longer switch links |
+| `native-vlan-mismatch` | error / warning | A native VLAN on one end and none on the other is now found, as a warning |
+| `lldp-one-sided`, `neighbour-never-scanned` | warning / info | The far end is matched by chassis MAC or hostname before the address: a switch advertising another management address is info, not unscanned |
+| `trunk-carries-unused-vlans` | info | Device scope, one finding listing the links |
+| `shared-segment-not-a-link`, `bridge-without-management-address`, `unmanaged-segment-inferred`, `neighbour-never-scanned`, `poe-draw-at-limit` | info | `unmanaged-segment-inferred` needs at least 5 MACs |
+| `duplex-half-on-up-link`, `autoneg-disabled`, `autoneg-mismatch`, `duplex-mismatch` | - | `only` uses `reports()`, so an optic with no duplex is not a subject rather than NOT_EVALUATED |
+
+Measured on the fixture (350 devices, 3 snapshots, each evaluated against the one before), whose healthy
+fleet now carries realistic standing counters, host-port flaps and dot1x Held states: the healthy fleet
+went from ~1,780 errors on ~290 red-bordered devices to 3 errors on 3 devices (genuine Major alarms), and
+the faulted fleet (72 faults) to 23-29 errors, each a manifest entry.
+
+Parser follow-ups the rules are ready for: `Neighbors[].Capabilities` (the LLDP "Enabled" list the worker
+already matches and discards), `RemoteFaultPartner`/`RemoteFaultLocal` and `SpeedResolved` from the
+extensive "Link partner" and "Local resolution" stanzas, and `Vlans[].L3Interface`.
 
 ---
 
