@@ -284,3 +284,40 @@ function Get-JunosSshArgs {
     $BaseArgs = @("-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=10", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no")
     return $BaseArgs + @("$Username@$TargetIP")
 }
+
+# What each ScanStatus means to the operator and what to do about it - one table, so the crawl's
+# console lines and summary, a failed rescan's reason and the diag finding all say the same thing.
+# The status names themselves are data (snapshots, the viewer, AgentContext.md) and never change;
+# this only explains them. Returns @{ Status; Summary; NextStep } - Summary is a short clause ("the
+# switch rejected the username/password"), NextStep one sentence. An unknown status gets a generic
+# entry rather than $null, so a caller can always print something.
+function Get-JunosScanStatusHelp {
+    param([AllowNull()][AllowEmptyString()][string]$Status)
+    $Table = @{
+        'Ok'          = @('scanned successfully', '')
+        'Partial'     = @('logged in, but the session ended before every command finished, so some data is missing',
+                          'Rescan it. If it keeps happening, check the CLI idle timeout and login class for this account, and whether the routing engine is busy; RawDumps\Raw_<ip>.txt shows where the output stopped.')
+        'AuthFailed'  = @('the switch answered SSH but rejected the username/password',
+                          "Check the Juniper login in the viewer's Settings tab and that this account exists on the switch (local user or RADIUS/TACACS+).")
+        'Refused'     = @('the switch (or a firewall in front of it) refused the SSH connection on port 22',
+                          "Check that SSH is enabled on the switch ('set system services ssh') and that no firewall filter blocks this computer.")
+        'NoRoute'     = @('this computer has no network route to that address',
+                          "The switch may be fine: check this computer's routing or VPN (ping and tracert the address from here).")
+        'DnsFailed'   = @('the name could not be resolved, so nothing was contacted',
+                          'Use the management IP address instead, or fix DNS on this computer.')
+        'Timeout'     = @('no answer in time; the switch may be down, filtered, or very slow',
+                          'Ping it from this computer. If it answers, look for an ACL or firewall dropping SSH (port 22), or a busy routing engine.')
+        'Unreachable' = @('could not connect (recorded by an older version that did not record why)',
+                          'Rescan it to get the specific reason.')
+        'Error'       = @('the scan could not finish (no usable output, or an internal error)',
+                          "Look up this device's IP in Mapper_Debug.log; RawDumps\Raw_<ip>.txt or RawErr_<ip>.txt holds what the switch and ssh sent.")
+        'Aborted'     = @('not scanned - the crawl stopped before this device was finished',
+                          'Fix the reason the crawl stopped, then scan again.')
+    }
+    $Key = [string]$Status
+    if ($Key -and $Table.ContainsKey($Key)) {
+        return @{ Status = $Key; Summary = $Table[$Key][0]; NextStep = $Table[$Key][1] }
+    }
+    $Shown = $(if ($Key) { $Key } else { '(none)' })
+    return @{ Status = $Shown; Summary = 'scan status not recognised'; NextStep = "Look up this device's IP in Mapper_Debug.log." }
+}

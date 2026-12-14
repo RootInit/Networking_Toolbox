@@ -1369,7 +1369,7 @@ function Update-JunosPoeCapability {
             $NodeData.PoeCapability = $ActualCap
             $NodeData.PoeSkipped = "hint said $HintModels; device reports $ModelText"
             $NodeData.PoeEvidence = $null
-            $LogMessages.Add("PoE: not collected this scan - skipped on a hint ($HintModels) but the switch reports $ModelText; the next scan will ask")
+            $LogMessages.Add("PoE: not collected this scan - 'show poe interface' was skipped because the last scan saw a non-PoE model ($HintModels), but the switch now reports $ModelText; the next scan will ask again")
             return @('POE')
         }
         $NodeData.PoeCapability = 'No'
@@ -1931,11 +1931,14 @@ function Split-JunosCaptureSections {
 
     $DataDict = @{}
     if ([string]::IsNullOrEmpty($RawOutput)) { return $DataDict }
-    # Only a real echoed prompt starts a section: "user@host>" or "user@host:fpc0>" at the start of a
-    # line, optionally after a VC "{master:0}" marker on the same line. A looser "^.*>\s*show" also cut
-    # at an interface description or config line holding "->show" / "> show", silently truncating
-    # the config backup and every port after it while the scan still recorded as Ok.
-    $Sections = [regex]::Split($RawOutput, '^(?:\{[^{}\r\n]+\}[ \t]*)?[^\s@>#{}]+@[^\s@>#{}]+[>#][ \t]*show[ \t]+', 'Multiline, IgnoreCase, CultureInvariant')
+    # Only a real echoed prompt starts a section: "user@host>" or "user@host:fpc0>", optionally after a
+    # VC "{master:0}" marker. A looser ".*>\s*show" also cut at an interface description or config line
+    # holding "->show" / "> show", silently truncating the config backup while the scan stayed Ok.
+    # The prompt is NOT anchored to the start of the line: Junos often redraws it after a bare CR, a
+    # space or output with no trailing newline, and a start-of-line anchor then found no commands at
+    # all, reporting "SSH session ended early" on a capture that plainly ends with the quit. The login
+    # name may itself contain "@" (user@domain@switch>).
+    $Sections = [regex]::Split($RawOutput, '(?:\{[^{}\r\n]+\}[ \t]*)?[^\s>#{}]+@[^\s@>#{}]+[>#][ \t]*show[ \t]+', 'IgnoreCase, CultureInvariant')
 
     foreach ($Sec in $Sections) {
         # A virtual chassis prints "{master:0}" on its own line above every prompt. The split consumes
@@ -1998,21 +2001,21 @@ function Get-JunosCaptureTruncation {
     $ExitText = if ($null -ne $ExitCode) { "ssh exit=$ExitCode" } else { "ssh exit code unknown" }
 
     if ($TimedOut) {
-        $Text = "Session timed out mid-batch; the commands after the last one captured are missing from this node."
-        if ($Missing.Count -gt 0) { $Text = "$Text Never reached: $($Missing -join ', ')." }
+        $Text = "The SSH session timed out before every command finished, so the output of the later commands is missing."
+        if ($Missing.Count -gt 0) { $Text = "$Text Sections not captured (see SectionsCaptured): $($Missing -join ', ')." }
         return $Text
     }
     if ($Missing.Count -gt 0) {
-        return "Session ended before the batch finished ($ExitText); $($Missing.Count) of $(@(Get-JunosBatchSectionKeys).Count) sections were never echoed back and are missing from this node: $($Missing -join ', ')."
+        return "The SSH session ended early ($ExitText) - logged in, but $($Missing.Count) of $(@(Get-JunosBatchSectionKeys).Count) commands never ran, so their data is missing: $($Missing -join ', ')."
     }
-    $QuitEchoed = (-not [string]::IsNullOrEmpty($RawOutput)) -and ($RawOutput -match '(?m)^(?:\{[^{}\r\n]+\}[ \t]*)?[^\s@>#{}]+@[^\s@>#{}]+[>#][ \t]*quit\s*$')
+    $QuitEchoed = (-not [string]::IsNullOrEmpty($RawOutput)) -and ($RawOutput -match '(?m)[^\s>#{}]+@[^\s@>#{}]+[>#][ \t]*quit[ \t\r]*$')
     $NonZeroExit = $false
     if ($null -ne $ExitCode) {
         $ExitInt = 0
         if ([int]::TryParse([string]$ExitCode, [ref]$ExitInt)) { $NonZeroExit = $ExitInt -ne 0 }
     }
     if (-not $QuitEchoed -and $NonZeroExit) {
-        return "Session ended early ($ExitText) before the batch's closing quit was echoed; the last section captured (INTERFACES_EXT) may be truncated."
+        return "The SSH session ended early ($ExitText) before the closing 'quit' was echoed, so the last command's output ('show interfaces extensive', section INTERFACES_EXT) may be cut short."
     }
     return $null
 }
@@ -2241,7 +2244,7 @@ function ConvertFrom-JunosCapture {
         if ($Block -notmatch "^Physical interface:\s*(?<port>(?:ge|xe|et|ae|mge)[^\s,]+)") { continue }
         $p = $Matches.port
         if (-not $NodeData.Interfaces.ContainsKey($p)) {
-            $LogMessages.Add("INTERFACES_EXT: port '$p' not found in terse output, skipping flap data")
+            $LogMessages.Add("INTERFACES_EXT: port '$p' is in 'show interfaces extensive' but not in 'show interfaces terse'; its last-flapped time is not recorded")
             continue
         }
         $Flap = ConvertFrom-JunosLastFlapped -Block $Block

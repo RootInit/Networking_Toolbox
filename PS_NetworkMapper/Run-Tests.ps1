@@ -2284,7 +2284,8 @@ Test-Case "C1: a refused connection is not reported as a timeout when both words
     (Get-JunosScanFailureClass -Stderr $Multi) -eq "Refused"
 }
 Test-Case "C1: the worker classifies through the shared function rather than its own regex chain" {
-    $JunosNodeDataSrc -match '\$NodeData\.ScanStatus = Get-JunosScanFailureClass -Stderr \$Result\.Error' -and
+    $JunosNodeDataSrc -match '\$FailClass = Get-JunosScanFailureClass -Stderr \$Result\.Error' -and
+        $JunosNodeDataSrc -match '\$NodeData\.ScanStatus = \$FailClass' -and
         $JunosNodeDataSrc -notmatch 'ScanStatus = if \(\$Result\.Error -match'
 }
 # Classification only: Unreachable retried, so all four of its successors retry. Changing that would be
@@ -3346,18 +3347,18 @@ foreach ($AgBad in @(
         @('diag > out.txt', 'Redirections'),
         @('& diag', "'&' is not allowed"),
         @('. diag', 'Invocation operators'),
-        @('Remove-Item x', "Unknown command 'Remove-Item'"),
-        @('diag -Password secret', 'Unknown parameter -Password .*Valid: -Device -Port'),
-        @('context -Device swa', "Unknown parameter -Device for 'context'"),
+        @('Remove-Item x', "'Remove-Item' is not a console command"),
+        @('diag -Password secret', "'diag' has no parameter -Password\. Valid: -Device -Port"),
+        @('context -Device swa', "'context' has no parameter -Device"),
         @('diag -Snap x', 'ambiguous'),
-        @('diag swa', "Unexpected value 'swa'"),
+        @('diag swa', "'swa' has no parameter name in front of it"),
         @('diag -Device', 'needs a value'),
         @('diag -Device a -Device b', 'more than once'),
         @('diag -Snapshots 0', 'between 1 and 50'),
         @('diag -Snapshots five', 'whole number'),
         @('diag -Detail Huge', 'one of: Auto, Summary, Full'),
         @('diag -From a,b', 'one value, not a list'),
-        @('diag -Find "unterminated', 'Could not parse'),
+        @('diag -Find "unterminated', 'Could not read the line'),
         @('exit', 'Ctrl\+C')
     )) {
     Test-Case "console parser rejects: $($AgBad[0])" { $R = & $AgP $AgBad[0]; [bool]($R.Error -match $AgBad[1]) -and $R.Parameters.Keys.Count -eq 0 }
@@ -3466,7 +3467,7 @@ Test-Case "console: the session hands the export the server's snapshot password,
 Test-Case "WebServer: the accept loop polls the console between WaitOne slices and the start hint is printed" {
     $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
     $Web -match 'WaitOne\(\$PollMs\)\) \{[\s\S]{0,2500}Invoke-MapperConsolePoll -State \$ConsoleState' -and
-        $Web -match "Type 'help' for diagnostics commands" -and $Web -notmatch 'TreatControlCAsInput\s*=' -and
+        $Web -match "Type 'help' for the list" -and $Web -notmatch 'TreatControlCAsInput\s*=' -and
         $Web -notmatch 'Invoke-Expression'
 }
 Test-Case "Start-NetworkMapper passes the snapshot password and dump/context paths to the server" {
@@ -4202,7 +4203,7 @@ foreach ($ChBad in @(
         @('change -Device swa -Purpose p -Command $(Get-Date)', 'subexpressions'),
         @("change -Device swa -Purpose p -Command 'set a'`n'set b'", 'one line at a time'),
         @('change -Device swa -ConfirmMinutes 61', 'between 0 and 60'),
-        @('apply now', "Unexpected value 'now'")
+        @('apply now', "'now' has no parameter name in front of it")
     )) {
     Test-Case "change parser rejects: $($ChBad[0] -replace "`n", '\n')" { $R = ConvertFrom-AgentConsoleLine -Line $ChBad[0]; [bool]($R.Error -match $ChBad[1]) -and $R.Parameters.Keys.Count -eq 0 }
 }
@@ -4770,7 +4771,7 @@ Test-Case "context file: every change example line parses, stages nothing invali
         $AgContext -match "-Command 'clear dot1x interface [^']+' -Rollback " -and $AgContext -match "description ""Printer room 101""'"
 }
 Test-Case "help lists the change verbs" {
-    $H = Get-AgentConsoleHelp
+    $H = Get-AgentConsoleHelp -Topic change
     $H -match 'change -Device <name\|IP>' -and $H -match 'apply  ' -and $H -match 'changes \[-Count' -and $H -match 'one-time code it asks for \(yes-xxxx\)' -and
         $H -match 'Spell every keyword out in full' -and $H -match '0 or 3-60'
 }
@@ -5257,7 +5258,17 @@ Test-Case "console: a refused export reports the error and keeps the result" {
 }
 Test-Case "console help lists anonymize and warns about the map" {
     $H = Get-AgentConsoleHelp
-    $H -match 'anonymize \[options\]' -and $H -match 'never upload the map' -and $H -match '-AnonymizeVlanNames'
+    $H2 = Get-AgentConsoleHelp -Topic anonymize
+    $H -match 'anonymize \[options\]' -and $H -match 'never upload the map' -and
+        $H2 -match 'anonymize \[options\]' -and $H2 -match 'never upload the map' -and $H2 -match '-AnonymizeVlanNames'
+}
+Test-Case "help: the overview fits one screen, and 'help <command>' and 'help all' give the full references" {
+    $O = Get-AgentConsoleHelp
+    $All = Get-AgentConsoleHelp -Topic all
+    $P = ConvertFrom-AgentConsoleLine -Line 'help diag'
+    @($O -split "`n").Count -le 30 -and $O -match 'help diag' -and (Get-AgentConsoleHelp -Topic diag) -match '-Gateway' -and
+        $All -match 'change -Device <name\|IP>' -and $All -match '-AnonymizeVlanNames' -and $All -match 'diag \[selectors\]' -and
+        $P.Parameters.Topic -eq 'diag' -and (Get-AgentConsoleHelp -Topic 'nope') -match "No help topic 'nope'"
 }
 Remove-Item -LiteralPath $LaRoot -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -5987,6 +5998,34 @@ Test-Case "truncation: an output line ending in '> quit' is not the echoed quit 
     $Raw = (New-TestJunosCapture -Bodies $VcBodies -Marker '{master:1}' -NoQuit) + "  Description: lab > quit`n"
     (ConvertFrom-JunosCapture -RawOutput $Raw -TargetIP '10.10.0.1' -ExitCode 255).ScanStatus -eq 'Partial'
 }
+# Regression: a start-of-line prompt anchor found NO commands when Junos redrew the prompt after a bare
+# CR or a space, or after output without a trailing newline, or when the login name holds '@' - every
+# first crawl then said "SSH session ended early" although the log plainly ended with the quit.
+$PromptVariants = [ordered]@{
+    'prompt redrawn after a bare CR'   = @{ Pre = "`r"; User = 'admin' }
+    'prompt after leading spaces'      = @{ Pre = '  '; User = 'admin' }
+    'login name holding @'             = @{ Pre = '';   User = 'jdoe@corp.example' }
+}
+foreach ($PvName in $PromptVariants.Keys) {
+    $Pv = $PromptVariants[$PvName]
+    Test-Case "splitter: $PvName - every batch command is found and the scan is Ok" {
+        $Sb = [System.Text.StringBuilder]::new()
+        foreach ($K in $VcBodies.Keys) { [void]$Sb.Append("$($Pv.Pre)$($Pv.User)@sw1> $K`n$($VcBodies[$K])`n") }
+        [void]$Sb.Append("$($Pv.Pre)$($Pv.User)@sw1> quit`n")
+        $N = ConvertFrom-JunosCapture -RawOutput $Sb.ToString() -TargetIP '10.10.0.1' -ExitCode 0
+        $N.ScanStatus -eq 'Ok' -and [string]::IsNullOrEmpty([string]$N.ScanError) -and
+            @($N.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count
+    }
+}
+Test-Case "splitter: a prompt glued to the end of output with no newline still starts the next section" {
+    $Raw = "admin@sw1> show version`nHostname: sw1 admin@sw1> show system uptime`nCurrent time: x`n"
+    $D = Split-JunosCaptureSections -RawOutput $Raw
+    $D['VERSION'] -match 'Hostname: sw1' -and $D['UPTIME'] -match 'Current time'
+}
+Test-Case "truncation: the echoed quit after a bare CR counts as echoed (a non-zero exit is then not Partial)" {
+    $Raw = (New-TestJunosCapture -Bodies $VcBodies -Marker '{master:1}' -NoQuit) + "`radmin@sw1> quit`r`n"
+    (ConvertFrom-JunosCapture -RawOutput $Raw -TargetIP '10.10.0.1' -ExitCode 255).ScanStatus -eq 'Ok'
+}
 
 # ---- 3 + 8. bracketed paths and an invariant snapshot name ----
 $BrRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_[v2]_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -6226,7 +6265,7 @@ Test-Case "first-run password: the comparison is case-sensitive and gives up aft
 }
 Test-Case "Start-NetworkMapper: the confirm prompt runs only when no Configuration.json.enc exists" {
     $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
-    $Start -match '(?s)\$ConfigExists = Test-Path -LiteralPath \$ConfigPath\s+if \(\$ConfigExists\) \{.*?Enter encryption password.*?\} else \{.*?Read-ConfirmedNewPassword'
+    $Start -match '(?s)\$ConfigExists = Test-Path -LiteralPath \$ConfigPath\s+if \(\$ConfigExists\) \{.*?Encryption password for Configuration\.json\.enc.*?\} else \{.*?Read-ConfirmedNewPassword'
 }
 
 # ---- 10. Measure-WritePath measures what ships ----

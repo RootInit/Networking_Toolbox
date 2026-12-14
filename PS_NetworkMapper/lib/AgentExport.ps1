@@ -344,7 +344,11 @@ function Read-AgentSnapshotFile {
     if ($Format -is [string] -and $Format -match '^PSNetworkMapper-Encrypted') {
         if (-not $GetPassword) { throw "$Path is encrypted and no password was supplied." }
         $PlainPassword = & $GetPassword
-        $Plain = Unprotect-TopologyPayload -Envelope $Parsed -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
+        try {
+            $Plain = Unprotect-TopologyPayload -Envelope $Parsed -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
+        } catch {
+            throw "Could not decrypt $(Split-Path -Leaf $Path): $($_.Exception.Message) It was probably written under a different password than this session's (for example after a startup where Configuration.json.enc could not be opened). Pick another file with -Snapshot (type 'snapshots' to list them), or decrypt this one with lib\Protect-MapperFile.ps1 -Decrypt and the password it was written with."
+        }
         $Parsed = $null
         $Parsed = ConvertFrom-AgentJsonText -Text $Plain
         $Plain = $null
@@ -1133,7 +1137,12 @@ function Get-AgentDeviceFindings {
     $Name = $Dev.Name
     if ($N.ScanStatus -and $N.ScanStatus -ne 'Ok') {
         $Note = if ($N.ScanStatus -eq 'AuthFailed') { ' (AuthFailed means the device WAS reachable over SSH; only the login failed)' } else { '' }
-        New-AgentFinding 'high' 'scan-not-ok' $Name $null "Scan status '$($N.ScanStatus)'$Note - its data in this snapshot is missing or partial. $($N.ScanError)" @{ ScanStatus = $N.ScanStatus; ScanError = $N.ScanError }
+        $StatusHelp = $null
+        if (Get-Command -Name Get-JunosScanStatusHelp -ErrorAction SilentlyContinue) { $StatusHelp = Get-JunosScanStatusHelp -Status ([string]$N.ScanStatus) }
+        $Meaning = if ($StatusHelp -and -not $Note) { " ($($StatusHelp.Summary))" } else { '' }
+        $Next = if ($StatusHelp -and $StatusHelp.NextStep) { " Next step for the operator: $($StatusHelp.NextStep)" } else { '' }
+        $Detail = if ($N.ScanError) { " Scan error: $($N.ScanError)" } else { '' }
+        New-AgentFinding 'high' 'scan-not-ok' $Name $null "Scan status '$($N.ScanStatus)'$Note$Meaning - its data in this snapshot is missing or partial.$Detail$Next" @{ ScanStatus = $N.ScanStatus; ScanError = $N.ScanError }
     }
     foreach ($A in @(ConvertTo-AgentList $N.Alarms)) {
         $Sev = Get-AgentChassisAlarmSeverity -Alarm $A -Alarms $N.Alarms
@@ -2386,7 +2395,8 @@ function New-AgentDiagnosticsDump {
         $Found = @(Find-AgentDevice -Index $Index -Query $Q)
         if ($Found.Count -eq 0) {
             $Close = @($Index.Devices | Where-Object { $_.Short -and $Q.Length -ge 3 -and $_.Short.ToLowerInvariant().Contains($Q.Substring(0, [math]::Min(4, $Q.Length)).ToLowerInvariant()) } | Select-Object -First 8 | ForEach-Object { $_.Name })
-            $Warnings.Add("-Device '$Q' matched no device. Similar: $($Close -join ', ')")
+            if ($Close.Count -gt 0) { $Warnings.Add("-Device '$Q' matched no device in this snapshot. Similar names: $($Close -join ', ').") }
+            else { $Warnings.Add("-Device '$Q' matched no device in this snapshot (and no similar name). Give a hostname, short name, IP, serial or wildcard (sw-lib-*).") }
             continue
         }
         $ExactCount = @(Find-AgentDeviceExact -Index $Index -Query $Q).Count
@@ -2835,10 +2845,10 @@ function Invoke-AgentDiagnosticsExport {
     $AgentExportPwState = @{ Snapshot = $Password; Config = $ConfigPassword; NoPrompt = [bool]$NoPrompt }
     $GetPassword = {
         if ([string]::IsNullOrEmpty($AgentExportPwState.Snapshot)) {
-            if ($AgentExportPwState.NoPrompt) { throw 'This snapshot is encrypted and no encryption password is available in this session.' }
+            if ($AgentExportPwState.NoPrompt) { throw "This snapshot is encrypted and no encryption password is available in this session. Start the server without -NoEncryption (it then asks for the password), or decrypt a copy with lib\Protect-MapperFile.ps1 -Decrypt." }
             $Secure = Read-Host -Prompt 'Enter encryption password' -AsSecureString
             $Plain = [System.Net.NetworkCredential]::new('', $Secure).Password
-            if ([string]::IsNullOrEmpty($Plain)) { throw 'Password cannot be empty.' }
+            if ([string]::IsNullOrEmpty($Plain)) { throw 'The password cannot be empty. Nothing was written.' }
             $AgentExportPwState.Snapshot = $Plain
         }
         return $AgentExportPwState.Snapshot
@@ -2857,9 +2867,9 @@ function Invoke-AgentDiagnosticsExport {
         else {
             $Chosen = $AllSnapshots | Where-Object { $_.Name -eq $Snapshot -or $_.Name -like "*$Snapshot*" } | Select-Object -First 1
         }
-        if (-not $Chosen) { throw "Snapshot '$Snapshot' not found (looked in $SnapshotDir)." }
+        if (-not $Chosen) { throw "Snapshot '$Snapshot' not found (looked in $SnapshotDir). Type 'snapshots' to list the available files." }
     } else {
-        if ($AllSnapshots.Count -eq 0) { throw "No NetworkMap_*.json(.enc) snapshots in $SnapshotDir. Run a scan first, or pass -SnapshotDir." }
+        if ($AllSnapshots.Count -eq 0) { throw "No snapshots (NetworkMap_*.json or .json.enc) in $SnapshotDir yet. Run a scan first (Scan Network in the viewer, or Start-NetworkMapper.ps1 -SwitchIP <ip>), or point -SnapshotDir at the folder that has them." }
         $Chosen = $AllSnapshots[0]
     }
     # Older = everything after the chosen one in newest-first order (a -Snapshot path outside the
@@ -2874,9 +2884,9 @@ function Invoke-AgentDiagnosticsExport {
     $LocationList = @()
     if ($ConfigFile) {
         $ConfigFile = Resolve-AgentUserPath $ConfigFile
-        if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { throw "Config file '$ConfigFile' not found." }
+        if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { throw "-ConfigFile '$ConfigFile' not found (it should be Configuration.json or Configuration.json.enc)." }
         try { $LocationList = @(Read-AgentConfigLocations -Path $ConfigFile -GetPassword $GetConfigPassword) }
-        catch { Write-Warning "Device locations unavailable (could not read $ConfigFile): $_" }
+        catch { Write-Warning "Device locations are left out: could not read $ConfigFile ($_). The rest of the dump is unaffected." }
     } elseif ($Locations) {
         $LocationList = @(ConvertTo-AgentLocationList $Locations)
     }
@@ -2885,11 +2895,12 @@ function Invoke-AgentDiagnosticsExport {
     $HasQuery = $Device -or $Port -or $Mac -or $IP -or $Vlan -or $From -or $To -or $Gateway -or $Find
 
     if ($Context) {
-        if (-not $ContextPath) { throw 'No context path: pass -ContextPath.' }
+        if (-not $ContextPath) { throw 'No place to write the context file is known: add -ContextPath <file.md>.' }
         $ContextPath = Resolve-AgentUserPath $ContextPath
         $Written = Write-AgentContextFile -Topology $Current.Topology -SnapshotFile $Chosen.FullName -ScanTimestamp $Current.ScanTimestamp -Locations $LocationList -Path $ContextPath -SnapshotDir $SnapshotDir
         $Size = (Get-Item -LiteralPath $Written).Length
-        Write-Host "Agent context written: $Written ($([math]::Round($Size / 1KB, 1)) KB)" -ForegroundColor Green
+        Write-Host "AgentContext written ($([math]::Round($Size / 1KB, 1)) KB). Give this file to the AI assistant first:" -ForegroundColor Green
+        Write-Host $Written
         $Result.ContextPath = $Written
         if (-not $HasQuery) { return $Result }
     }
@@ -2950,6 +2961,9 @@ function Invoke-AgentDiagnosticsExport {
     foreach ($W in $Dump.query.warnings) { Write-Warning $W }
     $C = $Dump.findings.counts
     Write-Host ("Findings: {0} high, {1} medium, {2} info; {3} device section(s), {4} path(s)." -f $C.high, $C.medium, $C.info, @($Dump.devices).Count, @($Dump.paths).Count) -ForegroundColor White
+    if ($HasQuery -and @($Dump.devices).Count -eq 0 -and @($Dump.paths).Count -eq 0 -and @($Dump.query.warnings).Count -gt 0) {
+        Write-Host "Nothing you asked for was found (see the warning above), so the dump holds only the fleet overview." -ForegroundColor Yellow
+    }
     Write-Host "Diagnostics dump written ($([math]::Round($Size / 1KB, 1)) KB). Give this file to the AI agent:" -ForegroundColor Green
     Write-Host $Full
     $Result.DumpPath = $Full
@@ -3046,15 +3060,15 @@ function ConvertFrom-AgentConsoleLineCore {
     if ([string]::IsNullOrWhiteSpace($Line)) { return $Out }
     $Specs = Get-AgentConsoleCommandSpecs
     $Valid = (@($Specs.Keys) -join ', ')
-    if ($Line.Trim() -match '^(?i)(exit|quit|stop)$') { $Out.Error = 'Press Ctrl+C to stop the server.'; return $Out }
+    if ($Line.Trim() -match '^(?i)(exit|quit|stop)$') { $Out.Error = 'To stop the server (and the viewer), press Ctrl+C.'; return $Out }
     if ($Line -match '[\r\n]') { $Out.Error = 'Type one line at a time (the line contains a line break).'; return $Out }
 
     $Tokens = $null; $Errors = $null
     $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Line, [ref]$Tokens, [ref]$Errors)
-    if ($Errors -and $Errors.Count -gt 0) { $Out.Error = "Could not parse the line: $($Errors[0].Message)"; return $Out }
+    if ($Errors -and $Errors.Count -gt 0) { $Out.Error = "Could not read the line: $($Errors[0].Message) Check the quotes - text with spaces goes in single quotes, e.g. -Find 'HP LaserJet'."; return $Out }
     foreach ($T in $Tokens) {
-        if ($T.Kind -eq 'Semi') { $Out.Error = "Only one command per line (';' is not allowed)."; return $Out }
-        if ($T.Kind -eq 'Pipe') { $Out.Error = "Pipelines ('|') are not allowed."; return $Out }
+        if ($T.Kind -eq 'Semi') { $Out.Error = "Only one command per line (';' is not allowed outside single quotes)."; return $Out }
+        if ($T.Kind -eq 'Pipe') { $Out.Error = "Pipelines ('|') are not allowed. A Junos line that contains '|' must be inside single quotes."; return $Out }
         if ([string]$T.Kind -in @('AndAnd', 'OrOr', 'Ampersand')) { $Out.Error = "'$($T.Text)' is not allowed."; return $Out }
     }
     if ($Ast.ParamBlock -or $Ast.BeginBlock -or $Ast.ProcessBlock -or ($Ast.EndBlock.Statements.Count -ne 1) -or ($Ast.EndBlock.Traps)) {
@@ -3075,7 +3089,7 @@ function ConvertFrom-AgentConsoleLineCore {
     }
     $Name = $NameAst.Value.ToLowerInvariant()
     if ($Name -eq '?') { $Name = 'help' }
-    if (-not $Specs.Contains($Name)) { $Out.Error = "Unknown command '$($NameAst.Value)'. Commands: $Valid."; return $Out }
+    if (-not $Specs.Contains($Name)) { $Out.Error = "'$($NameAst.Value)' is not a console command. Commands: $Valid."; return $Out }
     $Out.Command = $Name
     $Spec = $Specs[$Name]
     $ParamList = if (@($Spec.Keys).Count -gt 0) { (@($Spec.Keys | ForEach-Object { "-$_" }) -join ' ') } else { '(none)' }
@@ -3083,10 +3097,14 @@ function ConvertFrom-AgentConsoleLineCore {
     $I = 1
     while ($I -lt $Elements.Count) {
         $E = $Elements[$I]
-        if ($Name -eq 'help') { $I++; continue }   # 'help diag' etc.: the topic is ignored, help prints everything
+        if ($Name -eq 'help') {
+            # 'help diag': the first bare word names the topic; anything else after it is ignored.
+            if (-not $Out.Parameters.ContainsKey('Topic') -and $E -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $Out.Parameters['Topic'] = [string]$E.Value }
+            $I++; continue
+        }
         if (-not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
             $Bad = ConvertFrom-AgentConsoleValueAst $E
-            if ($Bad.Error) { $Out.Error = $Bad.Error } else { $Out.Error = "Unexpected value '$($E.Extent.Text)'. Name the parameter it belongs to (valid for ${Name}: $ParamList)." }
+            if ($Bad.Error) { $Out.Error = $Bad.Error } else { $Out.Error = "'$($E.Extent.Text)' has no parameter name in front of it. Put the parameter first, e.g. $Name -Device $($E.Extent.Text) (valid for ${Name}: $ParamList)." }
             return $Out
         }
         $Typed = $E.ParameterName
@@ -3097,7 +3115,7 @@ function ConvertFrom-AgentConsoleLineCore {
             if ($Prefix.Count -eq 1 -and $Typed.Length -gt 0) { $Canon = $Prefix[0] }
             elseif ($Prefix.Count -gt 1) { $Out.Error = "Parameter -$Typed is ambiguous ($(@($Prefix | ForEach-Object { "-$_" }) -join ', '))."; return $Out }
         }
-        if (-not $Canon) { $Out.Error = "Unknown parameter -$Typed for '$Name'. Valid: $ParamList"; return $Out }
+        if (-not $Canon) { $Out.Error = "'$Name' has no parameter -$Typed. Valid: $ParamList"; return $Out }
         if ($Out.Parameters.ContainsKey($Canon)) { $Out.Error = "-$Canon is given more than once."; return $Out }
         $P = $Spec[$Canon]
         $I++
@@ -3117,7 +3135,7 @@ function ConvertFrom-AgentConsoleLineCore {
         $ValueAst = $E.Argument
         if (-not $ValueAst) {
             if ($I -ge $Elements.Count -or $Elements[$I] -is [System.Management.Automation.Language.CommandParameterAst]) {
-                $Out.Error = "-$Canon needs a value."; return $Out
+                $Out.Error = "-$Canon needs a value after it (e.g. -$Canon <value>)."; return $Out
             }
             $ValueAst = $Elements[$I]
             $I++
@@ -3148,35 +3166,93 @@ function ConvertFrom-AgentConsoleLineCore {
     return $Out
 }
 
+# The console's help. No topic: a one-screen overview grouped by task, with examples. A topic (a
+# command name, or 'all') gives that command's full reference. Unknown topics get the overview with
+# a note, so 'help' never fails.
 function Get-AgentConsoleHelp {
-    $Ref = (Get-AgentCliReference) -replace '\r', ''
-    @"
-Diagnostics commands (type at this console while the server runs; the web viewer keeps working):
+    param([string]$Topic)
+    $Overview = @'
+Console commands - type them here while the viewer runs (the viewer waits while a command works).
 
-  diag [selectors] [options]        Write a JSON diagnostics dump for an AI assistant; prints its path.
-  context [-ContextPath <path>]     Rewrite AgentContext.md from the newest snapshot (or -Snapshot <file>).
-  snapshots [-Count <N>]            List the newest snapshots (default 10).
-  change / plan / discard / apply / changes   Stage, review and apply switch changes (see below).
-  anonymize [options]               Zip anonymized copies of the logs for sharing (an AI, a forum); see below.
-  help                              This text.
+Look into the network (output is a file for an AI assistant):
+  diag [selectors] [options]      Write a diagnostics dump (JSON) and print its path.
+      diag -Device sw-core-1                    one switch in full
+      diag -Mac aa:bb:cc:dd:ee:ff -Gateway      where a client plugs in, and its path to the gateway
+      diag -Find printer -Device sw-lib-2       search descriptions, VLANs, LLDP names and vendors
+  context [-ContextPath <path>]   Rewrite AgentContext.md (fleet summary and command guide for the AI).
+  snapshots [-Count <N>]          List the newest snapshots (default 10).
 
-Values are literal: quote text with spaces ('my printer'), separate lists with commas (-Vlan 400,401).
-Variables, `$(...), {...}, ';' and '|' are refused outside single quotes - nothing typed here is executed as PowerShell.
-The session's encryption password is used for encrypted snapshots; you are not asked again.
+Change switches (only when started with -EnableChanges; nothing is sent until you type the code shown):
+  change -Device <name|IP> -Purpose "<why>" -Command '<junos line>'    Stage Junos lines.
+  plan / discard / apply          Show / drop / review-and-run the staged plan.
+  changes [-Count <N>]            Show the newest change-log entries.
 
-$Ref
+Share logs safely:
+  anonymize [options]             Zip anonymized copies of the logs (it also writes a map file - never upload the map).
 
-$(Get-JunosChangeHelp)
+More detail: help diag | help change | help anonymize | help all
+Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).
+Nothing typed here runs as PowerShell; the session's encryption password is used, so you are not asked again.
+'@
+    $Context = @'
+context [-ContextPath <path>] [-Snapshot <file>]
+  Rewrites AgentContext.md - the fleet summary and command guide an AI assistant reads first - from the
+  newest snapshot (or -Snapshot <file name in Network_Maps, or a path>). The path is printed at the end.
+  Example:  context
+            context -Snapshot NetworkMap_2026-09-07_143207.json.enc
+'@
+    $Snapshots = @'
+snapshots [-Count <N>] [-SnapshotDir <folder>]
+  Lists the newest snapshots in Network_Maps (default 10, newest first). Use a name with diag -Snapshot
+  or context -Snapshot to look at an older scan.
+  Example:  snapshots -Count 20
+'@
+    $DiagExamples = @'
 
-Sharing logs safely:
-  anonymize                         Mapper_Debug.log, RawDumps, ChangeLog and the newest AgentDumps file ->
-                                    AnonymizedLogs\anon_<time>.zip (+ README.txt). Host names, IPs, MACs,
-                                    serials, users, descriptions and locations become consistent pseudonyms;
-                                    secrets are removed. The pseudonym map goes to AnonymizedLogs\map_<time>.json
-                                    (encrypted with the session password) - never upload the map.
-  anonymize -Path <file|folder>[,...] -Since <24h|7d|date> -Last <N files per folder> -OutFile <zip|folder>
-            -DropOui (or -KeepOui:false) -AnonymizeVlanNames -NoSeed -Force (export despite leak-check findings)
-"@
+Examples:
+  diag                                          fleet overview: every switch's summary and fleet-wide findings
+  diag -Device sw-core-1 -Port ge-0/0/12        one port (uplinks are added automatically)
+  diag -From sw-lib-2 -To sw-core-1 -Vlan 400   L2 path between two switches, and whether VLAN 400 is carried
+  diag -IP 10.20.30.40 -Gateway                 find a client by IP and trace it to its gateway
+'@
+    $ChangeExamples = @'
+
+Example:
+  change -Device sw-lib-2 -Purpose "Label the printer port" -Command 'set interfaces ge-0/0/5 description "Printer 101"'
+  plan
+  apply            (then type the yes-xxxx code the prompt shows)
+'@
+    $Anonymize = @'
+anonymize [options]
+  Mapper_Debug.log, RawDumps, ChangeLog and the newest AgentDumps file ->
+  AnonymizedLogs\anon_<time>.zip (+ README.txt). Host names, IPs, MACs, serials, users, descriptions and
+  locations become consistent pseudonyms; secrets are removed. A leak check runs before anything is written.
+  The pseudonym map goes to AnonymizedLogs\map_<time>.json (encrypted with the session password) - never upload the map.
+Options:
+  -Path <file|folder>[,...]   what to anonymize instead of the defaults
+  -Since <24h|7d|date>        only files and log lines since then
+  -Last <N>                   only the newest N files per folder
+  -OutFile <zip|folder>       where to write (default AnonymizedLogs\anon_<time>.zip)
+  -DropOui (or -KeepOui:false)  also replace the MAC vendor prefix
+  -AnonymizeVlanNames         also replace VLAN names (kept by default)
+  -NoSeed                     do not read the newest snapshot for known names
+  -Force                      write the export even if the leak check finds something (review it first)
+Example:  anonymize -Since 24h
+'@
+    $T = ([string]$Topic).Trim().ToLowerInvariant()
+    switch -Regex ($T) {
+        '^$' { return $Overview }
+        '^diag$' { return ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples }
+        '^context$' { return $Context }
+        '^snapshots?$' { return $Snapshots }
+        '^(change|changes|plan|discard|apply)$' { return (Get-JunosChangeHelp) + $ChangeExamples }
+        '^anonymi[sz]e$' { return $Anonymize }
+        '^all$' {
+            return ($Overview, '', ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples, $Context, $Snapshots,
+                ((Get-JunosChangeHelp) + $ChangeExamples), $Anonymize) -join "`n"
+        }
+        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, change, anonymize, all.`n`n$Overview" }
+    }
 }
 
 # A console line may come from an AI assistant, so the paths it names for output are limited: the
@@ -3200,7 +3276,7 @@ function Test-AgentConsoleOutputPath {
         $Root = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
         $Sep = [System.IO.Path]::DirectorySeparatorChar
         if (-not $Full.StartsWith($Root + $Sep, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $Msg = "$ParamName '$Full' is OUTSIDE the project folder ($Root). Check that this is where you want the file written."
+            $Msg = "$ParamName '$Full' is OUTSIDE the project folder ($Root). The file is written there anyway - check that this is what you wanted (an AI-suggested line can point anywhere)."
             Write-Host "WARNING: $Msg" -ForegroundColor Yellow
             return $Msg
         }
@@ -3248,16 +3324,16 @@ function Invoke-AgentConsoleCommand {
             return $Res
         }
         $SnapDir = if ($P.ContainsKey('SnapshotDir')) { $P.SnapshotDir } else { $Session.SnapshotDir }
-        if (-not $SnapDir -and $Parsed.Command -ne 'help') { throw 'No snapshot folder is known; pass -SnapshotDir.' }
+        if (-not $SnapDir -and $Parsed.Command -ne 'help') { throw 'No snapshot folder is known in this session: add -SnapshotDir <folder> (normally the Network_Maps folder next to Start-NetworkMapper.ps1).' }
 
         switch ($Parsed.Command) {
             'help' {
-                Write-Host (Get-AgentConsoleHelp)
+                Write-Host (Get-AgentConsoleHelp -Topic ([string]$P['Topic']))
             }
             'snapshots' {
                 $Count = if ($P.ContainsKey('Count')) { [int]$P['Count'] } else { 10 }
                 $Files = @(Get-AgentSnapshotFiles -SnapshotDir (Resolve-AgentUserPath $SnapDir))
-                if ($Files.Count -eq 0) { Write-Host "No snapshots in $SnapDir." -ForegroundColor Yellow }
+                if ($Files.Count -eq 0) { Write-Host "No snapshots in $SnapDir yet - run a scan first (Scan Network in the viewer)." -ForegroundColor Yellow }
                 else {
                     Write-Host "$($Files.Count) snapshot(s) in $SnapDir, newest first:" -ForegroundColor Cyan
                     foreach ($F in ($Files | Select-Object -First $Count)) { Write-Host ("  {0}  ({1} KB)" -f $F.Name, [math]::Round($F.Length / 1KB)) }
@@ -3289,7 +3365,12 @@ function Invoke-AgentConsoleCommand {
     } catch {
         $Res.Error = "$_"
         Write-Host "Error: $_" -ForegroundColor Red
-        if ($Res.Command -and $Res.Command -ne 'help') { Write-Host "Type 'help' for the command reference." -ForegroundColor DarkGray }
+        if ($Res.Command -and $Res.Command -ne 'help') {
+            $HelpTopic = $(if ($Res.Command -in @('plan', 'discard', 'apply', 'changes')) { 'change' } else { $Res.Command })
+            Write-Host "Type 'help $HelpTopic' for its options and examples." -ForegroundColor DarkGray
+        } elseif (-not $Res.Command) {
+            Write-Host "Type 'help' for the list of commands." -ForegroundColor DarkGray
+        }
     }
     return $Res
 }

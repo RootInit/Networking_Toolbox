@@ -130,8 +130,8 @@ is needed. The switch-change commands (`change`, `plan`,
 
 A two-step loop where the assistant never touches the network itself. Everything happens in the
 PowerShell window that runs `Start-NetworkMapper.ps1`: the server prints
-`Type 'help' for diagnostics commands (diag, context, snapshots).` and keeps serving the viewer while
-you type.
+`Commands can be typed here while the viewer runs: diag, context, snapshots, anonymize. Type 'help' for the list.`
+and keeps serving the viewer while you type.
 
 1. Start the server with `-AgentContext` (`.\Start-NetworkMapper.ps1 -AgentContext`) so
    `AgentContext.md` is rewritten after every crawl, or type `context` in the console to write it from
@@ -153,7 +153,8 @@ diag -IP 10.4.20.31 -Gateway                       # host to its gateway
 diag -Find 'HP LaserJet',zebra                     # quoted text with spaces, comma lists
 diag                                               # fleet overview of problems
 snapshots                                          # list the newest snapshots
-help                                               # full command reference
+help                                               # one-screen overview of the commands
+help diag                                          # every diag option, with examples (also: help change, help all)
 ```
 
 `diag` parameters: `-Device`, `-Port`, `-Mac`, `-IP`, `-Vlan` (each takes a comma list), `-From`,
@@ -549,6 +550,25 @@ Details worth knowing:
 - **`AuthFailed` is never retried**, and three auth failures abort the whole crawl. One mistyped
   password should not lock the account out on 350 switches.
 - **Snapshots are keyed by serial**, not IP, so history and diffing survive renumbering.
+
+When the crawl ends, the console prints a summary: the counts per status, each device that needs
+attention (IP, hostname, status, one-line reason), what to do for each status, where the snapshot and
+`Mapper_Debug.log` went, and how to open the viewer. The same lines go into the debug log as
+`CRAWL SUMMARY:` entries; a crawl started from the viewer prints them in the server console. The
+statuses (stored as `ScanStatus` in the snapshot):
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `Ok` | Every command ran. | Nothing. |
+| `Partial` | Logged in, but the session ended before every command finished; some data is missing. | Rescan it. If it repeats, check the account's CLI idle timeout and login class, and whether the routing engine is busy; `RawDumps\Raw_<ip>.txt` shows where the output stopped. |
+| `AuthFailed` | The switch answered SSH but rejected the username/password. | Check the Juniper login in Settings and that the account exists on that switch (local user or RADIUS/TACACS+). |
+| `Refused` | The switch, or a firewall in front of it, refused SSH on port 22. | Check `set system services ssh` and that no firewall filter blocks this computer. |
+| `NoRoute` | This computer has no route to that address. | The switch may be fine: check this computer's routing or VPN (`ping`/`tracert` from here). |
+| `DnsFailed` | The name could not be resolved; nothing was contacted. | Use the management IP, or fix DNS on this computer. |
+| `Timeout` | No answer in time; the switch may be down, filtered or very slow. | Ping it. If it answers, look for an ACL or firewall dropping port 22, or a busy routing engine. |
+| `Error` | No usable output, or an internal error. | Look up the IP in `Mapper_Debug.log`; `RawDumps\Raw_<ip>.txt` / `RawErr_<ip>.txt` hold what the switch and ssh sent. |
+| `Aborted` | Not scanned: the crawl stopped first (for example after repeated login failures). | Fix the reason the crawl stopped, then crawl again. |
+| `Unreachable` | Written by an older version that did not record why. | Rescan it to get the specific status. |
 
 Per device, the batch runs `show version`, `virtual-chassis`, `chassis hardware`, `route 0/0 exact`,
 `interfaces terse`, `interfaces descriptions`, `spanning-tree interface`, `poe interface`,

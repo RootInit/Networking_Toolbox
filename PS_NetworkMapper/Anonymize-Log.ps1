@@ -159,7 +159,7 @@ function Get-TopologyPbkdf2Iterations {
 function Assert-TopologyCryptoRuntime {
     $Signature = [type[]]@([string], [byte[]], [int], [System.Security.Cryptography.HashAlgorithmName])
     if ($null -eq [System.Security.Cryptography.Rfc2898DeriveBytes].GetConstructor($Signature)) {
-        throw "This runtime is too old for PS_NetworkMapper's encryption: Rfc2898DeriveBytes(String, Byte[], Int32, HashAlgorithmName) requires .NET Framework 4.7.2 or later. Install .NET Framework 4.7.2+ (or run under PowerShell 7), or re-run with -NoEncryption."
+        throw "This computer's .NET Framework is too old for the mapper's encryption (it needs .NET Framework 4.7.2 or later for PBKDF2-SHA256). Install .NET Framework 4.7.2+, run under PowerShell 7 (pwsh), or start with -NoEncryption."
     }
 }
 
@@ -234,17 +234,17 @@ function Unprotect-TopologyPayload {
     )
 
     if (-not $Envelope -or $ExpectedFormats -cnotcontains $Envelope.format) {
-        throw "Not a recognized encrypted file (expected one of: $($ExpectedFormats -join ', '))."
+        throw "Not a recognized encrypted file: its format is '$(if ($Envelope) { $Envelope.format })', expected $($ExpectedFormats -join ' or '). Check that this is the right file (a snapshot, Configuration.json.enc, or an anonymizer map)."
     }
     # PowerShell's -ne coerces the right operand, so a JSON string "1" compares equal - check the type.
     if ($Envelope.version -isnot [int] -and $Envelope.version -isnot [long] -and $Envelope.version -isnot [double] -and $Envelope.version -isnot [decimal]) {
-        throw "Unsupported envelope version: $($Envelope.version)"
+        throw "Unsupported envelope version: $($Envelope.version). The file is damaged, or was written by a newer PS_NetworkMapper."
     }
     if ($Envelope.version -cne 1) {
-        throw "Unsupported envelope version: $($Envelope.version)"
+        throw "Unsupported envelope version: $($Envelope.version). The file is damaged, or was written by a newer PS_NetworkMapper."
     }
     if ($Envelope.kdf -cne "PBKDF2-SHA256" -or $Envelope.cipher -cne "AES-256-CBC" -or $Envelope.macAlgorithm -cne "HMAC-SHA256") {
-        throw "Unsupported encryption parameters: $($Envelope.kdf)/$($Envelope.cipher)/$($Envelope.macAlgorithm)"
+        throw "Unsupported encryption parameters: $($Envelope.kdf)/$($Envelope.cipher)/$($Envelope.macAlgorithm). The file is damaged, or was written by a newer PS_NetworkMapper."
     }
     # Same bounds as topology-crypto.js - a CPU-burn guard against a tampered file, not a security
     # boundary. A numeric runtime type is required, mirroring the JS Number.isInteger check.
@@ -2025,7 +2025,7 @@ try {
     $Notes = [System.Collections.Generic.List[string]]::new()
     $Inputs = Resolve-AnonLogInputs -Paths @($AnonLogInputs) -Notes $Notes
     foreach ($N in $Notes) { Write-Host "  $N" -ForegroundColor DarkGray }
-    if ($Inputs.Count -eq 0) { throw 'No input files.' }
+    if ($Inputs.Count -eq 0) { throw 'No input files: give one or more log files or folders (for example .\Anonymize-Log.ps1 .\Network_Maps\Mapper_Debug.log).' }
     if ($Notes.Count -gt 0 -and @($Notes | Where-Object { $_ -like 'Not found:*' }).Count -gt 0) { $ExitCode = 1 }
     if ($OutFile -and $Inputs.Count -ne 1) { throw "-OutFile needs exactly one input file ($($Inputs.Count) given); use -OutDir for several." }
 
@@ -2035,7 +2035,7 @@ try {
         if ([string]::IsNullOrEmpty($PwState.Value)) {
             $Secure = Read-Host -Prompt 'Encryption password (Enter to cancel)' -AsSecureString
             $Plain = ConvertTo-AnonLogPlain $Secure
-            if ([string]::IsNullOrEmpty($Plain)) { throw 'no password given' }
+            if ([string]::IsNullOrEmpty($Plain)) { throw 'No password given, so the encrypted file(s) could not be read. Nothing was written.' }
             $PwState.Value = $Plain
         }
         return $PwState.Value
@@ -2058,7 +2058,7 @@ try {
     $MapInPath = $null
     if ($Map) {
         $MapInPath = Get-AnonLogFullPath $Map
-        if (-not (Test-Path -LiteralPath $MapInPath -PathType Leaf)) { throw "-Map not found: $Map" }
+        if (-not (Test-Path -LiteralPath $MapInPath -PathType Leaf)) { throw "-Map not found: $Map (give the path of an existing *.anon-map.json, or leave -Map out to start a new map)" }
         $Old = & $WithPassword { Read-LogPseudonymMapFile -Path $MapInPath -GetPassword $GetPassword }
         Import-LogPseudonymMap -Map $PseudoMap -Entries $Old.Entries
         if ($Old.Encrypted) { $MapEncrypted = $true; $MapPassword = $Old.Password }
@@ -2136,7 +2136,7 @@ try {
     else {
         $MapDir = $FirstDir
         if ($OutDirFull -and (Test-AnonLogInside -Path $MapDir -Dir $OutDirFull)) { $MapDir = Split-Path -Parent $OutDirFull }
-        if (-not $MapDir) { throw 'No folder outside -OutDir for the map; pass -MapFile.' }
+        if (-not $MapDir) { throw 'There is no folder outside -OutDir to put the map in; pass -MapFile <path> to choose where it goes.' }
         $MapOut = Join-Path $MapDir ([System.IO.Path]::GetFileNameWithoutExtension($Files[0].Item.Name) + '.anon-map.json')
     }
     if ($MapEncrypted -and -not $MapOut.EndsWith('.enc', [System.StringComparison]::OrdinalIgnoreCase)) { $MapOut += '.enc' }

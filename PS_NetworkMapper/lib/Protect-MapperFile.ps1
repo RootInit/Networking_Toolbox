@@ -6,7 +6,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+    [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "File not found: '$_'. Give the path of a snapshot (Network_Maps\NetworkMap_*.json or .json.enc) or of Configuration.json(.enc)." } })]
     [string]$InputFile,
 
     # Defaults to InputFile with ".enc" added (encrypting) or stripped (decrypting).
@@ -48,9 +48,9 @@ function Resolve-EnvelopeFormat {
 # Before the prompt - see Assert-TopologyCryptoRuntime.
 Assert-TopologyCryptoRuntime
 
-if (-not $Password) { $Password = Read-Host -Prompt "Enter encryption password" -AsSecureString }
+if (-not $Password) { $Password = Read-Host -Prompt "Encryption password" -AsSecureString }
 $PlainPassword = ConvertFrom-SecurePassword -SecureString $Password
-if ([string]::IsNullOrEmpty($PlainPassword)) { throw "Password cannot be empty." }
+if ([string]::IsNullOrEmpty($PlainPassword)) { throw "The password cannot be empty. Nothing was written." }
 
 $ResolvedInput = (Resolve-Path -LiteralPath $InputFile).Path
 
@@ -60,18 +60,21 @@ if ($Force) { $ConfirmPreference = 'None' }
 
 if ($Decrypt) {
     # -Encoding UTF8 explicit, or a BOM-less file is read as ANSI and non-ASCII is corrupted.
-    $Envelope = Get-Content -LiteralPath $ResolvedInput -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Envelope = $null
+    try { $Envelope = Get-Content -LiteralPath $ResolvedInput -Raw -Encoding UTF8 | ConvertFrom-Json } catch {
+        throw "$ResolvedInput is not an encrypted PS_NetworkMapper file (it is not even valid JSON - wrong file, or damaged). Nothing was written."
+    }
     if (-not $Envelope.format) {
-        throw "$ResolvedInput does not look like an encrypted PS_NetworkMapper file (no 'format' field) - nothing to decrypt."
+        throw "$ResolvedInput is not encrypted (it has no 'format' field), so there is nothing to decrypt. To encrypt it, run without -Decrypt."
     }
 
     # Any known format decrypts fine here - no downstream logic cares which kind it was.
     try {
         $PlainJson = Unprotect-TopologyPayload -Envelope $Envelope -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology', 'PSNetworkMapper-EncryptedConfig', 'PSNetworkMapper-EncryptedAnonMap')
     } catch {
-        throw "Failed to decrypt $ResolvedInput - $_"
+        throw "Could not decrypt $ResolvedInput`: $_ Check the password: it is the one Start-NetworkMapper.ps1 used when this file was written (after a failed startup, new snapshots use the separate snapshot password chosen then). Nothing was written."
     }
-    Write-Host "Decrypted (format: $($Envelope.format))" -ForegroundColor Green
+    Write-Host "Decrypted $ResolvedInput (format: $($Envelope.format))." -ForegroundColor Green
 
     $DefaultOutput = if ($ResolvedInput -match '\.enc$') { $ResolvedInput -replace '\.enc$', '' } else { "$ResolvedInput.decrypted.json" }
     $TargetPath = if ($OutputFile) { $OutputFile } else { $DefaultOutput }
@@ -81,16 +84,17 @@ if ($Decrypt) {
     # fields by version/culture. Atomic because -OutputFile can equal -InputFile, making $TargetPath
     # the operator's only copy.
     Set-FileContentAtomic -DestinationPath $TargetPath -Content $PlainJson -Encoding utf8
-    Write-Host "Wrote plaintext to: $TargetPath" -ForegroundColor Green
+    Write-Host "Wrote the plaintext to: $TargetPath" -ForegroundColor Green
+    Write-Host "This copy is NOT encrypted and holds switch configurations (and, for Configuration.json, the switch login). Delete it when you are done." -ForegroundColor Yellow
 
 } else {
     # -Encoding UTF8 explicit - see the -Decrypt branch's comment above.
     $RawInput = Get-Content -LiteralPath $ResolvedInput -Raw -Encoding UTF8
     $ParsedInput = $null
-    try { $ParsedInput = $RawInput | ConvertFrom-Json } catch { throw "$ResolvedInput is not valid JSON - nothing to encrypt." }
+    try { $ParsedInput = $RawInput | ConvertFrom-Json } catch { throw "$ResolvedInput is not valid JSON, so it is not a snapshot or Configuration.json - nothing was encrypted." }
     # Re-wrapping an already-encrypted envelope would produce a file nothing can decrypt.
     if ($ParsedInput.format -match '^PSNetworkMapper-Encrypted') {
-        throw "$ResolvedInput is already an encrypted envelope (format: $($ParsedInput.format)) - use -Decrypt instead, or point -InputFile at the original plaintext source."
+        throw "$ResolvedInput is already encrypted (format: $($ParsedInput.format)). To get the plaintext back, add -Decrypt; to encrypt, point -InputFile at the original plaintext file."
     }
 
     $Format = Resolve-EnvelopeFormat -Type $Type -Path $ResolvedInput
@@ -110,4 +114,5 @@ if ($Decrypt) {
     if (-not $PSCmdlet.ShouldProcess($TargetPath, "Write encrypted envelope")) { return }
     Set-FileContentAtomic -DestinationPath $TargetPath -Content ($Envelope | ConvertTo-Json -Depth 10) -Encoding utf8
     Write-Host "Encrypted (format: $Format) to: $TargetPath" -ForegroundColor Green
+    if ($TargetPath -ne $ResolvedInput) { Write-Host "The plaintext original is still at $ResolvedInput - delete it if you no longer need it." -ForegroundColor Yellow }
 }

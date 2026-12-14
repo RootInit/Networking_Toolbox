@@ -35,7 +35,7 @@ param (
 # long before it runs out of RAM, and the failure arrives as an OutOfMemoryException hours in, with
 # the crawl lost. Fail up front instead.
 if (-not [Environment]::Is64BitProcess) {
-    throw "PS_NetworkMapper requires 64-bit PowerShell. This process is 32-bit; relaunch with $env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe (SysWOW64 is the 32-bit one)."
+    throw "PS_NetworkMapper needs 64-bit PowerShell: this window is 32-bit, which runs out of memory partway through a large crawl. Start it again from 64-bit Windows PowerShell ($env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe - not the SysWOW64 copy, which is 32-bit) or from PowerShell 7 (pwsh)."
 }
 
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD }
@@ -46,7 +46,7 @@ $VisualizerRoot = Join-Path $ScriptDir "web-src"
 # Scoped to this one path - never widen to $ScriptDir, which would expose lib/'s *.ps1 and logs.
 $SingleFileVisualizerPath = Join-Path $ScriptDir "lib\Network_Visualizer.html"
 if (Test-Path -LiteralPath $SingleFileVisualizerPath -PathType Leaf) {
-    Write-Host "Using portable single-file visualizer: $SingleFileVisualizerPath" -ForegroundColor Cyan
+    Write-Host "Viewer: using the single-file build at $SingleFileVisualizerPath" -ForegroundColor DarkGray
 } else {
     $SingleFileVisualizerPath = $null
 }
@@ -89,7 +89,8 @@ if ($NoEncryption) {
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
                 ForEach-Object { ([string]$_).Trim() } })
         } catch {
-            Write-Host "Failed to read Configuration.json: $_" -ForegroundColor Red
+            Write-Host "Could not read $ConfigPath ($_)." -ForegroundColor Red
+            Write-Host "Continuing without a saved login or Allowed Scopes. Fix or delete the file, or re-enter them in the viewer's Settings tab (saving rewrites the file)." -ForegroundColor Yellow
         }
     }
 } else {
@@ -101,13 +102,15 @@ if ($NoEncryption) {
     if ($ConfigExists) {
         # Read-Host -AsSecureString accepts a bare Enter, and an empty password breaks key derivation.
         do {
-            $EncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Enter encryption password" -AsSecureString)
-            if ([string]::IsNullOrEmpty($EncryptionPassword)) { Write-Host "Password cannot be empty." -ForegroundColor Red }
+            $EncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Encryption password for Configuration.json.enc and the snapshots" -AsSecureString)
+            if ([string]::IsNullOrEmpty($EncryptionPassword)) { Write-Host "The password cannot be empty - type the password you chose the first time you ran the mapper." -ForegroundColor Red }
         } while ([string]::IsNullOrEmpty($EncryptionPassword))
     } else {
         # First run: this password keys the new configuration and every snapshot of the session, and
         # a typo is unrecoverable - so it is typed twice (Read-ConfirmedNewPassword, TopologyCrypto.ps1).
-        Write-Host "No Configuration.json.enc yet - choose the encryption password for this install." -ForegroundColor Cyan
+        Write-Host "First run: no Configuration.json.enc yet." -ForegroundColor Cyan
+        Write-Host "Choose an encryption password. It protects the saved switch login and every snapshot, and it cannot be recovered - store it somewhere safe." -ForegroundColor Cyan
+        Write-Host "(To run without encryption instead, press Ctrl+C and start again with -NoEncryption.)" -ForegroundColor DarkGray
         $EncryptionPassword = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt $Prompt -AsSecureString) }
     }
 
@@ -120,9 +123,9 @@ if ($NoEncryption) {
                 $Envelope = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 $DecryptedConfigJson = Unprotect-TopologyPayload -Envelope $Envelope -Password $EncryptionPassword -ExpectedFormats @("PSNetworkMapper-EncryptedConfig")
             } catch {
-                Write-Host "Failed to decrypt Configuration.json.enc: $_" -ForegroundColor Red
+                Write-Host "Could not open Configuration.json.enc: $_" -ForegroundColor Red
                 if ($Attempts -lt 3) {
-                    $EncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Re-enter encryption password (attempt $($Attempts + 1) of 3)" -AsSecureString)
+                    $EncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Try the password again (attempt $($Attempts + 1) of 3)" -AsSecureString)
                 }
             }
         }
@@ -138,9 +141,13 @@ if ($NoEncryption) {
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
                 ForEach-Object { ([string]$_).Trim() } })
         } else {
-            Write-Host "`nCould not decrypt Configuration.json.enc after $Attempts attempt(s)." -ForegroundColor Yellow
-            $Continue = Read-Host "Continue without server-side Juniper credentials/settings? (y/N)"
-            if ($Continue -notmatch '^(?i)y') { throw "Aborted: could not decrypt Configuration.json.enc." }
+            Write-Host "`nConfiguration.json.enc could not be opened after $Attempts attempt(s)." -ForegroundColor Yellow
+            Write-Host "Either the password is wrong, or the file is damaged. Your options:" -ForegroundColor Yellow
+            Write-Host "  - Stop (answer N) and run again with the right password." -ForegroundColor Yellow
+            Write-Host "  - Continue (answer y) without the saved switch login and Allowed Scopes: you can browse existing snapshots, but scanning and saving Settings stay off until you restart with the right password." -ForegroundColor Yellow
+            Write-Host "  - If the password is lost: move Configuration.json.enc aside and start again - you will be asked for a new password, then re-enter the login and scopes in Settings." -ForegroundColor Yellow
+            $Continue = Read-Host "Continue without the saved login and settings? (y/N)"
+            if ($Continue -notmatch '^(?i)y') { throw "Stopped: Configuration.json.enc could not be opened (wrong password or damaged file). Run .\Start-NetworkMapper.ps1 again with the right password." }
 
             # Blanked so it can't silently rewrite the file on the next /api/save-config call.
             $EncryptionPassword = $null
@@ -148,10 +155,10 @@ if ($NoEncryption) {
             # Snapshot encryption gets its own password rather than inheriting the blanking: otherwise
             # no key material is derived and Invoke-FleetCrawl writes every device's full unredacted
             # config as plaintext, which giving up server-side credentials did not consent to.
-            Write-Host "Configuration.json.enc will be left untouched. New snapshots are still encrypted, but with a separate password the viewer will prompt you for." -ForegroundColor Yellow
+            Write-Host "Configuration.json.enc will be left untouched. New snapshots are still encrypted - choose a password for them now; the viewer will ask for it when it opens them." -ForegroundColor Yellow
             do {
-                $SnapshotEncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Enter a password to encrypt new snapshots with" -AsSecureString)
-                if ([string]::IsNullOrEmpty($SnapshotEncryptionPassword)) { Write-Host "Password cannot be empty." -ForegroundColor Red }
+                $SnapshotEncryptionPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Password for new snapshots" -AsSecureString)
+                if ([string]::IsNullOrEmpty($SnapshotEncryptionPassword)) { Write-Host "The password cannot be empty." -ForegroundColor Red }
             } while ([string]::IsNullOrEmpty($SnapshotEncryptionPassword))
         }
     }
@@ -167,9 +174,9 @@ if (-not $NoEncryption -and -not $SnapshotEncryptionPassword) { $SnapshotEncrypt
 if (-not $NoEncryption -and $SnapshotEncryptionPassword) {
     # Only $EncryptionPassword reaches /api/session-password, so a blanked one means the viewer prompts.
     if ($EncryptionPassword) {
-        Write-Host "Output encryption enabled - the viewer will use this password automatically while this server is running; opening the file elsewhere (or after a restart) will prompt for it." -ForegroundColor Yellow
+        Write-Host "Snapshots are encrypted. While this server runs the viewer uses the password automatically; opening a snapshot anywhere else (or after a restart) asks for it." -ForegroundColor DarkGray
     } else {
-        Write-Host "Output encryption enabled - the viewer will prompt for this password when opening a snapshot." -ForegroundColor Yellow
+        Write-Host "Snapshots are encrypted. The viewer will ask for the snapshot password when it opens one." -ForegroundColor DarkGray
     }
 
     $SaltBytes = [byte[]]::new(16)
@@ -188,7 +195,7 @@ $AgentContextFile = $null
 if ($AgentContext -or $AgentContextPath) {
     $AgentContextFile = if ($AgentContextPath) { $AgentContextPath } else { Join-Path $ScriptDir "AgentContext.md" }
     if (-not [System.IO.Path]::IsPathRooted($AgentContextFile)) { $AgentContextFile = Join-Path (Get-Location).Path $AgentContextFile }
-    Write-Host "AI agent context will be written to $AgentContextFile after each scan." -ForegroundColor Cyan
+    Write-Host "AgentContext.md (for an AI assistant) will be updated after each scan: $AgentContextFile" -ForegroundColor DarkGray
 }
 # Location entries only (never credentials) - the context's location column.
 $AgentContextLocations = @()
@@ -213,31 +220,31 @@ if (-not $SwitchIP) {
 
 # Crawling needs SSH credentials regardless of -NoEncryption.
 if (-not $JunosUsername -or -not $JunosPassword) {
-    throw "No Juniper login configured - set it in the Settings tab of the web viewer, then run a crawl."
+    throw "Cannot crawl: no Juniper login is saved. Run .\Start-NetworkMapper.ps1 without -SwitchIP, enter the username and password in the viewer's Settings tab and save, then run the crawl again (or start it from the viewer)."
 }
 
-Write-Host "Initializing Enterprise Orchestrator starting at $SwitchIP..." -ForegroundColor Cyan
-if ($Log) { Write-Host "[LOGGING ENABLED] Raw payloads will be saved to .\RawDumps\" -ForegroundColor Yellow }
+Write-Host "Starting a crawl from $SwitchIP..." -ForegroundColor Cyan
+if ($Log) { Write-Host "-Log: each switch's raw CLI output is saved to $(Join-Path $ScriptDir 'RawDumps') (configuration text redacted)." -ForegroundColor Yellow }
 
 . (Join-Path $ScriptDir "lib\FleetCrawl.ps1")
 
 # The same fence the crawl and the web UI apply: without it a typo'd out-of-scope -SwitchIP reaches
 # an SSH login with saved credentials before the crawl can filter it.
 if ($AllowedScopes.Count -eq 0) {
-    Write-Host "No crawl scope configured - the crawl has no boundary to stay inside, so it will not start. Run .\Start-NetworkMapper.ps1 with no -SwitchIP, set 'Allowed Scopes' in the viewer's Settings tab, save, then re-run with -SwitchIP." -ForegroundColor Red
+    Write-Host "Cannot crawl: no Allowed Scopes are set, so the crawl has no boundary to stay inside. Run .\Start-NetworkMapper.ps1 without -SwitchIP, add your management prefixes (e.g. 10.20.) under 'Allowed Scopes' in the viewer's Settings tab and save, then run the crawl again." -ForegroundColor Red
     exit 1
 }
 if (-not (Test-IpInAllowedScopes -IP $SwitchIP -AllowedScopes $AllowedScopes)) {
-    Write-Host "SwitchIP '$SwitchIP' is outside the configured allowed scopes ($($AllowedScopes -join ', ')). Adjust them in the viewer's Settings tab if this IP should be permitted." -ForegroundColor Red
+    Write-Host "Cannot crawl: -SwitchIP $SwitchIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address for a typo, or add its prefix under 'Allowed Scopes' in the viewer's Settings tab." -ForegroundColor Red
     exit 1
 }
 
-if (-not (Test-Path -LiteralPath $WorkerPath)) { Write-Host "Worker script missing at $WorkerPath!" -ForegroundColor Red; exit 1 }
+if (-not (Test-Path -LiteralPath $WorkerPath)) { Write-Host "Cannot crawl: $WorkerPath is missing. Copy the complete lib folder next to Start-NetworkMapper.ps1." -ForegroundColor Red; exit 1 }
 
 # Fail closed rather than downgrade: Invoke-FleetCrawl treats absent key material as "write
 # plaintext", and only an explicit -NoEncryption may ask for that.
 if (-not $NoEncryption -and -not $EncKeyBytes) {
-    throw "Refusing to crawl: snapshot encryption was requested but no key material could be derived. Re-run and supply an encryption password, or pass -NoEncryption to write plaintext snapshots deliberately."
+    throw "Cannot crawl: snapshots must be encrypted but no encryption password is set for this session. Run again and enter the password, or add -NoEncryption to write unencrypted snapshots on purpose."
 }
 
 $CrawlProgress = @{}  # unused by the CLI path - passed only because Invoke-FleetCrawl requires it
@@ -250,7 +257,8 @@ $null = Invoke-FleetCrawl -StartIP $SwitchIP -AllowedScopes $AllowedScopes -MaxC
     -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS `
     -DebugLogPath $DebugLog -Log:$Log `
     -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations `
-    -SnapshotPassword $SnapshotEncryptionPassword
+    -SnapshotPassword $SnapshotEncryptionPassword `
+    -ViewerHint "Next: the viewer starts below and opens in your browser. If no tab opens, use the viewer link it prints."
 
 # Blocks serving requests until Ctrl+C.
 Start-MapperWebServer -NoEncryption:$NoEncryption -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath -ConnectScriptPath $ConnectScriptPath -WorkerPath $WorkerPath -Port $WebPort -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -JunosUsername $JunosUsername -JunosPassword $JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKeyBytes -MacKey $MacKeyBytes -Salt $SaltBytes -Iterations $PBKDF2_ITERATIONS -DebugLogPath $DebugLog -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations @WebServerExtraArgs

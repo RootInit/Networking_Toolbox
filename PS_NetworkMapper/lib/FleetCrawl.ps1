@@ -8,7 +8,7 @@
 . (Join-Path $PSScriptRoot "PoeHints.ps1")
 # Optional: the AI agent context writer. Guarded so a missing/broken file can never stop a crawl -
 # Invoke-FleetCrawl checks for Write-AgentContextFile before using it.
-try { . (Join-Path $PSScriptRoot "AgentExport.ps1") } catch { Write-Warning "AgentExport.ps1 not loaded - the AI agent context file will not be written: $_" }
+try { . (Join-Path $PSScriptRoot "AgentExport.ps1") } catch { Write-Warning "lib\AgentExport.ps1 could not be loaded, so AgentContext.md will not be written after scans (the scan itself is unaffected): $_" }
 
 # The single scope fence, also called from WebServer.ps1 so a manually-entered entry-point IP gets
 # the same rules. Not a bare prefix match: "10.1" must not match "10.19.5.5".
@@ -88,6 +88,71 @@ function Get-FleetArpMap {
     return @{ MacToIp = $MacToIp; Ambiguous = $Ambiguous }
 }
 
+# The end-of-crawl report: counts by status, every device that needs attention with a one-line
+# reason, what to do per failure kind, and where the files went. Returns @{ Text; Color } lines so
+# the CLI prints them in colour and the web server (whose crawl runs hostless) can replay them.
+function Get-FleetCrawlSummary {
+    param($Topology, [string]$OutputFile, [string]$DebugLogPath, [bool]$Aborted, [string]$AbortReason,
+          [TimeSpan]$Elapsed, [string]$ViewerHint, [int]$MaxListed = 25)
+
+    $Lines = [System.Collections.Generic.List[object]]::new()
+    $Add = { param($Text, $Color) $Lines.Add(@{ Text = [string]$Text; Color = $(if ($Color) { $Color } else { 'White' }) }) }
+    $Nodes = @($Topology | Where-Object { $null -ne $_ })
+    $Counts = [ordered]@{}
+    foreach ($N in $Nodes) {
+        $S = [string]$N.ScanStatus; if (-not $S) { $S = 'Unknown' }
+        if ($Counts.Contains($S)) { $Counts[$S]++ } else { $Counts[$S] = 1 }
+    }
+    $Bad = @($Nodes | Where-Object { [string]$_.ScanStatus -ne 'Ok' })
+    $Took = if ($Elapsed) { '{0}m {1:00}s' -f [int][Math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds } else { $null }
+
+    & $Add '=================================================' 'Cyan'
+    if ($Aborted) {
+        & $Add "Crawl STOPPED early after $($Nodes.Count) device(s)$(if ($Took) { " ($Took)" })." 'Red'
+        if ($AbortReason) { & $Add "  Why: $AbortReason" 'Red' }
+    } elseif ($Bad.Count -eq 0) {
+        & $Add "Crawl complete: all $($Nodes.Count) device(s) scanned successfully$(if ($Took) { " in $Took" })." 'Green'
+    } else {
+        & $Add "Crawl complete$(if ($Took) { " in $Took" }): $($Nodes.Count) device(s), $($Bad.Count) need attention." 'Yellow'
+    }
+    foreach ($K in $Counts.Keys) {
+        $Help = Get-JunosScanStatusHelp -Status $K
+        $Meaning = if ($K -eq 'Ok') { '' } else { " - $($Help.Summary)" }
+        & $Add (("  {0,4}  {1,-11}{2}" -f $Counts[$K], $K, $Meaning).TrimEnd()) $(if ($K -eq 'Ok') { 'Green' } else { 'Yellow' })
+    }
+    if ($Bad.Count -gt 0) {
+        & $Add '' 'White'
+        & $Add "Devices that need attention:" 'Yellow'
+        foreach ($N in ($Bad | Sort-Object { [string]$_.ScanStatus }, { $V = $null; if ([version]::TryParse([string]$_.DeviceIP, [ref]$V)) { $V } else { [version]'0.0' } } | Select-Object -First $MaxListed)) {
+            $Who = [string]$N.DeviceIP
+            if ($N.Hostname -and [string]$N.Hostname -ne 'Unknown') { $Who = "$Who $($N.Hostname)" }
+            $Help = Get-JunosScanStatusHelp -Status ([string]$N.ScanStatus)
+            $Reason = $Help.Summary
+            # For these statuses the generic text says little; the device's own error says which part failed.
+            if (@('Error', 'Partial', 'Aborted') -contains $Help.Status -and $N.ScanError) {
+                $Own = (([string]$N.ScanError) -replace '\s*\[exit=[^\]]*\]\s*', ' ' -replace '\s+', ' ').Trim()
+                if ($Own.Length -gt 120) { $Own = $Own.Substring(0, 117) + '...' }
+                if ($Own) { $Reason = $Own }
+            }
+            & $Add ("  {0,-30} {1,-11} {2}" -f $Who, $Help.Status, $Reason) 'Yellow'
+        }
+        if ($Bad.Count -gt $MaxListed) { & $Add "  ... and $($Bad.Count - $MaxListed) more (the viewer's dashboard lists them all)." 'Yellow' }
+        & $Add '' 'White'
+        & $Add 'What to do:' 'White'
+        foreach ($K in @($Bad | ForEach-Object { [string]$_.ScanStatus } | Select-Object -Unique)) {
+            $Help = Get-JunosScanStatusHelp -Status $K
+            if ($Help.NextStep) { & $Add "  $($Help.Status): $($Help.NextStep)" 'White' }
+        }
+        & $Add "  Each device's exact error is in the viewer (click the device) and in the debug log." 'White'
+    }
+    & $Add '' 'White'
+    & $Add "Snapshot saved:  $OutputFile" 'White'
+    if ($DebugLogPath) { & $Add "Debug log:       $DebugLogPath" 'White' }
+    if ($ViewerHint) { & $Add $ViewerHint 'Cyan' }
+    & $Add '=================================================' 'Cyan'
+    return , $Lines.ToArray()
+}
+
 function Invoke-FleetCrawl {
     param(
         [Parameter(Mandatory=$true)][string]$StartIP,
@@ -112,13 +177,17 @@ function Invoke-FleetCrawl {
         [object[]]$AgentContextLocations,
         # The password snapshots are encrypted with, used only to read the PREVIOUS snapshot for PoE
         # hints. Without it (or with -NoEncryption snapshots) a plain .json is still read.
-        [AllowNull()][AllowEmptyString()][string]$SnapshotPassword
+        [AllowNull()][AllowEmptyString()][string]$SnapshotPassword,
+        # One line for the end-of-crawl summary saying how to open the viewer (Start-NetworkMapper.ps1
+        # passes it; the web server's own scans leave it out - the viewer is already open).
+        [string]$ViewerHint
     )
 
     # Sweep up plaintext credential/askpass files a prior crashed run left in %TEMP%.
     Clear-StaleJunosTempFiles
 
     $Encrypted = $null -ne $EncKey
+    $CrawlClock = [System.Diagnostics.Stopwatch]::StartNew()
     # Swallow logging failures (e.g. read-only log dir) - losing a debug line shouldn't kill the crawl.
     function Write-DebugLogLocal {
         param([string]$Message)
@@ -196,7 +265,7 @@ function Invoke-FleetCrawl {
         param([System.Collections.Generic.List[object]]$Topology)
         $Map = Get-FleetArpMap -Topology $Topology
         if ($Map.Ambiguous.Count -gt 0) {
-            Write-Host "[!] $($Map.Ambiguous.Count) MAC(s) hold more than one address in the fleet ARP tables; the lowest is used. e.g. $($Map.Ambiguous[0])" -ForegroundColor Yellow
+            Write-Host "[!] $($Map.Ambiguous.Count) MAC address(es) map to more than one IP in the switches' ARP tables; the lowest IP is shown for those clients (e.g. $($Map.Ambiguous[0])). The full list is in the debug log (AMBIGUOUS ARP)." -ForegroundColor Yellow
             Write-DebugLogLocal "AMBIGUOUS ARP: $($Map.Ambiguous -join '; ')"
         }
         foreach ($Device in $Topology) {
@@ -264,11 +333,11 @@ function Invoke-FleetCrawl {
         param([string]$IP, [string]$Status)
         if ($RetryableStatuses -notcontains $Status) { return $false }
         if ($Attempts[$IP] -ge $MaxAttempts) {
-            Write-DebugLogLocal "RETRY EXHAUSTED: $IP failed $($Attempts[$IP]) attempts, last status '$Status'"
+            Write-DebugLogLocal "RETRY EXHAUSTED: $IP failed $($Attempts[$IP]) attempts, last status '$Status' ($((Get-JunosScanStatusHelp -Status $Status).Summary)) - recorded as failed"
             return $false
         }
         $Queue.Enqueue($IP)
-        Write-DebugLogLocal "RETRY QUEUED: $IP (attempt $($Attempts[$IP]) failed with status '$Status')"
+        Write-DebugLogLocal "RETRY QUEUED: $IP (attempt $($Attempts[$IP]) failed with status '$Status' - $((Get-JunosScanStatusHelp -Status $Status).Summary)); it will be tried again after the devices already queued"
         return $true
     }
 
@@ -295,12 +364,12 @@ function Invoke-FleetCrawl {
                     $Enqueued.Add($NIP) | Out-Null
                     Write-DebugLogLocal "ENQUEUED: $NIP"
                 } elseif (-not $InScope) {
-                    Write-DebugLogLocal "SKIPPED (out of AllowedScopes): $NIP seen as neighbor of $SourceIP"
+                    Write-DebugLogLocal "SKIPPED (out of AllowedScopes): $NIP seen as neighbor of $SourceIP - not scanned because it is outside the Allowed Scopes in Settings"
                 }
             }
         } catch {
             Write-DebugLogLocal "ORCHESTRATOR ERROR: failed while enqueuing neighbors for ${SourceIP}: $_"
-            Write-Host "`n[!] Error enqueuing neighbors for ${SourceIP}: $_" -ForegroundColor Red
+            Write-Host "`n[!] ${SourceIP}: scanned, but its LLDP neighbours could not be added to the crawl, so switches behind it may be missing ($_)." -ForegroundColor Yellow
         }
     }
 
@@ -383,7 +452,8 @@ function Invoke-FleetCrawl {
     }
 
     try {
-        Write-Host "`nStarting Crawl with $MaxConcurrent Threads. Press Ctrl+C to abort gracefully.`n" -ForegroundColor Yellow
+        Write-Host "`nCrawling from $StartIP (up to $MaxConcurrent switches at a time; only addresses inside the Allowed Scopes are followed)." -ForegroundColor Cyan
+        Write-Host "Press Ctrl+C to stop early - devices already scanned stay in the snapshot.`n" -ForegroundColor DarkGray
 
         # Inside the try so a failure here still reaches the catch and the finally reaps the .tmp.
         Write-TopologyOutputLocal -Topology @() -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
@@ -433,13 +503,13 @@ function Invoke-FleetCrawl {
                     $Jobs.Add([PSCustomObject]@{ PS = $PS; Handle = $Handle; IP = $NextIP; StartTime = $JobStartTime; Abandoned = $false })
                 } catch {
                     Write-DebugLogLocal "ORCHESTRATOR ERROR: failed to start job for $($NextIP): $_"
-                    Write-Host "`n[!] Failed to start job for $($NextIP): $_" -ForegroundColor Red
+                    Write-Host "`n[!] $($NextIP): could not start the scan for this switch (internal error: $_). It is left out of this crawl." -ForegroundColor Red
                     if ($PS) { try { $PS.Dispose() } catch {} }
                 }
                 $DispatchedThisIteration++
             }
 
-            Write-Host "`r[Threads: $($Jobs.Count)/$MaxConcurrent] [Queue: $($Queue.Count)] [Done: $($TopologyList.Count)]    " -NoNewline -ForegroundColor Cyan
+            Write-Host "`rScanning: $($Jobs.Count) in progress, $($Queue.Count) waiting, $($TopologyList.Count) done    " -NoNewline -ForegroundColor Cyan
             $ProgressTable.Visited = $Visited.Count
             $ProgressTable.QueueDepth = $Queue.Count
             $ProgressTable.ActiveJobs = $Jobs.Count
@@ -449,12 +519,14 @@ function Invoke-FleetCrawl {
 
             foreach ($Job in $Jobs) {
                 if (-not $Job.Handle.IsCompleted -and ((Get-Date) - $Job.StartTime).TotalSeconds -gt $JobAbandonSeconds) {
-                    Write-DebugLogLocal "ORCHESTRATOR TIMEOUT: Abandoning hung thread for $($Job.IP)"
-                    Write-Host "`n[!] Timed out waiting on $($Job.IP) - abandoning and continuing." -ForegroundColor Red
+                    Write-DebugLogLocal "ORCHESTRATOR TIMEOUT: Abandoning hung thread for $($Job.IP) after $($JobAbandonSeconds)s"
 
-                    if (-not (Request-JobRetryLocal -IP $Job.IP -Status "Timeout")) {
+                    if (Request-JobRetryLocal -IP $Job.IP -Status "Timeout") {
+                        Write-Host "`n[~] $($Job.IP): no result after $($JobAbandonSeconds) s - gave up on this attempt; it will be tried once more." -ForegroundColor Yellow
+                    } else {
+                        Write-Host "`n[!] $($Job.IP): Timeout - no result after $($JobAbandonSeconds) s, so it was given up on. Recorded as Timeout." -ForegroundColor Red
                         Add-FinalNodeLocal -IP $Job.IP -Status "Timeout" `
-                            -ScanErrorText "Orchestrator gave up waiting on $($Job.IP) after $($JobAbandonSeconds)s (job abandoned)."
+                            -ScanErrorText "The scan of this switch did not finish within $($JobAbandonSeconds) s and was abandoned (the SSH session hung, or the switch was too slow to answer)."
                         $PendingWrites++
                     }
                     # A timeout resets only the streak; $TotalAuthFailures is a whole-crawl tally.
@@ -492,7 +564,7 @@ function Invoke-FleetCrawl {
                             if (Request-JobRetryLocal -IP $Job.IP -Status $Node.ScanStatus) {
                                 # The enclosing try's finally adds $Job to $JobsToRemove.
                                 $LastFailedNode[$Job.IP] = $Node
-                                Write-Host "`n[~] $($Job.IP) failed ($($Node.ScanStatus)) - queued for another attempt." -ForegroundColor Yellow
+                                Write-Host "`n[~] $($Job.IP): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary). It will be tried once more." -ForegroundColor Yellow
                                 continue
                             }
 
@@ -507,7 +579,14 @@ function Invoke-FleetCrawl {
                                 $Node = $LastFailedNode[$Job.IP]
                             }
 
-                            Write-Host "`n[+] Finished $($Job.IP) ($($Node.Hostname)) - $($Node.Neighbors.Count) Neighbors, $($Node.Clients.Count) Clients" -ForegroundColor Green
+                            $NodeName = if ($Node.Hostname -and [string]$Node.Hostname -ne 'Unknown') { "$($Node.Hostname) ($($Job.IP))" } else { [string]$Job.IP }
+                            if ($Node.ScanStatus -eq 'Ok') {
+                                Write-Host "`n[+] $($NodeName): $(@($Node.Neighbors).Count) LLDP neighbour(s), $(@($Node.Clients).Count) client(s)" -ForegroundColor Green
+                            } elseif ($Node.ScanStatus -eq 'Partial') {
+                                Write-Host "`n[!] $($NodeName): Partial - $((Get-JunosScanStatusHelp -Status 'Partial').Summary)." -ForegroundColor Yellow
+                            } else {
+                                Write-Host "`n[!] $($NodeName): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary)." -ForegroundColor Red
+                            }
 
                             # Before the neighbor loop, so a malformed neighbor can't cost the node its data.
                             $TopologyList.Add($Node)
@@ -527,21 +606,25 @@ function Invoke-FleetCrawl {
                             # Get-JunosNodeData always returns a Node, so the worker died before its own
                             # error handling could. Recorded, or the device vanishes from the output.
                             Write-DebugLogLocal "ORCHESTRATOR WARNING: $($Job.IP) produced no result (worker returned nothing)."
-                            Write-Host "`n[!] $($Job.IP) produced no result." -ForegroundColor Red
 
-                            if (-not (Request-JobRetryLocal -IP $Job.IP -Status "Error")) {
+                            if (Request-JobRetryLocal -IP $Job.IP -Status "Error") {
+                                Write-Host "`n[~] $($Job.IP): the scan stopped without reporting a result (internal error, details in the debug log). It will be tried once more." -ForegroundColor Yellow
+                            } else {
+                                Write-Host "`n[!] $($Job.IP): Error - the scan stopped without reporting a result (internal error). See the WORKER ERROR STREAM lines for this IP in the debug log." -ForegroundColor Red
                                 Add-FinalNodeLocal -IP $Job.IP -Status "Error" `
-                                    -ScanErrorText "Worker returned nothing for $($Job.IP) - it exited before it could report a fault. See the debug log's WORKER ERROR STREAM lines."
+                                    -ScanErrorText "The scan worker stopped without reporting a result (an internal error, not a switch fault). See the WORKER ERROR STREAM lines for this IP in the debug log."
                                 $PendingWrites++
                             }
                         }
                     } catch {
                         Write-DebugLogLocal "ORCHESTRATOR ERROR parsing result from $($Job.IP): $_"
-                        Write-Host "`n[!] Error processing result from $($Job.IP): $_" -ForegroundColor Red
 
-                        if (-not (Request-JobRetryLocal -IP $Job.IP -Status "Error")) {
+                        if (Request-JobRetryLocal -IP $Job.IP -Status "Error") {
+                            Write-Host "`n[~] $($Job.IP): the scan result could not be processed (internal error: $_). It will be tried once more." -ForegroundColor Yellow
+                        } else {
+                            Write-Host "`n[!] $($Job.IP): Error - the scan result could not be processed (internal error: $_)." -ForegroundColor Red
                             Add-FinalNodeLocal -IP $Job.IP -Status "Error" `
-                                -ScanErrorText "Orchestrator failed to process result from $($Job.IP): $_"
+                                -ScanErrorText "The crawl could not process this switch's scan result (an internal error, not a switch fault): $_"
                             $PendingWrites++
                         }
                     } finally {
@@ -576,9 +659,10 @@ function Invoke-FleetCrawl {
 
             if ($ConsecutiveAuthFailures -ge $AuthFailureThreshold -or $TotalAuthFailures -ge $AuthFailureThreshold) {
                 Write-DebugLogLocal "ORCHESTRATOR ABORT: consecutive=$ConsecutiveAuthFailures total=$TotalAuthFailures auth failures (threshold $AuthFailureThreshold) - aborting crawl to avoid a fleet-wide lockout."
-                Write-Host "`n[!] Aborting crawl: repeated authentication failures ($TotalAuthFailures total) - check the credential before retrying (avoiding a possible account lockout)." -ForegroundColor Red
+                Write-Host "`n[!] Stopping the crawl: $TotalAuthFailures switches rejected the login (username/password). Carrying on could lock the account out on every switch." -ForegroundColor Red
+                Write-Host "    Fix the Juniper login in the viewer's Settings tab (and check the account is not already locked), then scan again." -ForegroundColor Red
                 $WasAborted = $true
-                $AbortReason = "Aborted after $TotalAuthFailures authentication failures - check the credential before retrying."
+                $AbortReason = "Stopped after $TotalAuthFailures switches rejected the login (username/password) - carrying on could lock the account out. Fix the Juniper login in Settings, then scan again."
 
                 # Step 3 only handled jobs that finished this cycle; reap the still-in-flight ones here.
                 foreach ($LiveJob in $Jobs) {
@@ -588,7 +672,7 @@ function Invoke-FleetCrawl {
                     } catch { try { $LiveJob.PS.Dispose() } catch {} }
                     # Killed mid-flight these devices are already in $Visited, so without a node they vanish.
                     $TopologyList.Add((New-PlaceholderNodeLocal -IP $LiveJob.IP -Status "Aborted" `
-                        -ScanErrorText "Crawl aborted (repeated authentication failures) while this device was still being scanned."))
+                        -ScanErrorText "Not scanned: the crawl stopped (repeated login failures on other switches) while this switch was still being scanned."))
                     $PendingWrites++
                     # Same -2s margin as the step-3 cleanup above - see comment there.
                     Stop-JunosOrphanProcessesLocal -TargetIP $LiveJob.IP -SinceTime $LiveJob.StartTime.AddSeconds(-2) -DebugLogPath $DebugLogPath
@@ -600,7 +684,7 @@ function Invoke-FleetCrawl {
                 foreach ($QueuedIP in @($Queue.ToArray())) {
                     if (-not $Attempts.ContainsKey($QueuedIP)) { continue }
                     Add-FinalNodeLocal -IP $QueuedIP -Status "Aborted" -NoDiscovery `
-                        -ScanErrorText "Crawl aborted (repeated authentication failures) while this device was waiting to be retried."
+                        -ScanErrorText "Not scanned: the crawl stopped (repeated login failures on other switches) while this switch was waiting to be retried."
                     $PendingWrites++
                 }
                 $Queue.Clear()
@@ -623,6 +707,7 @@ function Invoke-FleetCrawl {
                     $LastWriteTime = Get-Date
                 } catch {
                     Write-DebugLogLocal "PERIODIC WRITE FAILED (will retry next cycle): $_"
+                    Write-Host "`n[!] Could not save the snapshot so far to $OutputFile ($_). Retrying shortly; the crawl continues." -ForegroundColor Yellow
                 }
                 [System.GC]::Collect()
             }
@@ -642,46 +727,52 @@ function Invoke-FleetCrawl {
             }
         } catch {
             Write-DebugLogLocal "FINAL WRITE FAILED: $_"
-            Write-Host "`n[!] Final snapshot write failed: $_" -ForegroundColor Red
+            Write-Host "`n[!] The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." -ForegroundColor Red
         }
 
-        Write-Host "`n`n=================================================" -ForegroundColor Cyan
-        if ($WasAborted) {
-            Write-Host "Crawl Aborted! Processed $($Visited.Count) device(s) before stopping." -ForegroundColor Red
-        } else {
-            Write-Host "Mapping Complete! Processed $($Visited.Count) devices." -ForegroundColor Green
+        # Never allowed to fail the crawl: the snapshot is already on disk.
+        $SummaryLines = @()
+        try {
+            $SummaryLines = Get-FleetCrawlSummary -Topology $TopologyList -OutputFile $OutputFile -DebugLogPath $DebugLogPath `
+                -Aborted $WasAborted -AbortReason $AbortReason -Elapsed $CrawlClock.Elapsed -ViewerHint $ViewerHint
+        } catch {
+            Write-DebugLogLocal "SUMMARY FAILED (scan unaffected): $_"
+            $SummaryLines = @(@{ Text = "Crawl finished: $($Visited.Count) device(s). Snapshot saved: $OutputFile"; Color = 'White' })
         }
-        Write-Host "Topology saved to: $OutputFile" -ForegroundColor White
-        Write-Host "=================================================" -ForegroundColor Cyan
+        Write-Host "`n"
+        foreach ($SummaryLine in $SummaryLines) { Write-Host $SummaryLine.Text -ForegroundColor $SummaryLine.Color }
+        foreach ($SummaryLine in $SummaryLines) { if ($SummaryLine.Text) { Write-DebugLogLocal "CRAWL SUMMARY: $($SummaryLine.Text)" } }
 
         # Never allowed to fail the scan: the snapshot is already on disk, the context is a convenience.
         if ($AgentContextPath) {
             try {
                 if (-not (Get-Command -Name Write-AgentContextFile -ErrorAction SilentlyContinue)) { throw "lib\AgentExport.ps1 is not loaded" }
                 $null = Write-AgentContextFile -Topology $TopologyList -SnapshotFile $OutputFile -ScanTimestamp $ScanTimestampIso -Locations $AgentContextLocations -Path $AgentContextPath -SnapshotDir $SnapshotDir
-                Write-Host "AI agent context written to: $AgentContextPath" -ForegroundColor White
+                Write-Host "AI agent context updated: $AgentContextPath" -ForegroundColor White
             } catch {
                 Write-DebugLogLocal "AGENT CONTEXT WRITE FAILED (scan unaffected): $_"
-                Write-Warning "AI agent context was not written (the scan itself succeeded): $_"
+                Write-Warning "AgentContext.md was not updated ($_). The snapshot is fine; type 'context' at the server console to retry."
             }
         }
 
         # Cleared alongside Done, or a post-crawl poll keeps reporting work that no longer exists.
         $ProgressTable.ActiveJobs = 0
         $ProgressTable.QueueDepth = $Queue.Count
+        # Before Done: the web server prints these lines once it sees Done (its crawl runs hostless).
+        $ProgressTable.Summary = @($SummaryLines)
         $ProgressTable.Done = $true
         return @{ Topology = $TopologyList; ScanTimestampIso = $ScanTimestampIso; OutputFile = $OutputFile; VisitedCount = $Visited.Count; Aborted = $WasAborted; AbortReason = $AbortReason }
     }
     catch {
         # Otherwise an unexpected throw skips the final write and leaves a web scan polling forever.
         Write-DebugLogLocal "ORCHESTRATOR FATAL: unhandled error in crawl loop: $_"
-        Write-Host "`n[!] Unexpected crawl error: $_" -ForegroundColor Red
+        Write-Host "`n[!] The crawl stopped on an internal error: $_ (details in the debug log)" -ForegroundColor Red
         try {
             if ($TopologyList.Count -gt 0) {
                 Update-ClientIpCorrelationLocal -Topology $TopologyList
                 Write-TopologyOutputLocal -Topology $TopologyList -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
                 Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
-                Write-Host "[!] Salvaged $($TopologyList.Count) already-crawled device(s) to $OutputFile before aborting." -ForegroundColor Yellow
+                Write-Host "[!] The $($TopologyList.Count) device(s) scanned before the error were saved to $OutputFile." -ForegroundColor Yellow
             }
         } catch {
             Write-DebugLogLocal "ORCHESTRATOR FATAL: emergency salvage write also failed: $_"

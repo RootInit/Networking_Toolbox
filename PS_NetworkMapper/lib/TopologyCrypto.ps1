@@ -16,7 +16,7 @@ function Get-TopologyPbkdf2Iterations {
 function Assert-TopologyCryptoRuntime {
     $Signature = [type[]]@([string], [byte[]], [int], [System.Security.Cryptography.HashAlgorithmName])
     if ($null -eq [System.Security.Cryptography.Rfc2898DeriveBytes].GetConstructor($Signature)) {
-        throw "This runtime is too old for PS_NetworkMapper's encryption: Rfc2898DeriveBytes(String, Byte[], Int32, HashAlgorithmName) requires .NET Framework 4.7.2 or later. Install .NET Framework 4.7.2+ (or run under PowerShell 7), or re-run with -NoEncryption."
+        throw "This computer's .NET Framework is too old for the mapper's encryption (it needs .NET Framework 4.7.2 or later for PBKDF2-SHA256). Install .NET Framework 4.7.2+, run under PowerShell 7 (pwsh), or start with -NoEncryption."
     }
 }
 
@@ -91,17 +91,17 @@ function Unprotect-TopologyPayload {
     )
 
     if (-not $Envelope -or $ExpectedFormats -cnotcontains $Envelope.format) {
-        throw "Not a recognized encrypted file (expected one of: $($ExpectedFormats -join ', '))."
+        throw "Not a recognized encrypted file: its format is '$(if ($Envelope) { $Envelope.format })', expected $($ExpectedFormats -join ' or '). Check that this is the right file (a snapshot, Configuration.json.enc, or an anonymizer map)."
     }
     # PowerShell's -ne coerces the right operand, so a JSON string "1" compares equal - check the type.
     if ($Envelope.version -isnot [int] -and $Envelope.version -isnot [long] -and $Envelope.version -isnot [double] -and $Envelope.version -isnot [decimal]) {
-        throw "Unsupported envelope version: $($Envelope.version)"
+        throw "Unsupported envelope version: $($Envelope.version). The file is damaged, or was written by a newer PS_NetworkMapper."
     }
     if ($Envelope.version -cne 1) {
-        throw "Unsupported envelope version: $($Envelope.version)"
+        throw "Unsupported envelope version: $($Envelope.version). The file is damaged, or was written by a newer PS_NetworkMapper."
     }
     if ($Envelope.kdf -cne "PBKDF2-SHA256" -or $Envelope.cipher -cne "AES-256-CBC" -or $Envelope.macAlgorithm -cne "HMAC-SHA256") {
-        throw "Unsupported encryption parameters: $($Envelope.kdf)/$($Envelope.cipher)/$($Envelope.macAlgorithm)"
+        throw "Unsupported encryption parameters: $($Envelope.kdf)/$($Envelope.cipher)/$($Envelope.macAlgorithm). The file is damaged, or was written by a newer PS_NetworkMapper."
     }
     # Same bounds as topology-crypto.js - a CPU-burn guard against a tampered file, not a security
     # boundary. A numeric runtime type is required, mirroring the JS Number.isInteger check.
@@ -179,10 +179,10 @@ function Read-ConfirmedNewPassword {
     param([Parameter(Mandatory = $true)][scriptblock]$ReadSecret, [ValidateRange(1, 100)][int]$MaxAttempts = 5)
     for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
         $First = [string](& $ReadSecret "Choose an encryption password")
-        if ([string]::IsNullOrEmpty($First)) { Write-Host "Password cannot be empty." -ForegroundColor Red; continue }
+        if ([string]::IsNullOrEmpty($First)) { Write-Host "The password cannot be empty." -ForegroundColor Red; continue }
         $Second = [string](& $ReadSecret "Type the same password again to confirm")
         if ($First -ceq $Second) { return $First }
-        Write-Host "The two passwords do not match - try again." -ForegroundColor Red
+        Write-Host "The two entries do not match - type the new password twice again." -ForegroundColor Red
     }
-    throw "Aborted: no encryption password was confirmed after $MaxAttempts attempt(s)."
+    throw "Stopped: no encryption password was confirmed after $MaxAttempts attempt(s). Run .\Start-NetworkMapper.ps1 again to choose one (or add -NoEncryption to run without encryption)."
 }

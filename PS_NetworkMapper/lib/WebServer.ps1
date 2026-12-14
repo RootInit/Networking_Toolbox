@@ -43,12 +43,15 @@ function Send-WebJson {
         $Json = $Object | ConvertTo-Json -Depth $Depth -Compress
     } catch {
         # Every client does .json() on every response, so a non-JSON 500 body loses the real error.
-        $ErrJson = @{ error = "Server failed to serialize response: $_" } | ConvertTo-Json -Compress
+        $ErrJson = @{ error = "The server could not build its reply (internal error: $_)." } | ConvertTo-Json -Compress
         Send-WebResponse -Response $Response -StatusCode 500 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($ErrJson)) -ContentType "application/json; charset=utf-8"
         return
     }
     Send-WebResponse -Response $Response -StatusCode $StatusCode -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Json)) -ContentType "application/json; charset=utf-8"
 }
+
+# Every /api route answers a request from another page (or a browser extension) with this.
+$script:MapperCrossOriginError = "Refused: this request did not come from the viewer page. Open the viewer from the link printed in the PowerShell window running Start-NetworkMapper.ps1."
 
 # Truncate-at-size rather than real rotation - the log only needs to stay bounded.
 $script:DebugLogMaxBytes = 10MB
@@ -399,7 +402,7 @@ function Invoke-ConnectAction {
     param($Response, [string]$Body, [string]$ConnectScriptPath, [string]$JunosUsername, [string]$JunosPassword, [string]$PowerShellExePath = "powershell.exe", [string[]]$AllowedScopes)
 
     if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No Juniper login configured - set it in the Settings tab, then try again." }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No switch login is saved yet. Enter the Juniper username and password in the Settings tab, save, then try again." }
         return
     }
 
@@ -408,7 +411,7 @@ function Invoke-ConnectAction {
     $TargetIP = if ($Parsed) { [string]$Parsed.ip } else { $null }
 
     if (-not $TargetIP -or $TargetIP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid or missing IP address" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "That is not an IPv4 address. Enter the switch's management IP, for example 10.1.1.5." }
         return
     }
 
@@ -416,11 +419,11 @@ function Invoke-ConnectAction {
     # Distinct from "outside the scopes": an empty list refuses everything, and "outside ()" reads
     # like a bug rather than the unconfigured state it is.
     if ($AllowedScopes.Count -eq 0) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured - set 'Allowed Scopes' in the Settings tab and save, then try again." }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured: nothing may be contacted until 'Allowed Scopes' is set. Add your management prefixes (for example 10.20.) in the Settings tab, save, then try again." }
         return
     }
     if (-not (Test-IpInAllowedScopes -IP $TargetIP -AllowedScopes $AllowedScopes)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "IP is outside the configured allowed scopes ($($AllowedScopes -join ', '))" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "$TargetIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address, or add its prefix under Allowed Scopes in the Settings tab." }
         return
     }
 
@@ -440,7 +443,7 @@ function Invoke-ConnectAction {
         # Launch failed before Connect-Switch.ps1 could clean up its own credential file.
         if ($CredFile) { Remove-JunosCredentialFile -CredentialFile $CredFile }
         Write-MapperDebugLog "CONNECT ERROR [$TargetIP] Failed to launch SSH session: $_"
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Failed to launch SSH session: $_" }
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not open the SSH window for $($TargetIP): $_" }
     }
 }
 
@@ -466,7 +469,7 @@ function Invoke-RescanAction {
     param($Response, [string]$Body, [string]$WorkerPath, [string]$JunosUsername, [string]$JunosPassword, [string[]]$AllowedScopes)
 
     if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No Juniper login configured - set it in the Settings tab, then try again." }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No switch login is saved yet. Enter the Juniper username and password in the Settings tab, save, then try again." }
         return
     }
 
@@ -475,18 +478,18 @@ function Invoke-RescanAction {
     $TargetIP = if ($Parsed) { [string]$Parsed.ip } else { $null }
 
     if (-not $TargetIP -or $TargetIP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid or missing IP address" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "That is not an IPv4 address. Enter the switch's management IP, for example 10.1.1.5." }
         return
     }
 
     # Distinct from "outside the scopes": an empty list refuses everything, and "outside ()" reads
     # like a bug rather than the unconfigured state it is.
     if ($AllowedScopes.Count -eq 0) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured - set 'Allowed Scopes' in the Settings tab and save, then try again." }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured: nothing may be contacted until 'Allowed Scopes' is set. Add your management prefixes (for example 10.20.) in the Settings tab, save, then try again." }
         return
     }
     if (-not (Test-IpInAllowedScopes -IP $TargetIP -AllowedScopes $AllowedScopes)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "IP is outside the configured allowed scopes ($($AllowedScopes -join ', '))" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "$TargetIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address, or add its prefix under Allowed Scopes in the Settings tab." }
         return
     }
 
@@ -529,7 +532,7 @@ function Invoke-RescanAction {
 
     if ($script:PendingScan) {
         Send-WebJson -Response $Response -StatusCode 409 -Object @{
-            error = "A rescan is already in progress"; jobId = $script:PendingScan.JobId; ip = $script:PendingScan.IP
+            error = "A rescan of $($script:PendingScan.IP) is already running. Wait for it to finish, then try again."; jobId = $script:PendingScan.JobId; ip = $script:PendingScan.IP
         }
         return
     }
@@ -567,7 +570,7 @@ function Invoke-PingAction {
 
     # Strict dotted-quad - stops this becoming a generic "resolve and probe anything" endpoint.
     if (-not $TargetIP -or $TargetIP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid or missing IP address" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "That is not an IPv4 address. Enter the switch's management IP, for example 10.1.1.5." }
         return
     }
 
@@ -601,7 +604,7 @@ function Invoke-PingAction {
 
     if ($script:PendingPing) {
         Send-WebJson -Response $Response -StatusCode 409 -Object @{
-            error = "A ping is already in progress"; jobId = $script:PendingPing.JobId; ip = $script:PendingPing.IP
+            error = "A ping of $($script:PendingPing.IP) is already running. Wait for it to finish, then try again."; jobId = $script:PendingPing.JobId; ip = $script:PendingPing.IP
         }
         return
     }
@@ -650,7 +653,7 @@ function Invoke-PingStatusAction {
     param($Response, [string]$JobId)
 
     if (-not $JobId -or -not $script:PendingPing -or $script:PendingPing.JobId -ne $JobId) {
-        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "Unknown or expired job id" }
+        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "The server no longer tracks this job (it was replaced by a newer one, or the server restarted). Start it again." }
         return
     }
 
@@ -684,7 +687,7 @@ function Invoke-PingStatusAction {
                     alive = ($ReplyCount -gt 0); sent = 4; received = $ReplyCount; avgLatencyMs = $AvgLatency
                 }
             } catch {
-                $Job.Outcome = @{ status = "complete"; ok = $false; ip = $Job.IP; reason = "Ping failed: $_" }
+                $Job.Outcome = @{ status = "complete"; ok = $false; ip = $Job.IP; reason = "the ping could not run on this computer ($_)" }
             }
             try { $Job.PS.Dispose() } catch {}
             $Job.Collected = $true
@@ -711,7 +714,7 @@ function Invoke-RescanStatusAction {
     param($Response, [string]$JobId)
 
     if (-not $JobId -or -not $script:PendingScan -or $script:PendingScan.JobId -ne $JobId) {
-        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "Unknown or expired job id" }
+        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "The server no longer tracks this job (it was replaced by a newer one, or the server restarted). Start it again." }
         return
     }
 
@@ -739,16 +742,24 @@ function Invoke-RescanStatusAction {
                 foreach ($LogLine in $Logs) { if ($LogLine -match 'CRITICAL') { $HasCritical = $true; break } }
 
                 if (-not $Result -or -not $Result.Node -or $HasCritical) {
-                    # Not replayed here: the worker's -DebugLogPath already wrote these lines.
+                    # Not replayed here: the worker's -DebugLogPath already wrote these lines. The
+                    # reason follows the viewer's "Rescan failed: " - the status in plain words, the
+                    # next step, then the worker's own explanation.
+                    $FailReason = "no result came back from the scan (internal error) - see Mapper_Debug.log"
+                    if ($Result -and $Result.Node) {
+                        $FailHelp = Get-JunosScanStatusHelp -Status ([string]$Result.Node.ScanStatus)
+                        $FailReason = "$($FailHelp.Status) - $($FailHelp.Summary). $($FailHelp.NextStep)"
+                        if ($Result.Node.ScanError) { $FailReason = "$FailReason Details: $($Result.Node.ScanError)" }
+                    }
                     $Job.Outcome = @{
                         status = "complete"; ok = $false; ip = $Job.IP
-                        reason = "Switch returned empty payload or scan failed - see logs"; logs = $Logs
+                        reason = $FailReason; logs = $Logs
                     }
                 } else {
                     $Job.Outcome = @{ status = "complete"; ok = $true; ip = $Job.IP; node = $Result.Node; logs = $Logs }
                 }
             } catch {
-                $Job.Outcome = @{ status = "complete"; ok = $false; ip = $Job.IP; reason = "Scan failed: $_" }
+                $Job.Outcome = @{ status = "complete"; ok = $false; ip = $Job.IP; reason = "internal error while collecting the result ($_) - see Mapper_Debug.log" }
                 Write-MapperDebugLog "RESCAN [$($Job.IP)] Scan failed: $_"
             }
             try { $Job.PS.Dispose() } catch {}
@@ -783,7 +794,7 @@ function Invoke-ScanNetworkAction {
           [string]$AgentContextPath, [object[]]$AgentContextLocations)
 
     if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No Juniper login configured - set it in the Settings tab, then try again." }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No switch login is saved yet. Enter the Juniper username and password in the Settings tab, save, then try again." }
         return
     }
 
@@ -792,17 +803,17 @@ function Invoke-ScanNetworkAction {
     $StartIP = if ($Parsed -and $Parsed.startIp) { [string]$Parsed.startIp } else { $null }
 
     if (-not $StartIP -or $StartIP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid or missing starting IP address" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Enter the starting switch's management IPv4 address, for example 10.1.1.5." }
         return
     }
 
     # Scope fence - the entry-point IP is reached before the crawl filters anything itself.
     if ($AllowedScopes.Count -eq 0) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured - set 'Allowed Scopes' in the Settings tab and save, then try again." }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured: nothing may be contacted until 'Allowed Scopes' is set. Add your management prefixes (for example 10.20.) in the Settings tab, save, then try again." }
         return
     }
     if (-not (Test-IpInAllowedScopes -IP $StartIP -AllowedScopes $AllowedScopes)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "IP is outside the configured allowed scopes ($($AllowedScopes -join ', '))" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "$StartIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address, or add its prefix under Allowed Scopes in the Settings tab." }
         return
     }
 
@@ -824,7 +835,7 @@ function Invoke-ScanNetworkAction {
     }
 
     if ($script:PendingScanNetwork) {
-        Send-WebJson -Response $Response -StatusCode 409 -Object @{ error = "A network scan is already in progress"; ip = $script:PendingScanNetwork.StartIP }
+        Send-WebJson -Response $Response -StatusCode 409 -Object @{ error = "A network scan from $($script:PendingScanNetwork.StartIP) is already running. Wait for it to finish (progress shows here and in the server window)."; ip = $script:PendingScanNetwork.StartIP }
         return
     }
 
@@ -872,7 +883,7 @@ function Invoke-ScanNetworkStatusAction {
     param($Response)
 
     if (-not $script:PendingScanNetwork) {
-        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No scan is currently running or was ever started this session" }
+        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No network scan has been started since the server started." }
         return
     }
 
@@ -898,7 +909,7 @@ function Invoke-ScanNetworkStatusAction {
                 $Payload = if ($Result -and $Result.Count -gt 0) { $Result[0] } else { $null }
 
                 if (-not $Payload -or -not $Payload.Topology) {
-                    $Job.Outcome = @{ status = "complete"; ok = $false; reason = "Scan produced no data - see server console/debug log" }
+                    $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl returned no data. Details are in Network_Maps\ScanNetwork_Debug.log." }
                 } else {
                     # Deliberately NOT carrying $Payload.Topology: it is already on disk where
                     # Invoke-GetSnapshotAction serves it, and re-serializing it per poll stalled the loop.
@@ -913,7 +924,8 @@ function Invoke-ScanNetworkStatusAction {
                     }
                 }
             } catch {
-                $Job.Outcome = @{ status = "complete"; ok = $false; reason = "Scan failed: $_" }
+                $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl stopped on an internal error ($_). Details are in Network_Maps\ScanNetwork_Debug.log." }
+                Write-MapperDebugLog "SCAN-NETWORK [$($Job.StartIP)] failed: $_"
             }
             try { $Job.PS.Dispose() } catch {}
             try { $Job.Runspace.Dispose() } catch {}
@@ -936,7 +948,7 @@ function Invoke-GetConfigAction {
     param($Response, [string]$ConfigPath)
 
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No configuration file yet" }
+        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No settings saved yet. Fill in the Settings tab and save." }
         return
     }
 
@@ -950,7 +962,7 @@ function Invoke-GetConfigAction {
             return
         }
         Write-MapperDebugLog "GET-CONFIG ERROR [$ConfigPath] Failed to read configuration file: $_"
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Failed to read configuration file: $_" }
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not read the settings file $($ConfigPath): $_" }
     }
 }
 
@@ -991,7 +1003,7 @@ function Invoke-GetSnapshotsAction {
             return
         }
         Write-MapperDebugLog "GET-SNAPSHOTS ERROR [$SnapshotDir] Failed to list snapshot(s): $_"
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Failed to list snapshot(s): $_" }
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not list the snapshots in $($SnapshotDir): $_" }
     }
 }
 
@@ -1003,7 +1015,7 @@ function Invoke-GetSnapshotAction {
     if ([string]::IsNullOrWhiteSpace($Name) -or
         $Name -notmatch '^NetworkMap_.*\.json(\.enc)?\z' -or
         $Name -match '\.tmp\.json(\.enc)?\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid snapshot name" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Not a snapshot file name (expected NetworkMap_<date>.json or .json.enc)." }
         return
     }
 
@@ -1014,7 +1026,7 @@ function Invoke-GetSnapshotAction {
         $FullPath = [System.IO.Path]::GetFullPath((Join-Path $RootFull $Name))
 
         if (-not $FullPath.StartsWith($RootFull, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $FullPath -PathType Leaf)) {
-            Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "Snapshot not found" }
+            Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "Snapshot $Name is not in the snapshot folder (moved or deleted?). Reload the viewer to refresh the list." }
             return
         }
 
@@ -1025,7 +1037,7 @@ function Invoke-GetSnapshotAction {
             return
         }
         Write-MapperDebugLog "GET-SNAPSHOT ERROR [$Name] Failed to read snapshot: $_"
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Failed to read snapshot: $_" }
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not read snapshot $($Name): $_" }
     }
 }
 
@@ -1035,7 +1047,7 @@ function Invoke-SaveConfigAction {
 
     # Fail closed: a blanked $EncryptionPassword would lock every future session out.
     if (-not $NoEncryption -and [string]::IsNullOrWhiteSpace($EncryptionPassword)) {
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "No working encryption password for this session - Configuration.json.enc could not be decrypted at startup, so saving is disabled to avoid rewriting the file under an unverified password. Restart Start-NetworkMapper.ps1 with the correct password." }
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Saving is turned off for this session: Configuration.json.enc could not be opened at startup, and saving now would overwrite it under an unchecked password. Restart Start-NetworkMapper.ps1 and enter the right password." }
         return
     }
 
@@ -1043,7 +1055,7 @@ function Invoke-SaveConfigAction {
     try { $Parsed = $Body | ConvertFrom-Json } catch {}
     # Presence check, not truthiness: an empty array is falsy, and `devices: []` is legitimate.
     if (-not $Parsed -or $null -eq $Parsed.devices) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Request body must be JSON with a 'devices' array" }
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "The settings sent by the viewer were not understood (expected JSON with a 'devices' list). Reload the viewer and try again." }
         return
     }
 
@@ -1052,7 +1064,7 @@ function Invoke-SaveConfigAction {
     if ($Parsed.credentials) {
         $NewUsername = [string]$Parsed.credentials.username
         if ($NewUsername -and $NewUsername -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z') {
-            Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid username: must start with a letter or digit and contain only letters, digits, '.', '_', or '-'" }
+            Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid username: it must start with a letter or digit and contain only letters, digits, '.', '_' or '-' (at most 32 characters). Nothing was saved." }
             return
         }
     }
@@ -1067,12 +1079,12 @@ function Invoke-SaveConfigAction {
             ForEach-Object { ([string]$_).Trim() })
         foreach ($Scope in $NewScopes) {
             if ($Scope -notmatch '^\d{1,3}(\.\d{1,3}){0,3}\.?\z') {
-                Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid allowed scope '$Scope': expected a dotted IPv4 prefix such as 192.0.2. or 10.4.1.7" }
+                Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid allowed scope '$Scope': expected a dotted IPv4 prefix such as 10.20. or 192.0.2. (a full address like 10.4.1.7 is allowed too). Nothing was saved." }
                 return
             }
             foreach ($Octet in ($Scope.TrimEnd('.') -split '\.')) {
                 if ([int]$Octet -gt 255) {
-                    Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid allowed scope '$Scope': '$Octet' is not a valid octet (0-255)" }
+                    Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Invalid allowed scope '$Scope': '$Octet' is not a number from 0 to 255. Nothing was saved." }
                     return
                 }
             }
@@ -1120,7 +1132,7 @@ function Invoke-SaveConfigAction {
             return
         }
         Write-MapperDebugLog "SAVE-CONFIG ERROR [$ConfigPath] Failed to save configuration: $_"
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Failed to save configuration: $_" }
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not save the settings to $($ConfigPath): $_ (is the file read-only or open in another program?). The previous settings are unchanged." }
     }
 }
 
@@ -1299,7 +1311,7 @@ function Invoke-MapperConsoleLine {
     if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
     try {
         if (-not (Get-Command -Name Invoke-AgentConsoleCommand -ErrorAction SilentlyContinue)) {
-            Write-Host "Diagnostics commands are unavailable: lib\AgentExport.ps1 did not load (see the warning at startup)." -ForegroundColor Red
+            Write-Host "Console commands are unavailable: lib\AgentExport.ps1 did not load (see the warning printed at startup). The viewer still works." -ForegroundColor Red
             return $null
         }
         $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1310,7 +1322,7 @@ function Invoke-MapperConsoleLine {
         return $Result
     } catch {
         Write-MapperDebugLog "CONSOLE COMMAND ERROR [$($_.Exception.GetBaseException().GetType().FullName)] $_"
-        Write-Host "Error: $_" -ForegroundColor Red
+        Write-Host "Error: $_ (details in Mapper_Debug.log)" -ForegroundColor Red
         return $null
     }
 }
@@ -1373,7 +1385,7 @@ function Invoke-MapperConsoleApprovalAnswer {
         }
     } catch {
         Write-MapperDebugLog "CHANGE ERROR [$($_.Exception.GetBaseException().GetType().FullName)] $_"
-        Write-Host "Change error: $_" -ForegroundColor Red
+        Write-Host "The change could not be completed: $_ (details in Mapper_Debug.log; 'changes' shows what was recorded)." -ForegroundColor Red
     }
 }
 
@@ -1444,7 +1456,7 @@ function Invoke-MapperConsolePoll {
         } catch {
             $State.Enabled = $false
             Write-MapperDebugLog "CONSOLE INPUT DISABLED $_"
-            Write-Warning "Console commands disabled - the keyboard can no longer be read ($($_.Exception.Message)). The web viewer keeps running."
+            Write-Warning "Console commands are now off: the keyboard can no longer be read ($($_.Exception.Message)). The web viewer keeps running."
             return
         }
         if ($State.Approval) {
@@ -1578,7 +1590,7 @@ function Start-MapperWebServer {
         $Listener.Start()
     } catch {
         Write-MapperDebugLog "SERVER BIND FAILED [$Prefix] $_"
-        throw "Could not bind $Prefix - is another instance already running? ($_)"
+        throw "Could not start the web server on $Prefix - another program is probably using port $Port (often a second copy of the mapper still running). Close it, or start with -WebPort <another port>. Details: $_"
     }
     # Bookends SERVER SHUTDOWN below; together they bound when this process could actually serve.
     Write-MapperDebugLog "SERVER START listening on $Prefix (PID $PID)"
@@ -1625,21 +1637,20 @@ function Start-MapperWebServer {
 
     # The launch URL carries this run's token once; the server swaps it for a session cookie.
     $LaunchUrl = $(if ($script:MapperApiToken) { "$($Prefix)?$($script:MapperLaunchQueryName)=$($script:MapperApiToken)" } else { $Prefix })
-    Write-Host "`nWeb UI listening on $Prefix (localhost only - Ctrl+C to stop)" -ForegroundColor Cyan
+    Write-Host "`nViewer running on $Prefix (this computer only). Press Ctrl+C here to stop it." -ForegroundColor Cyan
     if ($script:MapperApiToken) {
-        Write-Host "Viewer link for this session (new every launch; open it to reconnect a browser):" -ForegroundColor Cyan
-        Write-Host "  $LaunchUrl" -ForegroundColor Cyan
+        Write-Host "Open the viewer with this link (it changes every time the mapper starts; use it again to reconnect a browser tab):" -ForegroundColor Cyan
+        Write-Host "  $LaunchUrl" -ForegroundColor White
     } else {
         Write-MapperDebugLog "API TOKEN DISABLED (-DisableApiToken): any local account can call the API"
-        Write-Warning "-DisableApiToken: the session token is off, so any account on this computer can call the API."
+        Write-Warning "-DisableApiToken is set: the session token is off, so any program or user on this computer can call the viewer's API (including the one that hands out the encryption password)."
     }
     # Guarded: an unguarded throw would leave the listener bound with the accept loop never entered.
     try {
         if (-not $NoBrowser) { Start-Process $LaunchUrl }
     } catch {
         Write-MapperDebugLog "BROWSER LAUNCH FAILED [$Prefix] $_"
-        Write-Host "Could not open a browser automatically ($_)." -ForegroundColor Yellow
-        Write-Host "The server is running - open the viewer link above manually." -ForegroundColor Yellow
+        Write-Host "Could not open a browser automatically ($_). The server is running - copy the viewer link above into a browser." -ForegroundColor Yellow
     }
 
     # Keyboard commands for the AI diagnostics export. Checked once: without a pollable console
@@ -1652,9 +1663,9 @@ function Start-MapperWebServer {
             Write-Warning "Console diagnostics commands are disabled: $ConsoleProblem. The web viewer is unaffected."
         } else {
             $ConsoleState = New-MapperConsoleState
-            Write-Host "Type 'help' for diagnostics commands (diag, context, snapshots)." -ForegroundColor Cyan
+            Write-Host "Commands can be typed here while the viewer runs: diag, context, snapshots, anonymize$(if ($EnableChanges) { ', change/plan/apply' }). Type 'help' for the list." -ForegroundColor Cyan
             if ($EnableChanges) {
-                Write-Host "SWITCH CHANGES ENABLED (-EnableChanges): 'change', 'plan' and 'apply' can configure switches after a typed yes. Audit log: $(Join-Path $script:MapperChangeLogDir 'changes.jsonl')" -ForegroundColor Yellow
+                Write-Host "SWITCH CHANGES ARE ON (-EnableChanges): 'change', 'plan' and 'apply' can configure switches, each apply only after you type the code it shows. Audit log: $(Join-Path $script:MapperChangeLogDir 'changes.jsonl')" -ForegroundColor Yellow
             }
         }
     }
@@ -1676,14 +1687,22 @@ function Start-MapperWebServer {
                         $Progress = $script:PendingScanNetwork.ProgressTable
                         if ($Progress.Done) {
                             if ($script:ScanProgressSnapshot -ne 'done') {
-                                Write-Host "`r[Scan] Complete - $($Progress.Visited) device(s) visited.                        " -ForegroundColor Green
+                                # The crawl runs hostless, so its summary (FleetCrawl.ps1's
+                                # Get-FleetCrawlSummary) is replayed here.
+                                $DoneLines = @($Progress.Summary)
+                                if ($DoneLines.Count -gt 0) {
+                                    Write-Host "`r[Scan] Finished.                                                  "
+                                    foreach ($DoneLine in $DoneLines) { if ($null -ne $DoneLine.Text) { Write-Host $DoneLine.Text -ForegroundColor $DoneLine.Color } }
+                                } else {
+                                    Write-Host "`r[Scan] Finished - $($Progress.Visited) device(s) visited. Details: Network_Maps\ScanNetwork_Debug.log            " -ForegroundColor Green
+                                }
                                 $script:ScanProgressSnapshot = 'done'
                             }
                         } else {
                             $Snapshot = "$($Progress.Visited)|$($Progress.QueueDepth)|$($Progress.ActiveJobs)"
                             # Not while a console line is half typed: the \r redraw would overwrite it.
                             if ($Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
-                                Write-Host "`r[Scan] Visited: $($Progress.Visited)  Queue: $($Progress.QueueDepth)  Active: $($Progress.ActiveJobs)    " -NoNewline -ForegroundColor Cyan
+                                Write-Host "`r[Scan] $($Progress.ActiveJobs) in progress, $($Progress.QueueDepth) waiting, $($Progress.Visited) visited    " -NoNewline -ForegroundColor Cyan
                                 $script:ScanProgressSnapshot = $Snapshot
                             }
                         }
@@ -1696,7 +1715,7 @@ function Start-MapperWebServer {
                 $Context = $Listener.EndGetContext($AsyncResult)
             } catch {
                 Write-MapperDebugLog "ACCEPT LOOP ERROR [$($_.Exception.GetBaseException().GetType().FullName)] $_`nStackTrace: $($_.ScriptStackTrace)"
-                Write-Host "`nAccept loop error (logged to Mapper_Debug.log): $_" -ForegroundColor Red
+                Write-Host "`nThe web server could not accept a request and is retrying: $_ (details in Mapper_Debug.log)." -ForegroundColor Red
                 # Stops a CPU-spinning retry loop when the listener fails every call; a hiccup costs 250ms.
                 Start-Sleep -Milliseconds 250
                 continue
@@ -1721,87 +1740,87 @@ function Start-MapperWebServer {
                     Send-MapperTokenRequiredPage -Response $Response
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/connect") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
                         Invoke-ConnectAction -Response $Response -Body $Body -ConnectScriptPath $ConnectScriptPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -PowerShellExePath $PowerShellExePath -AllowedScopes $script:AllowedScopes
                     }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/rescan") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
                         Invoke-RescanAction -Response $Response -Body $Body -WorkerPath $WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -AllowedScopes $script:AllowedScopes
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/rescan/status") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $JobId = Get-QueryParam -Query $Request.Url.Query -Name "jobId"
                         Invoke-RescanStatusAction -Response $Response -JobId $JobId
                     }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/ping") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
                         Invoke-PingAction -Response $Response -Body $Body
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/ping/status") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $JobId = Get-QueryParam -Query $Request.Url.Query -Name "jobId"
                         Invoke-PingStatusAction -Response $Response -JobId $JobId
                     }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/client-error") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
                         Invoke-ClientErrorAction -Response $Response -Body $Body
                     }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/scan-network") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
                         Invoke-ScanNetworkAction -Response $Response -Body $Body -WorkerPath $WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $script:AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations $Iterations -AgentContextPath $script:AgentContextPath -AgentContextLocations $script:AgentContextLocations
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/scan-network/status") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         Invoke-ScanNetworkStatusAction -Response $Response
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/config") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         Invoke-GetConfigAction -Response $Response -ConfigPath $ConfigPath
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/session-password") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         Invoke-GetSessionPasswordAction -Response $Response -EncryptionPassword $EncryptionPassword
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/snapshots") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         Invoke-GetSnapshotsAction -Response $Response -SnapshotDir $SnapshotDir
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/snapshot") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $SnapshotName = Get-QueryParam -Query $Request.Url.Query -Name "name"
                         Invoke-GetSnapshotAction -Response $Response -SnapshotDir $SnapshotDir -Name $SnapshotName
                     }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/save-config") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = "Cross-origin request refused"; reason = "Cross-origin request refused" }
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxSaveConfigBodyBytes
                         Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -NoEncryption:$NoEncryption
@@ -1821,7 +1840,7 @@ function Start-MapperWebServer {
                     try { Send-WebJson -Response $Response -StatusCode 413 -Object @{ error = $_.Exception.Message; reason = $_.Exception.Message } } catch {}
                 } else {
                     Write-MapperDebugLog "UNHANDLED REQUEST ERROR [$($Request.HttpMethod) $($Request.Url.AbsolutePath)] [$($_.Exception.GetBaseException().GetType().FullName)] $_`nStackTrace: $($_.ScriptStackTrace)"
-                    try { Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Server error: $_" } } catch {}
+                    try { Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Internal server error: $_ (details in Mapper_Debug.log)." } } catch {}
                 }
             } finally {
                 $RequestStopwatch.Stop()
@@ -1831,7 +1850,7 @@ function Start-MapperWebServer {
             }
           } catch {
             Write-MapperDebugLog "ACCEPT LOOP ITERATION FATAL (contained) [$($_.Exception.GetBaseException().GetType().FullName)] $_`nStackTrace: $($_.ScriptStackTrace)"
-            Write-Host "`nAccept loop iteration error, contained (logged to Mapper_Debug.log): $_" -ForegroundColor Red
+            Write-Host "`nThe web server hit an internal error while handling a request and carried on: $_ (details in Mapper_Debug.log)." -ForegroundColor Red
             # Read off $Context: if unpacking it threw, $Response points at the previous iteration's.
             try { if ($Context) { $Context.Response.Abort() } } catch {}
             Start-Sleep -Milliseconds 250

@@ -125,7 +125,7 @@ function Invoke-InteractiveBatch {
         try {
             $Process = [System.Diagnostics.Process]::Start($ProcInfo)
         } catch {
-            throw "Could not start ssh.exe ('$SshExe'): $_"
+            throw "Could not start ssh.exe ('$SshExe'): $_. Install the Windows OpenSSH client (Settings > Apps > Optional features > OpenSSH Client) or put ssh.exe on PATH."
         }
         # Both reads start BEFORE the first write: reading one synchronously deadlocks on a full pipe.
         $OutTask = $Process.StandardOutput.ReadToEndAsync()
@@ -171,7 +171,7 @@ function Invoke-InteractiveBatch {
             # Targets ssh.exe itself. Kill() races HasExited and throws if it exited in between.
             try { $Process.Kill() } catch {}
             $TimedOut = $true
-            Write-LogMsg "TIMEOUT on interactive batch."
+            Write-LogMsg "TIMEOUT: the command batch was still running after 120 s, so the SSH session was stopped. Output received up to that point is kept."
             # Kill() is async: ExitCode isn't valid until teardown finishes.
             $Process.WaitForExit()
         }
@@ -227,29 +227,45 @@ try {
         # blow up the log. The pty advisory is benign but often the ONLY stderr line, which sent
         # operators chasing pty problems - filtered here; Save-RawErrDump keeps the original.
         $PtyAdvisory = 'Pseudo-terminal will not be allocated because stdin is not a terminal\.?'
-        $StderrNoise = $null -ne $Result.Error -and $Result.Error -match $PtyAdvisory
-        $ErrSummary = if (-not [string]::IsNullOrWhiteSpace($Result.Error)) {
+        $SshSaid = if (-not [string]::IsNullOrWhiteSpace($Result.Error)) {
             $Trimmed = (($Result.Error -split "`r?`n" | Where-Object { $_ -notmatch $PtyAdvisory }) -join "`n").Trim()
             if ([string]::IsNullOrWhiteSpace($Trimmed)) {
-                "(ssh reported no error; the only stderr line was the benign no-pty advisory, which means ssh_config sets RequestTTY)"
+                "nothing except the harmless 'Pseudo-terminal will not be allocated' notice (this computer's ssh_config sets RequestTTY)"
             } elseif ($Trimmed.Length -gt 4000) { $Trimmed.Substring(0, 4000) + "...(truncated)" } else { $Trimmed }
-        } else { "(no stderr output captured)" }
-        if ($StderrNoise) { $ErrSummary = "$ErrSummary [ssh_config requests a TTY]" }
-        # Distinguishes "ssh exited with nothing to show" from "idle until our WaitForExit killed it".
+        } else { "nothing (no error output)" }
+        # Matched against the raw stderr, as the ScanStatus below is.
+        $FailClass = Get-JunosScanFailureClass -Stderr $Result.Error
+        # The plain-words cause first, then ssh's own words, then the timing tag. The tag tells "ssh
+        # exited with nothing to show" from "idle until our WaitForExit killed it".
+        $WhatHappened = switch ($FailClass) {
+            'AuthFailed' { 'Login rejected: the switch answered SSH but refused the username/password.' }
+            'Refused'    { 'Connection refused: the switch, or a firewall in front of it, refused SSH on port 22.' }
+            'DnsFailed'  { 'Name lookup failed: nothing was contacted.' }
+            'NoRoute'    { 'No route: this computer has no network path to the address.' }
+            'Timeout'    { 'Connection timed out: no answer to SSH on port 22.' }
+            default {
+                if ($Result.TimedOut) { 'No output: the SSH session sat silent until the 120 s limit and was stopped.' }
+                elseif ($SshSaid -like 'nothing*') {
+                    $HowEnded = if ("$($Result.ExitCode)" -eq '0') { 'ssh ended without an error' } else { "ssh exited (code $($Result.ExitCode)) without saying why" }
+                    "No output: $HowEnded but the switch sent nothing back - usually the session was closed right after login (a login class without CLI access, or a forced command). Try logging in by hand with the same account."
+                }
+                else { 'No output: ssh ended before the switch sent anything back.' }
+            }
+        }
         $DiagTag = "[exit=$($Result.ExitCode) elapsed=$($Result.ElapsedSeconds)s timedOut=$($Result.TimedOut)]"
-        $ErrSummary = "$DiagTag $ErrSummary"
-        if ($HumanReadable) { Write-Host "  [!] CRITICAL ERROR: Switch returned empty payload. ssh said: $ErrSummary" -ForegroundColor Red }
-        Write-LogMsg "CRITICAL: Switch returned empty payload. ssh stderr: $ErrSummary"
+        $ErrSummary = "$WhatHappened ssh said: $SshSaid $DiagTag"
+        if ($HumanReadable) { Write-Host "  [!] $($TargetIP): no data collected. $ErrSummary" -ForegroundColor Red }
+        Write-LogMsg "CRITICAL: no data collected ($FailClass). $ErrSummary"
         if (-not [string]::IsNullOrWhiteSpace($Result.Error)) {
             try {
                 $RawErrLogPath = Save-RawErrDump -ErrOutput $Result.Error
-                Write-LogMsg "Raw stderr saved to $RawErrLogPath"
-            } catch { Write-LogMsg "Failed to save raw stderr dump: $_" }
+                Write-LogMsg "ssh error output saved to $RawErrLogPath"
+            } catch { Write-LogMsg "Could not save the ssh error output to RawDumps: $_" }
         }
         # This early return skips the hashtable-to-array conversion, so force @() or JSON emits "{}".
         $NodeData.Interfaces = @()
-        # Matched against $Result.Error, not $ErrSummary - the latter now has $DiagTag prefixed.
-        $NodeData.ScanStatus = Get-JunosScanFailureClass -Stderr $Result.Error
+        # Classified from $Result.Error, not $ErrSummary - the latter carries the explanation and tag.
+        $NodeData.ScanStatus = $FailClass
         $NodeData.ScanError = $ErrSummary
         return @{ Node = $NodeData; Logs = $Logs }
     }
@@ -272,23 +288,23 @@ try {
         try {
             $RawLogPath = Save-RawDump -RawOutput $RawOutput
             Write-LogMsg "Partial payload (session ended early) saved to $RawLogPath (configuration output redacted)"
-        } catch { Write-LogMsg "Failed to save partial payload dump: $_" }
+        } catch { Write-LogMsg "Could not save the partial output to RawDumps: $_" }
     }
 
 } catch {
-    Write-LogMsg "CRITICAL EXCEPTION: $_"
-    Write-LogMsg "Stack trace: $($_.ScriptStackTrace)"
+    Write-LogMsg "CRITICAL: internal error while reading this switch's output (a parser fault, not a switch problem): $_"
+    Write-LogMsg "Stack trace (for a bug report): $($_.ScriptStackTrace)"
     # Reached only after a successful session, so anything here is a parser fault - dump $RawOutput.
     if (-not [string]::IsNullOrWhiteSpace($RawOutput)) {
         try {
             $RawLogPath = Save-RawDump -RawOutput $RawOutput
-            Write-LogMsg "Raw payload that caused this exception saved to $RawLogPath (configuration output redacted)"
-        } catch { Write-LogMsg "Failed to save raw payload dump: $_" }
+            Write-LogMsg "The output that caused this error is saved to $RawLogPath (configuration redacted) - include it in a bug report."
+        } catch { Write-LogMsg "Could not save the output to RawDumps: $_" }
     }
-    if ($HumanReadable) { Write-Host "`n[!] SCRIPT EXCEPTION: $_" -ForegroundColor Red }
+    if ($HumanReadable) { Write-Host "`n[!] Internal error while reading the switch output: $_ (details in the debug log)" -ForegroundColor Red }
     # Flagged so a parser failure isn't mistaken for a clean scan.
     $NodeData.ScanStatus = "Error"
-    $NodeData.ScanError = $_.ToString()
+    $NodeData.ScanError = "Internal error while reading this switch's output (the switch answered; the parser failed): $($_.ToString()). The raw output is in RawDumps\Raw_$TargetIP.txt when it could be saved."
 }
 
 # A completed parse has already converted Interfaces to its sorted array; one that threw part-way

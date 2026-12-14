@@ -45,7 +45,22 @@ $script:JunosChangeRequestAreas = @('system', 'chassis', 'support', 'virtual-cha
 $script:JunosChangeFlowWords = @('configure', 'commit', 'rollback', 'exit', 'quit', 'top', 'up', 'edit', 'load', 'run', 'start', 'save', 'status', 'help')
 # `request system <word>` actions that take the switch out of service: spelled out or refused.
 $script:JunosChangeRequestSystemRisky = @('reboot', 'halt', 'power-off', 'power-cycle', 'zeroize', 'software', 'snapshot')
-$script:JunosChangeEnableHint = "Switch changes are disabled. Restart the server with  .\Start-NetworkMapper.ps1 -EnableChanges  to stage and apply changes (README: 'Applying changes suggested by an AI assistant')."
+$script:JunosChangeEnableHint = "Switch changes are turned off. To stage and apply changes, stop the server (Ctrl+C) and start it again with: .\Start-NetworkMapper.ps1 -EnableChanges - see 'Applying changes suggested by an AI assistant' in the README."
+
+# A change result status in plain words, for the console. The status names themselves are data
+# (changes.jsonl, change_<id>.json) and do not change.
+function Get-JunosChangeStatusText {
+    param([string]$Status)
+    switch ($Status) {
+        'applied-confirmed' { return 'done: committed, and confirmed after a fresh login' }
+        'applied' { return 'done' }
+        'applied-pending-auto-rollback' { return 'committed but NOT confirmed: Junos will undo it by itself' }
+        'unknown-check-switch' { return "result unknown: check 'show system commit' on the switch" }
+        'failed' { return 'failed' }
+        'not-attempted' { return 'not attempted (an earlier switch failed)' }
+        default { return $Status }
+    }
+}
 $script:JunosChangeDefaultConfirmMinutes = 5
 $script:JunosChangeMinConfirmMinutes = 3
 $script:JunosChangeApprovalTimeoutSec = 300
@@ -196,7 +211,7 @@ function Get-JunosChangeFleetIndex {
     $Key = "$($Newest.FullName)|$($Newest.LastWriteTimeUtc.Ticks)"
     if ($Store -and $Store.IndexCache -and $Store.IndexCache.Key -eq $Key) { return $Store.IndexCache }
     $Pw = [string]$Session.Password
-    $GetPw = { if ([string]::IsNullOrEmpty($Pw)) { throw 'The newest snapshot is encrypted and no encryption password is available in this session.' }; return $Pw }.GetNewClosure()
+    $GetPw = { if ([string]::IsNullOrEmpty($Pw)) { throw 'The newest snapshot is encrypted and no encryption password is available in this session, so switch names cannot be looked up. Start the server without -NoEncryption.' }; return $Pw }.GetNewClosure()
     $Snap = Read-AgentSnapshotFile -Path $Newest.FullName -GetPassword $GetPw
     $Locations = @()
     if ($null -ne $Session.Locations) { $Locations = @(ConvertTo-AgentLocationList $Session.Locations) }
@@ -892,7 +907,7 @@ function Invoke-JunosChangeDevice {
         if (@($Plan.ConfigLines).Count -gt 0 -and $Plan.ConfirmMinutes -gt 0) { $R.Status = 'applied-confirmed' } else { $R.Status = 'applied' }
         return $R
     } catch {
-        $R.Status = 'failed'; $R.Error = "Unexpected error: $_"
+        $R.Status = 'failed'; $R.Error = "Internal error: $_"
         if ($R.Committed -and -not $R.Confirmed -and $Plan.ConfirmMinutes -gt 0) {
             $R.Status = 'applied-pending-auto-rollback'
             $R.Note = "The change was committed but NOT confirmed. Junos rolls it back by itself $(& $RollbackText)."
@@ -968,7 +983,7 @@ function Invoke-JunosChangeApproved {
     # way through still leaves every switch that was touched in the log.
     $Log = {
         param($Rec)
-        try { Write-JunosChangeAudit -Path $Out.LogPath -Record $Rec } catch { Write-Host "Could not write the change log $($Out.LogPath): $_" -ForegroundColor Red }
+        try { Write-JunosChangeAudit -Path $Out.LogPath -Record $Rec } catch { Write-Host "Could not write the change log $($Out.LogPath): $_. The outcome is still shown below and in the change result file." -ForegroundColor Red }
     }
     try {
         foreach ($P in $Plans) {
@@ -994,7 +1009,7 @@ function Invoke-JunosChangeApproved {
             }
             $Color = 'Green'
             if ($X.Status -eq 'failed') { $Color = 'Red' } elseif ($X.Status -in @('applied-pending-auto-rollback', 'unknown-check-switch')) { $Color = 'Yellow' }
-            Write-Host "    => $($X.Status)$(if ($X.Error) { ": $($X.Error)" })" -ForegroundColor $Color
+            Write-Host "    => $($X.Status) - $(Get-JunosChangeStatusText $X.Status)$(if ($X.Error) { ". $($X.Error)" })" -ForegroundColor $Color
             if ($X.Note) { Write-Host "       $($X.Note)" -ForegroundColor Yellow }
             if ($Res.Warnings) { foreach ($Wn in $Res.Warnings) { Write-Host "       warning: $(Protect-AgentConfigText $Wn)" -ForegroundColor Yellow } }
             if ($X.Status -notin @('applied-confirmed', 'applied')) { $Stop = $true }
@@ -1015,7 +1030,7 @@ function Invoke-JunosChangeApproved {
             }
             Set-FileContentAtomic -DestinationPath $DumpPath -Content (ConvertTo-AgentJson $Dump) -Encoding utf8
             $Out.DumpPath = $DumpPath
-        } catch { Write-Host "Could not write the change dump: $_" -ForegroundColor Red }
+        } catch { Write-Host "Could not write the change result file (change_$Id.json) to $(Get-JunosChangeDumpDir -Session $Session): $_. The change log still has the outcome." -ForegroundColor Red }
         $Store.Entries.Clear(); $Store.Version++
     }
 
@@ -1023,7 +1038,11 @@ function Invoke-JunosChangeApproved {
     $Out.Ok = (@($Results | Where-Object { $_.Status -notin @('applied-confirmed', 'applied') }).Count -eq 0)
     Write-Host ''
     Write-Host 'Result:' -ForegroundColor Cyan
-    foreach ($X in $Results) { Write-Host ("  {0,-30} {1}" -f "$($X.Plan.Short) ($($X.Plan.IP))", $X.Status) }
+    foreach ($X in $Results) {
+        $Color = 'Green'
+        if ($X.Status -in @('failed', 'not-attempted')) { $Color = 'Red' } elseif ($X.Status -in @('applied-pending-auto-rollback', 'unknown-check-switch')) { $Color = 'Yellow' }
+        Write-Host ("  {0,-30} {1,-30} {2}" -f "$($X.Plan.Short) ($($X.Plan.IP))", $X.Status, (Get-JunosChangeStatusText $X.Status)) -ForegroundColor $Color
+    }
     Write-Host "Logged to $($Out.LogPath)" -ForegroundColor DarkGray
     if ($Out.DumpPath) { Write-Host 'Change result written. Give this file to the AI agent:' -ForegroundColor Green; Write-Host $Out.DumpPath }
     $Done = @($Results | Where-Object { $_.Status -in @('applied-confirmed', 'applied') } | ForEach-Object { Format-AgentConsoleValue $_.Plan.Short })

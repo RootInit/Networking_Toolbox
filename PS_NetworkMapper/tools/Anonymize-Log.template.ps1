@@ -202,7 +202,7 @@ try {
     $Notes = [System.Collections.Generic.List[string]]::new()
     $Inputs = Resolve-AnonLogInputs -Paths @($AnonLogInputs) -Notes $Notes
     foreach ($N in $Notes) { Write-Host "  $N" -ForegroundColor DarkGray }
-    if ($Inputs.Count -eq 0) { throw 'No input files.' }
+    if ($Inputs.Count -eq 0) { throw 'No input files: give one or more log files or folders (for example .\Anonymize-Log.ps1 .\Network_Maps\Mapper_Debug.log).' }
     if ($Notes.Count -gt 0 -and @($Notes | Where-Object { $_ -like 'Not found:*' }).Count -gt 0) { $ExitCode = 1 }
     if ($OutFile -and $Inputs.Count -ne 1) { throw "-OutFile needs exactly one input file ($($Inputs.Count) given); use -OutDir for several." }
 
@@ -212,7 +212,7 @@ try {
         if ([string]::IsNullOrEmpty($PwState.Value)) {
             $Secure = Read-Host -Prompt 'Encryption password (Enter to cancel)' -AsSecureString
             $Plain = ConvertTo-AnonLogPlain $Secure
-            if ([string]::IsNullOrEmpty($Plain)) { throw 'no password given' }
+            if ([string]::IsNullOrEmpty($Plain)) { throw 'No password given, so the encrypted file(s) could not be read. Nothing was written.' }
             $PwState.Value = $Plain
         }
         return $PwState.Value
@@ -235,7 +235,7 @@ try {
     $MapInPath = $null
     if ($Map) {
         $MapInPath = Get-AnonLogFullPath $Map
-        if (-not (Test-Path -LiteralPath $MapInPath -PathType Leaf)) { throw "-Map not found: $Map" }
+        if (-not (Test-Path -LiteralPath $MapInPath -PathType Leaf)) { throw "-Map not found: $Map (give the path of an existing *.anon-map.json, or leave -Map out to start a new map)" }
         $Old = & $WithPassword { Read-LogPseudonymMapFile -Path $MapInPath -GetPassword $GetPassword }
         Import-LogPseudonymMap -Map $PseudoMap -Entries $Old.Entries
         if ($Old.Encrypted) { $MapEncrypted = $true; $MapPassword = $Old.Password }
@@ -313,7 +313,7 @@ try {
     else {
         $MapDir = $FirstDir
         if ($OutDirFull -and (Test-AnonLogInside -Path $MapDir -Dir $OutDirFull)) { $MapDir = Split-Path -Parent $OutDirFull }
-        if (-not $MapDir) { throw 'No folder outside -OutDir for the map; pass -MapFile.' }
+        if (-not $MapDir) { throw 'There is no folder outside -OutDir to put the map in; pass -MapFile <path> to choose where it goes.' }
         $MapOut = Join-Path $MapDir ([System.IO.Path]::GetFileNameWithoutExtension($Files[0].Item.Name) + '.anon-map.json')
     }
     if ($MapEncrypted -and -not $MapOut.EndsWith('.enc', [System.StringComparison]::OrdinalIgnoreCase)) { $MapOut += '.enc' }
