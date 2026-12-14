@@ -67,7 +67,9 @@ window.switchCenterView = function(view) {
 };
 
 window.initMapView = async function() {
-    leafletMap = L.map('mapview', { zoomControl: true }).setView([0, 0], 2);
+    // preferCanvas: the edge polylines go to one <canvas> rather than hundreds of SVG paths. The racks
+    // stay DOM markers: measured smooth with a 350-device campus, so there is no WebGL layer.
+    leafletMap = L.map('mapview', { zoomControl: true, preferCanvas: true }).setView([0, 0], 2);
     leafletMap.on('zoomend', applyLabelVisibility);
     // Keyless standard OSM tiles; no {r} retina placeholder, since OSM doesn't serve @2x.
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -227,17 +229,21 @@ window.ensureConfigLoaded = async function(opts) {
     return mapConfigLoaded;
 };
 
-// Repaints only the changed markers; a full rebuild would drop in-progress "Edit position" arming.
+// Repaints only the changed racks; a full rebuild would drop in-progress "Edit position" arming.
+// Several IPs can share one rack marker, so each marker is repainted at most once.
 window.updateMapSelection = function(ip) {
     var next = (ip === null || ip === undefined) ? null : String(ip);
     if (next === selectedMapIp) return;
     var previous = selectedMapIp;
     selectedMapIp = next;
+    var repainted = new Set();
     [previous, next].forEach(function (target) {
         if (!target) return;
         var marker = mapMarkersByIp.get(target);
-        if (!marker || !marker._iconState) return;
-        marker.setIcon(iconForClassification(marker._iconState.meta, marker._iconState.dimmedByVlan, target === selectedMapIp));
+        if (!marker || !marker._rackState || repainted.has(marker)) return;
+        repainted.add(marker);
+        marker.setIcon(rackIcon(marker._rackState));
+        marker.setZIndexOffset(rackHoldsSelection(marker._rackState) ? SELECTED_RACK_Z : 0);
     });
 };
 
@@ -259,18 +265,32 @@ var MARKER_COLORS = {
 // Tracked here, not read from currentSelectedNodeData, so a pre-Map-view selection still paints.
 var selectedMapIp = null;
 
-// Selection outranks every other state, VLAN dimming included.
-function iconForClassification(meta, dimmedByVlan, selected) {
-    var colors = selected ? MARKER_COLORS.selected
-        : !meta.scanned ? MARKER_COLORS.unscanned
+// Selection outranks every other state, VLAN dimming included. The rack's per-device LED colour.
+function colorsForClassification(meta, dimmedByVlan, selected) {
+    var m = meta || {};
+    return selected ? MARKER_COLORS.selected
+        : !m.scanned ? MARKER_COLORS.unscanned
         : dimmedByVlan ? MARKER_COLORS.vlanDimmed
-        : (meta.isStack ? MARKER_COLORS.scannedStack : MARKER_COLORS.scanned);
-    // Small and textless: Leaflet markers don't bubble clicks, so a big one made click-to-place miss.
-    var size = 22;
-    var html = '<div style="width:' + size + 'px;height:' + size + 'px;border-radius:' + (meta.isStack ? '30%' : '50%') +
-        ';background:' + colors.background + ';border:2px solid ' + colors.border +
-        ';box-shadow:0 1px 3px rgba(0,0,0,0.4);box-sizing:border-box;"></div>';
-    return L.divIcon({ className: '', html: html, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+        : (m.isStack ? MARKER_COLORS.scannedStack : MARKER_COLORS.scanned);
+}
+
+// Lifted above its neighbours so the selected device's units are never hidden under another rack.
+var SELECTED_RACK_Z = 1000;
+
+function rackHoldsSelection(state) {
+    return state.rack.devices.some(function (d) { return d.ip === selectedMapIp; });
+}
+
+// state: { rack (MapRacks.groupRacks), metaByIp, dimmedIps }. iconSize null leaves the size to CSS,
+// which shrinks the rack at far zoom; .map-rack centres itself on the point, so edges meet its middle.
+// The HTML escapes every device-supplied string (see map-racks.js): divIcon html is innerHTML.
+function rackIcon(state) {
+    var html = window.MapRacks.rackHtml(state.rack, {
+        selectedIp: selectedMapIp,
+        isDimmed: function (ip) { return state.dimmedIps.has(ip); },
+        ledColor: function (ip) { return colorsForClassification(state.metaByIp.get(ip), state.dimmedIps.has(ip), ip === selectedMapIp).background; },
+    });
+    return L.divIcon({ className: 'map-rack-icon', html: html, iconSize: null });
 }
 
 // Two levels past OSM's last real tile - 4x the z19 separation between closets in one building.
@@ -281,11 +301,16 @@ var LABEL_MIN_ZOOM = 18;
 // Below this many placed devices nothing overlaps, so hiding names would only lose information.
 var LABEL_ALWAYS_BELOW = 20;
 
-// One class, not per-tooltip toggling: hundreds of Leaflet tooltips can't be rebound during a pinch.
+// Below this a rack draws as a compact silhouette (no member numbers or role tags): at campus zoom
+// a full-size rack per closet would cover its neighbours.
+var RACK_DETAIL_MIN_ZOOM = 17;
+
+// One class, not per-label toggling: hundreds of labels can't be rebound during a pinch.
 function applyLabelVisibility() {
     if (!leafletMap) return;
     var hide = mapMarkersByIp.size >= LABEL_ALWAYS_BELOW && leafletMap.getZoom() < LABEL_MIN_ZOOM;
     leafletMap.getContainer().classList.toggle('hide-marker-labels', hide);
+    leafletMap.getContainer().classList.toggle('map-racks-far', leafletMap.getZoom() < RACK_DETAIL_MIN_ZOOM);
 }
 
 // Defers rather than fitting against the 0x0 a hidden container reports; retried on return to Map.
@@ -324,10 +349,13 @@ function mapEdgeTrunksVlan(subtreeVlanSets, fromId, toId, vlanTag) {
     return !!((fromSet && fromSet.has(vlanTag)) || (toSet && toSet.has(vlanTag)));
 }
 
-window.renderMapMarkers = function() {
+// opts.detachIp: give that one device a rack of its own for this render, even if it shares a closet,
+// so "Edit position" drags it alone. Any later render without it puts the device back in its closet.
+window.renderMapMarkers = function(opts) {
     if (leafletMap === null) return;
+    var detachIp = (opts && opts.detachIp) ? String(opts.detachIp) : null;
 
-    mapMarkersByIp.forEach(function (marker) { leafletMap.removeLayer(marker); });
+    new Set(mapMarkersByIp.values()).forEach(function (marker) { leafletMap.removeLayer(marker); });
     mapMarkersByIp.clear();
     if (window.mapEdgeLayer) { leafletMap.removeLayer(window.mapEdgeLayer); window.mapEdgeLayer = null; }
     // Every marker is rebuilt below, so a prior arming points at an object no longer on the map.
@@ -338,11 +366,14 @@ window.renderMapMarkers = function() {
 
     var classification = window.TopologyGraph.computeDeviceClassification(globalTopologyData);
     var deviceByIpLocal = new Map(globalTopologyData.filter(d => d && d.DeviceIP).map(d => [String(d.DeviceIP), d]));
-    var placedByIp = new Map(); // ip -> {lat, lng}, used below for edges
+    var placedByIp = new Map(); // ip -> {lat, lng}, used below for edges and the Unplaced panel
+    var entryByIp = new Map();  // ip -> the location entry the marker was placed from (drag snap-back)
+    var placements = [];
 
     var vlanFilterEl = document.getElementById('vlanFilter');
     var selectedVlan = vlanFilterEl ? vlanFilterEl.value : 'ALL';
     var vlanCacheByIp = window.TopologyGraph.computeVlanCache(globalTopologyData);
+    var dimmedIps = new Set();
 
     classification.forEach(function (meta, ip) {
         var device = deviceByIpLocal.get(ip);
@@ -358,76 +389,65 @@ window.renderMapMarkers = function() {
             console.warn('Skipping map location entry with invalid lat/lng for device ' + ip, entry);
             return;
         }
-
         placedByIp.set(ip, { lat: entry.lat, lng: entry.lng });
-        var dimmedByVlan = selectedVlan !== 'ALL' && !(vlanCacheByIp.get(ip) || []).includes(selectedVlan.toString());
-        var marker = L.marker([entry.lat, entry.lng], { icon: iconForClassification(meta, dimmedByVlan, ip === selectedMapIp) }).addTo(leafletMap);
-        // Kept so updateMapSelection can regenerate this marker's icon without a full rebuild.
-        marker._iconState = { meta: meta, dimmedByVlan: dimmedByVlan };
-        // Leaflet sets tooltip content via innerHTML, so a device-supplied hostname is an XSS sink.
-        if (meta.hostname !== 'Unknown') {
-            marker.bindTooltip(window.esc(meta.hostname), {
-                permanent: true, direction: 'bottom', offset: [0, 8],
-                className: dimmedByVlan ? 'map-marker-label vlan-dimmed' : 'map-marker-label',
-            });
-        }
-        marker.on('click', function () {
+        entryByIp.set(ip, entry);
+        if (selectedVlan !== 'ALL' && !(vlanCacheByIp.get(ip) || []).includes(selectedVlan.toString())) dimmedIps.add(ip);
+        placements.push({ ip: ip, lat: entry.lat, lng: entry.lng, device: device, hostname: meta.hostname });
+    });
+
+    // One marker per rack: a virtual chassis is one device with a unit per member, and devices pinned
+    // to the same coordinates share the rack. Every IP in it maps to that one marker.
+    var racks = window.MapRacks.groupRacks(placements, { separate: detachIp ? new Set([detachIp]) : null });
+    var rackKeyByIp = new Map();
+    racks.forEach(function (rack) {
+        var state = { rack: rack, metaByIp: classification, dimmedIps: dimmedIps };
+        var marker = L.marker([rack.lat, rack.lng], {
+            icon: rackIcon(state),
+            zIndexOffset: rackHoldsSelection(state) ? SELECTED_RACK_Z : 0,
+        }).addTo(leafletMap);
+        // Kept so updateMapSelection can regenerate this rack's icon without a full rebuild.
+        marker._rackState = state;
+        marker._detached = rack.key === 'solo:' + detachIp;
+        rack.devices.forEach(function (d) {
+            mapMarkersByIp.set(d.ip, marker);
+            rackKeyByIp.set(d.ip, rack.key);
+        });
+        marker.on('click', function (evt) {
+            var ip = rackUnitIpFromEvent(evt, rack);
             // A click rather than a drag after arming means the user changed their mind.
+            var wasArmed = currentlyArmedMarker === marker;
             if (marker.dragging.enabled()) marker.dragging.disable();
-            if (currentlyArmedMarker === marker) {
+            if (wasArmed) {
                 currentlyArmedMarker = null;
                 if (marker._disarmOnMapClick) {
                     leafletMap.off('click', marker._disarmOnMapClick);
                     marker._disarmOnMapClick = null;
                 }
             }
+            var anchor = marker.getLatLng();
+            var rackEl = evt.originalEvent && evt.originalEvent.target && evt.originalEvent.target.closest
+                ? evt.originalEvent.target.closest('.map-rack') : null;
+            var halfHeight = rackEl ? Math.round(rackEl.offsetHeight / 2) : 11;
+            // A device dragged out of its closet and then left where it was goes back into the rack.
+            if (wasArmed && marker._detached) window.renderMapMarkers();
             window.openRightDrawer(ip);
+            leafletMap.openPopup(buildMarkerPopup(ip), anchor, { offset: [0, -halfHeight + 7] });
         });
-        // Second entry point into openLocationEditor. Built with DOM methods, so no escaping.
-        var popupEl = document.createElement('div');
-        var editLink = document.createElement('a');
-        editLink.href = '#';
-        editLink.textContent = 'Edit location';
-        editLink.style.cssText = 'color:var(--accent); cursor:pointer;';
-        editLink.addEventListener('click', function (evt) {
-            evt.preventDefault();
-            marker.closePopup(); // otherwise it blocks the editor's click-to-place-pin
-            window.openLocationEditor(ip);
-        });
-        popupEl.appendChild(editLink);
-        // Drag-to-reposition, offered only here: an unplaced device has no marker to drag.
-        var repositionLink = document.createElement('a');
-        repositionLink.href = '#';
-        repositionLink.textContent = 'Edit position';
-        repositionLink.style.cssText = 'color:var(--accent); cursor:pointer; margin-left:10px;';
-        repositionLink.addEventListener('click', function (evt) {
-            evt.preventDefault();
-            marker.closePopup();
-            // A popup click never bubbles to leafletMap, so the armed marker's disarm would not fire.
-            if (currentlyArmedMarker && currentlyArmedMarker !== marker && currentlyArmedMarker.dragging.enabled()) {
-                currentlyArmedMarker.dragging.disable();
-            }
-            marker.dragging.enable();
-            currentlyArmedMarker = marker;
-            window.showMapStatus('Drag "' + (meta.hostname !== 'Unknown' ? meta.hostname : ip) + '" to reposition it - release to stage the change.');
-            // Stored on the marker so dragend can `off` it: a completed drag emits no map 'click'.
-            marker._disarmOnMapClick = function () {
-                marker.dragging.disable();
-                if (currentlyArmedMarker === marker) currentlyArmedMarker = null;
-            };
-            leafletMap.once('click', marker._disarmOnMapClick);
-        });
-        popupEl.appendChild(repositionLink);
-        marker.bindPopup(popupEl);
-        // Bound once at creation: it never fires until dragging is enabled.
+        // Bound once at creation: it never fires until dragging is enabled. Only the armed device's
+        // entry is staged; a rack shared with other devices was detached for the drag (see
+        // armMarkerForDrag), so they are not moved with it.
         marker.on('dragend', function () {
             marker.dragging.disable();
+            var ip = marker._armedIp;
+            marker._armedIp = null;
             if (currentlyArmedMarker === marker) currentlyArmedMarker = null;
             if (marker._disarmOnMapClick) {
                 leafletMap.off('click', marker._disarmOnMapClick);
                 marker._disarmOnMapClick = null;
             }
+            if (!ip) return;
             var newLatLng = marker.getLatLng();
+            var entry = entryByIp.get(ip);
             var currentDevice = deviceByIp.get(String(ip));
             // A reload mid-drag leaves the closed-over `device` stale, so re-resolve from deviceByIp.
             if (!currentDevice) {
@@ -450,8 +470,9 @@ window.renderMapMarkers = function() {
             });
             window.showMapStatus(pendingConfigEdits.size + ' unsaved change(s) - click Save Configuration to write them.');
             window.renderSaveConfigButton();
+            // Regrouped from the staged position: dropped onto another closet's exact spot, it joins it.
+            window.renderMapMarkers();
         });
-        mapMarkersByIp.set(ip, marker);
     });
 
     var edges = window.TopologyGraph.computeNeighborEdges(globalTopologyData);
@@ -459,17 +480,29 @@ window.renderMapMarkers = function() {
     var subtreeVlanSets = selectedVlan !== 'ALL'
         ? computeMapVlanTrunkSets(Array.from(classification.keys()), edges, vlanCacheByIp)
         : null;
-    var lines = [];
+    // One line per pair of racks: links between two closets' devices would otherwise stack up on one
+    // path, and a link inside one rack has no length. The emphasized style wins for the pair.
+    var linesByPair = new Map();
     edges.forEach(function (edge) {
         var a = placedByIp.get(edge.from), b = placedByIp.get(edge.to);
         if (!a || !b) return; // one or both ends have no resolved location - no line to draw
-        var color = '#5b7a9d', weight = 2;
+        var ka = rackKeyByIp.get(edge.from), kb = rackKeyByIp.get(edge.to);
+        if (ka === kb) return;
+        var pairKey = ka < kb ? ka + '|' + kb : kb + '|' + ka;
+        var style = { color: MAP_EDGE_COLORS.normal, weight: 2, opacity: 0.85, rank: 1 };
         if (subtreeVlanSets) {
             var trunks = mapEdgeTrunksVlan(subtreeVlanSets, edge.from, edge.to, selectedVlan.toString());
-            color = trunks ? '#2B7CE9' : '#e6e6e6';
-            weight = trunks ? 3 : 1;
+            style = trunks ? { color: MAP_EDGE_COLORS.trunk, weight: 3, opacity: 1, rank: 2 } : { color: MAP_EDGE_COLORS.faded, weight: 1, opacity: 0.7, rank: 0 };
         }
-        lines.push(L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: color, weight: weight }));
+        var prev = linesByPair.get(pairKey);
+        if (prev && prev.style.rank >= style.rank) return;
+        linesByPair.set(pairKey, { from: a, to: b, style: style });
+    });
+    var lines = [];
+    linesByPair.forEach(function (l) {
+        // interactive:false - the canvas renderer would otherwise hit-test every line on mouse move.
+        lines.push(L.polyline([[l.from.lat, l.from.lng], [l.to.lat, l.to.lng]],
+            { color: l.style.color, weight: l.style.weight, opacity: l.style.opacity, interactive: false }));
     });
     window.mapEdgeLayer = L.layerGroup(lines).addTo(leafletMap);
 
@@ -479,6 +512,83 @@ window.renderMapMarkers = function() {
 
     window.renderUnplacedDevicesList(classification, deviceByIpLocal, placedByIp);
 };
+
+// Edge colours chosen for the dark basemap: a muted steel line, a bright trunk, a fade that recedes.
+var MAP_EDGE_COLORS = { normal: '#7f9cc0', trunk: '#4da3ff', faded: '#3a4352' };
+
+// The unit (or device block) under the pointer names the device; the cabinet frame falls back to
+// the rack's first device. data-ip is a dataset read, never parsed back into HTML.
+function rackUnitIpFromEvent(evt, rack) {
+    var target = evt && evt.originalEvent && evt.originalEvent.target;
+    var unitEl = target && target.closest ? target.closest('[data-ip]') : null;
+    var ip = unitEl ? unitEl.getAttribute('data-ip') : null;
+    if (ip && rack.devices.some(function (d) { return d.ip === ip; })) return ip;
+    return rack.devices[0].ip;
+}
+
+// Built with DOM methods, so no escaping. A rack can hold several devices, so the popup names the one
+// it is for; its two links are the entry points into openLocationEditor and the drag-to-reposition.
+function buildMarkerPopup(ip) {
+    var device = deviceByIp.get(String(ip));
+    var name = device && device.Hostname && device.Hostname !== 'Unknown' ? device.Hostname : ip;
+    var popupEl = document.createElement('div');
+    var title = document.createElement('div');
+    title.className = 'map-popup-title';
+    title.textContent = name;
+    popupEl.appendChild(title);
+    var editLink = document.createElement('a');
+    editLink.href = '#';
+    editLink.textContent = 'Edit location';
+    editLink.style.cssText = 'color:var(--map-link); cursor:pointer;';
+    editLink.addEventListener('click', function (evt) {
+        evt.preventDefault();
+        leafletMap.closePopup(); // otherwise it blocks the editor's click-to-place-pin
+        window.openLocationEditor(ip);
+    });
+    popupEl.appendChild(editLink);
+    // Drag-to-reposition, offered only here: an unplaced device has no marker to drag.
+    var repositionLink = document.createElement('a');
+    repositionLink.href = '#';
+    repositionLink.textContent = 'Edit position';
+    repositionLink.style.cssText = 'color:var(--map-link); cursor:pointer; margin-left:10px;';
+    repositionLink.addEventListener('click', function (evt) {
+        evt.preventDefault();
+        leafletMap.closePopup();
+        armMarkerForDrag(ip);
+    });
+    popupEl.appendChild(repositionLink);
+    return popupEl;
+}
+
+function armMarkerForDrag(ip) {
+    var marker = mapMarkersByIp.get(String(ip));
+    if (!marker) return;
+    // A popup click never bubbles to leafletMap, so the armed marker's disarm would not fire.
+    if (currentlyArmedMarker && currentlyArmedMarker !== marker && currentlyArmedMarker.dragging.enabled()) {
+        currentlyArmedMarker.dragging.disable();
+    }
+    // Sharing a closet: re-rendered with this device in a rack of its own, so the drag moves it alone.
+    if (marker._rackState.rack.devices.length > 1) {
+        window.renderMapMarkers({ detachIp: ip });
+        marker = mapMarkersByIp.get(String(ip));
+        if (!marker) return;
+    }
+    marker.dragging.enable();
+    marker._armedIp = String(ip);
+    currentlyArmedMarker = marker;
+    var device = deviceByIp.get(String(ip));
+    var name = device && device.Hostname && device.Hostname !== 'Unknown' ? device.Hostname : ip;
+    window.showMapStatus('Drag "' + name + '" to reposition it - release to stage the change.');
+    // Stored on the marker so dragend can `off` it: a completed drag emits no map 'click'.
+    marker._disarmOnMapClick = function () {
+        marker.dragging.disable();
+        marker._armedIp = null;
+        if (currentlyArmedMarker === marker) currentlyArmedMarker = null;
+        marker._disarmOnMapClick = null;
+        if (marker._detached) window.renderMapMarkers();
+    };
+    leafletMap.once('click', marker._disarmOnMapClick);
+}
 
 // Returns whether the device had a marker, so the caller can report "no location set" instead.
 window.revealDeviceOnMap = function(ip) {
@@ -530,12 +640,18 @@ window.openLocationEditor = function(ip) {
     // Reopening for a different device without closing first would stack up extra once-listeners.
     leafletMap.off('click', onEditorMapClick);
     leafletMap.once('click', onEditorMapClick);
+    // Leaflet markers swallow clicks, and a rack is far bigger than the old dot: while placing, the
+    // racks let clicks through to the map (CSS keys on this class).
+    leafletMap.getContainer().classList.add('map-placing');
 };
 
 window.closeLocationEditor = function() {
     document.getElementById('location-editor-modal').style.display = 'none';
     // leafletMap is null until Map view has been opened, and app.js calls this on every load.
-    if (leafletMap) leafletMap.off('click', onEditorMapClick);
+    if (leafletMap) {
+        leafletMap.off('click', onEditorMapClick);
+        leafletMap.getContainer().classList.remove('map-placing');
+    }
     editorTargetIp = null;
 };
 
@@ -675,11 +791,11 @@ window.renderUnplacedDevicesList = function(classification, deviceByIpLocal, pla
 
     unplaced.forEach(function (row) {
         var rowEl = document.createElement('div');
-        rowEl.style.cssText = 'padding:6px 12px; font-size:0.8rem; border-bottom:1px solid #f0f0f0; display:flex; justify-content:space-between; align-items:center; gap:8px;';
+        rowEl.style.cssText = 'padding:6px 12px; font-size:0.8rem; border-bottom:1px solid var(--map-ui-rule); display:flex; justify-content:space-between; align-items:center; gap:8px;';
         // Device-supplied (LLDP/DNS) and assigned via innerHTML below, so esc is required.
         var label = row.meta.hostname !== 'Unknown' ? window.esc(row.meta.hostname) : window.esc(row.ip);
         rowEl.innerHTML =
-            '<span style="cursor:pointer; color:var(--accent);">' + label + '</span>' +
+            '<span style="cursor:pointer; color:var(--map-link);">' + label + '</span>' +
             '<button type="button" style="width:auto; margin:0; padding:4px 8px; font-size:0.72rem;">Set location</button>';
         rowEl.querySelector('span').addEventListener('click', function () { window.openRightDrawer(row.ip); });
         rowEl.querySelector('button').addEventListener('click', function () { window.openLocationEditor(row.ip); });

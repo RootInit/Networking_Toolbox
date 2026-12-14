@@ -662,14 +662,78 @@
         .ine-badge { background-color: #d35400; }
         .wap-badge { background-color: #5b4bcf; }
 
-        /* Overrides leaflet.css's chunky tooltip; this block comes after the <link>, so it wins. */
-        .map-marker-label { font-size: 9px; font-weight: 700; color: #333; background: rgba(255,255,255,0.85); border: none; box-shadow: none; padding: 1px 3px; }
-        /* Leaflet's callout arrow: a label under a 22px marker doesn't need one, and #fff wouldn't match. */
-        .map-marker-label::before { display: none; }
-        /* Dimming the label matters: on a dense map the text, not the circle, carries the signal. */
-        .map-marker-label.vlan-dimmed { color: #bbbbbb; background: rgba(255,255,255,0.6); }
+        /* ===== Map view (map.js, map-racks.js): dark basemap, dark Leaflet chrome, rack markers. =====
+           The map is dark in both app themes: it is a picture of the network, not page chrome. Tiles are
+           still OSM's (no new host), darkened by a filter on the tile pane ONLY - the marker, overlay
+           (edges, a canvas) and popup panes are its siblings, so they keep their real colours. */
+        :root {
+            --map-bg: #0f1318; --map-ui-bg: #1b2028; --map-ui-hover: #262d38; --map-ui-fg: #dfe5ee;
+            --map-ui-muted: #9aa6b6; --map-ui-border: #343c49; --map-ui-rule: #2a313c; --map-link: #7ab8ff;
+        }
+        #mapview.leaflet-container { background: var(--map-bg); }
+        /* invert + hue-rotate(180) turns OSM's cream land near-black while water stays blue and parks
+           green (white roads become darker lines); the rest mutes it so the racks and edges stand out. */
+        #mapview .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.9) contrast(0.88) saturate(0.4); }
+        #mapview .leaflet-bar { border-color: rgba(0,0,0,0.5); box-shadow: 0 1px 5px rgba(0,0,0,0.6); }
+        #mapview .leaflet-bar a { background-color: var(--map-ui-bg); color: var(--map-ui-fg); border-bottom-color: var(--map-ui-border); }
+        #mapview .leaflet-bar a:hover, #mapview .leaflet-bar a:focus { background-color: var(--map-ui-hover); }
+        #mapview .leaflet-bar a.leaflet-disabled { background-color: #151a21; color: #5b6573; }
+        /* OSM's licence requires the attribution stay legible, so it is restyled, never hidden. */
+        #mapview .leaflet-control-attribution { background: rgba(15,19,24,0.82); color: var(--map-ui-muted); }
+        #mapview .leaflet-control-attribution a { color: var(--map-link); }
+        #mapview .leaflet-popup-content-wrapper, #mapview .leaflet-popup-tip { background: var(--map-ui-bg); color: var(--map-ui-fg); box-shadow: 0 3px 14px rgba(0,0,0,0.65); }
+        #mapview .leaflet-popup-content-wrapper { border: 1px solid var(--map-ui-border); }
+        #mapview a.leaflet-popup-close-button { color: var(--map-ui-muted); }
+        #mapview .leaflet-tooltip { background: var(--map-ui-bg); color: var(--map-ui-fg); border-color: var(--map-ui-border); }
+        .map-popup-title { font-weight: 700; margin-bottom: 6px; word-break: break-all; }
+        /* The Unplaced Devices panel floats over the map, so it follows the map, not the app theme. */
+        .map-overlay-panel { background: var(--map-ui-bg); color: var(--map-ui-fg); border: 1px solid var(--map-ui-border); border-radius: 6px; box-shadow: 0 2px 10px rgba(0,0,0,0.55); }
+        .map-overlay-panel .map-overlay-head { border-bottom: 1px solid var(--map-ui-border); }
+
+        /* Rack marker: a cabinet with one 1U unit per stack member, top to bottom in member order.
+           .map-rack-icon is Leaflet's 0x0 anchor (iconSize null); .map-rack centres itself on it. */
+        .map-rack-icon { background: none; border: none; }
+        .map-rack { position: absolute; left: 0; top: 0; transform: translate(-50%, -50%); width: 56px; padding: 0 3px; box-sizing: border-box;
+            background: linear-gradient(#2b3039, #1c2027); border: 1px solid #5d6674; border-radius: 3px; cursor: pointer;
+            box-shadow: 0 2px 7px rgba(0,0,0,0.75), inset 0 0 0 1px rgba(255,255,255,0.04); }
+        .map-rack-cap { height: 3px; }
+        .map-rack-dev { border-radius: 2px; }
+        .map-rack-dev.selected { outline: 2px solid #4CAF50; outline-offset: 1px; box-shadow: 0 0 9px rgba(76,175,80,0.85); }
+        .map-rack-unit { display: flex; align-items: center; gap: 3px; height: 11px; margin-bottom: 1px; padding: 0 3px; box-sizing: border-box;
+            background: linear-gradient(#3b424e, #2c323c); border: 1px solid #10141a; border-radius: 1px;
+            font: 700 7px/1 'Segoe UI', Tahoma, sans-serif; color: #cbd5e1; }
+        .map-rack-unit:last-child { margin-bottom: 0; }
+        .map-rack-unit:hover { background: linear-gradient(#4b5462, #39414d); }
+        .map-rack-unit.absent { background: linear-gradient(#3d2b2e, #2c2124); color: #e8a29c; }
+        .map-rack-num { min-width: 7px; text-align: right; }
+        /* A port strip, only so the unit reads as a switch face. */
+        .map-rack-ports { flex: 1; height: 3px; background: repeating-linear-gradient(90deg, #0b0e12 0 2px, transparent 2px 3px); }
+        .map-rack-role { min-width: 5px; color: #d9b860; font-size: 6.5px; }
+        .map-rack-led { width: 5px; height: 5px; border-radius: 50%; box-shadow: 0 0 3px currentColor; flex: none; }
+        /* Between two devices that share a closet; each device's own units stay contiguous above it. */
+        .map-rack-divider { border-top: 1px solid #8a95a5; margin: 2px -1px; opacity: 0.7; }
+        .map-rack-dev.vlan-dimmed { opacity: 0.35; }
+        .map-rack.vlan-dimmed { border-color: #3a414c; box-shadow: 0 1px 3px rgba(0,0,0,0.5); }
+        /* Hostname(s) under the rack. Inside the icon so it follows the rack's height at every zoom;
+           click-through like the Leaflet tooltip it replaces. */
+        .map-marker-label { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); margin-top: 4px; white-space: nowrap; pointer-events: none;
+            font-size: 9px; font-weight: 700; line-height: 1.25; text-align: center; color: #e6edf5; background: rgba(12,15,20,0.8);
+            padding: 1px 4px; border-radius: 2px; text-shadow: 0 1px 1px #000; }
+        /* Dimming the label matters: on a dense map the text, not the rack, carries the signal. */
+        .map-marker-label.vlan-dimmed { color: #6c7684; background: rgba(12,15,20,0.5); }
         /* Set by map.js below its zoom threshold: a campus-sized fleet buries itself under labels. */
         .hide-marker-labels .map-marker-label { display: none; }
+        /* Set by map.js below RACK_DETAIL_MIN_ZOOM: a compact silhouette, one sliver per member. */
+        .map-racks-far .map-rack { width: 16px; padding: 0 2px; border-radius: 2px; }
+        .map-racks-far .map-rack-cap { height: 2px; }
+        .map-racks-far .map-rack-unit { height: 4px; padding: 0 1px; border: none; }
+        .map-racks-far .map-rack-num, .map-racks-far .map-rack-role, .map-racks-far .map-rack-ports { display: none; }
+        .map-racks-far .map-rack-led { width: 3px; height: 3px; margin-left: auto; border-radius: 0; box-shadow: none; }
+        .map-racks-far .map-rack-divider { margin: 1px 0; }
+        .map-racks-far .map-rack-dev.selected { outline-width: 1px; box-shadow: 0 0 6px rgba(76,175,80,0.9); }
+        /* Set while the location editor waits for a click-to-place: racks let the click reach the map. */
+        .map-placing .map-rack-icon, .map-placing .map-rack-icon * { pointer-events: none; }
+        /* ===== end Map view ===== */
 
         /* Rule findings inside the device drawer's interfaces table. --tier comes from .tier-*. */
         .diag-badge-port { margin-left: 6px; min-width: 14px; padding: 0 5px; font-size: 0.68rem; line-height: 1.5; border: 1px solid var(--tier); border-radius: 9px; vertical-align: middle; }
@@ -1070,9 +1134,9 @@
                 <div id="diagnostics-reclaim"></div>
             </div>
         </div>
-        <!-- Deliberately not theme-var'd: this floats over map tiles, which stay light in both themes. -->
-        <div id="mapUnplacedPanel" style="display:none; position:absolute; top:50px; left:10px; z-index:1001; background:white; color:#333; border:1px solid #e0e0e0; border-radius:6px; box-shadow:0 2px 8px rgba(0,0,0,0.15); max-width:320px; max-height:60vh; overflow-y:auto;">
-            <div style="padding:8px 12px; font-weight:bold; font-size:0.85rem; border-bottom:1px solid #e0e0e0; display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer;" onclick="window.toggleUnplacedPanel()">
+        <!-- Not theme-var'd: it floats over the map, which is dark in both themes (.map-overlay-panel). -->
+        <div id="mapUnplacedPanel" class="map-overlay-panel" style="display:none; position:absolute; top:50px; left:10px; z-index:1001; max-width:320px; max-height:60vh; overflow-y:auto;">
+            <div class="map-overlay-head" style="padding:8px 12px; font-weight:bold; font-size:0.85rem; display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer;" onclick="window.toggleUnplacedPanel()">
                 <span id="mapUnplacedCount">0 devices with no location set</span>
                 <button type="button" id="mapUnplacedExportBtn" style="display:none; width:auto; margin:0; padding:3px 8px; font-size:0.68rem; font-weight:normal;" title="Export this list (hostname, serial, model, etc.) as a CSV" onclick="event.stopPropagation(); window.exportUnplacedDevicesCsv();">Export CSV</button>
                 <span id="mapUnplacedToggleIcon">&#9660;</span>
@@ -1139,6 +1203,7 @@
     <script src="scan-network.js"></script>
     <script src="logs.js"></script>
     <script src="vendor/leaflet/leaflet.js"></script>
+    <script src="map-racks.js"></script>
     <script src="map.js"></script>
     <script src="app.js"></script>
 </body>

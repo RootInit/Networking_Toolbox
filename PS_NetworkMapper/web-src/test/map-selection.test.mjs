@@ -1,72 +1,112 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 
-// map.js is Leaflet-bound, so the marker-icon decision and the selection updater are lifted out and
-// run against a stub L/marker: which colour a marker gets, and that only two markers repaint.
+// map.js is Leaflet-bound, so the colour decision, the rack icon and the selection updater are lifted
+// out and run against a stub L/marker with the real map-racks.js: which colour a device's LEDs get,
+// and that only the racks involved repaint.
 const src = fs.readFileSync(new URL('../map.js', import.meta.url), 'utf8');
+const require = createRequire(import.meta.url);
+const MapRacks = require('../map-racks.js');
 
 function load() {
-  const icons = [];
-  const L = { divIcon: (opts) => { icons.push(opts); return opts; } };
+  const L = { divIcon: (opts) => opts };
   const markers = new Map();
-  const mkMarker = (ip, meta, dimmedByVlan) => {
-    const m = { ip, _iconState: { meta, dimmedByVlan }, icon: null, setIconCalls: 0 };
+  // One rack marker per call; every IP passed shares it, as devices in one closet do.
+  const mkRack = (devices, dimmed = []) => {
+    const placements = devices.map(([ip, meta]) => ({ ip, lat: 1, lng: 2, hostname: meta.hostname || ip, device: { StackMembers: [{ FPC: '0', Role: 'Standalone' }] } }));
+    const rack = MapRacks.groupRacks(placements)[0];
+    const m = { _rackState: { rack, metaByIp: new Map(devices), dimmedIps: new Set(dimmed) }, icon: null, setIconCalls: 0, z: 0 };
     m.setIcon = (icon) => { m.icon = icon; m.setIconCalls++; };
-    markers.set(ip, m);
+    m.setZIndexOffset = (z) => { m.z = z; };
+    devices.forEach(([ip]) => markers.set(ip, m));
     return m;
   };
+  const mkMarker = (ip, meta, dimmedByVlan) => mkRack([[ip, meta]], dimmedByVlan ? [ip] : []);
   const pick = (re) => src.match(re)[0];
   const body = [
     pick(/var MARKER_COLORS = \{[\s\S]*?\n\};/),
     pick(/var selectedMapIp = null;/),
-    pick(/function iconForClassification\(meta, dimmedByVlan, selected\)[\s\S]*?\n\}/),
+    pick(/function colorsForClassification\(meta, dimmedByVlan, selected\)[\s\S]*?\n\}/),
+    pick(/var SELECTED_RACK_Z = \d+;/),
+    pick(/function rackHoldsSelection\(state\)[\s\S]*?\n\}/),
+    pick(/function rackIcon\(state\)[\s\S]*?\n\}/),
     pick(/window\.updateMapSelection = function[\s\S]*?\n\};/),
-    'return { iconForClassification: iconForClassification, updateMapSelection: window.updateMapSelection, MARKER_COLORS: MARKER_COLORS };',
+    'return { colorsForClassification, rackIcon, updateMapSelection: window.updateMapSelection, MARKER_COLORS, SELECTED_RACK_Z };',
   ].join('\n');
-  const api = new Function('L', 'mapMarkersByIp', 'window', body)(L, markers, {});
-  return { ...api, markers, mkMarker };
+  const api = new Function('L', 'mapMarkersByIp', 'window', body)(L, markers, { MapRacks });
+  return { ...api, markers, mkMarker, mkRack };
 }
 
-const bgOf = (icon) => icon.html.match(/background:([^;]+);/)[1];
+// The LED colour of the given device's first unit in a rack icon's HTML.
+const ledOf = (icon, ip) => {
+  const re = new RegExp('data-ip="' + ip.replace(/\./g, '\\.') + '" title="[^"]*"><span class="map-rack-num">[^<]*</span><span class="map-rack-ports"></span><span class="map-rack-role">[^<]*</span><span class="map-rack-led" style="background:([^;]+);');
+  return icon.html.match(re)[1];
+};
+const bgOf = (colors) => colors.background;
 const SCANNED = { scanned: true, isStack: false, hostname: 'sw1' };
 
-test('a selected marker is green', () => {
-  const { iconForClassification, MARKER_COLORS } = load();
-  assert.equal(bgOf(iconForClassification(SCANNED, false, true)), MARKER_COLORS.selected.background);
-  assert.notEqual(bgOf(iconForClassification(SCANNED, false, false)), MARKER_COLORS.selected.background);
+test('a selected device is green', () => {
+  const { colorsForClassification, MARKER_COLORS } = load();
+  assert.equal(bgOf(colorsForClassification(SCANNED, false, true)), MARKER_COLORS.selected.background);
+  assert.notEqual(bgOf(colorsForClassification(SCANNED, false, false)), MARKER_COLORS.selected.background);
 });
 
-test('selection outranks the VLAN dim, the stack shape and the unscanned grey', () => {
-  const { iconForClassification, MARKER_COLORS } = load();
+test('selection outranks the VLAN dim, the stack colour and the unscanned grey', () => {
+  const { colorsForClassification, MARKER_COLORS } = load();
   const green = MARKER_COLORS.selected.background;
-  assert.equal(bgOf(iconForClassification(SCANNED, true, true)), green, 'dimmed but selected');
-  assert.equal(bgOf(iconForClassification({ scanned: true, isStack: true }, false, true)), green, 'stack but selected');
-  assert.equal(bgOf(iconForClassification({ scanned: false, isStack: false }, false, true)), green, 'unscanned but selected');
+  assert.equal(bgOf(colorsForClassification(SCANNED, true, true)), green, 'dimmed but selected');
+  assert.equal(bgOf(colorsForClassification({ scanned: true, isStack: true }, false, true)), green, 'stack but selected');
+  assert.equal(bgOf(colorsForClassification({ scanned: false, isStack: false }, false, true)), green, 'unscanned but selected');
 });
 
-test('unselected markers keep their existing classification colours', () => {
-  const { iconForClassification, MARKER_COLORS } = load();
-  assert.equal(bgOf(iconForClassification(SCANNED, false, false)), MARKER_COLORS.scanned.background);
-  assert.equal(bgOf(iconForClassification(SCANNED, true, false)), MARKER_COLORS.vlanDimmed.background);
-  assert.equal(bgOf(iconForClassification({ scanned: true, isStack: true }, false, false)), MARKER_COLORS.scannedStack.background);
-  assert.equal(bgOf(iconForClassification({ scanned: false }, false, false)), MARKER_COLORS.unscanned.background);
+test('unselected devices keep their existing classification colours', () => {
+  const { colorsForClassification, MARKER_COLORS } = load();
+  assert.equal(bgOf(colorsForClassification(SCANNED, false, false)), MARKER_COLORS.scanned.background);
+  assert.equal(bgOf(colorsForClassification(SCANNED, true, false)), MARKER_COLORS.vlanDimmed.background);
+  assert.equal(bgOf(colorsForClassification({ scanned: true, isStack: true }, false, false)), MARKER_COLORS.scannedStack.background);
+  assert.equal(bgOf(colorsForClassification({ scanned: false }, false, false)), MARKER_COLORS.unscanned.background);
+  assert.equal(bgOf(colorsForClassification(undefined, false, false)), MARKER_COLORS.unscanned.background, 'no meta reads as unscanned');
 });
 
-test('changing selection repaints only the two markers involved', () => {
-  const { updateMapSelection, mkMarker, markers, MARKER_COLORS } = load();
+test('the rack icon paints each device from its own classification', () => {
+  const { rackIcon, mkRack, MARKER_COLORS } = load();
+  const m = mkRack([['10.0.0.1', SCANNED], ['10.0.0.2', { scanned: true, isStack: true, hostname: 'vc' }]], ['10.0.0.1']);
+  const icon = rackIcon(m._rackState);
+  assert.equal(icon.iconSize, null, 'CSS sizes the rack, so it can shrink at far zoom');
+  assert.equal(ledOf(icon, '10.0.0.1'), MARKER_COLORS.vlanDimmed.background);
+  assert.equal(ledOf(icon, '10.0.0.2'), MARKER_COLORS.scannedStack.background);
+});
+
+test('changing selection repaints only the racks involved', () => {
+  const { updateMapSelection, mkMarker, markers, MARKER_COLORS, SELECTED_RACK_Z } = load();
   const a = mkMarker('10.0.0.1', SCANNED, false);
   const b = mkMarker('10.0.0.2', SCANNED, false);
   const untouched = mkMarker('10.0.0.3', SCANNED, false);
 
   updateMapSelection('10.0.0.1');
-  assert.equal(bgOf(a.icon), MARKER_COLORS.selected.background);
+  assert.equal(ledOf(a.icon, '10.0.0.1'), MARKER_COLORS.selected.background);
+  assert.match(a.icon.html, /map-rack-dev selected" data-ip="10\.0\.0\.1"/);
+  assert.equal(a.z, SELECTED_RACK_Z, 'the selected rack is lifted above its neighbours');
 
   updateMapSelection('10.0.0.2');
-  assert.equal(bgOf(b.icon), MARKER_COLORS.selected.background);
-  assert.equal(bgOf(a.icon), MARKER_COLORS.scanned.background, 'the previous selection reverts');
+  assert.equal(ledOf(b.icon, '10.0.0.2'), MARKER_COLORS.selected.background);
+  assert.equal(ledOf(a.icon, '10.0.0.1'), MARKER_COLORS.scanned.background, 'the previous selection reverts');
+  assert.equal(a.z, 0);
   assert.equal(untouched.setIconCalls, 0, 'every other marker is left alone');
   assert.equal(markers.size, 3);
+});
+
+test('moving the selection between two devices in one rack repaints it once', () => {
+  const { updateMapSelection, mkRack, MARKER_COLORS } = load();
+  const rack = mkRack([['10.0.0.1', SCANNED], ['10.0.0.2', SCANNED]]);
+  updateMapSelection('10.0.0.1');
+  const calls = rack.setIconCalls;
+  updateMapSelection('10.0.0.2');
+  assert.equal(rack.setIconCalls, calls + 1);
+  assert.equal(ledOf(rack.icon, '10.0.0.2'), MARKER_COLORS.selected.background);
+  assert.equal(ledOf(rack.icon, '10.0.0.1'), MARKER_COLORS.scanned.background);
 });
 
 test('closing the drawer clears the highlight, and re-selecting the same device is a no-op', () => {
@@ -79,7 +119,7 @@ test('closing the drawer clears the highlight, and re-selecting the same device 
   assert.equal(a.setIconCalls, calls, 'no repaint when nothing changed');
 
   updateMapSelection(null);
-  assert.equal(bgOf(a.icon), MARKER_COLORS.scanned.background);
+  assert.equal(ledOf(a.icon, '10.0.0.1'), MARKER_COLORS.scanned.background);
 });
 
 test('selecting a device whose marker is not on the map is still remembered', () => {
@@ -89,8 +129,9 @@ test('selecting a device whose marker is not on the map is still remembered', ()
   const late = mkMarker('10.9.9.9', SCANNED, false);
   updateMapSelection('10.9.9.9'); // no-op, already selected
   assert.equal(late.setIconCalls, 0);
-  assert.ok(src.includes('iconForClassification(meta, dimmedByVlan, ip === selectedMapIp)'),
-    'renderMapMarkers must build each icon against the tracked selection');
+  const render = src.match(/window\.renderMapMarkers = function[\s\S]*?\n\};/)[0];
+  assert.match(render, /icon: rackIcon\(state\)/, 'renderMapMarkers must build each rack against the tracked selection');
+  assert.match(src, /selectedIp: selectedMapIp,/);
   assert.ok(MARKER_COLORS.selected);
 });
 
@@ -135,7 +176,7 @@ test('a focused port does not draw the UA focus ring over the panel art', () => 
 });
 
 /* ---- marker labels ----
-   Hostname labels are permanent Leaflet tooltips and bury a campus-sized fleet at the initial fit's
+   Hostname labels hang under each rack and bury a campus-sized fleet at the initial fit's
    zoom. They are gated by a class on the map container, the only checkable part without a browser. */
 
 test('marker labels are hidden below a zoom threshold', () => {
