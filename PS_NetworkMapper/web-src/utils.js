@@ -68,6 +68,20 @@ window.describeServerError = function(err) {
            "\"Web UI listening on\" address matches this tab's.";
 };
 
+// For a catch block around an /api/ call: a fetch that never connected (TypeError) or an answer that
+// was not JSON (SyntaxError - an empty 404, a proxy page) both mean "the server is not the one this
+// page expects", which describeServerError explains with a fix. Anything else keeps its own message.
+window.requestFailureText = function(err) {
+    if (err && (err.name === 'TypeError' || err.serverUnresponsive || window.isFileOrigin)) {
+        return window.describeServerError(err);
+    }
+    if (err && err.name === 'SyntaxError') {
+        return "The local server sent an answer this page could not read. Restart " +
+               "Start-NetworkMapper.ps1 and open the viewer again from the link it prints.";
+    }
+    return (err && err.message) ? err.message : String(err);
+};
+
 // ---- API error text and the ended-session banner.
 //
 // The server (WebServer.ps1) answers every refused /api/ call with a JSON body carrying `error`, and

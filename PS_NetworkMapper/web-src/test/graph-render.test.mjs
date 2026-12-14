@@ -141,9 +141,9 @@ test('the error border tooltip lists the distinct error rule titles, capped at f
   );
   assert.deepEqual([...marks.keys()], ['10.0.0.1', '10.0.0.2']);
   assert.equal(rows[0].title,
-    'Double-click to collapse\nRule errors on this device:\n- A VLAN is missing\n- Duplex mismatch');
+    'Double-click to collapse\nErrors found on this device:\n- A VLAN is missing\n- Duplex mismatch');
   assert.equal(rows[0].color.border, '#c0392b');
-  assert.equal(rows[1].title, 'Rule errors on this device:\n- One\n- Two\n- Three\n- Four\n- Five\n+2 more');
+  assert.equal(rows[1].title, 'Errors found on this device:\n- One\n- Two\n- Three\n- Four\n- Five\n+2 more - see the Diagnostics tab');
   // Warnings and info never mark a device.
   assert.equal(rows[2].title, null);
   assert.equal(rows[2].borderWidth, 1);

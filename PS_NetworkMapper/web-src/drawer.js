@@ -41,7 +41,7 @@ window.copyConnectCommand = async function() {
         if (!resp.ok) throw new Error(window.apiErrorText(resp, result));
         window.setStatus(`SSH session launched for ${ip}`, "green");
     } catch (e) {
-        window.setStatus("Could not launch SSH session: " + e.message, "red");
+        window.setStatus("Could not open an SSH session to " + ip + ". " + window.requestFailureText(e), "red");
     } finally {
         if (btn) setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 1500);
     }
@@ -102,31 +102,31 @@ window.rescanDevice = async function() {
             }
             jobId = result.jobId;
         } else if (!resp.ok) {
-            finish("Could not start rescan: " + window.apiErrorText(resp, result), "red");
+            finish("Could not start a rescan of " + ip + ": " + window.apiErrorText(resp, result), "red");
             return;
         } else {
             jobId = result.jobId;
         }
     } catch (e) {
-        finish("Could not start rescan: " + e.message, "red");
+        finish("Could not start a rescan of " + ip + ". " + window.requestFailureText(e), "red");
         return;
     }
 
     var pollStart = Date.now();
     var poll = async function() {
         // Stays above the server's own ~90s hard timeout.
-        if (Date.now() - pollStart > 100000) { finish("Rescan timed out waiting for a response.", "red"); return; }
+        if (Date.now() - pollStart > 100000) { finish("The rescan of " + ip + " got no answer within 100 seconds. The switch may be slow or unreachable over SSH - check it responds to Ping, then try again.", "red"); return; }
 
         var statusResp;
         try {
             statusResp = await fetch('/api/rescan/status?jobId=' + encodeURIComponent(jobId));
         } catch (e) {
-            finish("Lost connection to the local server - retry once it's running again.", "red");
+            finish("Lost contact with the local server during the rescan of " + ip + ". Check the Start-NetworkMapper.ps1 window is still running, then try again.", "red");
             return;
         }
 
         if (statusResp.status === 404) {
-            finish("Rescan job expired or the server restarted - try again.", "red");
+            finish("The server no longer knows about this rescan of " + ip + " (it was restarted, or the result expired). Click Re-scan to try again.", "red");
             return;
         }
 
@@ -134,24 +134,24 @@ window.rescanDevice = async function() {
         try {
             status = await statusResp.json();
         } catch (e) {
-            finish("Lost connection to the local server - retry once it's running again.", "red");
+            finish("Lost contact with the local server during the rescan of " + ip + ". Check the Start-NetworkMapper.ps1 window is still running, then try again.", "red");
             return;
         }
 
         if (!statusResp.ok) {
-            finish("Rescan failed: " + window.apiErrorText(statusResp, status) + " - existing data left unchanged.", "red");
+            finish("Rescan of " + ip + " failed: " + window.apiErrorText(statusResp, status) + ". The data shown is unchanged.", "red");
             return;
         }
         if (status.status === 'timeout') {
-            finish("Rescan of " + ip + " timed out.", "red");
+            finish("Rescan of " + ip + " timed out - the switch did not finish answering. Check it is reachable over SSH, then try again. The data shown is unchanged.", "red");
             return;
         }
         if (status.status === 'running') {
-            rescanPollTimer = setTimeout(() => { poll().catch(e => finish("Rescan poll failed unexpectedly: " + e.message, "red")); }, 2000);
+            rescanPollTimer = setTimeout(() => { poll().catch(e => finish("Rescan of " + ip + " stopped unexpectedly: " + window.requestFailureText(e) + " Try again.", "red")); }, 2000);
             return;
         }
         if (!status.ok) {
-            finish("Rescan failed: " + (status.reason || "unknown error") + " - existing data left unchanged.", "red");
+            finish("Rescan of " + ip + " failed: " + (status.reason || "the server gave no reason") + ". The data shown is unchanged.", "red");
             return;
         }
         // A throw in the merge must still reach finish(), or #rescanBtn stays disabled at "Scanning...".
@@ -163,10 +163,10 @@ window.rescanDevice = async function() {
                 finish("Rescanned " + ip + " at " + new Date().toLocaleTimeString('en-US') + ".", "green");
             }
         } catch (e) {
-            finish("Rescan of " + ip + " completed, but showing the result failed: " + e.message + " - the underlying data may still have been updated.", "red");
+            finish("Rescan of " + ip + " completed, but showing the result failed: " + e.message + ". Reload the files to see the updated data.", "red");
         }
     };
-    poll().catch(e => finish("Rescan poll failed unexpectedly: " + e.message, "red"));
+    poll().catch(e => finish("Rescan of " + ip + " stopped unexpectedly: " + window.requestFailureText(e) + " Try again.", "red"));
 };
 
 // Quick reachability check: /api/ping is a background job, polled like the rescan above.
@@ -242,25 +242,25 @@ window.pingDevice = async function() {
             jobId = result.jobId;
         }
     } catch (e) {
-        finish("Could not ping " + ip + ": " + e.message, "red");
+        finish("Could not ping " + ip + ". " + window.requestFailureText(e), "red");
         return;
     }
 
     var pollStart = Date.now();
     var poll = async function() {
         // Stays above the server's own 20s hard timeout.
-        if (Date.now() - pollStart > 25000) { finish("Ping timed out waiting for a response.", "red"); return; }
+        if (Date.now() - pollStart > 25000) { finish("The ping of " + ip + " got no answer from the local server within 25 seconds. Check the Start-NetworkMapper.ps1 window is still running, then try again.", "red"); return; }
 
         var statusResp;
         try {
             statusResp = await fetch('/api/ping/status?jobId=' + encodeURIComponent(jobId));
         } catch (e) {
-            finish("Lost connection to the local server - retry once it's running again.", "red");
+            finish("Lost contact with the local server during the ping of " + ip + ". Check the Start-NetworkMapper.ps1 window is still running, then try again.", "red");
             return;
         }
 
         if (statusResp.status === 404) {
-            finish("Ping job expired or the server restarted - try again.", "red");
+            finish("The server no longer knows about this ping of " + ip + " (it was restarted, or the result expired). Click Ping to try again.", "red");
             return;
         }
 
@@ -268,7 +268,7 @@ window.pingDevice = async function() {
         try {
             status = await statusResp.json();
         } catch (e) {
-            finish("Lost connection to the local server - retry once it's running again.", "red");
+            finish("Lost contact with the local server during the ping of " + ip + ". Check the Start-NetworkMapper.ps1 window is still running, then try again.", "red");
             return;
         }
 
@@ -277,32 +277,32 @@ window.pingDevice = async function() {
             return;
         }
         if (status.status === 'timeout') {
-            finish("Ping of " + ip + " timed out.", "red");
+            finish("Ping of " + ip + " timed out - no replies came back.", "red");
             return;
         }
         if (status.status === 'running') {
-            pingPollTimer = setTimeout(() => { poll().catch(e => finish("Ping poll failed unexpectedly: " + e.message, "red")); }, 2000);
+            pingPollTimer = setTimeout(() => { poll().catch(e => finish("Ping of " + ip + " stopped unexpectedly: " + window.requestFailureText(e) + " Try again.", "red")); }, 2000);
             return;
         }
         if (!status.ok) {
-            finish("Could not ping " + ip + ": " + (status.reason || "unknown error"), "red");
+            finish("Could not ping " + ip + ": " + (status.reason || "the server gave no reason"), "red");
             return;
         }
         if (pingPollTimer) { clearTimeout(pingPollTimer); pingPollTimer = null; }
         if (pingPollTargetIp === ip) pingPollTargetIp = null;
         if (btn) { btn.disabled = false; btn.textContent = original; }
         if (status.alive) {
-            var okMsg = "Reachable (" + status.avgLatencyMs + "ms avg, " + status.received + "/" + status.sent + ")";
+            var okMsg = "Reachable - " + status.received + " of " + status.sent + " replies, " + status.avgLatencyMs + " ms average";
             if (isDrawerShowing(ip)) showResult(okMsg, 'green');
-            window.setStatus(ip + " is reachable (" + status.avgLatencyMs + "ms avg, " + status.received + "/" + status.sent + " replies).", "green");
+            window.setStatus(ip + " is reachable: " + status.received + " of " + status.sent + " replies, " + status.avgLatencyMs + " ms average.", "green");
         } else {
-            var failMsg = "No response (" + status.received + "/" + status.sent + ")";
+            var failMsg = "No response - " + status.received + " of " + status.sent + " replies";
             if (isDrawerShowing(ip)) showResult(failMsg, 'red');
-            window.setStatus(ip + " did not respond to ping (" + status.received + "/" + status.sent + " replies).", "red");
+            window.setStatus(ip + " did not answer ping (" + status.received + " of " + status.sent + " replies). It may be down, unreachable from this PC, or blocking ICMP.", "red");
         }
     };
     // Unguarded, a throw in poll() escapes as an unhandled rejection and #pingBtn stays disabled.
-    poll().catch(e => finish("Ping poll failed unexpectedly: " + e.message, "red"));
+    poll().catch(e => finish("Ping of " + ip + " stopped unexpectedly: " + window.requestFailureText(e) + " Try again.", "red"));
 };
 
 // Client-side port of Update-ClientIpCorrelation: a rescan only has that switch's own ARP table.
@@ -436,9 +436,9 @@ window.openRightDrawer = function(ip) {
         var stackTbody = document.getElementById('stack-tbody');
         if (stackTbody) stackTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No hardware data</td></tr>`;
         var neighborsTbody = document.getElementById('neighbors-tbody');
-        if (neighborsTbody) neighborsTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No LLDP neighbors found</td></tr>`;
+        if (neighborsTbody) neighborsTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No LLDP neighbours recorded for this device.</td></tr>`;
         var interfacesTbody = document.getElementById('interfaces-tbody');
-        if (interfacesTbody) interfacesTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No interface data</td></tr>`;
+        if (interfacesTbody) interfacesTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No interfaces were recorded for this device (it was not scanned, or "show interfaces" returned nothing).</td></tr>`;
         if (typeof window.renderChassisView === 'function') window.renderChassisView(null, null);
         var configContent = document.getElementById('config-content');
         if (configContent) configContent.textContent = 'No configuration backup available for this device.';
@@ -542,7 +542,7 @@ window.renderNeighbors = function() {
             </tr>`;
         });
     }
-    tbody.innerHTML = html || `<tr><td colspan="4" style="text-align:center;">No LLDP neighbors found</td></tr>`;
+    tbody.innerHTML = html || `<tr><td colspan="4" style="text-align:center;">No LLDP neighbours recorded for this device.</td></tr>`;
 };
 
 // Not reset by openRightDrawer, so a chosen sort persists across devices.
@@ -707,8 +707,9 @@ window.inactiveForText = function(intf) {
 
 // ---- Rule findings on a port (the engine lives in diagnostics.js, section 3) ----
 
-var FINDING_TIER = { error: 'crit', warning: 'warn', info: 'ok' };
-var FINDING_TIER_RANK = { crit: 3, warn: 2, ok: 1 };
+// Info is neutral blue, not green: green reads as "all clear", and an Info finding is still a finding.
+var FINDING_TIER = { error: 'crit', warning: 'warn', info: 'neutral' };
+var FINDING_TIER_RANK = { crit: 3, warn: 2, neutral: 1 };
 
 // Every finding on one device, the single place the rest of the UI asks. Nothing here evaluates
 // rules: diagnosticsFindingsFor answers out of an evaluation memoised per snapshot, and its index is
@@ -784,23 +785,57 @@ function findingEvidenceText(evidence) {
 function portFindingBadge(findings) {
     var tier = worstFindingTier(findings);
     if (!tier) return '';
-    var tip = findings.length + ' rule finding' + (findings.length === 1 ? '' : 's') + ' on this port: '
-        + findings.map(f => f.title).join('; ');
-    return `<span class="diag-badge diag-badge-port tier-${tier}" title="${esc(tip)}">${findings.length}</span>`;
+    var text = window.FindingText;
+    var ctx = window.findingTextContext ? window.findingTextContext() : undefined;
+    var tip = findings.length + ' problem' + (findings.length === 1 ? '' : 's') + ' found on this port:\n'
+        + findings.map(f => '- ' + (text ? text.summary(f, ctx) : f.title)).join('\n')
+        + '\nOpen the port for details.';
+    return `<span class="diag-badge diag-badge-port tier-${tier}" title="${esc(tip)}" aria-label="${esc(findings.length + ' problem' + (findings.length === 1 ? '' : 's') + ' found on this port')}">${findings.length}</span>`;
+}
+
+var FINDING_SEVERITY_WORD = { error: 'Error', warning: 'Warning', info: 'Info' };
+
+// Junos "show spanning-tree interface" state codes, in words, with what each means for traffic.
+var STP_STATE_WORD = { FWD: 'FWD - forwarding', BLK: 'BLK - blocking', LRN: 'LRN - learning', LRN_: 'LRN - learning', LST: 'LST - listening', DIS: 'DIS - disabled' };
+var STP_STATE_HELP = {
+    FWD: 'Forwarding: spanning tree lets traffic through this port.',
+    BLK: 'Blocking: spanning tree is holding this port shut to prevent a loop, or the link is down. No traffic passes.',
+    LRN: 'Learning: the port is coming up and learning MAC addresses; it will forward shortly.',
+    LST: 'Listening: the port is coming up; it does not pass traffic yet.',
+    DIS: 'Disabled: spanning tree is not running on this port, or the port is shut down.',
+};
+
+// "ON (8.2W)" / "OFF (0.0W)" / "Unknown" as the switch reports it, in words.
+function poeText(value) {
+    if (!value || value === 'Unknown') return 'not reported';
+    var m = /^\s*(ON|OFF)\s*\(([\d.]+)\s*W\)\s*$/i.exec(String(value));
+    if (!m) return String(value);
+    return m[1].toUpperCase() === 'ON' ? 'On, drawing ' + m[2] + ' W' : 'Off';
 }
 
 function portFindingsDetail(findings) {
     if (!findings || !findings.length) return '';
-    return `<div class="intf-detail-wide"><label>Findings</label><div class="diag-port-findings">`
+    var text = window.FindingText;
+    var ctx = window.findingTextContext ? window.findingTextContext() : undefined;
+    return `<div class="intf-detail-wide"><label>Problems found</label><div class="diag-port-findings">`
         + findings.map(finding => {
             var tier = FINDING_TIER[finding.severity] || 'neutral';
             // stopPropagation: the row this sits under toggles the port on click.
             var handler = 'event.preventDefault(); event.stopPropagation(); window.showDiagnosticsRule('
                 + JSON.stringify(String(finding.ruleId)) + ');';
-            var evidence = findingEvidenceText(finding.evidence);
+            var summary = text ? text.summary(finding, ctx) : finding.title;
+            var hint = text ? text.hint(finding.ruleId) : '';
+            var details = text ? text.details(finding) : [];
+            var detailText = details.length
+                ? details.map(d => d.label + ': ' + d.value).join('  ·  ')
+                : findingEvidenceText(finding.evidence);
+            var word = FINDING_SEVERITY_WORD[finding.severity] || 'Info';
             return `<div class="diag-port-finding tier-${tier}">`
-                + `<a href="#" class="diag-port-rule" onclick="${esc(handler)}" title="${esc(finding.ruleId + ' (' + finding.layer + ')')}">${esc(finding.title)}</a>`
-                + (evidence ? `<span class="diag-port-evidence">${esc(evidence)}</span>` : '')
+                + `<span class="sev-pill sev-${esc(finding.severity || 'info')}">${esc(word)}</span> `
+                + `<span class="diag-port-summary">${esc(summary)}</span>`
+                + (hint ? `<span class="diag-port-hint"><b>What to check:</b> ${esc(hint)}</span>` : '')
+                + (detailText ? `<span class="diag-port-evidence">${esc(detailText)}</span>` : '')
+                + `<a href="#" class="diag-port-rule" onclick="${esc(handler)}" title="Open the Diagnostics tab at this check (${esc(finding.ruleId)})">See every port with this problem</a>`
                 + `</div>`;
         }).join('')
         + `</div></div>`;
@@ -843,7 +878,9 @@ window.renderInterfaces = function() {
             if (!selected) return;
 
             var stpBadge = String(intf.STP) === "FWD" ? "green" : (String(intf.STP) === "BLK" ? "red" : "gray");
-            var poeTxt = (!intf.PoE || intf.PoE === "Unknown") ? "-" : intf.PoE;
+            var stpCode = String(intf.STP || '').toUpperCase();
+            var stpTip = STP_STATE_HELP[stpCode] || 'Spanning-tree state as reported by "show spanning-tree interface".';
+            var poeTxt = poeText(intf.PoE);
             var inactiveFor = window.inactiveForText(intf);
             // "Inactive for" above is the age of the LAST FLAPPED stamp, which is a link-transition
             // timestamp and answers a different question: at boot every connected port transitions once
@@ -857,8 +894,8 @@ window.renderInterfaces = function() {
             var neighbor = neighborsByPort.get(window.normalizePort(intf.Port));
             var portClients = clientsByPort.get(window.normalizePort(intf.Port)) || [];
             html += `<tr class="intf-detail"><td colspan="4"><div class="intf-detail-grid">
-                <div><label>STP</label><span class="badge ${stpBadge}">${esc(intf.STP) || "?"}</span></div>
-                <div><label>PoE</label>${esc(poeTxt)}</div>
+                <div><label>STP</label><span class="badge ${stpBadge}" title="${esc(stpTip)}">${esc(STP_STATE_WORD[stpCode] || intf.STP || 'not reported')}</span></div>
+                <div><label title="Power over Ethernet">PoE</label>${esc(poeTxt)}</div>
                 <div><label>Inactive for</label>${esc(inactiveFor)}</div>
                 <div><label>Last used</label>${lastUsedCell}</div>
                 <div><label>Port mode</label>${esc(ctx.modeByPort.get(window.normalizePort(intf.Port)) || (neighbor ? 'trunk (LLDP)' : 'unknown'))}</div>
@@ -870,7 +907,7 @@ window.renderInterfaces = function() {
             portClients.forEach(c => { html += renderClientSubRow(c, daisyChains, accessPointPorts); });
         });
     }
-    tbody.innerHTML = html || `<tr><td colspan="4" style="text-align:center;">No interface data</td></tr>`;
+    tbody.innerHTML = html || `<tr><td colspan="4" style="text-align:center;">No interfaces were recorded for this device (it was not scanned, or "show interfaces" returned nothing).</td></tr>`;
     updateInterfaceSortArrows();
     if (typeof window.renderChassisView === 'function') window.renderChassisView(currentSelectedNodeData, selectedInterfacePort);
 

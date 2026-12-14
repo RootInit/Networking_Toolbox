@@ -295,8 +295,8 @@ test('engine tokens become sentences, and an unmapped token is returned as itsel
     assert.match(humaniseNote('one-sided-lldp:lldp-only'), /lldp-only/);
     assert.match(humaniseNote('both-ends-designated'), /designated/);
     assert.match(humaniseNote('prefix-held-by-3-devices'), /^3 devices hold/);
-    assert.match(humaniseNote('from-endpoint-ambiguous'), /^The from endpoint resolved to more than one place/);
-    assert.match(humaniseNote('to-endpoint-not-found'), /^The to endpoint was not found/);
+    assert.match(humaniseNote('from-endpoint-ambiguous'), /^The "From" end matches more than one place/);
+    assert.match(humaniseNote('to-endpoint-not-found'), /^The "To" end was not found/);
     // A hop-level note re-emitted about one end carries the place after the colon, and both halves have
     // to survive: the sentence for the note and the switch and port it is about.
     const carried = humaniseNote('endpoint-stp-scope-not-per-vlan:10.20.1.10 ge-2/0/39');

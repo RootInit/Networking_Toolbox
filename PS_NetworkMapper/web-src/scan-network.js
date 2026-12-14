@@ -20,8 +20,11 @@ function promptForStartIp(prefillIp, replacing) {
         input.value = prefillIp || '';
         if (descEl) {
             descEl.textContent = replacing
-                ? 'A snapshot is already loaded. Confirm the starting switch IP to re-scan the fleet - the new scan is added alongside the snapshots already loaded, and shown when it finishes.'
-                : "No previous scan is loaded - enter the starting switch's IP address to begin a fleet crawl.";
+                ? 'This connects to the switch below over SSH, then to every neighbour it can reach, and saves a new NetworkMap file. '
+                  + 'The new scan is added alongside the snapshots already loaded and shown when it finishes; nothing already loaded is removed. '
+                  + 'The address below is the root of the current diagram - change it if you want to start somewhere else.'
+                : "Enter the management IP address of one switch. The mapper connects to it over SSH, then to every neighbour it can reach, "
+                  + "and saves the result as a new NetworkMap file.";
         }
         modal.style.display = 'flex';
         input.focus();
@@ -35,8 +38,11 @@ function promptForStartIp(prefillIp, replacing) {
         }
         function onConfirm() {
             var value = input.value.trim();
-            if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value)) {
-                errEl.textContent = 'Enter a valid IPv4 address.';
+            var octets = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value) ? value.split('.').map(Number) : null;
+            if (!octets || octets.some(function (n) { return n > 255; })) {
+                errEl.textContent = value
+                    ? '"' + value + '" is not an IPv4 address. Type four numbers from 0 to 255 separated by dots, for example 10.55.2.2 - not a hostname.'
+                    : 'Type the IP address of the switch to start from, for example 10.55.2.2.';
                 errEl.style.display = 'block';
                 return;
             }
@@ -92,12 +98,12 @@ function pollRunningScan() {
         try {
             statusResp = await fetch('/api/scan-network/status');
         } catch (e) {
-            finish("Lost connection to the local server - the scan may still be running server-side.", "red");
+            finish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.", "red");
             return;
         }
 
         if (statusResp.status === 404) {
-            finish("Scan job expired or the server restarted.", "red");
+            finish("The server no longer has a scan running (it was restarted, or the scan finished long ago). Use Load Folder of Snapshots to open any scan it saved, or click Scan Network to start again.", "red");
             return;
         }
 
@@ -105,12 +111,12 @@ function pollRunningScan() {
         try {
             status = await statusResp.json();
         } catch (e) {
-            finish("Lost connection to the local server - the scan may still be running server-side.", "red");
+            finish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.", "red");
             return;
         }
 
         if (!statusResp.ok) {
-            finish("Scan failed: " + window.apiErrorText(statusResp, status), "red");
+            finish("The scan stopped: " + window.apiErrorText(statusResp, status) + ". Nothing already loaded was changed.", "red");
             return;
         }
         if (status.status === 'running') {
@@ -119,7 +125,7 @@ function pollRunningScan() {
             return;
         }
         if (!status.ok) {
-            finish("Scan failed: " + (status.reason || "unknown error"), "red");
+            finish("The scan stopped: " + (status.reason || "the server gave no reason") + ". Nothing already loaded was changed.", "red");
             return;
         }
 
@@ -193,7 +199,7 @@ window.resumeScanIfInProgress = async function() {
 
     var btn = document.getElementById('scanNetworkBtn');
     if (btn) btn.textContent = 'Scanning (' + status.visited + ' found)...';
-    window.setStatus("A scan is already running - reattaching to progress...", "orange");
+    window.setStatus("A scan is already running - showing its progress here.", "orange");
     pollRunningScan();
     return true;
 };
@@ -257,10 +263,10 @@ window.startNetworkScan = async function() {
             if (loadFolderBtn) loadFolderBtn.disabled = false;
             if (resp.status === 409) {
                 // Already running server-side (another tab, or this tab's retry) - reattach.
-                window.setStatus("A scan is already running - reattaching to progress...", "orange");
+                window.setStatus("A scan is already running - showing its progress here.", "orange");
                 pollRunningScan();
             } else {
-                window.setStatus("Could not start scan: " + window.apiErrorText(resp, result), "red");
+                window.setStatus("Could not start the scan from " + startIp + ": " + window.apiErrorText(resp, result), "red");
             }
             return;
         }
@@ -268,7 +274,7 @@ window.startNetworkScan = async function() {
         if (btn) { btn.disabled = false; btn.textContent = 'Scan Network'; }
         if (loadBtn) loadBtn.disabled = false;
         if (loadFolderBtn) loadFolderBtn.disabled = false;
-        window.setStatus("Could not start scan. " + window.describeServerError(e), "red");
+        window.setStatus("Could not start the scan. " + window.describeServerError(e), "red");
         return;
     }
 

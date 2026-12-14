@@ -64,7 +64,7 @@ test('worstFindingTier speaks for the worst severity on the port', () => {
     const d = loadDrawer();
     assert.equal(d.worstFindingTier(FINDINGS.slice(0, 2)), 'crit');
     assert.equal(d.worstFindingTier([FINDINGS[1], FINDINGS[2]]), 'warn');
-    assert.equal(d.worstFindingTier([FINDINGS[1]]), 'ok');
+    assert.equal(d.worstFindingTier([FINDINGS[1]]), 'neutral');
     assert.equal(d.worstFindingTier([]), null);
     assert.equal(d.worstFindingTier([{ severity: 'nonsense' }]), null);
 });
@@ -170,12 +170,12 @@ test('findingCards renders nothing when the counts are unavailable', () => {
 test('findingCards tiers errors as critical and warnings as warn, and a zero as neither', () => {
     const { findingCards } = loadDashboard();
     assert.deepEqual(findingCards({ error: 3, warning: 7, info: 2 }), [
-        { value: 3, label: 'Rule Errors', tier: 'critical' },
-        { value: 7, label: 'Rule Warnings', tier: 'warn' },
+        { value: 3, label: 'Problems: Errors', tier: 'critical' },
+        { value: 7, label: 'Problems: Warnings', tier: 'warn' },
     ]);
     assert.deepEqual(findingCards({ error: 0, warning: 0, info: 9 }), [
-        { value: 0, label: 'Rule Errors', tier: '' },
-        { value: 0, label: 'Rule Warnings', tier: '' },
+        { value: 0, label: 'Problems: Errors', tier: '' },
+        { value: 0, label: 'Problems: Warnings', tier: '' },
     ]);
 });
 

@@ -38,6 +38,8 @@ window.switchAnalysisTab = function(tabId) {
 // snapshot, a scope change) opens the tab and stops rather than failing.
 window.showDiagnosticsRule = function(ruleId) {
     if (typeof window.switchCenterView === 'function') window.switchCenterView('analysis');
+    // The rule's own box exists only in the "Problem type" grouping, so the link switches to it.
+    if (ruleId && typeof window.diagSetGroupBy === 'function') window.diagSetGroupBy('rule');
     window.switchAnalysisTab('analysis-tab-diagnostics');
     if (!ruleId) return;
     // The findings table paints after its own turn of the event loop, so on the tab's first
@@ -49,8 +51,7 @@ window.showDiagnosticsRule = function(ruleId) {
         var match = null;
         if (host) {
             host.querySelectorAll('details.diag-rule').forEach(function (el) {
-                var code = el.querySelector('code');
-                if (!match && code && code.textContent === String(ruleId)) match = el;
+                if (!match && el.getAttribute('data-rule') === String(ruleId)) match = el;
             });
         }
         if (match) {
@@ -73,8 +74,8 @@ function diagnosticsCountsSafe(snapshot) {
 function findingCards(counts) {
     if (!counts) return [];
     return [
-        { value: counts.error || 0, label: 'Rule Errors', tier: counts.error ? 'critical' : '' },
-        { value: counts.warning || 0, label: 'Rule Warnings', tier: counts.warning ? 'warn' : '' },
+        { value: counts.error || 0, label: 'Problems: Errors', tier: counts.error ? 'critical' : '' },
+        { value: counts.warning || 0, label: 'Problems: Warnings', tier: counts.warning ? 'warn' : '' },
     ];
 }
 

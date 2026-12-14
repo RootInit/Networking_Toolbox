@@ -70,7 +70,7 @@ async function computeLayout(visibleNodeIds, visibleEdges, layoutSettings) {
       var modalEl = document.getElementById('fatal-error-modal');
       if (textEl && modalEl) {
         // innerHTML is safe only because the markup is a fixed literal; err.message goes via textContent.
-        textEl.innerHTML = 'Layout engine failed, showing a basic grid instead of the normal tree view.<br><br>';
+        textEl.innerHTML = 'The automatic layout could not be worked out, so the diagram is drawn as a simple grid instead. Everything else works normally; reloading the page may restore the usual tree view.<br><br>Details: ';
         var errMsgEl = document.createElement('span');
         errMsgEl.textContent = (err && err.message) ? err.message : String(err);
         textEl.appendChild(errMsgEl);

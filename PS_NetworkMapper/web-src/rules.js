@@ -938,7 +938,7 @@ function counterRule(spec) {
     var counters = spec.counters;
     var primary = counters[0];
     var rule = {
-        id: spec.id, layer: 'L1', severity: 'error', scope: 'port', title: spec.title,
+        id: spec.id, layer: 'L1', severity: 'error', scope: 'port', title: spec.title, hint: spec.hint,
         only: spec.only, guard: spec.guard, datum: spec.datum,
         when: function (ctx) {
             var reading = counterReading(ctx, spec.id, counters);
@@ -1802,6 +1802,7 @@ var RULES = [
     {
         id: 'duplex-half-on-up-link', layer: 'L1', severity: 'warning', scope: 'port',
         title: 'Port is up and running half-duplex',
+        hint: 'Check the speed/duplex settings on both ends; set both to auto, or force both to the same full-duplex mode, and check the cable.',
         // An optic prints no Link-mode at all: hardware absence, not a datum the capture lost.
         only: function (ctx) { return live(ctx) && reports(ctx, 'Duplex'); },
         guard: function (ctx) { return needPort(ctx, 'Duplex'); },
@@ -1813,6 +1814,7 @@ var RULES = [
         // link is down. Without the second gate this would restate every autoneg-disabled finding.
         id: 'negotiation-incomplete', layer: 'L1', severity: 'warning', scope: 'port',
         title: 'Port is up but autonegotiation never completed',
+        hint: 'Check that the connected device has autonegotiation on, and try a known-good cable.',
         only: function (ctx) {
             if (!live(ctx)) return false;
             // Not `=== 'enabled'` alone: on a truncated node the field is blank, and skipping there would
@@ -1825,7 +1827,8 @@ var RULES = [
     },
     {
         id: 'autoneg-disabled', layer: 'L1', severity: 'info', scope: 'port',
-        title: 'Autonegotiation is disabled on a live port',
+        title: 'Autonegotiation is turned off on a live port',
+        hint: 'Confirm the forced speed/duplex is intended and matches the device on the other end.',
         only: function (ctx) { return live(ctx) && reports(ctx, 'AutoNegotiation'); },
         guard: function (ctx) { return needPort(ctx, 'AutoNegotiation'); },
         field: 'AutoNegotiation', cmp: 'eqi', value: 'Disabled',
@@ -1836,7 +1839,8 @@ var RULES = [
         // A warning on its own: a link that is up and full duplex with autonegotiation forced at one end
         // works. It is an error when this port also shows the duplex damage the mismatch causes.
         id: 'autoneg-mismatch', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Local autonegotiation state disagrees with what the neighbour advertises',
+        title: 'Autonegotiation is on at one end of a link and off at the other',
+        hint: 'Set autonegotiation the same way on both ends of the link (both on, or both forced to the same speed and duplex).',
         only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx) && reports(ctx, 'AutoNegotiation'); },
         guard: function (ctx) {
             var gap = firstGap(needDevice(ctx, 'Neighbors'), needPort(ctx, 'AutoNegotiation'));
@@ -1870,6 +1874,7 @@ var RULES = [
         // directly; otherwise R2's Maximum Frame Size TLV is. Reported once per link.
         id: 'mtu-mismatch', layer: 'L1', severity: 'warning', scope: 'port',
         title: 'The two ends of a switch link use different MTUs',
+        hint: 'Set the same MTU on both ends of the link, unless the difference is intended (for example jumbo frames only on the core side).',
         only: function (ctx) { return live(ctx) && !!switchNeighbor(ctx); },
         guard: function (ctx) {
             var gap = firstGap(needDevice(ctx, 'Neighbors'), needPort(ctx, 'Mtu'));
@@ -1901,6 +1906,7 @@ var RULES = [
         // choice, and neither end can tell which of the two it is alone.
         id: 'duplex-mismatch', layer: 'L1', severity: 'error', scope: 'edge',
         title: 'The two ends of one link report different duplex',
+        hint: 'Set both ends to the same duplex (preferably both on autonegotiation) and recheck the link.',
         only: function (ctx) {
             // An end that contributed nothing stays a subject so G-NOSCAN is the thing that answers for
             // it; skipping here would let a blank far end read as "no mismatch".
@@ -1941,7 +1947,8 @@ var RULES = [
         // table the error-counter parser structurally could not reach. Junos EX counts one bad frame as
         // an input error, a framing error and a CRC/Align error, so the three are ONE finding.
         id: 'input-errors-present',
-        title: 'Input errors (CRC/align, framing) on this port',
+        title: 'Receive errors (CRC/alignment, framing) on the port',
+        hint: 'If the count is rising, replace the patch cable or optic and check the far end\'s port. If it is flat, clear the counters and watch it.',
         guard: function (ctx) { return needPortKey(ctx, 'InputErrors', 'Errors'); },
         datum: 'Interfaces[].InputErrors[Errors]',
         counters: INPUT_ERROR_COUNTERS,
@@ -1949,7 +1956,8 @@ var RULES = [
     counterRule({
         // Errors, never Drops: see the note above the table.
         id: 'output-errors-present',
-        title: 'Output error counter is non-zero',
+        title: 'Transmit errors on the port',
+        hint: 'If the count is rising, check the cable and the far end\'s duplex setting. If it is flat, clear the counters and watch it.',
         guard: function (ctx) { return needPortKey(ctx, 'OutputErrors', 'Errors'); },
         datum: 'Interfaces[].OutputErrors[Errors]',
         counters: OUTPUT_ERROR_COUNTERS,
@@ -1961,7 +1969,8 @@ var RULES = [
         // partner stanza printed neither value (or a snapshot older than the two fields) reports
         // NOT_EVALUATED here rather than a clean bill it never measured.
         id: 'remote-fault', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'The link partner or the local resolution reports a remote fault',
+        title: 'Remote fault reported on the link',
+        hint: 'Check the far end\'s port and the fibre or cable between them; a remote fault means the other side cannot hear this one.',
         only: function (ctx) { return live(ctx) && reports(ctx, 'DuplexNegotiated'); },
         guard: function (ctx) {
             if (!hasSection(ctx, 'INTERFACES_EXT')) return 'section:INTERFACES_EXT';
@@ -1981,14 +1990,16 @@ var RULES = [
         // Section 3.4's third trap, the one revision 1 got backwards: LINK on a port reporting up is a
         // real alarm, and it is only noise on a port that is down.
         id: 'link-alarm-on-up-port', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Port reports a LINK alarm while up',
+        title: 'Port is up but raising a LINK alarm',
+        hint: 'Check the optic levels and cable on this port (show interfaces diagnostics optics), and the far end.',
         only: live,
         guard: function (ctx) { return needPort(ctx, 'ActiveAlarms'); },
         field: 'ActiveAlarms', cmp: 'contains', value: 'LINK',
     },
     {
         id: 'bpdu-error', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'BPDU error on the link-level line',
+        title: 'Port blocked by BPDU protection (BPDU error)',
+        hint: 'Find what is plugged into this port (often a small switch). Remove it, then clear the BPDU error on the port to bring it back.',
         // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
         // DOWN, and that port is exactly what this rule exists to find.
         only: adminUp,
@@ -1997,7 +2008,8 @@ var RULES = [
     },
     {
         id: 'loop-detect-pdu-error', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Loop-detect PDU error on the link-level line',
+        title: 'Port blocked by loop detection',
+        hint: 'Look for a cable looped back into the network behind this port, remove the loop, then re-enable the port.',
         // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
         // DOWN, and that port is exactly what this rule exists to find.
         only: adminUp,
@@ -2006,7 +2018,8 @@ var RULES = [
     },
     {
         id: 'ethernet-switching-error', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Ethernet-switching error on the link-level line',
+        title: 'Port reports an Ethernet-switching error',
+        hint: 'Run \'show ethernet-switching interface <port>\' to see why it is blocked (MAC limit, storm control), fix the cause, then recover the port.',
         // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
         // DOWN, and that port is exactly what this rule exists to find.
         only: adminUp,
@@ -2015,7 +2028,8 @@ var RULES = [
     },
     {
         id: 'mac-rewrite-error', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'MAC-rewrite error on the link-level line',
+        title: 'Port reports a MAC-rewrite error',
+        hint: 'Check the Layer 2 protocol tunneling configuration on this port.',
         // Gated on Admin, not on Link: an error-disabled port is usually reported with its link
         // DOWN, and that port is exactly what this rule exists to find.
         only: adminUp,
@@ -2031,7 +2045,8 @@ var RULES = [
         // wake-on-LAN or a rebooting phone is "flapped within the hour" all day long; on a link between
         // switches the same flap moved every user behind it.
         id: 'port-flapped-recently', layer: 'L1', severity: 'warning', scope: 'port', usesGraph: true,
-        title: 'A switch-to-switch link last changed state within the hour',
+        title: 'A link to another switch went down or up within the hour',
+        hint: 'Check the logs on both switches for why the link bounced (optic, cable, power, or a reboot of the neighbour).',
         only: function (ctx) { return live(ctx) && infrastructurePort(ctx); },
         guard: function (ctx) {
             return firstGap(needPort(ctx, 'LastFlappedState'),
@@ -2051,7 +2066,8 @@ var RULES = [
         // A member that is administratively disabled is a spare, not a loss. While the bundle is up the
         // loss is capacity (warning); a bundle down, or with no member up, is an outage (error).
         id: 'lag-member-down', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Aggregate has an enabled member whose link is down',
+        title: 'Link bundle (LAG) member is down',
+        hint: 'Check the down member\'s cable/optic and the matching port on the other switch.',
         only: function (ctx) { return asList(ctx.row.BundleMembers).length > 0; },
         guard: function (ctx) {
             var gap = needPort(ctx, 'BundleMembers');
@@ -2079,7 +2095,8 @@ var RULES = [
         // R7's reason for keeping AdminStatus: without it, "administratively disabled" and "nothing is
         // drawing power" both read OFF, and only the first one is a fault.
         id: 'poe-admin-disabled-with-endpoint', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'PoE is administratively disabled on a port facing a powered endpoint',
+        title: 'PoE is turned off on a port with a powered device',
+        hint: 'If the device needs PoE, remove \'poe interface <port> disable\' from the configuration.',
         only: function (ctx) { return ctx.facts.medPorts.has(ctx.port) && poeCapable(ctx); },
         guard: function (ctx) { return firstGap(needDevice(ctx, 'MedNeighbors'), needPort(ctx, 'PoeAdminStatus')); },
         field: 'PoeAdminStatus', cmp: 'eqi', value: 'Disabled',
@@ -2091,7 +2108,8 @@ var RULES = [
         // enumerates the column as ON / OFF / FAULT / Disabled, which is narrower than the five values
         // this used to match - the extra four were invented. Still unconfirmed against hardware.
         id: 'poe-denied', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'PoE reports a fault state on the port',
+        title: 'PoE fault on the port',
+        hint: 'Run \'show poe interface <port>\' for the fault reason; check the device\'s power class and the switch\'s PoE budget.',
         only: poeCapable,
         guard: function (ctx) { return needPort(ctx, 'PoeOperStatus'); },
         // Juniper documents exactly four Oper status values - ON, OFF, FAULT, Disabled - so the four
@@ -2107,7 +2125,8 @@ var RULES = [
         // Info: Held is the quiet period after ANY failed attempt - a wrong password, an unknown BYOD
         // device - so one port in it is routine. dot1x-authentication-outage is the fault form.
         id: 'dot1x-held', layer: 'L1', severity: 'info', scope: 'port',
-        title: 'A supplicant on this port is in the Held state',
+        title: '802.1X client is held after a failed login',
+        hint: 'Usually a wrong password or an unknown device. Check the RADIUS logs for this user or MAC.',
         only: dot1xConfigured,
         guard: function (ctx) { return needPort(ctx, 'Dot1x'); },
         when: function (ctx) {
@@ -2120,7 +2139,8 @@ var RULES = [
         // The parser's state vocabulary has no Force-Unauthorized (that is a port-control MODE, not a
         // supplicant state), so the branch that matched it only ever fired on the fixture and is gone.
         id: 'dot1x-auth-failed', layer: 'L1', severity: 'info', scope: 'port',
-        title: 'A supplicant on this port failed authentication',
+        title: '802.1X client failed authentication',
+        hint: 'Check the RADIUS logs for this user or MAC address.',
         only: dot1xConfigured,
         guard: function (ctx) { return needPort(ctx, 'Dot1x'); },
         when: function (ctx) {
@@ -2133,7 +2153,8 @@ var RULES = [
         // Most of a switch's active dot1x ports failing or held at once: the authentication server is
         // unreachable (or rejecting everything), which no single port's Held state says on its own.
         id: 'dot1x-authentication-outage', layer: 'L1', severity: 'error', scope: 'device',
-        title: 'Most active dot1x ports on this switch are failing authentication',
+        title: 'Most 802.1X ports on the switch are failing authentication',
+        hint: 'Check that this switch can reach the RADIUS server and that the shared secret is correct.',
         only: function (ctx) { return !hasSection(ctx, 'DOT1X') || dot1xPortStates(ctx).active.length > 0; },
         guard: function (ctx) { return hasSection(ctx, 'DOT1X') ? null : 'section:DOT1X'; },
         when: function (ctx) { return dot1xOutage(ctx); },
@@ -2151,7 +2172,8 @@ var RULES = [
         // An Initialize row with no MAC-table entry behind it is a quiet port, not this; an uplink, a
         // phone or AP port, and static or persistent entries are not subjects (see the reader).
         id: 'dot1x-unauthenticated-traffic', layer: 'L1', severity: 'warning', scope: 'port', usesGraph: true,
-        title: 'MACs are learned on a dot1x host port with nothing authenticated',
+        title: 'Traffic on an 802.1X port with no authenticated client',
+        hint: 'Check what is connected to the port and why it has not authenticated (or whether the port should use MAC authentication).',
         only: function (ctx) { return live(ctx) && dot1xConfigured(ctx) && unauthenticatedHostPort(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'Dot1x'), needDevice(ctx, 'MacTable')); },
         when: function (ctx) {
@@ -2174,7 +2196,8 @@ var RULES = [
         // problem. Informational: a guest VLAN exists to be landed in. UNVERIFIED on hardware (4.3.1):
         // the stanza's field LABELS are documented, its layout is this project's inference.
         id: 'dot1x-fallback-vlan', layer: 'L1', severity: 'info', scope: 'port',
-        title: 'An authenticated supplicant landed in the guest VLAN',
+        title: '802.1X client landed in the guest VLAN',
+        hint: 'Check why the client did not get its normal VLAN (RADIUS attributes, user group).',
         only: function (ctx) { return dot1xConfigured(ctx); },
         guard: function (ctx) {
             var gap = needPort(ctx, 'Dot1x');
@@ -2197,7 +2220,8 @@ var RULES = [
         // The alarm rule above cannot see it, and a defect both lines carry is that rule's finding, not
         // a second one here.
         id: 'defect-without-alarm', layer: 'L1', severity: 'warning', scope: 'port',
-        title: 'Port is up with an active defect that raised no alarm',
+        title: 'Port is up with a defect that raised no alarm',
+        hint: 'Check the optic and cable on this port; the defect may be masked by a hold-time setting.',
         only: live,
         guard: function (ctx) { return firstGap(needPort(ctx, 'ActiveDefects'), needPort(ctx, 'ActiveAlarms')); },
         when: function (ctx) { return unalarmedDefects(ctx).length > 0; },
@@ -2206,7 +2230,8 @@ var RULES = [
     },
     {
         id: 'loop-on-port', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Device flags report a loop or a loopback on the port',
+        title: 'Loop or loopback detected on the port',
+        hint: 'Look for a loop or a loopback plug behind this port and remove it.',
         guard: function (ctx) { return needPort(ctx, 'DeviceFlags'); },
         when: function (ctx) { return loopFlags(ctx).length > 0; },
         datum: 'Interfaces[].DeviceFlags',
@@ -2216,7 +2241,8 @@ var RULES = [
         // Physical link up, link layer down: the wire is fine and nothing crosses it. Hardware-Down is
         // the ordinary down port and is a different token.
         id: 'link-layer-down', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Physical link is up and the link layer is down',
+        title: 'Physical link is up but the link layer is down',
+        hint: 'Check that both ends agree on encapsulation and that the far end\'s port is enabled and configured.',
         only: live,
         guard: function (ctx) { return needPort(ctx, 'InterfaceFlags'); },
         field: 'InterfaceFlags', cmp: 'contains', value: 'Link-Layer-Down',
@@ -2226,7 +2252,8 @@ var RULES = [
         // its link partner signalled. `duplex-mismatch` needs both ends scanned; this needs neither the
         // far end nor LLDP. Only where a partner stanza exists - optics and forced ports print none.
         id: 'duplex-disagrees-with-link-partner', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'Local duplex disagrees with the mode the link partner signalled',
+        title: 'Duplex differs from what the link partner signalled',
+        hint: 'Set both ends to autonegotiation, or force both to the same duplex.',
         only: function (ctx) { return live(ctx) && reports(ctx, 'Duplex') && reports(ctx, 'DuplexNegotiated'); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'Duplex'), needPort(ctx, 'DuplexNegotiated')); },
         when: function (ctx) { return lower(ctx.row.Duplex) !== lower(ctx.row.DuplexNegotiated); },
@@ -2243,6 +2270,7 @@ var RULES = [
         // known is NOT_EVALUATED rather than a pass.
         id: 'switch-link-below-gigabit', layer: 'L1', severity: 'warning', scope: 'port',
         title: 'A link between switches is running below 1 Gbps',
+        hint: 'Check the cable (a damaged pair drops gigabit to 100 Mbps) and the speed settings on both ends.',
         only: function (ctx) {
             // An aggregate's speed is its members' sum; the members are the wires, and each is a subject.
             if (!live(ctx) || !switchNeighbor(ctx) || asList(ctx.row.BundleMembers).length > 0) return false;
@@ -2272,7 +2300,8 @@ var RULES = [
         // presence beside a zero input counter is the one-way-link signature. Informational: a powered
         // NIC on a sleeping host looks the same. Counters since the last clear, not a delta (3.1).
         id: 'transmits-but-never-received', layer: 'L1', severity: 'info', scope: 'port',
-        title: 'Port is up and transmitting and has received nothing',
+        title: 'Port is up, sending, and has received nothing',
+        hint: 'If something should be talking on this port, check for a one-way fibre or a faulty cable; a sleeping device also looks like this.',
         only: live,
         guard: function (ctx) { return firstGap(needPort(ctx, 'InputPackets'), needPort(ctx, 'OutputPackets')); },
         when: function (ctx) {
@@ -2295,7 +2324,8 @@ var RULES = [
         // the fibre, before any frame is formed. Every link bring-up and every far-end reboot adds some,
         // so on a long-lived fleet most uplinks are non-zero: cumulative is info, growth is the error.
         id: 'pcs-errors-present', layer: 'L1', severity: 'error', scope: 'port',
-        title: 'PCS statistics report errored seconds',
+        title: 'Physical-layer (PCS) errored seconds on the port',
+        hint: 'If the count is rising, clean or replace the optic and fibre and check light levels. A flat count is history from past link bring-ups.',
         only: function (ctx) { return reportsTable(ctx, 'PcsStatistics'); },
         guard: function (ctx) { return needPort(ctx, 'PcsStatistics'); },
         when: function (ctx) {
@@ -2317,7 +2347,8 @@ var RULES = [
         // UNCORRECTED only. Corrected errors are forward error correction doing its job, and a rule
         // reading them would flag every healthy 25G and 100G link in the estate - the Drops trap again.
         id: 'fec-uncorrected-errors',
-        title: 'FEC reports errors it could not correct',
+        title: 'Uncorrectable FEC errors on the port',
+        hint: 'If the count is rising, check the optic, fibre and light levels on both ends.',
         only: function (ctx) { return reportsTable(ctx, 'FecStatistics'); },
         guard: function (ctx) { return needPortKey(ctx, 'FecStatistics', 'FEC Uncorrected Errors'); },
         datum: 'Interfaces[].FecStatistics[FEC Uncorrected Errors].Errors',
@@ -2330,7 +2361,8 @@ var RULES = [
         // Info: with LLDP power negotiation the maximum IS the device's own request, and an AP drawing
         // right at it is normal. Kept visible because it is the port a budget cut drops first.
         id: 'poe-draw-at-limit', layer: 'L1', severity: 'info', scope: 'port',
-        title: 'A powered device is drawing the port\'s full PoE allocation',
+        title: 'A powered device is drawing its full PoE allocation',
+        hint: 'Usually normal for access points. Check the switch\'s total PoE budget if devices lose power.',
         only: function (ctx) { return poeCapable(ctx) && poeOn(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'PoePowerConsumption'), needPort(ctx, 'PoeMaxPower')); },
         when: function (ctx) {
@@ -2353,7 +2385,8 @@ var RULES = [
         // does not propagate link loss: either side can fail with the other still reporting up.
         // Informational - it is a design choice - and worth knowing before trusting "both ends up".
         id: 'media-type-mismatch', layer: 'L1', severity: 'info', scope: 'edge',
-        title: 'The two ends of one link report different media',
+        title: 'The two ends of a link use different media',
+        hint: 'Expected when a media converter is in the path. Note that a converter can hide a link failure on the other side.',
         only: function (ctx) { return bothEndsReport(ctx, 'MediaType'); },
         guard: function (ctx) { return needBothEnds(ctx, 'MediaType'); },
         when: function (ctx) { return lower(ctx.nearRow.MediaType) !== lower(ctx.farRow.MediaType); },
@@ -2362,7 +2395,8 @@ var RULES = [
     },
     {
         id: 'link-level-type-mismatch', layer: 'L1', severity: 'info', scope: 'edge',
-        title: 'The two ends of one link run different link-level encapsulations',
+        title: 'The two ends of a link use different encapsulation',
+        hint: 'Check the encapsulation/flexible-ethernet-services settings on both ports.',
         only: function (ctx) { return bothEndsReport(ctx, 'LinkLevelType'); },
         guard: function (ctx) { return needBothEnds(ctx, 'LinkLevelType'); },
         when: function (ctx) { return lower(ctx.nearRow.LinkLevelType) !== lower(ctx.farRow.LinkLevelType); },
@@ -2377,7 +2411,8 @@ var RULES = [
         // Severity is the alarm's Class (Major error, Minor warning), a week-old standing alarm one step
         // lower, and the known-benign ones (BENIGN_ALARMS) do not count at all.
         id: 'chassis-alarm-active', layer: 'L1', severity: 'error', scope: 'device',
-        title: 'The chassis is reporting an active alarm',
+        title: 'The chassis has an active alarm',
+        hint: 'Run \'show chassis alarms\' on the switch and deal with the hardware or software issue it names.',
         guard: function (ctx) { return needDevice(ctx, 'Alarms'); },
         when: function (ctx) { return classifiedAlarms(ctx).some(function (alarm) { return !alarm.benign; }); },
         severityOf: function (ctx) {
@@ -2396,7 +2431,8 @@ var RULES = [
         // R11. A member the virtual chassis lists and does not have: a stack running on fewer boxes
         // than it was built with, and every port on the absent member gone with it.
         id: 'stack-member-not-present', layer: 'L1', severity: 'error', scope: 'device',
-        title: 'A virtual-chassis member is listed and not present',
+        title: 'Virtual-chassis member missing',
+        hint: 'Check power and the virtual-chassis cables to the missing member, then \'show virtual-chassis\'.',
         only: function (ctx) { return !hasSection(ctx, 'VIRTUAL_CHASSIS') || stackMembers(ctx).length > 0; },
         guard: function (ctx) {
             var gap = needDevice(ctx, 'StackMembers');
@@ -2418,7 +2454,8 @@ var RULES = [
         // A host port someone just plugged into spends about 30 s in LRN when it is not an edge port, so
         // a port that came up under a minute ago is not a subject, and a host port is info.
         id: 'stp-port-not-converged', layer: 'L2', severity: 'warning', scope: 'port', usesGraph: true,
-        title: 'A spanning-tree port is still learning or listening',
+        title: 'Spanning-tree port is still learning or listening',
+        hint: 'Rescan in a minute. If it stays this way, check the port\'s spanning-tree settings and the neighbour.',
         only: function (ctx) {
             if (!hasStpRow(ctx)) return false;
             var since = ctx.row.LastFlappedSeconds;
@@ -2441,7 +2478,8 @@ var RULES = [
         // snapshot supplied it must have been duplicated there too, or it is suppressed as transient.
         // One finding per pair, on the lower of the two locations.
         id: 'duplicate-mac-across-devices', layer: 'L2', severity: 'warning', scope: 'port',
-        title: 'A MAC is learned on access ports of two different switches',
+        title: 'Same MAC address on access ports of two switches',
+        hint: 'Find the device with this MAC. Check for a loop between the two ports, a cloned or spoofed MAC, or a device that moved.',
         only: function (ctx) { return learnedHere(ctx).length > 0 && hostLocation(ctx.fleet, ctx.ip, ctx.port); },
         guard: function (ctx) { return needDevice(ctx, 'MacTable'); },
         when: function (ctx) { return duplicatedMacs(ctx).length > 0; },
@@ -2461,7 +2499,8 @@ var RULES = [
         // A MAC learned in a VLAN the port is not a member of. The switch answers both questions and
         // they disagree, which is a membership change that did not reach the forwarding table.
         id: 'mac-in-vlan-not-on-port', layer: 'L2', severity: 'warning', scope: 'port',
-        title: 'A MAC is learned in a VLAN this port does not carry',
+        title: 'MAC learned in a VLAN the port does not carry',
+        hint: 'Check the port\'s VLAN membership; a recent change may not have reached the forwarding table. Clearing the MAC table entry may help.',
         only: function (ctx) { return learnedHere(ctx).length > 0; },
         guard: function (ctx) { return firstGap(needDevice(ctx, 'MacTable'), needPort(ctx, 'Vlans')); },
         when: function (ctx) { return strayVlans(ctx).length > 0; },
@@ -2475,7 +2514,8 @@ var RULES = [
         // invent a link across a device that is not in the snapshot. Reported, never traversed.
         // Info: a dual-homed server (bonded NICs, an lldpd advertising Bridge) looks exactly like this.
         id: 'shared-segment-not-a-link', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
-        title: 'This port shares a segment with another through an unmanaged bridge',
+        title: 'Port connects through an unmanaged bridge shared with another port',
+        hint: 'Find the unmanaged switch or bridge and check that the two connections to it are intended.',
         only: function (ctx) { return ctx.fleet.segmentEnds.has(ctx.ip + '|' + ctx.port); },
         guard: function (ctx) { return needDevice(ctx, 'Neighbors'); },
         when: function () { return true; },
@@ -2491,7 +2531,8 @@ var RULES = [
         // Info: a coverage gap, not user impact - and the parser reads IPv4 management addresses only, so
         // an IPv6-only switch lands here too.
         id: 'bridge-without-management-address', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
-        title: 'The neighbour here is a bridge with no management address',
+        title: 'Neighbour is a switch with no management address',
+        hint: 'Give the neighbour a management address, or replace it with a managed switch, so it can be scanned.',
         only: function (ctx) {
             return terminalsAt(ctx, 'addressless-bridge').length > 0
                 && !ctx.fleet.segmentEnds.has(ctx.ip + '|' + ctx.port);
@@ -2510,7 +2551,8 @@ var RULES = [
         // Info, and five MACs rather than the graph's three: a PC with a couple of VMs, or a dock's NIC
         // beside the laptop's, reaches three on its own.
         id: 'unmanaged-segment-inferred', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
-        title: 'Several MACs sit behind a port with no neighbour of any kind',
+        title: 'Several devices behind a port with no LLDP neighbour',
+        hint: 'Look for an unmanaged switch or hub on this port.',
         only: function (ctx) {
             var min = ctx.fleet.options.unmanagedSegmentMinMacs || UNMANAGED_SEGMENT_MIN_MACS;
             return terminalsAt(ctx, 'inferred-segment').some(function (t) { return t.macCount >= min; });
@@ -2530,7 +2572,8 @@ var RULES = [
         // address) is not a coverage gap, so it passes. With capabilities stored, only a Bridge or
         // Router neighbour is a subject at all.
         id: 'neighbour-never-scanned', layer: 'L2', severity: 'info', scope: 'port', usesGraph: true,
-        title: 'The neighbour on this port is not in the snapshot',
+        title: 'Neighbour switch was not scanned',
+        hint: 'Check that the neighbour\'s address is in Allowed Scopes and that the scan can log in to it.',
         only: function (ctx) { return unscannedNeighbours(ctx).length > 0; },
         guard: function (ctx) { return needDevice(ctx, 'Neighbors'); },
         when: function (ctx) {
@@ -2550,7 +2593,8 @@ var RULES = [
         // ports or traffic in it, and so does the end carrying it. A distribution trunk that carries
         // VLANs the closet below never uses is pruning, reported by the info rule after this one.
         id: 'vlan-absent-on-one-trunk-end', layer: 'L2', severity: 'error', scope: 'edge',
-        title: 'A VLAN in use on both switches is configured on one end of this link only',
+        title: 'A VLAN is missing from one end of a trunk',
+        hint: 'Add the VLAN to this end of the trunk (or remove it from the other end if it is not needed).',
         only: function (ctx) { return vlansComparable(ctx) && bothEndsUp(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'Vlans'), needFarPort(ctx, 'Vlans')); },
         when: function (ctx) { return vlanSplit(ctx).missingHere.length > 0; },
@@ -2564,7 +2608,8 @@ var RULES = [
         // `vlan members all` look like - so it is info, and ONE finding per device listing its links:
         // per link it was as long as the closet count on every distribution switch.
         id: 'trunk-carries-unused-vlans', layer: 'L2', severity: 'info', scope: 'device', usesGraph: true,
-        title: 'Trunks on this switch carry VLANs that are not used on both sides',
+        title: 'Trunks carry VLANs that are not used on both sides',
+        hint: 'Optional clean-up: prune unused VLANs from these trunks. Nothing is broken.',
         only: function (ctx) { return asList(ctx.fleet.edgeEndsByIp.get(ctx.ip)).length > 0; },
         guard: function (ctx) { return hasSection(ctx, 'VLANS') ? null : 'section:VLANS'; },
         when: function (ctx) { return unusedVlanLinks(ctx).length > 0; },
@@ -2575,7 +2620,8 @@ var RULES = [
         // Section 6.3. Within a converged instance exactly one end of a link is designated; two ends
         // claiming the same role over one wire is a tree that has not converged or is not one tree.
         id: 'stp-both-ends-claim-segment', layer: 'L2', severity: 'error', scope: 'edge',
-        title: 'Both ends of this link hold the same spanning-tree role',
+        title: 'Both ends of a link hold the same spanning-tree role',
+        hint: 'Rescan to see whether it settles. If not, check for BPDU filtering or a one-way link between the two ports.',
         only: function (ctx) { return sharedScopes(ctx).length > 0; },
         guard: function (ctx) { return firstGap(needPort(ctx, 'StpDetail'), needFarPort(ctx, 'StpDetail')); },
         when: function (ctx) { return conflictingScopes(ctx).length > 0; },
@@ -2592,7 +2638,8 @@ var RULES = [
         // finding. A port with no instance at all on a switch that runs one elsewhere - spanning tree off
         // on this port only - is drift, and says so in `noInstanceHere`.
         id: 'stp-scope-drift', layer: 'L2', severity: 'warning', scope: 'edge',
-        title: 'The two ends of this link run different spanning-tree instances',
+        title: 'The two ends of a link run different spanning-tree instances',
+        hint: 'Make the spanning-tree configuration match on both ends of the link.',
         only: function (ctx) { return stpComparable(ctx) && bothEndsUp(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'StpDetail'), needFarPort(ctx, 'StpDetail')); },
         when: function (ctx) { return scopeSplit(ctx).missingHere.length > 0; },
@@ -2616,7 +2663,8 @@ var RULES = [
         // Info: VSTP or MSTP at the core with RSTP at the access is a supported Junos interop design.
         // A warning only when one end runs no spanning tree at all.
         id: 'stp-protocol-differs', layer: 'L2', severity: 'warning', scope: 'edge',
-        title: 'The two ends of this link run different spanning-tree protocols',
+        title: 'The two ends of a link run different spanning-tree protocols',
+        hint: 'Check that this mix of protocols is intended; if one end runs none, enable spanning tree there.',
         only: function (ctx) { return stpBothReport(ctx) && bothEndsUp(ctx); },
         guard: function (ctx) { return firstGap(needPort(ctx, 'StpDetail'), needFarPort(ctx, 'StpDetail')); },
         when: function (ctx) { return protocolDifference(ctx) !== null; },
@@ -2646,7 +2694,8 @@ var RULES = [
         // different broadcast domain at the other, which is a VLAN leak in the direction nothing else in
         // the snapshot reports. Reads the section 4.3 fields, which are UNVERIFIED on hardware (4.3.1).
         id: 'native-vlan-mismatch', layer: 'L2', severity: 'error', scope: 'edge',
-        title: 'The two ends of this trunk use different native VLANs',
+        title: 'The two ends of a trunk use different native VLANs',
+        hint: 'Set the same native VLAN on both ends of the trunk.',
         only: nativeVlanComparable,
         guard: function (ctx) {
             return firstGap(needPort(ctx, 'Vlans'), needFarPort(ctx, 'Vlans'),
@@ -2672,7 +2721,8 @@ var RULES = [
         // fibre pair, or a neighbour entry that has not aged out - all of them worth a look, and all of
         // them a reason section 6.2 will not call the hop VERIFIED.
         id: 'lldp-one-sided', layer: 'L2', severity: 'warning', scope: 'edge',
-        title: 'Only one end of this link reports the other',
+        title: 'Only one end of a link sees the other over LLDP',
+        hint: 'Check that LLDP is enabled on both ports, and look for a one-way fibre.',
         // No subject filter: a Partial node still ran LLDP (tenth in the batch, well ahead of the tail),
         // so a truncated switch whose peer stopped seeing it is a real one-sided link. G-NOSCAN answers
         // for an end that contributed nothing and the guards answer for a missing section; a filter on
@@ -2697,7 +2747,8 @@ var RULES = [
         // access ports every user plug-in sends one, so whole domains match at once. With a previous
         // snapshot the change COUNT gives a rate, and a sustained rate is the warning.
         id: 'stp-topology-change-recent', layer: 'L2', severity: 'warning', scope: 'device',
-        title: 'A spanning-tree instance reconverged recently or keeps reconverging',
+        title: 'Spanning tree changed topology recently or keeps changing',
+        hint: 'Find the port sending topology changes (\'show spanning-tree bridge\' / logs) and make host ports edge ports.',
         only: function (ctx) { return !hasSection(ctx, 'STP_BRIDGE') || bridgeStanzas(ctx).length > 0; },
         guard: function (ctx) {
             var gap = needDevice(ctx, 'StpBridge');
@@ -2725,7 +2776,8 @@ var RULES = [
         // unidirectional link, a mis-set priority) or still converging. One finding per extra root,
         // on the lowest-addressed bridge that names it.
         id: 'stp-multiple-roots', layer: 'L2', severity: 'error', scope: 'device', usesGraph: true,
-        title: 'Bridges in one spanning-tree domain name different roots',
+        title: 'Switches in one spanning-tree domain disagree on the root',
+        hint: 'Check bridge priorities and look for BPDU filtering or a one-way link that splits the tree.',
         only: function (ctx) { return !hasSection(ctx, 'STP_BRIDGE') || bridgeStanzas(ctx).length > 0; },
         guard: function (ctx) { return needDevice(ctx, 'StpBridge'); },
         when: function (ctx) { return asList(ctx.fleet.stpRoots.get(ctx.ip)).length > 0; },
@@ -2741,7 +2793,8 @@ var RULES = [
         // Error only when one ARP table holds both claims; across two devices, captured minutes apart,
         // a warning. Each address once, on the lowest-addressed claimant (contestedAddresses).
         id: 'duplicate-ip-two-macs', layer: 'L3', severity: 'error', scope: 'device',
-        title: 'One address is claimed by two MACs',
+        title: 'One IP address claimed by two MAC addresses',
+        hint: 'Find both devices (search for the MAC addresses) and fix the address conflict.',
         only: function (ctx) { return asList(ctx.device.ArpEntries).length > 0; },
         guard: function (ctx) { return needDevice(ctx, 'ArpEntries'); },
         when: function (ctx) { return contestedAddresses(ctx).length > 0; },
@@ -2756,7 +2809,8 @@ var RULES = [
         // of it: either this device has no default route, or the output has a shape the regex misses.
         // Both are worth a human; conflating them with "Unknown" is what R9 fixed.
         id: 'default-route-unreadable', layer: 'L3', severity: 'warning', scope: 'device',
-        title: 'The route table gave no default route this parser could read',
+        title: 'Default route could not be read',
+        hint: 'Run \'show route 0/0 exact\' on the switch to see whether it has a default route.',
         only: function (ctx) { return ctx.device.DefaultRoute !== null && ctx.device.DefaultRoute !== undefined; },
         guard: function (ctx) { return needDevice(ctx, 'DefaultRoute'); },
         when: function (ctx) { return String((ctx.device.DefaultRoute || {}).State) === 'Unparsed'; },
@@ -2767,7 +2821,8 @@ var RULES = [
         // The next hop has to be on a subnet this device holds an address on, or it cannot ARP for it.
         // Read off R1's units, which is the only place the snapshot carries a configured prefix.
         id: 'gateway-not-on-a-local-subnet', layer: 'L3', severity: 'error', scope: 'device',
-        title: 'The default gateway is on no subnet this device has an address on',
+        title: 'Default gateway is not on a local subnet',
+        hint: 'Fix the default route\'s next hop, or the management interface\'s address and mask.',
         only: function (ctx) { return nextHopOf(ctx) !== null && inetPrefixes(ctx).length > 0; },
         guard: function (ctx) { return firstGap(needDevice(ctx, 'DefaultRoute'), needDevice(ctx, 'LogicalUnits')); },
         when: function (ctx) {
@@ -2783,7 +2838,8 @@ var RULES = [
         // Management and chassis-internal units are not subjects; an irb whose VLAN has no live member
         // on this switch is down by design and info (see downUnits).
         id: 'routed-unit-down', layer: 'L3', severity: 'error', scope: 'device',
-        title: 'A routed interface is enabled and down',
+        title: 'A routed interface is enabled but down',
+        hint: 'Check that the VLAN behind the interface has at least one active port on this switch.',
         // A lost INTERFACES_TERSE leaves no units to filter on, so the device stays a subject and the
         // guard names the section rather than the filter turning a truncation into silence.
         only: function (ctx) { return !hasSection(ctx, 'INTERFACES_TERSE') || inetUnits(ctx).some(serviceUnit); },
@@ -2800,7 +2856,8 @@ var RULES = [
         // the snapshot's IRBs are known to route are judged; a snapshot holding no routed VLAN at all
         // has no subject for it.
         id: 'client-outside-vlan-subnet', layer: 'L3', severity: 'warning', scope: 'port',
-        title: 'A client on this port has an address outside every subnet routed for its VLAN',
+        title: 'Client address is outside its VLAN\'s subnet',
+        hint: 'Check the client\'s IP settings (static address or a wrong DHCP scope) and the port\'s VLAN.',
         // A subject only where a client's VLAN is one the snapshot's IRBs are known to route: a VLAN whose
         // gateway was not scanned has no subnet to be outside of, and reporting every such port as
         // unevaluated would bury the histogram on any fleet whose routing lives off the switches.

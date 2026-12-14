@@ -31,22 +31,24 @@
         :root {
             --primary: #2c3e50; --accent: #2B7CE9; --bg: #f4f6f9; --panel-bg: #ffffff; --border: #e0e0e0;
             /* --heading is --primary as TEXT; --primary itself stays a background needing no override. */
-            --text: #333333; --text-muted: #666666; --text-dim: #888888; --heading: var(--primary);
+            --text: #333333; --text-muted: #666666; --text-dim: #6f6f6f; --heading: var(--primary);
             /* --subtle-bg is every light-gray panel and hover; --hover-accent-bg the blue row hover. */
             --subtle-bg: #f7f9fb; --hover-accent-bg: #eef4fd; --hover-neutral-bg: #eeeeee;
             /* Status pairs kept together so a dark override can't leave light text on a light background. */
             --success-bg: #eafaf1; --success-text: #1e7a45;
             --danger-bg: #fdecea; --danger-text: #c0392b; --danger-border: #f5c6c2;
             --warn-bg: #fff8e1; --warn-text: #7a6224;
+            --info-text: #1f5fae;
             color-scheme: light;
         }
         :root[data-theme="dark"] {
             --bg: #14161a; --panel-bg: #1c1f26; --border: #3a3f4a;
-            --text: #e4e6ea; --text-muted: #9aa3b0; --text-dim: #7b8592; --heading: #7fa8d9;
+            --text: #e4e6ea; --text-muted: #9aa3b0; --text-dim: #8d97a4; --heading: #7fa8d9;
             --subtle-bg: #232833; --hover-accent-bg: #253247; --hover-neutral-bg: #2a2f3a;
             --success-bg: #16301f; --success-text: #6fcf97;
             --danger-bg: #3a1f1d; --danger-text: #e8796c; --danger-border: #6b3a35;
             --warn-bg: #332b12; --warn-text: #d9ae5c;
+            --info-text: #8fb8ee;
             color-scheme: dark;
         }
         /* clip, not hidden: overflow:hidden still allows PROGRAMMATIC scrolling, and vis-network's
@@ -91,6 +93,12 @@
         body.resizing-side-panel { cursor: col-resize; user-select: none; }
         
         #mynetwork { width: 100%; height: 100%; background: var(--panel-bg); }
+        #first-run { position: absolute; top: 70px; left: 50%; transform: translateX(-50%); width: min(560px, 90%); background: var(--panel-bg); border: 1px solid var(--border); border-radius: 8px; padding: 18px 22px; color: var(--text); font-size: 0.88rem; line-height: 1.5; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+        #first-run h2 { margin: 0 0 8px; font-size: 1.1rem; color: var(--heading); }
+        #first-run ol { padding-left: 20px; margin: 6px 0 10px; }
+        #first-run li { margin-bottom: 6px; }
+        #first-run .first-run-tip { color: var(--text-muted); font-size: 0.8rem; margin: 0; }
+        #center-panel:not(.view-diagram) #first-run { display: none; }
 
         .control-group { margin-bottom: 25px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }
         h2 { font-size: 1.1rem; margin-top: 0; color: var(--heading); margin-bottom: 10px; }
@@ -137,7 +145,7 @@
         }
         @keyframes progress-stripes { from { transform: translateX(0); } to { transform: translateX(28px); } }
         
-        #fatal-error-modal { position: fixed; top: 10%; left: 10%; right: 10%; background: #e74c3c; color: white; padding: 20px; z-index: 9999; border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); display: none; font-family: monospace; }
+        #fatal-error-modal { position: fixed; top: 10%; left: 10%; right: 10%; background: #b03a2e; color: white; padding: 20px; z-index: 9999; border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); display: none; }
         #fatal-error-modal h1 { margin-top: 0; }
         #fatal-error-close { position: absolute; top: 10px; right: 20px; font-size: 20px; cursor: pointer; font-weight: bold; }
         #fatal-error-text { color: var(--text); white-space: pre-wrap; word-wrap: break-word; background: var(--subtle-bg); padding: 10px; border: 1px solid var(--border); max-height: 400px; overflow-y: auto;}
@@ -177,7 +185,32 @@
         .diag-note { font-size: 0.78rem; color: var(--text-dim); margin: 0 0 12px; }
         .diag-empty { font-size: 0.83rem; color: var(--text-dim); font-style: italic; margin: 6px 0 14px; }
         .diag-band { margin-bottom: 18px; }
-        .diag-band-title { font-size: 0.8rem; margin: 0 0 8px; color: var(--tier); text-transform: uppercase; letter-spacing: 0.03em; }
+        .diag-band-title { font-size: 0.82rem; margin: 0 0 8px; color: var(--heading); }
+        /* One severity vocabulary and colour set everywhere on this tab: Error red, Warning amber, Info blue.
+           Text/background pairs from the status variables, so both themes keep readable contrast. */
+        .sev-pill { display: inline-block; font-size: 0.68rem; font-weight: bold; padding: 1px 7px; border-radius: 10px; border: 1px solid transparent; vertical-align: 1px; white-space: nowrap; }
+        .sev-pill.sev-error { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
+        .sev-pill.sev-warning { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-text); }
+        .sev-pill.sev-info { background: var(--hover-accent-bg); color: var(--info-text); border-color: var(--info-text); }
+        .sev-count { font-size: 0.74rem; font-weight: bold; margin-left: 8px; white-space: nowrap; }
+        .sev-count.sev-error { color: var(--danger-text); } .sev-count.sev-warning { color: var(--warn-text); } .sev-count.sev-info { color: var(--info-text); }
+        .diag-dev { border: 1px solid var(--border); border-left-width: 4px; border-radius: 6px; margin-bottom: 6px; background: var(--subtle-bg); }
+        .diag-dev.sev-edge-error { border-left-color: var(--danger-text); }
+        .diag-dev.sev-edge-warning { border-left-color: var(--warn-text); }
+        .diag-dev.sev-edge-info { border-left-color: var(--info-text); }
+        .diag-dev > summary { cursor: pointer; padding: 7px 10px; font-size: 0.84rem; }
+        .diag-dev-name { font-weight: bold; }
+        .diag-items { padding: 0 10px 6px 24px; }
+        .diag-item { padding: 7px 0; border-top: 1px solid var(--border); font-size: 0.82rem; }
+        .diag-item-head { line-height: 1.5; }
+        .diag-item-head code { font-size: 0.78rem; }
+        .diag-hint { font-size: 0.78rem; color: var(--text-muted); margin: 3px 0 0; }
+        .diag-rule > .diag-hint { margin: 0 10px 6px; }
+        .diag-more { margin-top: 3px; font-size: 0.75rem; }
+        .diag-more > summary { cursor: pointer; color: var(--accent); width: max-content; }
+        .diag-dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 4px 0 2px; color: var(--text-muted); }
+        .diag-dl dt { font-weight: bold; } .diag-dl dd { margin: 0; word-break: break-word; }
+        .diag-callout { font-size: 0.8rem; background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-text); border-radius: 4px; padding: 7px 10px; margin: 0 0 12px; }
         .diag-subhead { font-size: 0.8rem; margin: 16px 0 6px; color: var(--heading); }
         .diag-rule { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 6px; background: var(--subtle-bg); }
         .diag-rule > summary { cursor: pointer; padding: 7px 10px; font-size: 0.82rem; }
@@ -186,7 +219,7 @@
         .diag-layer { font-size: 0.7rem; color: var(--text-dim); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; }
         .diag-table { width: 100%; font-size: 0.78rem; }
         .diag-table td, .diag-table th { vertical-align: top; }
-        .diag-evidence { color: var(--text-dim); word-break: break-word; }
+        .diag-evidence { color: var(--text-muted); word-break: break-word; }
         .diag-dim { color: var(--text-dim); }
         .diag-link { color: var(--accent); text-decoration: none; cursor: pointer; }
         .diag-link:hover { text-decoration: underline; }
@@ -621,17 +654,19 @@
         .diag-badge-port { margin-left: 6px; min-width: 14px; padding: 0 5px; font-size: 0.68rem; line-height: 1.5; border: 1px solid var(--tier); border-radius: 9px; vertical-align: middle; }
         .diag-port-findings { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
         .diag-port-finding { border-left: 3px solid var(--tier); padding-left: 8px; }
-        .diag-port-finding .diag-port-rule { display: block; color: var(--tier); font-weight: bold; text-decoration: none; font-size: 0.82rem; }
+        .diag-port-finding .diag-port-summary { font-size: 0.82rem; color: var(--text); }
+        .diag-port-finding .diag-port-hint { display: block; font-size: 0.76rem; color: var(--text); margin-top: 2px; }
+        .diag-port-finding .diag-port-rule { display: inline-block; margin-top: 2px; color: var(--accent); text-decoration: none; font-size: 0.76rem; }
         .diag-port-finding .diag-port-rule:hover { text-decoration: underline; }
-        .diag-port-finding .diag-port-evidence { display: block; color: var(--text-dim); font-size: 0.74rem; word-break: break-word; }
+        .diag-port-finding .diag-port-evidence { display: block; color: var(--text-muted); font-size: 0.74rem; word-break: break-word; }
     </style>
 </head>
 <body>
 
     <div id="fatal-error-modal">
-        <span id="fatal-error-close" onclick="document.getElementById('fatal-error-modal').style.display='none'">&times;</span>
-        <h1>FATAL RENDER ERROR</h1>
-        <p>The visualizer encountered a fatal error while processing the JSON data.</p>
+        <span id="fatal-error-close" role="button" tabindex="0" aria-label="Close" onclick="document.getElementById('fatal-error-modal').style.display='none'">&times;</span>
+        <h1>Something went wrong</h1>
+        <p>The viewer hit an unexpected problem. Your files have not been changed. Reload the page (F5) and load them again. If it keeps happening, copy the details below into your report.</p>
         <div id="fatal-error-text"></div>
         <button style="margin-top:20px; width:150px;" onclick="document.getElementById('fatal-error-modal').style.display='none'">Dismiss</button>
     </div>
@@ -656,9 +691,10 @@
         <div style="background:var(--panel-bg); width:340px; border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,0.3); overflow:hidden;">
             <div class="drawer-header"><h2 style="font-size:1.05rem;">Scan Network</h2></div>
             <div style="padding:18px;">
-                <p id="scan-start-ip-desc" style="margin:0 0 12px; font-size:0.85rem; color:var(--text-muted);">No previous scan is loaded - enter the starting switch's IP address to begin a fleet crawl.</p>
-                <div id="scan-start-ip-error" style="display:none; background:var(--danger-bg); color:var(--danger-text); border:1px solid var(--danger-border); border-radius:4px; padding:8px 10px; font-size:0.8rem; margin-bottom:12px;"></div>
-                <input type="text" id="scan-start-ip-input" placeholder="e.g. 10.55.2.2" autocomplete="off">
+                <p id="scan-start-ip-desc" style="margin:0 0 12px; font-size:0.85rem; color:var(--text-muted);">Enter the management IP address of one switch. The mapper connects to it over SSH, then to every neighbour it can reach, and saves the result as a new NetworkMap file.</p>
+                <div id="scan-start-ip-error" role="alert" style="display:none; background:var(--danger-bg); color:var(--danger-text); border:1px solid var(--danger-border); border-radius:4px; padding:8px 10px; font-size:0.8rem; margin-bottom:12px;"></div>
+                <label for="scan-start-ip-input" style="display:block; font-size:0.8rem; font-weight:bold; margin-bottom:4px;">Start from switch IP</label>
+                <input type="text" id="scan-start-ip-input" placeholder="e.g. 10.55.2.2" autocomplete="off" inputmode="decimal" aria-describedby="scan-start-ip-desc scan-start-ip-error">
                 <div style="display:flex; gap:10px; margin-top:4px;">
                     <button id="scan-start-ip-cancel-btn" type="button" style="background:var(--hover-neutral-bg); color:var(--text); flex:1; width:auto; margin-bottom:0;">Cancel</button>
                     <button id="scan-start-ip-confirm-btn" type="button" style="flex:1; width:auto; margin-bottom:0;">Start Scan</button>
@@ -680,7 +716,7 @@
             <input type="file" id="jsonUploadFolder" webkitdirectory multiple style="display:none;" onchange="window.forceLoadFolder()">
             <button id="loadFolderBtn" type="button" style="background:var(--hover-neutral-bg); color:var(--text);" onclick="document.getElementById('jsonUploadFolder').click()">Load Folder of Snapshots</button>
             <button id="scanNetworkBtn" type="button" style="background:var(--primary); color:white;" onclick="window.startNetworkScan()">Scan Network</button>
-            <p id="status-text" style="font-size: 0.85rem; color: var(--text-muted); margin: 0; font-weight: bold;">Waiting for file...</p>
+            <p id="status-text" role="status" aria-live="polite" style="font-size: 0.85rem; color: var(--text-muted); margin: 0; font-weight: bold;">No scan loaded. Choose a NetworkMap file above, or click Scan Network.</p>
             <div id="crawl-age-badge" class="crawl-age"></div>
             <div id="snapshotSwitcherContainer" style="display:none; margin-top:10px;">
                 <label for="snapshotSwitcher" style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px;">Viewing snapshot:</label>
@@ -719,18 +755,18 @@
 
             <div class="settings-subhead">Juniper Switch Login</div>
             <div class="settings-row">
-                <label>Username</label>
+                <label for="setting-junosUsername">Username</label>
                 <input type="text" id="setting-junosUsername" autocomplete="username">
             </div>
             <div class="settings-row">
-                <label>Password</label>
+                <label for="setting-junosPassword">Password</label>
                 <input type="password" id="setting-junosPassword" autocomplete="current-password">
             </div>
             <p style="font-size:0.75rem; color:var(--text-dim); margin:0 0 4px;">Optional - required for Crawl, Rescan, and Launch SSH Session. Stored in the encrypted Configuration.json.enc, same as saved device locations.</p>
 
             <div class="settings-subhead">Allowed Scopes</div>
             <div class="settings-row">
-                <label>IPv4 prefixes the crawl may follow</label>
+                <label for="setting-allowedScopes">IPv4 prefixes the crawl may follow</label>
                 <textarea id="setting-allowedScopes" rows="3" spellcheck="false" placeholder="192.0.2.&#10;198.51.100."></textarea>
             </div>
             <p style="font-size:0.75rem; color:var(--text-dim); margin:0 0 4px;">One prefix per line. This is the fence that stops a crawl following LLDP neighbors off your network, and it also gates Rescan and Launch SSH Session. <strong>While this is empty nothing can be crawled or connected to.</strong></p>
@@ -738,36 +774,36 @@
             <div class="settings-subhead">Fleet Health Thresholds</div>
             <div class="settings-row">
                 <label>RE CPU warn / critical (%)</label>
-                <div class="settings-pair"><input type="number" id="setting-cpuWarnPct" min="0" max="100"><input type="number" id="setting-cpuCriticalPct" min="0" max="100"></div>
+                <div class="settings-pair"><input type="number" id="setting-cpuWarnPct" min="0" max="100" aria-label="RE CPU warn (%)"><input type="number" id="setting-cpuCriticalPct" min="0" max="100" aria-label="RE CPU critical (%)"></div>
             </div>
             <div class="settings-row">
                 <label>RE Memory warn / critical (%)</label>
-                <div class="settings-pair"><input type="number" id="setting-memWarnPct" min="0" max="100"><input type="number" id="setting-memCriticalPct" min="0" max="100"></div>
+                <div class="settings-pair"><input type="number" id="setting-memWarnPct" min="0" max="100" aria-label="RE Memory warn (%)"><input type="number" id="setting-memCriticalPct" min="0" max="100" aria-label="RE Memory critical (%)"></div>
             </div>
             <div class="settings-row">
                 <label>Crawl-age fresh / stale cutoff (minutes)</label>
-                <div class="settings-pair"><input type="number" id="setting-crawlAgeFreshMin" min="0"><input type="number" id="setting-crawlAgeStaleMin" min="0"></div>
+                <div class="settings-pair"><input type="number" id="setting-crawlAgeFreshMin" min="0" aria-label="Crawl-age fresh cutoff (minutes)"><input type="number" id="setting-crawlAgeStaleMin" min="0" aria-label="Crawl-age stale cutoff (minutes)"></div>
             </div>
             <div class="settings-row">
                 <label>"Recently rebooted" cutoff (minutes)</label>
-                <div class="settings-pair"><input type="number" id="setting-recentRebootMin" min="0"></div>
+                <div class="settings-pair"><input type="number" id="setting-recentRebootMin" min="0" aria-label="Recently rebooted cutoff (minutes)"></div>
             </div>
             <div class="settings-row">
                 <label title="A port counts as in use, rather than merely having a transmitter attached, once its traffic between two crawls clears either value.">Port "in use" floor: mean frame (bytes) / packets per second</label>
-                <div class="settings-pair"><input type="number" id="setting-lastUsedFloorFrameBytes" min="0"><input type="number" id="setting-lastUsedFloorPps" min="0" step="0.1"></div>
+                <div class="settings-pair"><input type="number" id="setting-lastUsedFloorFrameBytes" min="0" aria-label="Port in-use floor: mean frame size (bytes)"><input type="number" id="setting-lastUsedFloorPps" min="0" step="0.1" aria-label="Port in-use floor: packets per second"></div>
             </div>
 
             <div class="settings-subhead">Graph Layout</div>
-            <label style="font-size: 0.85rem; font-weight: bold;">Max children before grouping</label>
+            <label for="clusterThreshold" style="font-size: 0.85rem; font-weight: bold;">Max children before grouping</label>
             <input type="number" id="clusterThreshold" min="2" max="200" value="50" onchange="window.setClusterThreshold(this.value)">
 
-            <label style="font-size: 0.85rem; font-weight: bold;">Branch spacing (px) - distance between clusters</label>
+            <label for="nodeSpacing" style="font-size: 0.85rem; font-weight: bold;">Branch spacing (px) - distance between clusters</label>
             <input type="number" id="nodeSpacing" min="20" max="1000" step="10" value="350" onchange="window.setLayoutSetting()">
 
-            <label style="font-size: 0.85rem; font-weight: bold;">Leaf spacing (px) - distance within a cluster</label>
+            <label for="leafSpacing" style="font-size: 0.85rem; font-weight: bold;">Leaf spacing (px) - distance within a cluster</label>
             <input type="number" id="leafSpacing" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()">
 
-            <label style="font-size: 0.85rem; font-weight: bold;">Minimum branch radius (px)</label>
+            <label for="minRadius" style="font-size: 0.85rem; font-weight: bold;">Minimum branch radius (px)</label>
             <input type="number" id="minRadius" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()">
 
             <!-- Save writes every group above; Reset restores only the numeric defaults, deliberately
@@ -776,6 +812,7 @@
                 <button type="button" id="settings-reset-btn" onclick="window.resetSettingsPanel()">Reset to Defaults</button>
                 <button type="button" id="settings-save-btn" onclick="window.saveSettingsPanel()">Save</button>
             </div>
+            <p id="settings-status" role="status" aria-live="polite" style="font-size:0.82rem; font-weight:bold; margin:8px 0 0;"></p>
         </div>
         </div>
 
@@ -891,6 +928,15 @@
             <div id="progress-text" style="margin-top: 10px; font-weight: bold; color: var(--text);">Initializing Engine...</div>
         </div>
         <div id="mynetwork"></div>
+        <div id="first-run" role="note" aria-labelledby="first-run-title">
+            <h2 id="first-run-title">No scan loaded yet</h2>
+            <p>Start in the <b>Load File</b> panel on the left:</p>
+            <ol>
+                <li><b>To open an earlier scan:</b> click <b>Choose Files</b>, pick one or more <code>NetworkMap_*.json</code> files, then click <b>Render Topology</b>. To open every scan in a folder at once, use <b>Load Folder of Snapshots</b>.</li>
+                <li><b>To scan the network now:</b> click <b>Scan Network</b> and enter the IP address of a switch to start from. This needs Start-NetworkMapper.ps1 to be running.</li>
+            </ol>
+            <p class="first-run-tip">Loading two or more scans of the same network lets the Trends, Topology Diff and Diagnostics tabs show what changed between them.</p>
+        </div>
         <div id="mapview" style="display:none; position:absolute; inset:0; top:40px;"></div>
         <!-- Analysis Dashboard, the third centre view: its tables need the centre column's width. -->
         <div id="analysisview" style="display:none;">
@@ -977,25 +1023,27 @@
             <div id="analysis-tab-diagnostics" class="analysis-tab-content">
                 <!-- A form, so Enter in any of the three inputs runs the trace without a keydown handler
                      per box. activateOnKey is the wrong helper here: it also fires on Space. -->
+                <h4 class="diag-subhead" style="margin-top: 0;">Trace a Layer 2 path</h4>
+                <p class="diag-note">Shows the switches and ports traffic in one VLAN would cross between two points. Each end can be an IP, MAC, hostname, 802.1X user, or a switch and port (&quot;sw01 ge-0/0/1&quot;). If an end&#39;s own port is not in the VLAN, the path stops there. When spanning-tree data can&#39;t rule out a second route, every possible path is shown.</p>
                 <form class="analysis-trend-controls" onsubmit="event.preventDefault(); window.runPathQuery();">
                     <label>From: <input type="text" id="diagPathFrom" spellcheck="false" placeholder="IP, MAC, hostname, user, or &quot;switch port&quot;" style="width: 240px; margin: 0;"></label>
                     <label>To: <input type="text" id="diagPathTo" spellcheck="false" placeholder="IP, MAC, hostname, user, or &quot;switch port&quot;" style="width: 240px; margin: 0;"></label>
-                    <label>VLAN: <input type="text" id="diagPathVlan" spellcheck="false" placeholder="tag" style="width: 70px; margin: 0;"></label>
-                    <button type="submit" style="width: auto; margin: 0;">Trace</button>
+                    <label>VLAN: <input type="text" id="diagPathVlan" spellcheck="false" placeholder="e.g. 20" title="VLAN tag (number). Leave empty to use the VLAN the From or To device was seen in." style="width: 70px; margin: 0;"></label>
+                    <button type="submit" style="width: auto; margin: 0;">Trace path</button>
                 </form>
-                <p class="diag-note">A path is per VLAN and per port. Both ends are resolved first (section 6.1) and the resolved ports are what the path is computed between - an endpoint whose own access port is not in the VLAN stops the path there, not at the last switch. Two surviving paths are reported as ambiguous rather than resolved into one.</p>
                 <div id="diag-path-result"></div>
                 <hr style="border: none; border-top: 1px solid var(--border); margin: 18px 0;">
+                <h4 class="diag-subhead" style="margin-top: 0;">Problems found in this scan</h4>
                 <div id="diagnostics-summary"></div>
                 <div id="diagnostics-findings"></div>
-                <h4 class="diag-subhead">Why a rule stayed silent</h4>
-                <p class="diag-note">Per rule, the subjects it could not evaluate and the datum missing each time. A truncated capture shows up here rather than as a clean fleet.</p>
+                <h4 class="diag-subhead">Checks that couldn&#39;t run everywhere</h4>
+                <p class="diag-note">A check with nothing to read stays silent, which looks the same as &quot;no problem&quot;. This table shows where that happened and why, so a cut-short scan isn&#39;t mistaken for a healthy network. Rescanning the switches named in the device list usually fills the gaps.</p>
                 <div id="diagnostics-gaps"></div>
-                <h4 class="diag-subhead">What changed since the previous crawl</h4>
-                <p class="diag-note">Findings in this crawl that the previous one did not have, and the reverse, compared by rule, device and port. A rule that could not evaluate a subject in the other crawl is silent exactly as a rule that passed is, so a finding whose counterpart could not have been produced either way is listed separately rather than counted as fixed or new.</p>
+                <h4 class="diag-subhead">What changed since the previous scan</h4>
+                <p class="diag-note">Problems that are new in this scan, and problems that have gone since the one before. If the other scan was missing the data to check something, it is listed under &quot;Can&#39;t compare&quot; instead of being counted as fixed or new.</p>
                 <div id="diagnostics-delta"></div>
-                <h4 class="diag-subhead">Ports to reclaim</h4>
-                <p class="diag-note">When each port last carried traffic, as a bounded interval rather than a timestamp - "Last flapped" is a link-transition stamp and answers a different question. The resolution column is how wide the bound is, which is usually the gap between the loaded snapshots. Administratively disabled ports are excluded; a port whose counters say a transmitter is present but below the rate floor is listed, because that is a powered device nobody is using.</p>
+                <h4 class="diag-subhead">Unused ports you could reclaim</h4>
+                <p class="diag-note">Ports that have carried no real traffic, worked out from the traffic counters across the loaded scans (not from &quot;last flapped&quot;, which only records link up/down). The dates are only as precise as the gap between scans; &quot;Accurate to&quot; shows how precise. Disabled ports are left out. Ports with a device plugged in that sends almost nothing are included, because that is usually a powered device nobody uses.</p>
                 <div id="diagnostics-reclaim"></div>
             </div>
         </div>
@@ -1015,7 +1063,7 @@
             <div class="legend-item"><span class="legend-swatch" style="background:#D2E5FF; border-color:#2B7CE9; border-radius:50%;"></span> Scanned virtual chassis / stack</div>
             <div class="legend-item"><span class="legend-swatch" style="background:#E8E8E8; border-color:#B0B0B0;"></span> Unscanned neighbor</div>
             <div class="legend-item"><span class="legend-swatch" style="background:#fdf6e3; border-color:#d9b34e; border-style:dashed;"></span> Collapsed group (click to expand)</div>
-            <div class="legend-item"><span class="legend-swatch" style="background:#97C2FC; border-color:#c0392b; border-width:3px;"></span> Rule errors on this device</div>
+            <div class="legend-item"><span class="legend-swatch" style="background:#97C2FC; border-color:#c0392b; border-width:3px;"></span> Errors found on this device (see Diagnostics)</div>
         </div>
         <div id="diagram-nav" class="diagram-overlay" aria-label="Diagram navigation"></div>
         <div id="mapStatusNote" style="display:none; position:absolute; bottom:16px; left:16px; z-index:900; background:rgba(20,22,26,0.9); color:white; padding:8px 14px; border-radius:6px; font-size:0.82rem;"></div>
@@ -1056,6 +1104,7 @@
     <script src="endpoint-resolution.js"></script>
     <script src="l2-path.js"></script>
     <script src="rules.js"></script>
+    <script src="finding-text.js"></script>
     <script src="port-last-used.js"></script>
     <script src="config-resolve.js"></script>
     <script src="graph.js"></script>

@@ -41,6 +41,25 @@ function settingInputId(key) {
     return LAYOUT_SETTING_KEYS.indexOf(key) === -1 ? 'setting-' + key : key;
 }
 
+// What each numeric setting is called on screen, for a save refusal that names the field.
+var SETTING_FIELD_LABELS = {
+    cpuWarnPct: 'RE CPU warn (%)', cpuCriticalPct: 'RE CPU critical (%)',
+    memWarnPct: 'RE Memory warn (%)', memCriticalPct: 'RE Memory critical (%)',
+    crawlAgeFreshMin: 'Crawl-age fresh cutoff (minutes)', crawlAgeStaleMin: 'Crawl-age stale cutoff (minutes)',
+    recentRebootMin: '"Recently rebooted" cutoff (minutes)',
+    clusterThreshold: 'Max children before grouping', nodeSpacing: 'Branch spacing (px)',
+    leafSpacing: 'Leaf spacing (px)', minRadius: 'Minimum branch radius (px)',
+    lastUsedFloorFrameBytes: 'Port "in use" floor: mean frame (bytes)', lastUsedFloorPps: 'Port "in use" floor: packets per second',
+};
+
+// The Settings tab's own message line, so a refusal shows where the Save button was clicked; the
+// sidebar status line is on the Load File tab and hidden from here.
+function settingsMessage(msg, color) {
+    var el = document.getElementById('settings-status');
+    if (el) { el.textContent = msg; el.style.color = color === 'green' ? 'var(--ok-text, #1e7e34)' : (color === 'red' ? 'var(--danger-text, #b03a2e)' : ''); }
+    window.setStatus(msg, color, { noMirror: !!el });
+}
+
 // Deliberately outside DEFAULT_SETTINGS: that map is all-numeric (the save loop parseFloats every
 // key) and has no safe default here - an empty fence refuses everything, which is the intended
 // unconfigured state, and a guessed prefix would silently fence the wrong network.
@@ -94,21 +113,23 @@ window.populateSettingsInputs = function() {
 window.saveSettingsPanel = async function() {
     var loaded = await window.ensureConfigLoaded();
     if (!loaded) {
-        window.setStatus("Settings not saved - the existing configuration has not finished loading. Try again in a moment.", "red");
+        settingsMessage(window.isFileOrigin
+            ? "Settings not saved. " + window.describeServerError()
+            : "Settings not saved: the saved configuration has not finished loading (or its password prompt was cancelled). Wait a moment and click Save again.", "red");
         return;
     }
 
     var settings = {};
-    var invalid = false;
+    var invalid = [];
     Object.keys(DEFAULT_SETTINGS).forEach(key => {
         var el = document.getElementById(settingInputId(key));
         var n = el ? parseFloat(el.value) : NaN;
         var min = LAYOUT_SETTING_KEYS.indexOf(key) === -1 ? 0 : (key === 'clusterThreshold' ? 2 : 20);
-        if (!Number.isFinite(n) || n < min) { invalid = true; return; }
+        if (!Number.isFinite(n) || n < min) { invalid.push((SETTING_FIELD_LABELS[key] || key) + ' must be a number of at least ' + min); return; }
         settings[key] = n;
     });
-    if (invalid) {
-        window.setStatus("Settings not saved - all fields must be valid numbers within range.", "red");
+    if (invalid.length) {
+        settingsMessage("Settings not saved. " + invalid.join('; ') + ".", "red");
         return;
     }
 
@@ -126,7 +147,7 @@ window.saveSettingsPanel = async function() {
             return s.replace(/\.$/, '').split('.').some(function (o) { return parseInt(o, 10) > 255; });
         });
         if (badScope) {
-            window.setStatus("Settings not saved - '" + badScope + "' is not a valid IPv4 prefix (e.g. 192.0.2. or 10.4.1.7).", "red");
+            settingsMessage("Settings not saved. Allowed Scopes line '" + badScope + "' is not an IPv4 prefix. Write the start of an address, one per line, with numbers from 0 to 255 - for example 192.0.2. or 10.4.1.7", "red");
             return;
         }
         settings.allowedScopes = scopes;
@@ -149,10 +170,13 @@ window.saveSettingsPanel = async function() {
         // Refresh threshold/layout-dependent UI in place; `network` is null pre-snapshot.
         if (loadedSnapshots[activeSnapshotIndex]) window.renderCrawlAge(loadedSnapshots[activeSnapshotIndex].scanTimestamp);
         if (typeof window.renderVisibleGraph === 'function' && network) window.renderVisibleGraph();
-        window.setStatus("Settings saved.", "green");
+        settingsMessage("Settings saved.", "green");
     } else {
-        // noMirror: saveConfiguration already wrote the detailed reason to #mapStatusNote.
-        window.setStatus("Settings not saved - see the status note for the error.", "red", { noMirror: true });
+        // saveConfiguration wrote the detailed reason to #mapStatusNote, which is on the Map view;
+        // repeat it here, beside the Save button.
+        var noteEl = document.getElementById('mapStatusNote');
+        var reason = noteEl && noteEl.textContent ? ' ' + noteEl.textContent : ' The server could not be reached or refused the save.';
+        settingsMessage("Settings not saved." + reason, "red");
     }
 };
 

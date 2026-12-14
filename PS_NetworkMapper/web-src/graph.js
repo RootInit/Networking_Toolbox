@@ -35,10 +35,10 @@ function errorRuleTitles(findings) {
 }
 
 function diagnosticMarkTitle(titles) {
-    if (!titles || !titles.length) return 'Rule errors fired on this device';
+    if (!titles || !titles.length) return 'Errors found on this device - open it for details';
     var shown = titles.slice(0, DIAG_TOOLTIP_TITLES);
-    var lines = ['Rule errors on this device:'].concat(shown.map(function (t) { return '- ' + t; }));
-    if (titles.length > shown.length) lines.push('+' + (titles.length - shown.length) + ' more');
+    var lines = ['Errors found on this device:'].concat(shown.map(function (t) { return '- ' + t; }));
+    if (titles.length > shown.length) lines.push('+' + (titles.length - shown.length) + ' more - see the Diagnostics tab');
     return lines.join('\n');
 }
 

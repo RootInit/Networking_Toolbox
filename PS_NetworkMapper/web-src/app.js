@@ -371,7 +371,7 @@ function readSnapshotSource(source, batch) {
 function readSnapshotFile(file, batch) {
     return new Promise((resolve, reject) => {
         var reader = new FileReader();
-        reader.onerror = () => reject(new Error(`Browser blocked read access to "${file.name}".`));
+        reader.onerror = () => reject(new Error(`The browser could not read "${file.name}" (it may have been moved, renamed or changed since it was picked). Choose the file again.`));
         reader.onload = async (e) => {
             try {
                 resolve(await window.parseSnapshotText(file.name, e.target.result, batch));
@@ -461,7 +461,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 window.forceLoadFile = async function() {
     var input = document.getElementById('jsonUpload');
     if (!input.files || input.files.length === 0) {
-        window.setStatus("Please select one or more JSON file(s).", "red");
+        window.setStatus("No file chosen yet. Click Choose Files, pick one or more NetworkMap_*.json files, then click Render Topology.", "red");
         return;
     }
     await window.processSelectedFiles(Array.from(input.files));
@@ -470,7 +470,7 @@ window.forceLoadFile = async function() {
 window.forceLoadFolder = async function() {
     var input = document.getElementById('jsonUploadFolder');
     if (!input.files || input.files.length === 0) {
-        window.setStatus("Please select a folder.", "red");
+        window.setStatus("No folder chosen yet. Pick the folder that holds your NetworkMap_*.json files.", "red");
         return;
     }
     // A folder picker returns every file; the .tmp exclusion keeps a mid-crawl file out.
@@ -478,7 +478,7 @@ window.forceLoadFolder = async function() {
         /^NetworkMap_.*\.json(\.enc)?$/i.test(f.name) && !/\.tmp\.json(\.enc)?$/i.test(f.name)
     );
     if (files.length === 0) {
-        window.setStatus("No NetworkMap_*.json(.enc) files found in that folder.", "red");
+        window.setStatus("That folder has no NetworkMap_*.json or NetworkMap_*.json.enc files in it. Pick the folder the mapper saves its scans to (normally the Output folder next to Start-NetworkMapper.ps1).", "red");
         return;
     }
     await window.processSelectedFiles(files);
@@ -500,6 +500,26 @@ window.processSelectedFiles = async function(files, batchOptions) {
     if (window.cancelPendingRescan) window.cancelPendingRescan();
     if (window.cancelPendingPing) window.cancelPendingPing();
 
+    // Plain words for why one file could not be used, naming the file and what to do instead.
+    function loadFailureText(name, err) {
+        var msg = (err && err.message) ? String(err.message) : String(err);
+        if (err && err.name === 'SyntaxError') {
+            return '"' + name + '" could not be read: it is not a complete NetworkMap file (the content is damaged or was cut short, '
+                + 'for example by a scan that stopped part-way). Choose another NetworkMap_*.json file, or run the scan again.';
+        }
+        if (/missing 'Topology'/.test(msg)) {
+            return '"' + name + '" is not a NetworkMap file: it has no device list in it. Choose a NetworkMap_*.json file saved by the mapper.';
+        }
+        return msg.indexOf(name) >= 0 ? msg : '"' + name + '": ' + msg;
+    }
+    function skippedText(list) {
+        if (!list.length) return '';
+        var names = list.slice(0, 3).map(s => s.name).join(', ') + (list.length > 3 ? ' and ' + (list.length - 3) + ' more' : '');
+        return list.length + ' file' + (list.length === 1 ? ' was' : 's were') + ' skipped because they could not be read: ' + names
+            + '. The first problem: ' + loadFailureText(list[0].name, list[0].err);
+    }
+    var currentName = null;
+
     var newSnapshots = [];
     var skipped = []; // {name, reason}[]
     var parseSucceeded = false;
@@ -512,6 +532,7 @@ window.processSelectedFiles = async function(files, batchOptions) {
         for (var i = 0; i < files.length; i++) {
             window.setStatus(`Reading file ${i + 1} of ${files.length}: ${files[i].name}...`, "orange");
             window.showProgress(`Reading ${files[i].name}...`, Math.round((i / files.length) * 100));
+            currentName = files[i].name;
             // Yield between snapshots so the previous one's text is collectable before the next
             // arrives; without it the loop can run several fetches deep on the microtask queue.
             await new Promise(r => setTimeout(r, 20)); // let the progress update paint
@@ -523,7 +544,7 @@ window.processSelectedFiles = async function(files, batchOptions) {
                     // A cancelled prompt aborts the batch; otherwise Cancel re-prompts per file.
                     if (fileErr && fileErr.message === 'Cancelled') throw fileErr;
                     if (fileErr && fileErr.abortBatch) throw fileErr;
-                    skipped.push({ name: files[i].name, reason: fileErr.message });
+                    skipped.push({ name: files[i].name, reason: fileErr.message, err: fileErr });
                 }
             } else {
                 newSnapshots.push(await readSnapshotSource(files[i], batch));
@@ -532,7 +553,7 @@ window.processSelectedFiles = async function(files, batchOptions) {
         }
 
         if (newSnapshots.length === 0) {
-            window.setStatus(`No usable snapshots found (${skipped.length} file(s) skipped - see console).`, "red");
+            window.setStatus(`None of the ${skipped.length} files could be loaded. ${skippedText(skipped)}`, "red");
             skipped.forEach(s => console.warn(`Skipped "${s.name}": ${s.reason}`));
             return;
         }
@@ -581,29 +602,37 @@ window.processSelectedFiles = async function(files, batchOptions) {
         if (myGeneration !== loadFilesGeneration) return;
 
         document.getElementById('legend-group').style.display = 'block';
+        var firstRun = document.getElementById('first-run');
+        if (firstRun) firstRun.style.display = 'none';
         var totalDevices = loadedSnapshots.reduce((sum, s) => sum + s.topology.length, 0);
-        var skippedNote = skipped.length > 0 ? ` (${skipped.length} file(s) skipped - see console)` : '';
+        var skippedNote = skipped.length > 0 ? ` ${skippedText(skipped)}` : '';
         if (skipped.length > 0) skipped.forEach(s => console.warn(`Skipped "${s.name}": ${s.reason}`));
         var bestSnapTs = window.parseTimestampMs(loadedSnapshots[bestIndex].scanTimestamp);
         window.setStatus(
             addToLoaded
-                ? `Success! Mapped ${globalTopologyData.length} nodes - added to the ${keptCount} snapshot${keptCount === 1 ? '' : 's'} already loaded (${loadedSnapshots.length} in all).`
+                ? `Loaded the new scan: ${globalTopologyData.length} devices, added to the ${keptCount} snapshot${keptCount === 1 ? '' : 's'} already loaded (${loadedSnapshots.length} in all).`
                 : loadedSnapshots.length > 1
-                ? `Success! Loaded ${loadedSnapshots.length} snapshots (${totalDevices} device-records total)${skippedNote}. Viewing: ${bestSnapTs !== null ? new Date(bestSnapTs).toLocaleString('en-US') : loadedSnapshots[bestIndex].sourceFile}.`
-                : `Success! Mapped ${globalTopologyData.length} nodes.`,
-            "green"
+                ? `Loaded ${loadedSnapshots.length} snapshots (${totalDevices} device records in all). Showing the newest, from ${bestSnapTs !== null ? new Date(bestSnapTs).toLocaleString('en-US') : loadedSnapshots[bestIndex].sourceFile}.${skippedNote}`
+                : `Loaded ${globalTopologyData.length} devices.`,
+            skipped.length > 0 ? "orange" : "green"
         );
     } catch (err) {
         if (myGeneration !== loadFilesGeneration) return; // a newer call owns the status line
         if (err && err.message === 'Cancelled') {
-            window.setStatus("Decryption cancelled.", "orange");
+            window.setStatus("Loading stopped: no password was entered for the encrypted file. Load it again and enter the password when asked.", "orange");
         } else if (err && err.abortBatch) {
             // Autoload only: no snapshot could be decrypted with the session password. Stay quiet
             // and leave manual load available, exactly as the old pre-flight probe did.
-            window.setStatus("Load a snapshot to begin.", "orange");
+            window.setStatus("Choose a NetworkMap file and click Render Topology, or click Scan Network to start a new scan.", "orange");
         } else {
-            window.setStatus(parseSucceeded ? "Render error - see details." : "JSON Parse Error.", "red");
-            throw err;
+            if (parseSucceeded) {
+                window.setStatus("The file loaded, but drawing it failed (" + ((err && err.message) || err) + "). Reload the page and load the file again; "
+                    + "if it happens again, press F12 and copy the error from the Console tab when reporting it.", "red");
+                throw err;
+            }
+            // A file that cannot be read is the file's problem, not the page's: say which file and stop here.
+            window.setStatus(loadFailureText(currentName || (files[0] && files[0].name) || 'The file', err), "red");
+            console.warn('Load failed', err);
         }
     } finally {
         // Only the current call resets the busy UI; a newer one owns the progress bar by now.
