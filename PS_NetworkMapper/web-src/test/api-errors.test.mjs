@@ -40,7 +40,7 @@ global.window = {
 await import('../utils.js');
 const w = global.window;
 
-const TOKEN_ERROR = 'Session token missing or stale. The token changes every time the mapper starts: reopen the viewer from the link printed in the PowerShell window.';
+const TOKEN_ERROR = 'Session token missing or stale. The token changes every time the mapper starts: sign in again at /login, or reopen the viewer from the link printed in the PowerShell window.';
 const json = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const reset = () => { byId.clear(); body.children.length = 0; nativeCalls.length = 0; };
@@ -61,16 +61,24 @@ test('a refused call reports the server\'s own error text, and the status code o
 test('a 403 for the launch token raises the session-ended banner and returns its sentence', () => {
   reset();
   const text = w.apiErrorText({ status: 403 }, { error: TOKEN_ERROR, reason: TOKEN_ERROR });
-  assert.equal(text, "This tab's session ended - reopen the viewer from the link printed in the PS_NetworkMapper console.");
+  assert.equal(text, "This tab's session ended - sign in again, or reopen the viewer from the link printed in the PS_NetworkMapper console.");
   const banner = byId.get('session-ended-banner');
   assert.ok(banner, 'the banner is in the page');
   assert.equal(banner.attributes.role, 'alert');
-  assert.match(banner.innerHTML, /This tab&#39;s session ended - reopen the viewer from the link printed in the PS_NetworkMapper console\./);
+  assert.match(banner.innerHTML, /This tab&#39;s session ended - sign in again, or reopen the viewer from the link printed in the PS_NetworkMapper console\./);
+  // The banner points at the sign-in page the server serves to a tab without a session.
+  assert.match(banner.innerHTML, /<a class="session-ended-signin" href="\/login">Sign in again<\/a>/);
   // The server's sentence is kept underneath for whoever wants the detail.
   assert.match(banner.innerHTML, /Session token missing or stale/);
   // A second refusal reuses the same banner rather than stacking another.
   w.apiErrorText({ status: 403 }, { error: TOKEN_ERROR });
   assert.equal(body.children.length, 1);
+});
+
+test('the older server wording (no sign-in yet) still counts as the session ending', () => {
+  reset();
+  const old = 'Session token missing or stale. The token changes every time the mapper starts: reopen the viewer from the link printed in the PowerShell window.';
+  assert.equal(w.apiErrorText({ status: 403 }, { error: old }), w.SESSION_ENDED_MESSAGE);
 });
 
 test('the server text is escaped when it goes into the banner', () => {

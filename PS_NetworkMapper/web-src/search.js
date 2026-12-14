@@ -2,11 +2,69 @@
 // "jump to this result" navigation. Operates on app.js's globals.
 
 // 'client_ip' stays distinct from 'ip' so a client match doesn't read as a hit on the switch's own IP.
-var SEARCH_FIELD_LABELS = { ip: 'IP Address', client_ip: 'Client IP', hostname: 'Hostname', mac: 'MAC Address', user: 'Username', serial: 'Serial Number' };
+// 'endpoint' is an LLDP-MED endpoint's own system name (a phone or AP), not the switch's hostname.
+var SEARCH_FIELD_LABELS = { ip: 'IP Address', client_ip: 'Client IP', hostname: 'Hostname', endpoint: 'Endpoint Name', mac: 'MAC Address', user: 'Username', serial: 'Serial Number' };
 // Which tab to jump to for a match in each field - null leaves the active tab as-is.
-var SEARCH_FIELD_TABS = { ip: null, client_ip: 'tab-interfaces', hostname: null, mac: 'tab-interfaces', user: 'tab-interfaces', serial: 'tab-stack' };
+var SEARCH_FIELD_TABS = { ip: null, client_ip: 'tab-interfaces', hostname: null, endpoint: 'tab-interfaces', mac: 'tab-interfaces', user: 'tab-interfaces', serial: 'tab-stack' };
 // One "IP Address" checkbox covers both the device's own IP and a client's.
-var SEARCH_FIELD_CHECKBOX = { ip: 'ip', client_ip: 'ip', hostname: 'hostname', mac: 'mac', user: 'user', serial: 'serial' };
+var SEARCH_FIELD_CHECKBOX = { ip: 'ip', client_ip: 'ip', hostname: 'hostname', endpoint: 'hostname', mac: 'mac', user: 'user', serial: 'serial' };
+
+// --- MAC matching (DOM-free; test/mac-search.test.mjs lifts this block out by its markers) ---
+// A MAC is compared as bare lower-case hex, so aa:bb:cc:dd:ee:ff, AA-BB-CC-DD-EE-FF, "aa bb cc dd ee ff",
+// aabbccddeeff and Cisco's aabb.ccdd.eeff are all the same address, and a fragment in any of those
+// spellings finds every MAC that contains it.
+var MAC_SEPARATORS_RE = /[\s:.\-]/g;
+
+// Stored value -> bare hex, or null when it is not a MAC at all.
+function macHex(value) {
+    if (value === null || value === undefined) return null;
+    var hex = String(value).replace(MAC_SEPARATORS_RE, '').toLowerCase();
+    return /^[0-9a-f]+$/.test(hex) ? hex : null;
+}
+
+// Query -> bare hex to look for inside MACs, or null when the query should not be read as a MAC.
+// Needs 4+ hex digits once separators are gone, so "10" or "ab" never sweeps up every MAC. A dotted
+// query is a MAC only in Cisco's 4-digit grouping (or with a hex letter in it): "10.20" stripped is
+// "1020", and an IP fragment must not turn into a MAC search.
+function macQueryHex(query) {
+    var text = String(query === null || query === undefined ? '' : query).trim().toLowerCase();
+    if (!text || !/^[0-9a-f\s:.\-]+$/.test(text)) return null;
+    var hex = text.replace(MAC_SEPARATORS_RE, '');
+    if (hex.length < 4 || hex.length > 12) return null;
+    if (text.indexOf('.') !== -1) {
+        var groups = text.split('.');
+        var cisco = groups.every(function (g) { return /^[0-9a-f]{4}$/.test(g); });
+        if (!cisco && !/[a-f]/.test(text)) return null;
+    }
+    return hex;
+}
+
+// True when the MAC contains the fragment on an octet boundary: "ddeeff" and "dd-ee" find
+// aa:bb:cc:dd:ee:ff, but "bcc" (straddling two octets) does not.
+function macHexContains(storedHex, queryHex) {
+    if (!storedHex || !queryHex) return false;
+    var from = 0;
+    for (;;) {
+        var at = storedHex.indexOf(queryHex, from);
+        if (at === -1) return false;
+        if (at % 2 === 0) return true;
+        from = at + 1;
+    }
+}
+
+// One client against the search box: IP and 802.1X user by substring, MAC by either spelling.
+function clientMatchesQuery(client, queryLower) {
+    if (!client || !queryLower) return false;
+    var q = String(queryLower).toLowerCase();
+    if ([client.IP, client.MAC, client.Dot1x_User].some(function (v) { return v && String(v).toLowerCase().indexOf(q) !== -1; })) return true;
+    return macHexContains(macHex(client.MAC), macQueryHex(q));
+}
+// --- end MAC matching ---
+
+window.macHex = macHex;
+window.macQueryHex = macQueryHex;
+window.macHexContains = macHexContains;
+window.clientMatchesQuery = clientMatchesQuery;
 
 // Also refreshes each snapshot's deviceByIp, so setActiveSnapshot is a reassignment, not a rebuild.
 window.buildSearchIndex = function() {
@@ -31,12 +89,27 @@ window.buildSearchIndex = function() {
                 }
             });
 
+            // Client entries carry the client's port and MAC, so a pick opens that port with that client lit.
             window.asArray(device.TrueClients).forEach(c => {
-                if (c.IP) searchIndex.push({ deviceIp: ip, snapshotIndex: snapshotIndex, field: 'client_ip', value: String(c.IP), valueLower: String(c.IP).toLowerCase() });
-                if (c.MAC) searchIndex.push({ deviceIp: ip, snapshotIndex: snapshotIndex, field: 'mac', value: String(c.MAC), valueLower: String(c.MAC).toLowerCase() });
-                if (c.Dot1x_User && c.Dot1x_User !== "Unknown") {
-                    searchIndex.push({ deviceIp: ip, snapshotIndex: snapshotIndex, field: 'user', value: String(c.Dot1x_User), valueLower: String(c.Dot1x_User).toLowerCase() });
+                var port = c.Port ? String(c.Port) : null;
+                var mac = c.MAC ? String(c.MAC) : null;
+                var clientEntry = (field, value) => ({ deviceIp: ip, snapshotIndex: snapshotIndex, field: field, value: value, valueLower: value.toLowerCase(), port: port, clientMac: mac });
+                if (c.IP && c.IP !== "Unknown") searchIndex.push(clientEntry('client_ip', String(c.IP)));
+                if (mac) {
+                    var macEntry = clientEntry('mac', mac);
+                    macEntry.macHex = macHex(mac);
+                    searchIndex.push(macEntry);
                 }
+                if (c.Dot1x_User && c.Dot1x_User !== "Unknown") searchIndex.push(clientEntry('user', String(c.Dot1x_User)));
+            });
+
+            // LLDP-MED endpoints (phones, APs) announce a system name, which is the closest thing an
+            // end device has to a hostname in a capture.
+            window.asArray(device.MedNeighbors).forEach(m => {
+                if (!m || !m.Hostname || m.Hostname === "Unknown") return;
+                var entry = { deviceIp: ip, snapshotIndex: snapshotIndex, field: 'endpoint', value: String(m.Hostname), valueLower: String(m.Hostname).toLowerCase(),
+                    port: m.LocalPort ? String(m.LocalPort) : null, clientMac: m.MacAddress ? String(m.MacAddress) : null };
+                searchIndex.push(entry);
             });
         });
     });
@@ -64,12 +137,18 @@ window.performGlobalSearch = function() {
         serial: document.getElementById('searchFieldSerial').checked,
     };
 
+    // Null unless the query could be (part of) a MAC; see macQueryHex.
+    var queryMacHex = macQueryHex(query);
+
     var matches = [];
     // snapshotIndex is part of the dedup key so the same value in two snapshots stays two rows.
     var seen = new Set();
     for (var i = 0; i < searchIndex.length; i++) {
         var entry = searchIndex[i];
-        if (!fieldsEnabled[SEARCH_FIELD_CHECKBOX[entry.field]] || entry.valueLower.indexOf(queryLower) === -1) continue;
+        if (!fieldsEnabled[SEARCH_FIELD_CHECKBOX[entry.field]]) continue;
+        var hit = entry.valueLower.indexOf(queryLower) !== -1
+            || (entry.field === 'mac' && queryMacHex !== null && macHexContains(entry.macHex, queryMacHex));
+        if (!hit) continue;
         var key = entry.snapshotIndex + '|' + entry.deviceIp + '|' + entry.field + '|' + entry.value;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -87,14 +166,20 @@ window.performGlobalSearch = function() {
             : '';
         return {
             line1Html: `${esc(m.deviceIp)}${hostname}${snapshotTag}`,
-            line2Html: `${esc(SEARCH_FIELD_LABELS[m.field])}: <b>${esc(m.value)}</b>`,
-            onClick: () => window.goToSearchResult(m.deviceIp, SEARCH_FIELD_TABS[m.field], m.snapshotIndex,
-                SEARCH_FIELD_TABS[m.field] === 'tab-interfaces' ? { client: m.value } : null),
+            line2Html: `${esc(SEARCH_FIELD_LABELS[m.field])}: <b>${esc(m.value)}</b>${m.port ? ` <span class="sr-port">on ${esc(window.normalizePort(m.port))}</span>` : ''}`,
+            onClick: () => window.goToSearchResult(m.deviceIp, SEARCH_FIELD_TABS[m.field], m.snapshotIndex, searchResultFocus(m)),
         };
     });
 
     window.renderResultsList(rows, { emptyText: `No matches for "${query}".` });
 };
+
+// What the drawer should open for a hit: a client (by MAC where known, so the row lit is that exact
+// device) on its port. A switch-level hit (its own IP, hostname, serial) focuses nothing.
+function searchResultFocus(m) {
+    if (SEARCH_FIELD_TABS[m.field] !== 'tab-interfaces') return null;
+    return { port: m.port || null, client: m.clientMac || m.value };
+}
 
 // Shared .search-result renderer for global search, dashboard drill-downs and drawer.js's compare
 // search. Callers pass pre-escaped line1Html/line2Html. opts: targetId, headerText, emptyText.
@@ -157,9 +242,11 @@ window.goToSearchResult = function(targetIp, tab, snapshotIndex, focus) {
         // Drawer first: the layout pass below can take seconds and the device info doesn't need it.
         window.openRightDrawer(targetIp);
         if (tab) window.switchTab(tab);
+        // A client hit opens its port expanded with that client lit, in one go - no further clicks.
         if (focus && currentSelectedNodeData) {
-            var port = window.focusPortFor(currentSelectedNodeData, focus);
-            if (port) window.selectInterfacePort(port, { source: 'search' });
+            var client = window.focusClientFor(currentSelectedNodeData, focus);
+            var port = client ? window.normalizePort(client.Port) : window.focusPortFor(currentSelectedNodeData, focus);
+            if (port) window.selectInterfacePort(port, { source: 'search', client: client });
         }
         window.GraphLayout.expandAncestors(primaryTree.parentOf, primaryTree.childrenOf, targetIp, expandedNodes, getClusterThreshold());
         await window.renderVisibleGraph();

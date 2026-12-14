@@ -94,7 +94,10 @@ cd PS_NetworkMapper
 
 The first run prompts for an encryption password (twice, since a typo cannot be recovered), then opens the
 viewer through a one-time launch link (`http://localhost:8787/?psnm_launch=...`, also printed in the
-console; it changes every start, so reopen it from there after a restart). Two things go
+console; it changes every start, so reopen it from there after a restart). A browser that did not
+open the link - a second browser, a bookmark, a tab left from an earlier run - gets a **sign-in page**
+instead: type the password you entered at startup (the encryption password that unlocks
+`Configuration.json.enc`, or the web viewer password, see [Signing in to the viewer](#signing-in-to-the-viewer)). Two things go
 in the **Settings** tab before your first crawl, and both are then saved — encrypted — for next time:
 
 1. **Your Juniper login.** Yours, not a shared one; see [accountability](#you-supply-your-own-credentials--there-is-no-shared-account).
@@ -119,6 +122,7 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
 | `-AgentContext` | off | After each successful crawl (CLI or web-triggered), also write `AgentContext.md` for an AI assistant (see below). |
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
+| `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Overrides the default (the encryption password; under `-NoEncryption`, the one the console asks for). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
@@ -338,6 +342,29 @@ go through the same secret redaction as `diag`. Every commit carries the `psnm <
   commit from a second session, and prompt detection without a pty has been tested against a simulated
   CLI only. Try a harmless change, such as a port description, on a lab or low-impact switch first.
 
+### Signing in to the viewer
+
+The printed launch link (`http://localhost:8787/?psnm_launch=...`) signs a browser in without a
+password, exactly as before. A browser without it gets a small sign-in page at `/` (and `/login`); the
+right password sets the same session cookie the link sets and opens the viewer. When this tab's
+session ends (the mapper restarted), the banner in the viewer has a **Sign in again** link.
+
+Which password:
+
+- with encryption on (the default): the **encryption password** you typed at startup;
+- with `-NoEncryption`: the console asks *"Set a password for the web viewer (blank = launch link
+  only)"* at startup (only when there is a keyboard; a redirected or `-NonInteractive` start skips it);
+- `-WebPassword <SecureString>` sets it explicitly in either mode, for scripted starts.
+
+With no password set, the sign-in page says password sign-in is off and points at the printed link.
+The sign-in is guarded like the rest of the server: loopback peers and a `localhost` Host header only,
+a same-origin check (`Origin`/`Referer` must be this server, so another site cannot sign you in), a
+16 KB body cap, a constant-time compare, and after 5 wrong passwords in a row sign-in pauses for 30 s,
+doubling with each further miss (up to 15 minutes). Every miss is logged as
+`WEB LOGIN FAILED from <addr>`; the password itself never reaches a log (it is on the same scrub list
+as the other passwords). The page is never cached and cannot be framed. `-DisableApiToken` (no session
+token at all) is unchanged: there is nothing to sign in to.
+
 ### Sharing logs safely
 
 When you need help from an AI assistant, a forum or a vendor, share an **anonymized** copy of the logs,
@@ -368,12 +395,26 @@ in by `tools\Build-AnonymizeLog.ps1`. Edit `lib\` or `tools\Anonymize-Log.templa
 generated file, then run `.\tools\Build-AnonymizeLog.ps1` and commit both; `Run-Tests.ps1` fails while
 the committed file differs from a fresh build.
 
+**From the viewer:** the **Settings** tab has a **Logs** panel (when the page is served by the running
+mapper). It lists the logs the mapper wrote - `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`
+(the fleet crawl's debug log), `RawDumps\Raw_<ip>.txt` (with `-Log`), the `ChangeLog\` audit log and
+`AgentDumps\` diag dumps - and an **Anonymized copy** button on each downloads `<name>_anonymized.<ext>`,
+made by the same engine (seeded from the newest snapshot, leak-checked; a copy that fails the leak
+check is refused, not sent). The pseudonym map stays on this computer in `AnonymizedLogs\`. Only files
+in that list can be fetched (by their listed name; no paths), and logs over 64 MB are left to the
+console. The API behind it is `GET /api/logs` and `GET /api/logs/anonymized?name=<listed name>`, both
+behind the session token.
+
+**From the console:** `anonymize <log name>` converts one existing log, named as the Logs panel lists it
+(`anonymize ScanNetwork_Debug.log`, `anonymize Raw_10.40.1.10.txt`, `anonymize ChangeLog/changes.jsonl`).
+
 To zip the standard logs in one go, type `anonymize` in the server console (or, with the server stopped,
 run `lib\Export-AnonymizedLogs.ps1`); it collects them and seeds from the newest snapshot by itself:
 
 ```text
 anonymize                                   # the standard logs -> AnonymizedLogs\anon_<time>.zip
 anonymize -Since 24h                        # only what was written in the last 24 hours (or 7d, 90m, a date)
+anonymize ScanNetwork_Debug.log             # just this one existing log (a name from the Logs panel)
 anonymize -Path RawDumps -Last 5            # the 5 newest raw dumps
 anonymize -Path Mapper_Debug.log,ChangeLog -OutFile C:\Temp\share.zip
 anonymize -DropOui -AnonymizeVlanNames      # also hide MAC vendors and VLAN names
@@ -706,6 +747,7 @@ previously killed run left behind, age-gated at 4 hours so a concurrent session'
 | Target IP validated as four 0–255 octets | Same choke point — closes command injection even for values that bypassed the save-time check |
 | Web server answers loopback peers only, with a `localhost` Host header | Checked per request: on Windows the `localhost` prefix alone still listens on every interface |
 | Per-launch session token on every API call | The launch link swaps it for an `HttpOnly; SameSite=Strict` cookie; keeps other local accounts out |
+| Password sign-in (`/login`) for a browser without the link | Same cookie; constant-time compare, same-origin POST only, 16 KB body cap, lockout after 5 misses (doubling, max 15 min), misses logged without the password |
 | Request bodies capped (1 MB; 8 MB for save-config) | Refused with 413 before they are read |
 | Same-origin check on every API call, failing closed when `Origin` and `Referer` are both absent | Guards against DNS rebinding and drive-by requests from other pages |
 | Static file serving scoped to the visualizer path alone | `lib/*.ps1` and the debug logs are never served; snapshots come only from the path-confined `/api/snapshot` |
@@ -731,7 +773,8 @@ without a config-management system.
   isn't SSH to a switch you named, and the tile requests disclose roughly where your fleet is to a
   third party. Everything else — Leaflet, vis-network, the OUI database — is vendored locally. Stay off
   the Map tab, or point `web-src/map.js`'s `L.tileLayer` at an internal tile server and rebuild.
-- The local web server's only credential is the per-launch session token. It answers loopback only,
+- The local web server's credentials are the per-launch session token and the startup password (the
+  sign-in page trades the password for the token). It answers loopback only,
   checks origins and needs the token, but anything running as your user can read the token from the
   console or the browser, and the server holds switch credentials in memory. It is safe only while the
   person at the keyboard and the process owner are the same person. Stop it when you're done.

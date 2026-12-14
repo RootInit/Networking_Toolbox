@@ -3102,6 +3102,15 @@ function ConvertFrom-AgentConsoleLineCore {
             if (-not $Out.Parameters.ContainsKey('Topic') -and $E -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $Out.Parameters['Topic'] = [string]$E.Value }
             $I++; continue
         }
+        if ($Name -eq 'anonymize' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
+            # 'anonymize ScanNetwork_Debug.log': a bare value names a log to convert, like -Path.
+            $R = ConvertFrom-AgentConsoleValueAst $E
+            if ($R.Error) { $Out.Error = $R.Error; return $Out }
+            $Prev = @()
+            if ($Out.Parameters.ContainsKey('Path')) { $Prev = @($Out.Parameters['Path']) }
+            $Out.Parameters['Path'] = [string[]]@($Prev + @($R.Value | ForEach-Object { [string]$_ }))
+            $I++; continue
+        }
         if (-not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
             $Bad = ConvertFrom-AgentConsoleValueAst $E
             if ($Bad.Error) { $Out.Error = $Bad.Error } else { $Out.Error = "'$($E.Extent.Text)' has no parameter name in front of it. Put the parameter first, e.g. $Name -Device $($E.Extent.Text) (valid for ${Name}: $ParamList)." }
@@ -3116,7 +3125,7 @@ function ConvertFrom-AgentConsoleLineCore {
             elseif ($Prefix.Count -gt 1) { $Out.Error = "Parameter -$Typed is ambiguous ($(@($Prefix | ForEach-Object { "-$_" }) -join ', '))."; return $Out }
         }
         if (-not $Canon) { $Out.Error = "'$Name' has no parameter -$Typed. Valid: $ParamList"; return $Out }
-        if ($Out.Parameters.ContainsKey($Canon)) { $Out.Error = "-$Canon is given more than once."; return $Out }
+        if ($Out.Parameters.ContainsKey($Canon) -and -not ($Name -eq 'anonymize' -and $Canon -eq 'Path')) { $Out.Error = "-$Canon is given more than once."; return $Out }
         $P = $Spec[$Canon]
         $I++
 
@@ -3144,7 +3153,11 @@ function ConvertFrom-AgentConsoleLineCore {
         if ($R.Error) { $Out.Error = $R.Error; return $Out }
         $V = $R.Value
         switch ($P.Type) {
-            'list' { $Out.Parameters[$Canon] = [string[]]@($V | ForEach-Object { [string]$_ }) }
+            'list' {
+                $Prev = @()
+                if ($Out.Parameters.ContainsKey($Canon)) { $Prev = @($Out.Parameters[$Canon]) }
+                $Out.Parameters[$Canon] = [string[]]@($Prev + @($V | ForEach-Object { [string]$_ }))
+            }
             'string' {
                 if ($R.IsList) { $Out.Error = "-$Canon takes one value, not a list."; return $Out }
                 $Out.Parameters[$Canon] = [string]$V
@@ -3189,6 +3202,7 @@ Change switches (only when started with -EnableChanges; nothing is sent until yo
 
 Share logs safely:
   anonymize [options]             Zip anonymized copies of the logs (it also writes a map file - never upload the map).
+  anonymize <log name>            Convert one existing log, e.g. anonymize ScanNetwork_Debug.log
 
 More detail: help diag | help change | help anonymize | help all
 Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).
@@ -3223,13 +3237,16 @@ Example:
   apply            (then type the yes-xxxx code the prompt shows)
 '@
     $Anonymize = @'
-anonymize [options]
-  Mapper_Debug.log, RawDumps, ChangeLog and the newest AgentDumps file ->
+anonymize [options] [<log name>[,...]]
+  Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log, RawDumps, ChangeLog and the newest AgentDumps file ->
   AnonymizedLogs\anon_<time>.zip (+ README.txt). Host names, IPs, MACs, serials, users, descriptions and
   locations become consistent pseudonyms; secrets are removed. A leak check runs before anything is written.
   The pseudonym map goes to AnonymizedLogs\map_<time>.json (encrypted with the session password) - never upload the map.
 Options:
-  -Path <file|folder>[,...]   what to anonymize instead of the defaults
+  <log name>[,...]            convert just these existing logs: a name as the viewer's Logs panel lists
+                              it (Mapper_Debug.log, ScanNetwork_Debug.log, Raw_10.1.2.3.txt,
+                              ChangeLog/changes.jsonl), looked up where the mapper writes its logs
+  -Path <file|folder>[,...]   what to anonymize instead of the defaults (a log name works here too)
   -Since <24h|7d|date>        only files and log lines since then
   -Last <N>                   only the newest N files per folder
   -OutFile <zip|folder>       where to write (default AnonymizedLogs\anon_<time>.zip)
@@ -3237,7 +3254,8 @@ Options:
   -AnonymizeVlanNames         also replace VLAN names (kept by default)
   -NoSeed                     do not read the newest snapshot for known names
   -Force                      write the export even if the leak check finds something (review it first)
-Example:  anonymize -Since 24h
+Examples: anonymize -Since 24h
+          anonymize ScanNetwork_Debug.log
 '@
     $T = ([string]$Topic).Trim().ToLowerInvariant()
     switch -Regex ($T) {

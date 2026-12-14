@@ -409,7 +409,7 @@ window.openRightDrawer = function(ip) {
         network.selectNodes([String(ip)]);
     }
     // A port selection belongs to one device; a same-device reopen keeps it across a rescan merge.
-    if (!previous || String(previous.DeviceIP) !== String(ip)) selectedInterfacePort = null;
+    if (!previous || String(previous.DeviceIP) !== String(ip)) { selectedInterfacePort = null; focusedClient = null; }
     var panel = document.getElementById('device-drawer');
     var emptyNote = document.getElementById('device-empty');
     document.getElementById('drawer-title').innerText = ip;
@@ -578,12 +578,30 @@ function updateInterfaceSortArrows() {
 // Bare name of the port highlighted in both the front panel and the table, or null. One per device.
 var selectedInterfacePort = null;
 
+// The client a search pick landed on, lit inside its expanded port: { mac (bare hex), ip, port }, or
+// null. Kept by identity rather than as the object, so a rescan merge's fresh client rows still match.
+var focusedClient = null;
+
+function isFocusedClient(c) {
+    if (!focusedClient || !c) return false;
+    if (window.normalizePort(c.Port) !== focusedClient.port) return false;
+    if (focusedClient.mac) return window.macHex(c.MAC) === focusedClient.mac;
+    return !!focusedClient.ip && String(c.IP) === focusedClient.ip;
+}
+
 // A chassis click on a down port turns off "Hide Inactive Ports" first and scrolls the row in.
+// opts.client (search only): the client to light inside the expanded port.
 window.selectInterfacePort = function(port, opts) {
     opts = opts || {};
     // A search/drill-down navigation sets the selection outright; clicks toggle it.
     var fromNav = opts.source === 'search';
     selectedInterfacePort = (!fromNav && selectedInterfacePort === port) ? null : port;
+    // Any other selection means the user has moved on from the search hit.
+    focusedClient = (fromNav && opts.client && selectedInterfacePort) ? {
+        port: selectedInterfacePort,
+        mac: window.macHex(opts.client.MAC),
+        ip: opts.client.IP ? String(opts.client.IP) : null,
+    } : null;
     if (selectedInterfacePort && (opts.source === 'chassis' || fromNav)) {
         var hideDownEl = document.getElementById('hideDownPorts');
         var intf = window.asArray(currentSelectedNodeData && currentSelectedNodeData.Interfaces)
@@ -592,7 +610,9 @@ window.selectInterfacePort = function(port, opts) {
     }
     window.renderInterfaces();
     if (selectedInterfacePort && (opts.source === 'chassis' || fromNav)) {
-        var row = document.querySelector('#interfaces-tbody tr.intf-row.selected');
+        // The lit client when there is one - on a busy port the port row can be screens above it.
+        var row = document.querySelector('#interfaces-tbody tr.client-focus')
+            || document.querySelector('#interfaces-tbody tr.intf-row.selected');
         if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
 };
@@ -630,29 +650,45 @@ function classifyInterface(intf, ctx) {
     return { kind: 'access-idle', label: 'Access', badge: linkUp ? 'green' : 'gray', detailHtml: `<span class="intf-type-detail">${linkUp ? 'no clients learned' : 'no link'}</span>`, order: 2 };
 }
 
+// Resolves a search target's `{client}` (a MAC, IP or 802.1X user, optionally with the `{port}` it was
+// seen on) to that client row of the device, or null. A MAC compares in any spelling; the port, when
+// given, wins over another row with the same value elsewhere on the device.
+window.focusClientFor = function(device, focus) {
+    if (!device || !focus || !focus.client) return null;
+    var clients = window.asArray(device.TrueClients).filter(c => c);
+    var wantPort = focus.port ? window.normalizePort(focus.port) : null;
+    if (wantPort) {
+        var onPort = clients.filter(c => window.normalizePort(c.Port) === wantPort);
+        if (onPort.length) clients = onPort.concat(clients.filter(c => onPort.indexOf(c) === -1));
+    }
+    var q = String(focus.client).toLowerCase();
+    var qMac = window.macHex(q);
+    var hit = qMac && qMac.length === 12 ? clients.find(c => window.macHex(c.MAC) === qMac) : null;
+    if (!hit) hit = clients.find(c => [c.IP, c.MAC, c.Dot1x_User].some(v => v && String(v).toLowerCase() === q));
+    if (!hit) hit = clients.find(c => [c.IP, c.MAC, c.Dot1x_User].some(v => v && String(v).toLowerCase().includes(q)));
+    return hit || null;
+};
+
 // Resolves a search target to its bare port: `{port}`, or `{client}` matched against clients.
 window.focusPortFor = function(device, focus) {
     if (!device || !focus) return null;
     if (focus.port) return window.normalizePort(focus.port);
-    if (focus.client) {
-        var q = String(focus.client).toLowerCase();
-        var hit = window.asArray(device.TrueClients).find(c => c && [c.IP, c.MAC, c.Dot1x_User].some(v => v && String(v).toLowerCase() === q));
-        if (!hit) hit = window.asArray(device.TrueClients).find(c => c && [c.IP, c.MAC, c.Dot1x_User].some(v => v && String(v).toLowerCase().includes(q)));
-        return hit ? window.normalizePort(hit.Port) : null;
-    }
-    return null;
+    var hit = window.focusClientFor(device, focus);
+    return hit ? window.normalizePort(hit.Port) : null;
 };
 
 // The one place the interfaces table's filter and sort are decided - the table, the CSV export and
 // the print report all read it, so they cannot disagree. Reads the live controls, so never cached.
-window.buildInterfaceView = function(device) {
+// opts.keepClient(c): a client kept whatever the VLAN filter says (the search hit being shown).
+window.buildInterfaceView = function(device, opts) {
     var hideDown = document.getElementById('hideDownPorts').checked;
     var vlanFilter = document.getElementById('vlanFilter').value;
 
     var clientsByPort = new Map();
     var clients = window.asArray(device.TrueClients).slice();
     if (vlanFilter !== "ALL") {
-        clients = clients.filter(c => String(c.VLAN_Tag) === vlanFilter.toString());
+        var keepClient = opts && opts.keepClient;
+        clients = clients.filter(c => String(c.VLAN_Tag) === vlanFilter.toString() || (keepClient && keepClient(c)));
     }
     clients.sort((a, b) => window.compareClientIps(a.IP, b.IP));
     clients.forEach(c => {
@@ -849,13 +885,21 @@ window.renderInterfaces = function() {
     var accessPointPorts = window.detectAccessPointPorts(currentSelectedNodeData);
     var html = "";
 
-    var view = window.buildInterfaceView(currentSelectedNodeData);
+    var view = window.buildInterfaceView(currentSelectedNodeData, { keepClient: isFocusedClient });
     var ctx = view.ctx, clientsByPort = ctx.clientsByPort, neighborsByPort = ctx.neighborsByPort;
     var vlanFilter = view.vlanFilter;
     var findingsByPort = groupFindingsByPort(window.deviceFindings(currentSelectedNodeData));
 
     if (currentSelectedNodeData.Interfaces) {
         var rows = view.rows, typeOf = view.typeOf;
+        // A client learned on a port the interface list does not carry (not captured, or a logical
+        // name) still gets a row to open under, so a search pick never lands on nothing.
+        if (selectedInterfacePort && clientsByPort.has(selectedInterfacePort)
+            && !rows.some(intf => String(intf.Port) === selectedInterfacePort)) {
+            var stub = { Port: selectedInterfacePort, Admin: 'up', Link: 'unknown', Desc: 'not in the captured interface list' };
+            rows = rows.concat([stub]);
+            typeOf.set(stub, classifyInterface(stub, ctx));
+        }
 
         rows.forEach(intf => {
             var portName = String(intf.Port);
@@ -904,7 +948,7 @@ window.renderInterfaces = function() {
                 <div class="intf-detail-wide"><label>Clients</label>${portClients.length ? portClients.length + ' learned on this port' + (vlanFilter !== "ALL" ? ' (VLAN filter applied)' : '') : '<span class="intf-type-detail">none learned</span>'}</div>
                 ${portFindingsDetail(portFindings)}
             </div></td></tr>`;
-            portClients.forEach(c => { html += renderClientSubRow(c, daisyChains, accessPointPorts); });
+            portClients.forEach((c, i) => { html += renderClientSubRow(c, daisyChains, accessPointPorts, i === portClients.length - 1); });
         });
     }
     tbody.innerHTML = html || `<tr><td colspan="4" style="text-align:center;">No interfaces were recorded for this device (it was not scanned, or "show interfaces" returned nothing).</td></tr>`;
@@ -912,15 +956,18 @@ window.renderInterfaces = function() {
     if (typeof window.renderChassisView === 'function') window.renderChassisView(currentSelectedNodeData, selectedInterfacePort);
 
     // Skipped on a merge re-render, so a background rescan can't yank the user's scroll position.
-    if (searchHighlightQuery && !isMergeRerender) {
-        var highlightedEl = tbody.querySelector('.highlight');
+    if ((searchHighlightQuery || focusedClient) && !isMergeRerender) {
+        var highlightedEl = tbody.querySelector('.client-focus') || tbody.querySelector('.csr-match');
         if (highlightedEl) highlightedEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
 };
 
-function renderClientSubRow(c, daisyChains, accessPointPorts) {
-    var isHighlighted = searchHighlightQuery && ((c.IP && String(c.IP).toLowerCase().includes(searchHighlightQuery)) || (c.MAC && String(c.MAC).toLowerCase().includes(searchHighlightQuery)) || (c.Dot1x_User && String(c.Dot1x_User).toLowerCase().includes(searchHighlightQuery)));
-    var rowClass = 'client-subrow' + (isHighlighted ? ' highlight' : '');
+// One client, nested under its expanded port: indented on a tree rule so it reads as that port's.
+// `isLast` closes the rule. A search match is lit; the client a search pick opened is lit and ringed.
+function renderClientSubRow(c, daisyChains, accessPointPorts, isLast) {
+    var isFocused = isFocusedClient(c);
+    var isHighlighted = isFocused || window.clientMatchesQuery(c, searchHighlightQuery);
+    var rowClass = 'client-subrow' + (isLast ? ' last' : '') + (isHighlighted ? ' csr-match' : '') + (isFocused ? ' client-focus' : '');
 
     var dotUserStr = (c.Dot1x_User && c.Dot1x_User !== "Unknown") ? esc(c.Dot1x_User) : "None";
     var dotStateColor = (c.Dot1x_State && String(c.Dot1x_State).includes('Auth')) ? 'var(--success-text)' : (c.Dot1x_State !== "Unknown" ? 'var(--danger-text)' : 'var(--text-muted)');
@@ -946,7 +993,7 @@ function renderClientSubRow(c, daisyChains, accessPointPorts) {
     var apMatch = apNeighbors ? apNeighbors.filter(n => String(n.MacAddress || '').toLowerCase() === String(c.MAC || '').toLowerCase()) : [];
     var wapStr = apMatch.length ? window.renderAccessPointBadge(apMatch) : "";
 
-    return `<tr class="${rowClass}"><td colspan="4"><div class="client-subrow-inner">
+    return `<tr class="${rowClass}"${isFocused ? ' aria-current="true"' : ''}><td colspan="4"><div class="client-subrow-inner">
         <span class="csr-identity">${esc(c.IP)}</span>
         <span class="csr-mac">${esc(String(c.MAC).toUpperCase())}</span>
         ${vendorStr}

@@ -87,15 +87,18 @@ window.requestFailureText = function(err) {
 // The server (WebServer.ps1) answers every refused /api/ call with a JSON body carrying `error`, and
 // every call site used to print "HTTP 403" instead. The one 403 an operator actually meets is the
 // per-launch token: the mapper was restarted, the token changed, and this tab still holds the old
-// cookie. Nothing in the tab can fix that - only the link the console prints can - so it gets a
-// banner of its own rather than a status line that the next poll overwrites.
-window.SESSION_ENDED_MESSAGE = "This tab's session ended - reopen the viewer from the link printed in the PS_NetworkMapper console.";
+// cookie. Reloading the page shows the sign-in page (WebServer.ps1 /login), or the link the console
+// prints opens a fresh session - so it gets a banner of its own, with a sign-in link, rather than a
+// status line that the next poll overwrites.
+window.SESSION_ENDED_MESSAGE = "This tab's session ended - sign in again, or reopen the viewer from the link printed in the PS_NetworkMapper console.";
+window.SIGN_IN_PATH = '/login';
 
 // True for the token refusal, read from the server's own words ("Session token missing or stale ...
 // reopen the viewer from the link printed in the PowerShell window"), so a 403 for another reason
 // (a non-loopback client, a bad Host header) keeps its own message.
 window.isSessionEndedError = function(status, errorText) {
-    return Number(status) === 403 && /\btoken\b|launch link|reopen the viewer/i.test(String(errorText || ''));
+    var code = Number(status);
+    return (code === 403 || code === 401) && /\btoken\b|launch link|reopen the viewer|sign in again/i.test(String(errorText || ''));
 };
 
 // The server's text for a failed API response, given the body the caller already parsed (an object,
@@ -143,7 +146,10 @@ window.showSessionEndedBanner = function(serverText) {
     }
     var detail = serverText && serverText !== window.SESSION_ENDED_MESSAGE
         ? '<span class="session-ended-detail">Server: ' + window.esc(serverText) + '</span>' : '';
-    el.innerHTML = '<strong>' + window.esc(window.SESSION_ENDED_MESSAGE) + '</strong>' + detail;
+    // Not on a page opened from disk: there is no server to sign in to.
+    var signIn = window.isFileOrigin ? ''
+        : ' <a class="session-ended-signin" href="' + window.SIGN_IN_PATH + '">Sign in again</a>';
+    el.innerHTML = '<strong>' + window.esc(window.SESSION_ENDED_MESSAGE) + '</strong>' + signIn + detail;
     return el;
 };
 
@@ -159,7 +165,7 @@ window.showSessionEndedBanner = function(serverText) {
     };
     var watched = function(input, init) {
         return nativeFetch.call(window, input, init).then(function(resp) {
-            if (resp && resp.status === 403 && isApi(input) && typeof resp.clone === 'function') {
+            if (resp && (resp.status === 403 || resp.status === 401) && isApi(input) && typeof resp.clone === 'function') {
                 try {
                     resp.clone().text().then(function(text) { window.apiErrorText(resp, text); }, function() {});
                 } catch (e) { /* a body that cannot be cloned is left to the caller */ }

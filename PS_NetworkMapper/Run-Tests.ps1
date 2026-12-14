@@ -3489,8 +3489,11 @@ try {
     $AgStdin = Join-Path $AgLive 'stdin.txt'; Set-Content -LiteralPath $AgStdin -Value '' -Encoding ascii
     $AgStdout = Join-Path $AgLive 'stdout.txt'; $AgStderr = Join-Path $AgLive 'stderr.txt'
     $Engine = (Get-Process -Id $PID).Path
+    # -WebPassword is a SecureString, so it cannot ride on -File's string arguments: -Command builds it.
+    $AgWebPassword = 'Live-Login-Pass-1'
+    $AgCommand = "& '$((Join-Path $AgLive 'Start-NetworkMapper.ps1').Replace("'", "''"))' -NoEncryption -NoBrowser -WebPort $AgPort -WebPassword (ConvertTo-SecureString '$AgWebPassword' -AsPlainText -Force)"
     $AgLiveProc = Start-Process -FilePath $Engine -PassThru -NoNewWindow -RedirectStandardInput $AgStdin -RedirectStandardOutput $AgStdout -RedirectStandardError $AgStderr `
-        -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $AgLive 'Start-NetworkMapper.ps1'), '-NoEncryption', '-NoBrowser', '-WebPort', "$AgPort")
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $AgCommand)
     $AgBody = $null
     $AgToken = $null
     $Deadline = [DateTime]::UtcNow.AddSeconds(90)
@@ -3521,11 +3524,11 @@ try {
 
     # The request gate on the real listener (lib/WebServer.ps1 Get-MapperRequestRejection).
     function Invoke-AgLiveRequest {
-        param([string]$Path, [hashtable]$Headers = @{}, [string]$Method = 'GET', [byte[]]$Body)
+        param([string]$Path, [hashtable]$Headers = @{}, [string]$Method = 'GET', [byte[]]$Body, [string]$ContentType = 'application/json')
         $R = [System.Net.HttpWebRequest]::Create("http://localhost:$AgPort$Path")
         $R.Proxy = $null; $R.Timeout = 10000; $R.AllowAutoRedirect = $false; $R.Method = $Method
         foreach ($K in $Headers.Keys) { $R.Headers.Add($K, $Headers[$K]) }
-        if ($null -ne $Body) { $R.ContentType = 'application/json'; $R.ContentLength = $Body.Length; $S = $R.GetRequestStream(); try { $S.Write($Body, 0, $Body.Length) } catch {} finally { try { $S.Dispose() } catch {} } }
+        if ($null -ne $Body) { $R.ContentType = $ContentType; $R.ContentLength = $Body.Length; $S = $R.GetRequestStream(); try { $S.Write($Body, 0, $Body.Length) } catch {} finally { try { $S.Dispose() } catch {} } }
         try { $Resp = $R.GetResponse() } catch [System.Net.WebException] { $Resp = $_.Exception.Response; if ($null -eq $Resp) { throw } }
         $Rd = [System.IO.StreamReader]::new($Resp.GetResponseStream()); $Text = $Rd.ReadToEnd(); $Rd.Dispose()
         $Out = [PSCustomObject]@{ Status = [int]$Resp.StatusCode; Body = $Text; SetCookie = $Resp.Headers['Set-Cookie']; Location = $Resp.Headers['Location'] }
@@ -3552,10 +3555,29 @@ try {
         Test-Case "live gate: the token does not replace the same-origin check (no Origin/Referer is still 403)" {
             (Invoke-AgLiveRequest -Path '/api/snapshots' -Headers @{ 'X-PSNM-Token' = $AgToken }).Status -eq 403
         }
-        Test-Case "live gate: the viewer page without the cookie explains where the launch link is; with it, the viewer is served" {
+        Test-Case "live gate: the viewer page without the cookie is the sign-in page (and names the launch link); with it, the viewer is served" {
             $No = Invoke-AgLiveRequest -Path '/'
             $Yes = Invoke-AgLiveRequest -Path '/' -Headers @{ Cookie = "psnm_session_$AgPort=$AgToken" }
-            $No.Status -eq 403 -and $No.Body -match 'psnm_launch' -and $Yes.Status -eq 200 -and $Yes.Body -notmatch 'Open the viewer from the PowerShell window'
+            $No.Status -eq 401 -and $No.Body -match 'psnm_launch' -and $No.Body -match 'action="/api/login"' -and
+                $Yes.Status -eq 200 -and $Yes.Body -notmatch 'Sign in to the network viewer'
+        }
+        Test-Case "live login: a wrong password is 401 with no cookie; the -WebPassword sets the session cookie and redirects to /" {
+            $H = @{ Origin = "http://localhost:$AgPort" }
+            $Form = 'application/x-www-form-urlencoded'
+            $Bad = Invoke-AgLiveRequest -Path '/api/login' -Method 'POST' -Headers $H -ContentType $Form -Body ([System.Text.Encoding]::ASCII.GetBytes('password=not-the-one'))
+            $Good = Invoke-AgLiveRequest -Path '/api/login' -Method 'POST' -Headers $H -ContentType $Form -Body ([System.Text.Encoding]::ASCII.GetBytes('password=' + [uri]::EscapeDataString($AgWebPassword)))
+            $Bad.Status -eq 401 -and [string]::IsNullOrEmpty($Bad.SetCookie) -and
+                $Good.Status -eq 303 -and $Good.Location -eq '/' -and $Good.SetCookie -match "^psnm_session_$AgPort=$AgToken;" -and
+                $Good.SetCookie -match 'HttpOnly' -and $Good.SetCookie -match 'SameSite=Strict'
+        }
+        Test-Case "live login: a cross-origin sign-in POST is refused even with the right password" {
+            $R = Invoke-AgLiveRequest -Path '/api/login' -Method 'POST' -Headers @{ Origin = 'http://evil.example' } -ContentType 'application/x-www-form-urlencoded' -Body ([System.Text.Encoding]::ASCII.GetBytes('password=' + [uri]::EscapeDataString($AgWebPassword)))
+            $R.Status -eq 403 -and [string]::IsNullOrEmpty($R.SetCookie)
+        }
+        Test-Case "live logs: /api/logs lists Mapper_Debug.log behind the token" {
+            $R = Invoke-AgLiveRequest -Path '/api/logs' -Headers @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $No = Invoke-AgLiveRequest -Path '/api/logs' -Headers @{ Origin = "http://localhost:$AgPort" }
+            $R.Status -eq 200 -and $R.Body -match '"name":"Mapper_Debug.log"' -and $No.Status -eq 403
         }
         Test-Case "live gate: a declared body over the cap is refused with 413 before any handler reads it" {
             $Big = [System.Text.Encoding]::ASCII.GetBytes('{"ip":"' + ('a' * (1MB + 10)) + '"}')
@@ -3564,7 +3586,8 @@ try {
         }
         Test-Case "live gate: the token is never written to Mapper_Debug.log" {
             $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
-            [bool]$DebugText -and $DebugText -match 'REQUEST REFUSED \[no-token\]' -and $DebugText -notmatch $AgToken
+            [bool]$DebugText -and $DebugText -match 'REQUEST REFUSED \[no-token\]' -and $DebugText -notmatch $AgToken -and
+                $DebugText -match 'WEB LOGIN FAILED from 127\.0\.0\.1' -and $DebugText -match 'WEB LOGIN OK' -and -not $DebugText.Contains($AgWebPassword)
         }
     } else {
         Test-Case "live gate: the console printed a viewer link carrying the session token" { $false }
@@ -5959,7 +5982,7 @@ Test-Case "dispatcher: the gate runs before every route, every /api route keeps 
     $Routes = [regex]::Matches($Web, '\$Request\.Url\.AbsolutePath -eq "/api/[^"]+"\) \{\s*if \(-not \(Test-SameOriginRequest').Count
     $AllRoutes = [regex]::Matches($Web, '\$Request\.Url\.AbsolutePath -eq "/api/[^"]+"\) \{').Count
     $GateIdx -gt 0 -and $GateIdx -lt $FirstRoute -and $Routes -eq $AllRoutes -and $AllRoutes -ge 12 -and
-        $Web -match 'MapperLogSecrets = @\(\$JunosPassword, \$EncryptionPassword, \$SnapshotPassword, \$script:MapperApiToken\)' -and
+        $Web -match 'MapperLogSecrets = @\(\$JunosPassword, \$EncryptionPassword, \$SnapshotPassword, \$script:MapperApiToken, \$WebLoginPassword\)' -and
         $Web -match 'Start-Process \$LaunchUrl'
 }
 
@@ -6535,6 +6558,264 @@ Test-Case "follow-up: a pre-ELS vlan.N binding in the configuration is read, and
     $Map = ConvertFrom-JunosVlanL3Config -Text "set vlans COM1 vlan-id 100`nset vlans COM1 l3-interface vlan.100"
     $Brace = ConvertFrom-JunosVlanL3Config -Text "vlans {`n    COM1 {`n        l3-interface vlan.100;`n    }`n}"
     $Map['|COM1'] -eq 'vlan.100' -and $Brace.Count -eq 0
+}
+
+Write-Host "`n--- 28. Web viewer sign-in (/login, /api/login) and the Logs panel (/api/logs) ---" -ForegroundColor Cyan
+
+$LgTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_login_" + [guid]::NewGuid().ToString('N'))
+$LgSaved = @{ DebugLogPath = $script:DebugLogPath; SnapshotDir = $script:MapperConsoleSnapshotDir; ChangeLogDir = $script:MapperChangeLogDir
+    DumpDir = $script:MapperConsoleDumpDir; Secrets = $script:MapperLogSecrets; LoginState = $script:MapperLoginState }
+try {
+    New-Item -ItemType Directory -Path $LgTemp -Force | Out-Null
+    $script:DebugLogPath = Join-Path $LgTemp 'Mapper_Debug.log'
+    $LgToken = New-MapperApiToken
+    $LgPassword = 'Corr3ct-Horse-Battery'
+    # What Start-MapperWebServer puts on the scrub list; the login code itself never logs the value.
+    $script:MapperLogSecrets = @($LgPassword, $LgToken)
+
+    function New-LgRequest {
+        param([string]$Body = '', [hashtable]$Headers = @{ Origin = 'http://localhost:8787' }, [string]$ContentType = 'application/x-www-form-urlencoded', [string]$Method = 'POST', [string]$Path = '/api/login')
+        $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+        $H = @{ Host = 'localhost:8787' }
+        foreach ($K in $Headers.Keys) { $H[$K] = $Headers[$K] }
+        [PSCustomObject]@{ RemoteEndPoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 50001); Headers = $H; Url = [uri]"http://localhost:8787$Path"
+            HttpMethod = $Method; ContentLength64 = [long]$Bytes.Length; ContentType = $ContentType; InputStream = [System.IO.MemoryStream]::new($Bytes) }
+    }
+    function New-LgResponse { [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new() } }
+    function Invoke-LgLogin {
+        param([string]$Body, [hashtable]$Headers = @{ Origin = 'http://localhost:8787' }, [string]$ContentType = 'application/x-www-form-urlencoded', [AllowNull()][string]$Password = $LgPassword, [AllowNull()][string]$Token = $LgToken)
+        $Resp = New-LgResponse
+        Invoke-MapperLoginAction -Request (New-LgRequest -Body $Body -Headers $Headers -ContentType $ContentType) -Response $Resp -Port 8787 -ApiToken $Token -LoginPassword $Password
+        [PSCustomObject]@{ Status = $Resp.StatusCode; Cookie = $Resp.Headers['Set-Cookie']; Location = $Resp.Headers['Location']; RetryAfter = $Resp.Headers['Retry-After']
+            Body = [System.Text.Encoding]::UTF8.GetString($Resp.OutputStream.ToArray()); Headers = $Resp.Headers }
+    }
+    function Reset-LgState { $script:MapperLoginState = @{ Failures = 0; LockedUntil = [DateTime]::MinValue } }
+    $LgCookie = "psnm_session_8787=$LgToken; Path=/; HttpOnly; SameSite=Strict"
+
+    Reset-LgState
+    Test-Case "login: the right password (browser form) answers 303 to / with the same session cookie the launch link sets" {
+        $R = Invoke-LgLogin -Body ('password=' + [uri]::EscapeDataString($LgPassword))
+        $R.Status -eq 303 -and $R.Location -eq '/' -and $R.Cookie -eq $LgCookie -and $R.Headers['Cache-Control'] -match 'no-store'
+    }
+    Test-Case "login: a JSON client gets 200 {ok} and the cookie" {
+        $R = Invoke-LgLogin -Body (@{ password = $LgPassword } | ConvertTo-Json -Compress) -ContentType 'application/json; charset=utf-8'
+        $R.Status -eq 200 -and $R.Cookie -eq $LgCookie -and $R.Body -match '"ok":true'
+    }
+    Test-Case "login: a wrong password gets 401, no cookie, and the sign-in page again with the reason" {
+        Reset-LgState
+        $R = Invoke-LgLogin -Body 'password=Corr3ct-Horse-Batter'
+        $Empty = Invoke-LgLogin -Body 'password='
+        $None = Invoke-LgLogin -Body ''
+        $R.Status -eq 401 -and [string]::IsNullOrEmpty($R.Cookie) -and $R.Body -match 'That password is not right' -and $R.Body -match 'name="password"' -and
+            $Empty.Status -eq 401 -and [string]::IsNullOrEmpty($Empty.Cookie) -and $None.Status -eq 401 -and [string]::IsNullOrEmpty($None.Cookie)
+    }
+    Test-Case "login: after 5 wrong passwords sign-in is locked (429 + Retry-After) even for the right one; the lock doubles; success resets" {
+        Reset-LgState
+        $Codes = foreach ($I in 1..5) { (Invoke-LgLogin -Body "password=wrong-$I").Status }
+        $FirstLock = ($script:MapperLoginState.LockedUntil - [DateTime]::UtcNow).TotalSeconds
+        $Locked = Invoke-LgLogin -Body ('password=' + [uri]::EscapeDataString($LgPassword))
+        # Lockout over: one more wrong try locks again for twice as long.
+        $script:MapperLoginState.LockedUntil = [DateTime]::UtcNow.AddSeconds(-1)
+        $Sixth = Invoke-LgLogin -Body 'password=wrong-6'
+        $SecondLock = ($script:MapperLoginState.LockedUntil - [DateTime]::UtcNow).TotalSeconds
+        $script:MapperLoginState.LockedUntil = [DateTime]::UtcNow.AddSeconds(-1)
+        $Ok = Invoke-LgLogin -Body ('password=' + [uri]::EscapeDataString($LgPassword))
+        @($Codes | Where-Object { $_ -ne 401 }).Count -eq 0 -and $FirstLock -gt 25 -and $FirstLock -le 30 -and
+            $Locked.Status -eq 429 -and [string]::IsNullOrEmpty($Locked.Cookie) -and [int]$Locked.RetryAfter -gt 0 -and $Locked.Body -match 'Too many wrong passwords' -and
+            $Sixth.Status -eq 401 -and $SecondLock -gt 55 -and $SecondLock -le 60 -and
+            $Ok.Status -eq 303 -and $Ok.Cookie -eq $LgCookie -and $script:MapperLoginState.Failures -eq 0
+    }
+    Test-Case "login: the lockout is capped (15 minutes)" {
+        Reset-LgState
+        $script:MapperLoginState.Failures = 40
+        $null = Invoke-LgLogin -Body 'password=wrong'
+        $Secs = ($script:MapperLoginState.LockedUntil - [DateTime]::UtcNow).TotalSeconds
+        Reset-LgState
+        $Secs -gt 890 -and $Secs -le 900
+    }
+    Test-Case "login: a cross-origin POST (another site's form, or no Origin/Referer at all) is refused with the right password" {
+        Reset-LgState
+        $Body = 'password=' + [uri]::EscapeDataString($LgPassword)
+        $Evil = Invoke-LgLogin -Body $Body -Headers @{ Origin = 'http://evil.example' }
+        $EvilRef = Invoke-LgLogin -Body $Body -Headers @{ Referer = 'http://localhost:8787.evil.example/' }
+        $Bare = Invoke-LgLogin -Body $Body -Headers @{}
+        $Ref = Invoke-LgLogin -Body $Body -Headers @{ Referer = 'http://localhost:8787/login' }
+        $Evil.Status -eq 403 -and [string]::IsNullOrEmpty($Evil.Cookie) -and $EvilRef.Status -eq 403 -and [string]::IsNullOrEmpty($EvilRef.Cookie) -and
+            $Bare.Status -eq 403 -and [string]::IsNullOrEmpty($Bare.Cookie) -and $Ref.Status -eq 303 -and $Ref.Cookie -eq $LgCookie -and
+            $script:MapperLoginState.Failures -eq 0
+    }
+    Test-Case "login: with no password set the refusal says sign-in is off and points at the launch link" {
+        Reset-LgState
+        $Form = Invoke-LgLogin -Body 'password=anything' -Password ''
+        $Json = Invoke-LgLogin -Body '{"password":""}' -ContentType 'application/json' -Password $null
+        $Page = Get-MapperLoginPageHtml -LoginEnabled $false
+        $Form.Status -eq 403 -and [string]::IsNullOrEmpty($Form.Cookie) -and $Form.Body -match 'Password sign-in is off' -and $Form.Body -notmatch '<form' -and
+            $Json.Status -eq 403 -and $Json.Body -match '"reason":"login-off"' -and
+            $Page -match 'Password sign-in is off for this session' -and $Page -match 'psnm_launch' -and $Page -notmatch '<form'
+    }
+    Test-Case "login: -DisableApiToken is unchanged - there is no session to sign in to, so no cookie is set" {
+        $R = Invoke-LgLogin -Body ('password=' + [uri]::EscapeDataString($LgPassword)) -Token $null
+        $R.Status -eq 409 -and [string]::IsNullOrEmpty($R.Cookie)
+    }
+    Test-Case "login: the password, wrong guesses and the token never reach Mapper_Debug.log; failures are logged as WEB LOGIN FAILED from <addr>" {
+        $Text = [System.IO.File]::ReadAllText($script:DebugLogPath)
+        $Text -match 'WEB LOGIN FAILED from 127\.0\.0\.1 \(1 wrong in a row\)' -and $Text -match 'sign-in locked for 30 s' -and $Text -match 'WEB LOGIN OK from 127\.0\.0\.1' -and
+            $Text -match 'WEB LOGIN REFUSED \[cross-origin\]' -and -not $Text.Contains($LgPassword) -and -not $Text.Contains('Corr3ct-Horse-Batter') -and
+            -not $Text.Contains('wrong-1') -and -not $Text.Contains($LgToken)
+    }
+    Test-Case "login: Start-MapperWebServer puts the web password on the log scrub list, and Start-NetworkMapper passes it" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        $Web -match 'MapperLogSecrets = @\([^)]*\$WebLoginPassword\)' -and $Start -match 'WebLoginPassword\s+= \$WebLoginPassword' -and
+            $Start -match '\[securestring\]\$WebPassword' -and $Start -match 'Set a password for the web viewer \(blank = launch link only\)' -and
+            $Start -match 'IsInputRedirected'
+    }
+    Test-Case "login: the password compare hashes both sides first (fixed length) and refuses empty values" {
+        (Test-MapperPasswordEqual -Presented 'abcdefgh' -Expected 'abcdefgh') -and -not (Test-MapperPasswordEqual -Presented 'abcdefg' -Expected 'abcdefgh') -and
+            -not (Test-MapperPasswordEqual -Presented 'abcdefghi' -Expected 'abcdefgh') -and -not (Test-MapperPasswordEqual -Presented '' -Expected '') -and
+            -not (Test-MapperPasswordEqual -Presented $null -Expected 'x') -and -not (Test-MapperPasswordEqual -Presented 'x' -Expected $null) -and
+            (Get-Command Test-MapperPasswordEqual).Definition -match 'SHA256'
+    }
+    Test-Case "gate: POST /api/login passes without the token (it is how the token is earned); GET /api/login does not; its body cap is 16 KB" {
+        $NoTok = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/login' -Method POST -ContentLength 30) -Port 8787 -ApiToken $GateToken
+        $Get = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/login' -Method GET) -Port 8787 -ApiToken $GateToken
+        $Big = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/login' -Method POST -ContentLength (16KB + 1)) -Port 8787 -ApiToken $GateToken
+        $Lan = Get-MapperRequestRejection -Request (New-GateRequest -Remote '10.1.1.1' -Path '/api/login' -Method POST) -Port 8787 -ApiToken $GateToken
+        $Host2 = Get-MapperRequestRejection -Request (New-GateRequest -HostHeader 'evil.example:8787' -Path '/api/login' -Method POST) -Port 8787 -ApiToken $GateToken
+        $null -eq $NoTok -and $Get.Reason -eq 'no-token' -and $Big.Status -eq 413 -and $Lan.Reason -eq 'not-loopback' -and $Host2.Reason -eq 'bad-host'
+    }
+    Test-Case "login: a chunked body over the cap is refused while reading (InvalidDataException -> 413 in the dispatcher)" {
+        Reset-LgState
+        $Req = New-LgRequest -Body ('password=' + ('a' * (16KB + 10)))
+        $Req.ContentLength64 = -1
+        $Threw = $null
+        try { Invoke-MapperLoginAction -Request $Req -Response (New-LgResponse) -Port 8787 -ApiToken $LgToken -LoginPassword $LgPassword } catch { $Threw = $_.Exception }
+        $Threw -is [System.IO.InvalidDataException] -and $script:MapperLoginState.Failures -eq 0
+    }
+    Test-Case "login page: no-store, not frameable, no script, posts to /api/login and says which password" {
+        $Resp = New-LgResponse
+        Send-MapperLoginPage -Response $Resp -StatusCode 401 -LoginEnabled $true -Message '<b>x</b>'
+        $Html = [System.Text.Encoding]::UTF8.GetString($Resp.OutputStream.ToArray())
+        $Resp.StatusCode -eq 401 -and $Resp.Headers['Cache-Control'] -match 'no-store' -and $Resp.Headers['Pragma'] -eq 'no-cache' -and
+            $Resp.Headers['X-Frame-Options'] -eq 'DENY' -and $Resp.Headers['Content-Security-Policy'] -match "frame-ancestors 'none'" -and
+            $Resp.Headers['Content-Security-Policy'] -match "default-src 'none'" -and $Html -notmatch '<script' -and
+            $Html -match '<form method="post" action="/api/login">' -and $Html -match 'type="password"' -and
+            $Html -match 'encryption password' -and $Html -match 'web viewer password' -and $Html -match '&lt;b&gt;x&lt;/b&gt;'
+    }
+    Test-Case "dispatcher: /login and /api/login are routed after the gate, the entry page without a session gets the sign-in page" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $GateIdx = $Web.IndexOf('$Rejection = Get-MapperRequestRejection')
+        $LoginIdx = $Web.IndexOf('Invoke-MapperLoginAction -Request $Request')
+        $EntryIdx = $Web.IndexOf('Send-MapperLoginPage -Response $Response -StatusCode 401')
+        $GateIdx -gt 0 -and $LoginIdx -gt $GateIdx -and $EntryIdx -gt $GateIdx -and $Web -notmatch 'Send-MapperTokenRequiredPage'
+    }
+
+    # ---- the Logs panel ----
+    $LgSnap = Join-Path $LgTemp 'Network_Maps'
+    foreach ($D in @($LgSnap, (Join-Path $LgTemp 'RawDumps'), (Join-Path $LgSnap 'RawDumps'), (Join-Path $LgTemp 'ChangeLog'), (Join-Path $LgTemp 'AgentDumps'), (Join-Path $LgTemp 'AnonymizedLogs'))) {
+        New-Item -ItemType Directory -Path $D -Force | Out-Null
+    }
+    $LgRaw = "sw-lab-7> show lldp neighbors`nge-0/0/1  10.44.5.6  aa:bb:cc:11:22:33  core-sw-9`nARP 10.44.5.77 at 00-1A-2B-3C-4D-5E on vlan 20`nserver 172.20.9.14 mac 0011.2233.4455`n"
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'RawDumps\Raw_10.44.5.6.txt'), $LgRaw)
+    [System.IO.File]::WriteAllText((Join-Path $LgSnap 'ScanNetwork_Debug.log'), "[2026-12-01 10:00:00] crawl 10.44.5.6 ok`n")
+    [System.IO.File]::WriteAllText((Join-Path $LgSnap 'RawDumps\RawErr_10.44.5.7.txt'), "ssh: connect to host 10.44.5.7 port 22: timed out`n")
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'ChangeLog\changes.jsonl'), '{"device":"10.44.5.6"}' + "`n")
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'AgentDumps\diag_20261201.json'), '{"x":"10.44.5.6"}')
+    # Not logs, or not ours to hand out:
+    [System.IO.File]::WriteAllText((Join-Path $LgSnap 'NetworkMap_2026-12-01_000000.json'), '{"Topology":[]}')
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'Configuration.json'), '{"credentials":{"password":"x"}}')
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'AnonymizedLogs\anon_1.txt'), 'x')
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'AgentDumps\map_20261201.json'), '{}')
+    [System.IO.File]::WriteAllText((Join-Path $LgTemp 'RawDumps\Raw_10.44.5.6.anon.txt'), 'x')
+    [System.IO.File]::WriteAllBytes((Join-Path $LgTemp 'RawDumps\blob.bin'), [byte[]](1, 2, 3))
+    [System.IO.File]::WriteAllText((Join-Path ([System.IO.Path]::GetTempPath()) 'pnm_outside.log'), 'secret 10.9.9.9')
+    $script:MapperConsoleSnapshotDir = $LgSnap
+    $script:MapperChangeLogDir = Join-Path $LgTemp 'ChangeLog'
+    $script:MapperConsoleDumpDir = Join-Path $LgTemp 'AgentDumps'
+
+    $LgListResp = New-LgResponse
+    Invoke-GetLogsAction -Response $LgListResp
+    $LgListText = [System.Text.Encoding]::UTF8.GetString($LgListResp.OutputStream.ToArray())
+    $LgList = ($LgListText | ConvertFrom-Json).logs
+    Test-Case "logs: /api/logs lists exactly the mapper's logs (debug, crawl, raw dumps, change log, diag dumps) and nothing else" {
+        $Names = @($LgList | ForEach-Object { $_.name } | Sort-Object)
+        $Want = @('AgentDumps/diag_20261201.json', 'ChangeLog/changes.jsonl', 'Mapper_Debug.log', 'Network_Maps/RawDumps/RawErr_10.44.5.7.txt',
+            'Network_Maps/ScanNetwork_Debug.log', 'RawDumps/Raw_10.44.5.6.txt') | Sort-Object
+        $Raw = @($LgList | Where-Object { $_.name -eq 'RawDumps/Raw_10.44.5.6.txt' })[0]
+        $LgListResp.StatusCode -eq 200 -and (($Names -join '|') -eq ($Want -join '|')) -and
+            $Raw.kind -eq 'raw-dump' -and $Raw.size -eq $LgRaw.Length -and $LgListText -match '"modified":"\d{4}-\d{2}-\d{2}T[0-9:.]+Z"' -and $Raw.tooLarge -eq $false -and
+            @($LgList | Where-Object { $_.name -eq 'Network_Maps/ScanNetwork_Debug.log' })[0].kind -eq 'scan-debug'
+    }
+    Test-Case "logs: traversal, absolute, case-changed and unlisted names are refused (404) and nothing is converted" {
+        $Bad = @('../pnm_outside.log', '..\pnm_outside.log', 'RawDumps/../Configuration.json', 'Network_Maps/../Mapper_Debug.log', 'mapper_debug.log',
+            (Join-Path ([System.IO.Path]::GetTempPath()) 'pnm_outside.log'), '/etc/passwd', 'C:\Windows\win.ini', 'Configuration.json',
+            'Network_Maps/NetworkMap_2026-12-01_000000.json', 'AgentDumps/map_20261201.json', 'RawDumps/blob.bin', 'Raw_10.44.5.6.txt', 'RawDumps/Raw_10.44.5.6.txt ')
+        $Codes = foreach ($N in $Bad) { $R = New-LgResponse; Invoke-GetAnonymizedLogAction -Response $R -Name $N; $R.StatusCode }
+        $Empty = New-LgResponse; Invoke-GetAnonymizedLogAction -Response $Empty -Name ''
+        @($Codes | Where-Object { $_ -ne 404 }).Count -eq 0 -and $Empty.StatusCode -eq 400 -and
+            @(Get-ChildItem -LiteralPath (Join-Path $LgTemp 'AnonymizedLogs') -Filter 'map_*').Count -eq 0
+    }
+    $LgDl = New-LgResponse
+    Invoke-GetAnonymizedLogAction -Response $LgDl -Name 'RawDumps/Raw_10.44.5.6.txt'
+    $LgDlText = [System.Text.Encoding]::UTF8.GetString($LgDl.OutputStream.ToArray())
+    Test-Case "logs: the anonymized download of a planted raw dump has no real IP or MAC left, keeps its shape, and is an _anonymized attachment" {
+        $Disp = [string]$LgDl.Headers['Content-Disposition']
+        $Real = @('10.44.5.6', '10.44.5.77', '172.20.9.14', 'aa:bb:cc:11:22:33', '00-1A-2B-3C-4D-5E', '0011.2233.4455', '11:22:33', '3C-4D-5E', '2233.4455')
+        $Left = @($Real | Where-Object { $LgDlText.IndexOf($_, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $Disp.Contains($_) })
+        $LgDl.StatusCode -eq 200 -and $Left.Count -eq 0 -and $Disp -match '^attachment; filename="Raw_[0-9.]+_anonymized\.txt"$' -and
+            $LgDlText -match 'show lldp neighbors' -and $LgDlText -match 'ge-0/0/1' -and $LgDlText -match '198\.18\.' -and
+            $LgDl.Headers['Cache-Control'] -match 'no-store' -and $LgDl.ContentType -match '^text/plain' -and
+            $LgDl.Headers['X-PSNM-Anon-Map'] -match '^AnonymizedLogs/map_' -and
+            [System.IO.File]::ReadAllText((Join-Path $LgTemp 'RawDumps\Raw_10.44.5.6.txt')) -eq $LgRaw
+    }
+    Test-Case "logs: the pseudonym map stays on disk under AnonymizedLogs (never in the list), and no temp copy is left behind" {
+        $Maps = @(Get-ChildItem -LiteralPath (Join-Path $LgTemp 'AnonymizedLogs') -Filter 'map_*.json')
+        $R = New-LgResponse; Invoke-GetLogsAction -Response $R
+        $Text = [System.Text.Encoding]::UTF8.GetString($R.OutputStream.ToArray())
+        $Maps.Count -ge 1 -and $Text -notmatch 'AnonymizedLogs' -and $Text -notmatch 'map_' -and
+            @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'psnm_anon_*' -ErrorAction SilentlyContinue).Count -eq 0
+    }
+    Test-Case "logs: a log over the size cap is listed as tooLarge and refused with 413 and the console hint" {
+        $Saved = $script:MaxAnonymizeLogBytes
+        try {
+            $script:MaxAnonymizeLogBytes = 10
+            $L = New-LgResponse; Invoke-GetLogsAction -Response $L
+            $Big = @(([System.Text.Encoding]::UTF8.GetString($L.OutputStream.ToArray()) | ConvertFrom-Json).logs | Where-Object { $_.name -eq 'RawDumps/Raw_10.44.5.6.txt' })[0]
+            $R = New-LgResponse; Invoke-GetAnonymizedLogAction -Response $R -Name 'RawDumps/Raw_10.44.5.6.txt'
+            $Big.tooLarge -eq $true -and $R.StatusCode -eq 413 -and [System.Text.Encoding]::UTF8.GetString($R.OutputStream.ToArray()) -match 'anonymize RawDumps/Raw_10\.44\.5\.6\.txt'
+        } finally { $script:MaxAnonymizeLogBytes = $Saved }
+    }
+    Test-Case "logs: both routes sit behind the gate and the same-origin check like every /api route" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Web -match '\$Request\.Url\.AbsolutePath -eq "/api/logs"\) \{\s*if \(-not \(Test-SameOriginRequest' -and
+            $Web -match '\$Request\.Url\.AbsolutePath -eq "/api/logs/anonymized"\) \{\s*if \(-not \(Test-SameOriginRequest' -and
+            (Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/logs') -Port 8787 -ApiToken $GateToken).Reason -eq 'no-token' -and
+            (Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/logs/anonymized') -Port 8787 -ApiToken $GateToken).Reason -eq 'no-token'
+    }
+    Test-Case "console: 'anonymize ScanNetwork_Debug.log' names an existing log; a bare name joins -Path; help shows it" {
+        $P = ConvertFrom-AgentConsoleLine -Line 'anonymize ScanNetwork_Debug.log'
+        $P2 = ConvertFrom-AgentConsoleLine -Line 'anonymize Mapper_Debug.log -Path RawDumps -DropOui'
+        $Notes = [System.Collections.Generic.List[string]]::new()
+        $In = Get-LogAnonInputFiles -Path @('ScanNetwork_Debug.log', 'Raw_10.44.5.6.txt', 'ChangeLog/changes.jsonl', 'no-such.log') -ProjectRoot $LgTemp -SnapshotDir $LgSnap -Notes $Notes
+        $Paths = @($In | ForEach-Object { $_.Path })
+        -not $P.Error -and $P.Command -eq 'anonymize' -and @($P.Parameters.Path) -join '|' -eq 'ScanNetwork_Debug.log' -and
+            -not $P2.Error -and (@($P2.Parameters.Path) -join '|') -eq 'Mapper_Debug.log|RawDumps' -and $P2.Parameters.DropOui -and
+            $Paths.Count -eq 3 -and $Paths[0] -eq (Join-Path $LgSnap 'ScanNetwork_Debug.log') -and $Paths[1] -eq (Join-Path $LgTemp 'RawDumps\Raw_10.44.5.6.txt') -and
+            ($Notes -join '|') -match 'Not found: no-such\.log' -and (Get-AgentConsoleHelp -Topic 'anonymize') -match 'anonymize ScanNetwork_Debug\.log' -and
+            (Get-AgentConsoleHelp) -match 'anonymize <log name>'
+    }
+    Test-Case "console: a log name two places share is refused with both names, not guessed" {
+        [System.IO.File]::WriteAllText((Join-Path $LgSnap 'RawDumps\Raw_10.44.5.6.txt'), 'x')
+        $Notes = [System.Collections.Generic.List[string]]::new()
+        $In = Get-LogAnonInputFiles -Path @('Raw_10.44.5.6.txt') -ProjectRoot $LgTemp -SnapshotDir $LgSnap -Notes $Notes
+        Remove-Item -LiteralPath (Join-Path $LgSnap 'RawDumps\Raw_10.44.5.6.txt') -Force
+        $In.Count -eq 0 -and ($Notes -join '|') -match 'matches more than one log' -and ($Notes -join '|') -match 'Network_Maps/RawDumps/Raw_10\.44\.5\.6\.txt'
+    }
+} finally {
+    $script:DebugLogPath = $LgSaved.DebugLogPath; $script:MapperConsoleSnapshotDir = $LgSaved.SnapshotDir; $script:MapperChangeLogDir = $LgSaved.ChangeLogDir
+    $script:MapperConsoleDumpDir = $LgSaved.DumpDir; $script:MapperLogSecrets = $LgSaved.Secrets; $script:MapperLoginState = $LgSaved.LoginState
+    Remove-Item -LiteralPath $LgTemp -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path ([System.IO.Path]::GetTempPath()) 'pnm_outside.log') -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan

@@ -2,7 +2,8 @@
 # switch credentials and hands the browser the session's encryption password, so every request
 # passes Get-MapperRequestRejection first: loopback peer only (on Windows http.sys listens on every
 # interface whatever the "localhost" prefix says), a localhost Host header, a per-launch session
-# token on every /api/* call, and a request-body cap. Dot-source it, then Start-MapperWebServer.
+# token on every /api/* call, and a request-body cap. A browser without the token signs in at /login
+# with the startup password (Invoke-MapperLoginAction). Dot-source it, then Start-MapperWebServer.
 
 . (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
@@ -203,6 +204,12 @@ function Get-MapperSessionCookieName {
     return "psnm_session_$Port"
 }
 
+# The session cookie, identical whether the launch link or the password sign-in set it.
+function Get-MapperSessionCookieHeader {
+    param([int]$Port, [string]$ApiToken)
+    return "$(Get-MapperSessionCookieName -Port $Port)=$ApiToken; Path=/; HttpOnly; SameSite=Strict"
+}
+
 # Length-independent compare, so the time taken does not reveal how much of a guess was right.
 function Test-MapperTokenEqual {
     param([AllowNull()][string]$Presented, [AllowNull()][string]$Expected)
@@ -277,10 +284,13 @@ function Get-MapperRequestRejection {
     }
     $Path = [string]$Request.Url.AbsolutePath
     if ($Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) {
-        if ($ApiToken -and -not (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $ApiToken)) {
-            return @{ Status = 403; Error = 'Session token missing or stale. The token changes every time the mapper starts: reopen the viewer from the link printed in the PowerShell window.'; Reason = 'no-token' }
+        # The sign-in POST is how a browser without the launch link GETS the token, so it is the one
+        # /api/ route that runs without it (Invoke-MapperLoginAction does its own checks).
+        $IsLogin = ($Path -eq $script:MapperLoginApiPath -and $Request.HttpMethod -eq 'POST')
+        if ($ApiToken -and -not $IsLogin -and -not (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $ApiToken)) {
+            return @{ Status = 403; Error = 'Session token missing or stale. The token changes every time the mapper starts: sign in again at /login, or reopen the viewer from the link printed in the PowerShell window.'; Reason = 'no-token' }
         }
-        $Cap = $(if ($Path -eq '/api/save-config') { $script:MaxSaveConfigBodyBytes } else { $script:MaxRequestBodyBytes })
+        $Cap = $(if ($Path -eq '/api/save-config') { $script:MaxSaveConfigBodyBytes } elseif ($IsLogin) { $script:MaxLoginBodyBytes } else { $script:MaxRequestBodyBytes })
         if ($Request.ContentLength64 -gt $Cap) {
             return @{ Status = 413; Error = "Request body too large ($($Request.ContentLength64) bytes; the limit is $Cap)."; Reason = 'too-large' }
         }
@@ -299,7 +309,7 @@ function Invoke-MapperLaunchRedirect {
     $Path = [string]$Request.Url.AbsolutePath
     if ($Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) { return $false }
     if (-not (Test-MapperTokenEqual -Presented $Presented -Expected $ApiToken)) { return $false }
-    $Response.Headers.Add('Set-Cookie', "$(Get-MapperSessionCookieName -Port $Port)=$ApiToken; Path=/; HttpOnly; SameSite=Strict")
+    $Response.Headers.Add('Set-Cookie', (Get-MapperSessionCookieHeader -Port $Port -ApiToken $ApiToken))
     $Response.Headers.Add('Cache-Control', 'no-store')
     # Always "/": echoing the request path would make "//other.host" an open redirect.
     $Response.Headers.Add('Location', '/')
@@ -313,19 +323,167 @@ function Test-MapperEntryPagePath {
     return ($AbsolutePath -eq '/' -or $AbsolutePath -eq '/index.html' -or $AbsolutePath -eq '/Network_Visualizer.html')
 }
 
-# The viewer page opened without this launch's cookie (a bookmark, a tab left from an earlier run, a
-# typed URL): every API call would fail with a bare "HTTP 403", so say what to do instead.
-function Send-MapperTokenRequiredPage {
-    param($Response)
-    $Html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>PS_NetworkMapper - open the launch link</title></head>' +
-        '<body style="font-family:sans-serif;max-width:40em;margin:3em auto;line-height:1.5">' +
-        '<h1>Open the viewer from the PowerShell window</h1>' +
-        '<p>This page was opened without the session link. For safety the mapper makes a new link every time it starts, ' +
-        'and only that link unlocks the viewer.</p>' +
-        '<p>Copy the <code>http://localhost:...?psnm_launch=...</code> address printed in the PowerShell window that is ' +
-        'running Start-NetworkMapper.ps1 and open it in this browser.</p></body></html>'
-    $Response.Headers.Add('Cache-Control', 'no-store')
-    Send-WebResponse -Response $Response -StatusCode 403 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Html)) -ContentType 'text/html; charset=utf-8'
+# ------------------------------------------------------------------------------------------------
+# Password sign-in. A browser without this launch's cookie (a bookmark, a tab from an earlier run, a
+# second browser) gets a small sign-in page instead of the viewer. The right password earns the same
+# session cookie the launch link sets. The password is the one typed at startup - the encryption
+# password that unlocked Configuration.json.enc, or the web viewer password (-WebPassword, or the
+# prompt under -NoEncryption). None set: the page says sign-in is off and points at the launch link.
+#   - compared in constant time (both sides hashed to a fixed length first);
+#   - never logged, and on the MapperLogSecrets scrub list;
+#   - $script:MapperLoginMaxFailures wrong passwords in a row lock sign-in for a lockout that doubles
+#     with every further failure (capped); each failure is logged as "WEB LOGIN FAILED from <addr>";
+#   - POST only, same-origin (Origin/Referer must be this server), body capped at MaxLoginBodyBytes,
+#     and behind the loopback and Host checks like every request;
+#   - the page is no-store, cannot be framed, and runs no script.
+# ------------------------------------------------------------------------------------------------
+$script:MapperLoginPagePath = '/login'
+$script:MapperLoginApiPath = '/api/login'
+$script:MaxLoginBodyBytes = 16KB
+$script:MapperLoginMaxFailures = 5
+$script:MapperLoginLockoutBaseSeconds = 30
+$script:MapperLoginLockoutMaxSeconds = 900
+$script:MapperLoginState = @{ Failures = 0; LockedUntil = [DateTime]::MinValue }
+
+# Hashing first makes the compare fixed-length, so neither the time taken nor an early exit says how
+# long the password is or how much of a guess was right.
+function Test-MapperPasswordEqual {
+    param([AllowNull()][string]$Presented, [AllowNull()][string]$Expected)
+    if ([string]::IsNullOrEmpty($Expected)) { return $false }
+    if ($null -eq $Presented) { $Presented = '' }
+    $Sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $A = $Sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Presented))
+        $B = $Sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Expected))
+    } finally { $Sha.Dispose() }
+    $Diff = 0
+    for ($i = 0; $i -lt $B.Length; $i++) { $Diff = $Diff -bor ($A[$i] -bxor $B[$i]) }
+    return ($Diff -eq 0 -and -not [string]::IsNullOrEmpty($Presented))
+}
+
+function Get-MapperRequestPeerText {
+    param($Request)
+    $Peer = '?'
+    try { $Peer = [string]$Request.RemoteEndPoint.Address } catch {}
+    return (ConvertTo-SafeLogField -Text $Peer -MaxLength 100)
+}
+
+# The sign-in page. -LoginEnabled: a password is set for this session, so the form is shown.
+function Get-MapperLoginPageHtml {
+    param([bool]$LoginEnabled, [string]$Message)
+    $Note = ''
+    if ($Message) { $Note = '<p class="msg" role="alert">' + [System.Net.WebUtility]::HtmlEncode($Message) + '</p>' }
+    $Head = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+        '<meta name="robots" content="noindex"><title>PS_NetworkMapper - sign in</title><style>' +
+        'body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f3f5f8;color:#1d2430;margin:0}' +
+        '.card{max-width:26em;margin:4em auto;background:#fff;border:1px solid #d5dbe3;border-radius:10px;padding:1.6em 1.8em;box-shadow:0 2px 10px rgba(0,0,0,.06);line-height:1.5}' +
+        'h1{font-size:1.3em;margin:0 0 .6em}label{display:block;font-weight:600;margin:1em 0 .3em}' +
+        'input[type=password]{width:100%;box-sizing:border-box;padding:.55em .7em;font-size:1em;border:1px solid #b8c2cf;border-radius:6px}' +
+        'button{margin-top:1em;width:100%;padding:.6em;font-size:1em;font-weight:600;color:#fff;background:#1f6feb;border:0;border-radius:6px;cursor:pointer}' +
+        '.msg{background:#fdecec;border:1px solid #f3b4b4;color:#8a1c1c;border-radius:6px;padding:.5em .7em}' +
+        '.hint{color:#5a6576;font-size:.9em}code{background:#eef1f5;padding:0 .25em;border-radius:3px}</style></head><body><main class="card">'
+    if ($LoginEnabled) {
+        $Body = '<h1>Sign in to the network viewer</h1>' + $Note +
+            '<p>Type the password you entered when the mapper started: the encryption password that unlocks its saved settings, or the web viewer password if you set one.</p>' +
+            '<form method="post" action="' + $script:MapperLoginApiPath + '">' +
+            '<label for="password">Password</label>' +
+            '<input type="password" id="password" name="password" autocomplete="current-password" autofocus required>' +
+            '<button type="submit">Sign in</button></form>' +
+            '<p class="hint">Or open the <code>http://localhost:...?psnm_launch=...</code> link printed in the PowerShell window running Start-NetworkMapper.ps1; it signs you in without a password.</p>'
+    } else {
+        $Body = '<h1>Open the viewer from the PowerShell window</h1>' + $Note +
+            '<p>Password sign-in is off for this session: no password was set when the mapper started.</p>' +
+            '<p>Copy the <code>http://localhost:...?psnm_launch=...</code> link printed in the PowerShell window running Start-NetworkMapper.ps1 and open it in this browser. ' +
+            'The link changes every time the mapper starts.</p>' +
+            '<p class="hint">To sign in with a password next time, start the mapper with encryption on (its password then works here), or set a web viewer password when it asks at startup (or with -WebPassword).</p>'
+    }
+    return $Head + $Body + '</main></body></html>'
+}
+
+function Send-MapperLoginPage {
+    param($Response, [int]$StatusCode = 200, [bool]$LoginEnabled, [string]$Message)
+    $Html = Get-MapperLoginPageHtml -LoginEnabled $LoginEnabled -Message $Message
+    # Never cached (the page is per-launch state) and never framed (no clickjacking of the form).
+    $Response.Headers.Add('Cache-Control', 'no-store, max-age=0')
+    $Response.Headers.Add('Pragma', 'no-cache')
+    $Response.Headers.Add('X-Frame-Options', 'DENY')
+    $Response.Headers.Add('X-Content-Type-Options', 'nosniff')
+    $Response.Headers.Add('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    Send-WebResponse -Response $Response -StatusCode $StatusCode -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Html)) -ContentType 'text/html; charset=utf-8'
+}
+
+# POST /api/login. A browser form (application/x-www-form-urlencoded, password=...) gets a 303 to the
+# viewer with the cookie, or the page again with the reason; a JSON client ({"password":"..."}) gets
+# JSON. -LoginPassword empty: sign-in is off. Never logs or echoes the presented password.
+function Invoke-MapperLoginAction {
+    param($Request, $Response, [int]$Port, [AllowNull()][string]$ApiToken, [AllowNull()][string]$LoginPassword)
+    $ContentType = ''
+    try { $ContentType = [string]$Request.ContentType } catch {}
+    $IsJson = $ContentType -match '^\s*application/json'
+    $Peer = Get-MapperRequestPeerText -Request $Request
+    $Enabled = -not [string]::IsNullOrEmpty($LoginPassword)
+    $Fail = {
+        param([int]$Status, [string]$Text, [string]$Reason)
+        if ($IsJson) { $Response.Headers.Add('Cache-Control', 'no-store'); Send-WebJson -Response $Response -StatusCode $Status -Object @{ error = $Text; reason = $Reason } }
+        else { Send-MapperLoginPage -Response $Response -StatusCode $Status -LoginEnabled $Enabled -Message $Text }
+    }
+    if ([string]::IsNullOrEmpty($ApiToken)) {
+        & $Fail 409 "Sign-in is not needed: this server was started with -DisableApiToken, so the viewer opens without a session. Open http://localhost:$Port/" 'token-off'
+        return
+    }
+    if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
+        Write-MapperDebugLog "WEB LOGIN REFUSED [cross-origin] from $Peer"
+        & $Fail 403 $script:MapperCrossOriginError 'cross-origin'
+        return
+    }
+    if (-not $Enabled) {
+        & $Fail 403 'Password sign-in is off for this session (no password was set when the mapper started). Open the viewer with the link printed in the PowerShell window running Start-NetworkMapper.ps1.' 'login-off'
+        return
+    }
+    $Now = [DateTime]::UtcNow
+    if ($Now -lt $script:MapperLoginState.LockedUntil) {
+        $Wait = [int][math]::Ceiling(($script:MapperLoginState.LockedUntil - $Now).TotalSeconds)
+        $Response.Headers.Add('Retry-After', "$Wait")
+        Write-MapperDebugLog "WEB LOGIN REFUSED [locked] from $Peer ($Wait s of the lockout left)"
+        & $Fail 429 "Too many wrong passwords. Sign-in is paused for $Wait more second(s); try again after that, or use the link printed in the PowerShell window." 'locked'
+        return
+    }
+    $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxLoginBodyBytes
+    $Presented = $null
+    if ($IsJson) {
+        try { $Parsed = $Body | ConvertFrom-Json; if ($Parsed.password -is [string]) { $Presented = $Parsed.password } } catch {}
+    } else {
+        $Presented = Get-QueryParam -Query $Body -Name 'password'
+    }
+    $Body = $null
+    if (Test-MapperPasswordEqual -Presented $Presented -Expected $LoginPassword) {
+        $script:MapperLoginState.Failures = 0
+        $script:MapperLoginState.LockedUntil = [DateTime]::MinValue
+        Write-MapperDebugLog "WEB LOGIN OK from $Peer"
+        $Response.Headers.Add('Set-Cookie', (Get-MapperSessionCookieHeader -Port $Port -ApiToken $ApiToken))
+        $Response.Headers.Add('Cache-Control', 'no-store')
+        if ($IsJson) {
+            Send-WebJson -Response $Response -StatusCode 200 -Object @{ ok = $true }
+        } else {
+            # 303: the browser follows with a GET. Always "/", never a request-supplied target.
+            $Response.Headers.Add('Location', '/')
+            Send-WebResponse -Response $Response -StatusCode 303 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Signed in'))
+        }
+        return
+    }
+    $script:MapperLoginState.Failures++
+    $N = $script:MapperLoginState.Failures
+    $LockText = ''
+    if ($N -ge $script:MapperLoginMaxFailures) {
+        $Exp = [math]::Min($N - $script:MapperLoginMaxFailures, 10)
+        $Seconds = [math]::Min($script:MapperLoginLockoutBaseSeconds * [math]::Pow(2, $Exp), $script:MapperLoginLockoutMaxSeconds)
+        $script:MapperLoginState.LockedUntil = [DateTime]::UtcNow.AddSeconds($Seconds)
+        $LockText = "; sign-in locked for $Seconds s"
+    }
+    Write-MapperDebugLog "WEB LOGIN FAILED from $Peer ($N wrong in a row$LockText)"
+    $Msg = 'That password is not right. Use the password typed when the mapper started.'
+    if ($LockText) { $Msg = "That password is not right. After $N wrong tries sign-in is paused for a while; wait, then try again, or use the link printed in the PowerShell window." }
+    & $Fail 401 $Msg 'bad-password'
 }
 
 # Rejections are logged, but at most once a minute per reason: a LAN scanner hitting the port must
@@ -976,6 +1134,109 @@ function Invoke-GetSessionPasswordAction {
     Send-WebJson -Response $Response -StatusCode 200 -Object @{ password = [string]$EncryptionPassword }
 }
 
+# ------------------------------------------------------------------------------------------------
+# The viewer's Logs panel: the logs this mapper wrote (Get-MapperLogCatalog, lib\LogAnonymizer.ps1)
+# and an anonymized copy of one, made by the same engine as the console's `anonymize`. A file is
+# named only by its catalog name and must match a listed entry exactly: no path is ever built from
+# the request, so "..\", absolute paths and anything outside the fixed log places are 404.
+# ------------------------------------------------------------------------------------------------
+# The anonymizer holds the whole file (several copies) in memory and runs on the accept loop.
+$script:MaxAnonymizeLogBytes = 64MB
+
+function Get-MapperServerLogCatalog {
+    if (-not (Get-Command -Name Get-MapperLogCatalog -ErrorAction SilentlyContinue)) {
+        throw 'the log anonymizer (lib\LogAnonymizer.ps1) did not load - see the warning printed at startup'
+    }
+    $Root = $null
+    if ($script:DebugLogPath) { $Root = Split-Path -Parent $script:DebugLogPath }
+    elseif ($script:MapperConsoleSnapshotDir) { $Root = Split-Path -Parent $script:MapperConsoleSnapshotDir }
+    if (-not $Root) { throw 'the server does not know where its logs are (no debug log path or snapshot folder)' }
+    return (Get-MapperLogCatalog -ProjectRoot $Root -DebugLogPath $script:DebugLogPath -SnapshotDir $script:MapperConsoleSnapshotDir -ChangeLogDir $script:MapperChangeLogDir -DumpDir $script:MapperConsoleDumpDir)
+}
+
+function Invoke-GetLogsAction {
+    param($Response)
+    try {
+        $Catalog = Get-MapperServerLogCatalog
+        $List = @(foreach ($E in $Catalog) {
+            @{ name = $E.Name; size = $E.Size; modified = $E.Modified.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture); kind = $E.Kind; tooLarge = ($E.Size -gt $script:MaxAnonymizeLogBytes) }
+        })
+        $Response.Headers.Add('Cache-Control', 'no-store')
+        Send-WebJson -Response $Response -StatusCode 200 -Object @{ logs = $List; maxBytes = $script:MaxAnonymizeLogBytes }
+    } catch {
+        if ($script:WebResponseStarted) { Write-MapperDebugLog "GET-LOGS ABORTED Client disconnected mid-response: $_"; return }
+        Write-MapperDebugLog "GET-LOGS ERROR $_"
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not list the logs: $_" }
+    }
+}
+
+# The download name: the anonymized file name (Raw_10.1.2.3.txt was renamed by the anonymizer too)
+# plus "_anonymized", reduced to characters that are safe in a header and on every file system.
+function Get-MapperAnonymizedDownloadName {
+    param([string]$EntryName)
+    $Leaf = [System.IO.Path]::GetFileName(($EntryName -replace '\\', '/').Split('/')[-1])
+    $Ext = [System.IO.Path]::GetExtension($Leaf)
+    $Base = $Leaf.Substring(0, $Leaf.Length - $Ext.Length)
+    $Name = ($Base -replace '[^A-Za-z0-9._-]', '_') + '_anonymized' + ($Ext -replace '[^A-Za-z0-9.]', '')
+    if (-not $Ext) { $Name += '.txt' }
+    return $Name
+}
+
+function Invoke-GetAnonymizedLogAction {
+    param($Response, [AllowNull()][string]$Name)
+    if ([string]::IsNullOrEmpty($Name) -or $Name.Length -gt 400) {
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = 'Say which log to anonymize: ?name=<a name from the Logs list>.' }
+        return
+    }
+    $Temp = $null
+    try {
+        $Entry = $null
+        foreach ($E in (Get-MapperServerLogCatalog)) { if ($E.Name -ceq $Name) { $Entry = $E; break } }
+        $SafeName = ConvertTo-SafeLogField -Text $Name -MaxLength 200
+        if (-not $Entry) {
+            Write-MapperDebugLog "LOG ANONYMIZE REFUSED [not in the list] name=$SafeName"
+            Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "There is no log named '$Name' in the list. Reload the Logs list and pick one from it." }
+            return
+        }
+        $Size = (Get-Item -LiteralPath $Entry.FullPath).Length
+        if ($Size -gt $script:MaxAnonymizeLogBytes) {
+            Send-WebJson -Response $Response -StatusCode 413 -Object @{ error = "$Name is $([math]::Round($Size / 1MB)) MB, over the $([math]::Round($script:MaxAnonymizeLogBytes / 1MB)) MB the viewer converts. Use the console instead: anonymize $Name" }
+            return
+        }
+        $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("psnm_anon_" + [guid]::NewGuid().ToString('N'))
+        $Session = Get-MapperConsoleSession
+        $Session.NoPrompt = $true
+        Write-MapperDebugLog "LOG ANONYMIZE [$SafeName] started from the viewer"
+        # The engine's progress lines are for the console command; here they would break into the prompt.
+        $Res = Invoke-LogAnonymizerConsoleCommand -Parameters @{ Path = @($Entry.FullPath); OutFile = $Temp } -Session $Session 6>$null 3>$null
+        if (-not $Res.Ok) {
+            $Status = 500
+            if ($Res.Leaks -and $Res.Leaks.Total -gt 0) { $Status = 409 }
+            Write-MapperDebugLog "LOG ANONYMIZE FAILED [$SafeName] $($Res.Error)"
+            Send-WebJson -Response $Response -StatusCode $Status -Object @{ error = "No anonymized copy of $Name was made: $($Res.Error)" }
+            return
+        }
+        $EntryName = @($Res.Files)[0]
+        $OutPath = Join-Path $Temp ($EntryName -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+        $Bytes = [System.IO.File]::ReadAllBytes($OutPath)
+        $DownloadName = Get-MapperAnonymizedDownloadName -EntryName $EntryName
+        $MapLeaf = [System.IO.Path]::GetFileName([string]$Res.MapPath)
+        Write-MapperDebugLog "LOG ANONYMIZED [$SafeName] -> $DownloadName ($($Bytes.Length) bytes; pseudonym map AnonymizedLogs\$MapLeaf)"
+        Write-Host "`n[Logs] Anonymized copy of $Name sent to the viewer. Its pseudonym map (keep it, never share it): $($Res.MapPath)" -ForegroundColor DarkGray
+        $Response.Headers.Add('Content-Disposition', "attachment; filename=`"$DownloadName`"")
+        $Response.Headers.Add('Cache-Control', 'no-store')
+        $Response.Headers.Add('X-Content-Type-Options', 'nosniff')
+        $Response.Headers.Add('X-PSNM-Anon-Map', "AnonymizedLogs/$MapLeaf")
+        Send-WebResponse -Response $Response -StatusCode 200 -Bytes $Bytes -ContentType 'text/plain; charset=utf-8'
+    } catch {
+        if ($script:WebResponseStarted) { Write-MapperDebugLog "LOG ANONYMIZE ABORTED Client disconnected mid-response: $_"; return }
+        Write-MapperDebugLog "LOG ANONYMIZE ERROR $_"
+        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not anonymize $($Name): $_" }
+    } finally {
+        if ($Temp -and (Test-Path -LiteralPath $Temp)) { Remove-Item -LiteralPath $Temp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 # Backs the startup autoload. Mirrors forceLoadFolder's filter - a mid-crawl *.tmp must not load.
 function Invoke-GetSnapshotsAction {
     param($Response, [string]$SnapshotDir)
@@ -1572,14 +1833,20 @@ function Start-MapperWebServer {
         [switch]$NoBrowser,
         # Turns the per-launch session token off (loopback, Host and body-size checks stay on). An
         # escape hatch only: without the token any local account can call /api/session-password.
-        [switch]$DisableApiToken
+        [switch]$DisableApiToken,
+        # The password the sign-in page (/login) accepts; empty turns password sign-in off (the
+        # launch link still works). Start-NetworkMapper.ps1 passes the encryption password, or the
+        # web viewer password under -NoEncryption.
+        [AllowNull()][AllowEmptyString()][string]$WebLoginPassword
     )
 
     # Must precede anything that can fail: Write-MapperDebugLog is a no-op until this is set.
     $script:DebugLogPath = $DebugLogPath
     $script:MapperApiToken = $(if ($DisableApiToken) { $null } else { New-MapperApiToken })
     # The token is a credential too: scrub it should it ever reach a log line.
-    $script:MapperLogSecrets = @($JunosPassword, $EncryptionPassword, $SnapshotPassword, $script:MapperApiToken) | Where-Object { $_ }
+    $script:MapperWebLoginPassword = $WebLoginPassword
+    $script:MapperLoginState = @{ Failures = 0; LockedUntil = [DateTime]::MinValue }
+    $script:MapperLogSecrets = @($JunosPassword, $EncryptionPassword, $SnapshotPassword, $script:MapperApiToken, $WebLoginPassword) | Where-Object { $_ }
     $script:JunosUsername = $JunosUsername
 
     $Listener = [System.Net.HttpListener]::new()
@@ -1641,6 +1908,11 @@ function Start-MapperWebServer {
     if ($script:MapperApiToken) {
         Write-Host "Open the viewer with this link (it changes every time the mapper starts; use it again to reconnect a browser tab):" -ForegroundColor Cyan
         Write-Host "  $LaunchUrl" -ForegroundColor White
+        if ($WebLoginPassword) {
+            Write-Host "Another browser or a stale tab can sign in at $($Prefix.TrimEnd('/'))$($script:MapperLoginPagePath) with the password typed at startup." -ForegroundColor DarkGray
+        } else {
+            Write-Host "Password sign-in is off (no password set this session): only the link above opens the viewer." -ForegroundColor DarkGray
+        }
     } else {
         Write-MapperDebugLog "API TOKEN DISABLED (-DisableApiToken): any local account can call the API"
         Write-Warning "-DisableApiToken is set: the session token is off, so any program or user on this computer can call the viewer's API (including the one that hands out the encryption password)."
@@ -1735,9 +2007,38 @@ function Start-MapperWebServer {
                     Send-WebJson -Response $Response -StatusCode $Rejection.Status -Object @{ error = $Rejection.Error; reason = $Rejection.Error }
                 } elseif (Invoke-MapperLaunchRedirect -Request $Request -Response $Response -Port $Port -ApiToken $script:MapperApiToken) {
                     # Answered: session cookie set, redirected to "/".
+                } elseif ($Request.Url.AbsolutePath -eq $script:MapperLoginApiPath) {
+                    if ($Request.HttpMethod -ne "POST") {
+                        Send-WebJson -Response $Response -StatusCode 405 -Object @{ error = "Sign in with a POST from the sign-in page at /login." }
+                    } else {
+                        Invoke-MapperLoginAction -Request $Request -Response $Response -Port $Port -ApiToken $script:MapperApiToken -LoginPassword $script:MapperWebLoginPassword
+                    }
+                } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq $script:MapperLoginPagePath) {
+                    if (-not $script:MapperApiToken -or (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $script:MapperApiToken)) {
+                        # Already signed in (or no session needed): straight to the viewer.
+                        $Response.Headers.Add('Cache-Control', 'no-store')
+                        $Response.Headers.Add('Location', '/')
+                        Send-WebResponse -Response $Response -StatusCode 302 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Redirecting'))
+                    } else {
+                        Send-MapperLoginPage -Response $Response -StatusCode 200 -LoginEnabled (-not [string]::IsNullOrEmpty($script:MapperWebLoginPassword))
+                    }
                 } elseif ($script:MapperApiToken -and $Request.HttpMethod -eq "GET" -and (Test-MapperEntryPagePath -AbsolutePath $Request.Url.AbsolutePath) -and
                           -not (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $script:MapperApiToken)) {
-                    Send-MapperTokenRequiredPage -Response $Response
+                    # No (or a stale) session: the sign-in page, in place, so the address stays "/".
+                    Send-MapperLoginPage -Response $Response -StatusCode 401 -LoginEnabled (-not [string]::IsNullOrEmpty($script:MapperWebLoginPassword))
+                } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/logs") {
+                    if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
+                    } else {
+                        Invoke-GetLogsAction -Response $Response
+                    }
+                } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/logs/anonymized") {
+                    if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
+                    } else {
+                        $LogName = Get-QueryParam -Query $Request.Url.Query -Name "name"
+                        Invoke-GetAnonymizedLogAction -Response $Response -Name $LogName
+                    }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/connect") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }

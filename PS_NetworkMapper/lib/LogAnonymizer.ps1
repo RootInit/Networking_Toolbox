@@ -1378,6 +1378,14 @@ function Get-LogAnonInputFiles {
             # there, whatever folder the server was started from; else the current folder.
             $Full = Resolve-AgentUserPath $P
             if (-not [System.IO.Path]::IsPathRooted($P) -and (Test-Path -LiteralPath (Join-Path $Root $P))) { $Full = Join-Path $Root $P }
+            if (-not (Test-Path -LiteralPath $Full) -and -not [System.IO.Path]::IsPathRooted($P)) {
+                # A log name as the viewer's Logs panel lists it (ScanNetwork_Debug.log,
+                # RawDumps/Raw_10.1.2.3.txt), looked up in the places the mapper writes logs.
+                $Catalog = Get-MapperLogCatalog -ProjectRoot $Root -DebugLogPath $DebugLogPath -SnapshotDir $SnapshotDir -ChangeLogDir $ChangeLogDir -DumpDir $DumpDir
+                $Hit = Find-MapperLogCatalogEntry -Catalog $Catalog -Name $P
+                if ($Hit.Entry) { $Full = $Hit.Entry.FullPath }
+                elseif ($Hit.Ambiguous) { $Notes.Add("'$P' matches more than one log ($(@($Hit.Ambiguous) -join ', ')); type the folder too, e.g. $(@($Hit.Ambiguous)[0])"); continue }
+            }
             if (-not (Test-Path -LiteralPath $Full)) { $Notes.Add("Not found: $P"); continue }
             $Item = Get-Item -LiteralPath $Full
             if ($Item.PSIsContainer) { $Sources.Add(@{ Dir = $Item.FullName; Prefix = $Item.Name; Newest = $Last }) }
@@ -1419,6 +1427,77 @@ function Get-LogAnonInputFiles {
         }
     }
     return , $Out
+}
+
+# The log files the mapper writes, for the web viewer's Logs panel (lib\WebServer.ps1 /api/logs) and
+# for naming one log to the console's `anonymize` (anonymize ScanNetwork_Debug.log). Only these fixed
+# places are looked in: Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log, RawDumps\ and
+# Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log) and AgentDumps\
+# (diag dumps). Anonymization outputs, links and non-text files are left out. Returns a list of
+# @{ Name; FullPath; Size; Modified; Kind }, newest first within each place. Name is the
+# project-relative name with '/' separators - the only handle the web API accepts for a file.
+function Get-MapperLogCatalog {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [string]$DebugLogPath, [string]$SnapshotDir, [string]$ChangeLogDir, [string]$DumpDir,
+        [int]$MaxPerFolder = 500
+    )
+    $Out = [System.Collections.Generic.List[object]]::new()
+    $Root = (Resolve-AgentUserPath $ProjectRoot).TrimEnd('\', '/')
+    if (-not $SnapshotDir) { $SnapshotDir = Join-Path $Root 'Network_Maps' }
+    if (-not $DebugLogPath) { $DebugLogPath = Join-Path $Root 'Mapper_Debug.log' }
+    if (-not $ChangeLogDir) { $ChangeLogDir = Join-Path $Root 'ChangeLog' }
+    if (-not $DumpDir) { $DumpDir = Join-Path $Root 'AgentDumps' }
+    $Sources = @(
+        @{ File = (Resolve-AgentUserPath $DebugLogPath); Name = 'Mapper_Debug.log'; Kind = 'mapper-debug' }
+        @{ File = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'ScanNetwork_Debug.log'); Name = 'Network_Maps/ScanNetwork_Debug.log'; Kind = 'scan-debug' }
+        @{ Dir = (Join-Path $Root 'RawDumps'); Prefix = 'RawDumps'; Kind = 'raw-dump' }
+        @{ Dir = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'RawDumps'); Prefix = 'Network_Maps/RawDumps'; Kind = 'raw-dump' }
+        @{ Dir = (Resolve-AgentUserPath $ChangeLogDir); Prefix = 'ChangeLog'; Kind = 'change-log' }
+        @{ Dir = (Resolve-AgentUserPath $DumpDir); Prefix = 'AgentDumps'; Kind = 'diag-dump' }
+    )
+    $SeenPath = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $SeenName = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($S in $Sources) {
+        $Found = @()
+        if ($S.File) {
+            if (-not (Test-Path -LiteralPath $S.File -PathType Leaf)) { continue }
+            $Found = @(@{ Item = (Get-Item -LiteralPath $S.File); Name = $S.Name })
+        } else {
+            if (-not (Test-Path -LiteralPath $S.Dir -PathType Container)) { continue }
+            $DirItem = Get-Item -LiteralPath $S.Dir
+            if ($DirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            $Base = $DirItem.FullName.TrimEnd('\', '/')
+            $All = @(Get-ChildItem -LiteralPath $Base -File -Recurse -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTime -Descending | Select-Object -First $MaxPerFolder)
+            $Found = foreach ($F in $All) {
+                if (-not $F.FullName.StartsWith($Base + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                @{ Item = $F; Name = ($S.Prefix + '/' + $F.FullName.Substring($Base.Length + 1).Replace('\', '/')) }
+            }
+        }
+        foreach ($F in @($Found)) {
+            $I = $F.Item
+            if ($I.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($I.Name -match '^map_.*\.json(\.enc)?$' -or $I.Name -match '\.anon-map\.json(\.enc)?$' -or $I.Name -match '\.anon\.[^.]+$' -or $I.FullName -match '[\\/]AnonymizedLogs[\\/]') { continue }
+            if ($script:LogAnonTextExtensions -notcontains $I.Extension.ToLowerInvariant()) { continue }
+            if (-not $SeenPath.Add($I.FullName) -or -not $SeenName.Add($F.Name)) { continue }
+            $Out.Add(@{ Name = $F.Name; FullPath = $I.FullName; Size = [long]$I.Length; Modified = $I.LastWriteTime; Kind = $S.Kind })
+        }
+    }
+    return , $Out
+}
+
+# One catalog entry by name: the exact catalog name (any case, '\' or '/'), else a file name that only
+# one entry has (ScanNetwork_Debug.log, Raw_10.1.2.3.txt). Returns @{ Entry; Ambiguous }.
+function Find-MapperLogCatalogEntry {
+    param($Catalog, [string]$Name)
+    $Res = @{ Entry = $null; Ambiguous = $null }
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $Res }
+    $Want = $Name.Trim().Replace('\', '/').TrimStart('.', '/')
+    foreach ($E in @($Catalog)) { if ([string]::Equals($E.Name, $Want, [System.StringComparison]::OrdinalIgnoreCase)) { $Res.Entry = $E; return $Res } }
+    $ByLeaf = @(@($Catalog) | Where-Object { [string]::Equals([System.IO.Path]::GetFileName($_.FullPath), $Want, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($ByLeaf.Count -eq 1) { $Res.Entry = $ByLeaf[0] }
+    elseif ($ByLeaf.Count -gt 1) { $Res.Ambiguous = @($ByLeaf | ForEach-Object { $_.Name }) }
+    return $Res
 }
 
 # Reads the newest snapshot as (plaintext JSON, parsed topology). -GetPassword: scriptblock, called

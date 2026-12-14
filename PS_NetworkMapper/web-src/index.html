@@ -125,6 +125,7 @@
         .search-result .sr-snapshot { display:inline-block; margin-left:8px; font-size:0.68rem; font-weight:normal; color: var(--text-dim); background: var(--subtle-bg); padding:1px 6px; border-radius:10px; }
         .search-result .sr-match { color: var(--text-muted); margin-top: 2px; }
         .search-result .sr-match b { color: var(--accent); font-weight: bold; }
+        .search-result .sr-port { color: var(--text-muted); font-family: monospace; font-size: 0.75rem; }
         .search-no-results { padding: 10px; font-size: 0.8rem; color: var(--text-dim); text-align: center; }
         /* Header above a drill-down list, which reuses #searchResults so it behaves like a search. */
         .search-results-header { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; background: var(--subtle-bg); border-bottom: 1px solid var(--border); font-size: 0.72rem; font-weight: bold; color: var(--heading); position: sticky; top: 0; }
@@ -160,6 +161,16 @@
         /* utils.js showSessionEndedBanner: the server restarted and this tab's launch token is gone. */
         #session-ended-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 10000; background: var(--danger-bg); color: var(--danger-text); border-bottom: 2px solid var(--danger-border); padding: 10px 16px; font-size: 0.9rem; text-align: center; }
         #session-ended-banner .session-ended-detail { display: block; font-size: 0.78rem; opacity: 0.85; margin-top: 2px; }
+        #session-ended-banner .session-ended-signin { color: inherit; font-weight: bold; text-decoration: underline; margin-left: 8px; }
+        /* logs.js: the Settings tab's Logs panel (anonymized copies of the mapper's logs). */
+        #logs-panel .logs-note { font-size: 0.75rem; color: var(--text-dim); margin: 0 0 8px; }
+        #logs-panel .logs-bar button { width: auto; margin: 0 0 8px; padding: 4px 10px; font-size: 0.75rem; background: var(--hover-neutral-bg); color: var(--text); }
+        #logs-panel .logs-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+        #logs-panel .logs-info { flex: 1; min-width: 0; }
+        #logs-panel .logs-name { font-size: 0.8rem; font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #logs-panel .logs-meta, #logs-panel .logs-empty { font-size: 0.72rem; color: var(--text-dim); }
+        #logs-panel .logs-anon-btn { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; white-space: nowrap; }
+        #logs-panel #logs-status { font-size: 0.8rem; font-weight: bold; margin: 8px 0 0; }
         #password-error { display: none; background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); border-radius: 4px; padding: 8px 10px; font-size: 0.8rem; margin-bottom: 12px; }
         #password-modal-actions { display: flex; gap: 10px; margin-top: 4px; }
         #password-modal-actions button { flex: 1; width: auto; margin-bottom: 0; }
@@ -451,10 +462,16 @@
         th.sortable:hover { background: var(--hover-accent-bg); }
         .sort-arrow { display: inline-block; margin-left: 4px; font-size: 0.7rem; color: var(--accent); }
 
-        /* Indent plus a left accent bar reads as "belongs to the row above" without a tree widget. */
-        tr.client-subrow td { padding: 6px 8px 6px 28px; border-bottom: 1px solid var(--border); background: var(--subtle-bg); border-left: 3px solid var(--accent); }
-        tr.client-subrow:last-of-type td { border-bottom: 1px solid var(--border); }
-        .client-subrow-inner { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; font-size: 0.78rem; }
+        /* A port's clients sit INSIDE its expanded box (same tint and accent bar as .intf-detail), indented
+           on a tree rule - a trunk down the left and a tick into each card - so they read as that port's.
+           .last stops the trunk at its tick and closes the box. */
+        tr.client-subrow td { padding: 3px 10px 3px 28px; border-bottom: none; background: var(--hover-accent-bg); border-left: 3px solid var(--accent); }
+        tr.client-subrow.last td { padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+        .client-subrow-inner { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; font-size: 0.78rem;
+            position: relative; margin-left: 10px; padding: 6px 10px; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 4px; }
+        .client-subrow-inner::before { content: ''; position: absolute; left: -13px; top: -4px; bottom: -4px; border-left: 2px solid var(--accent); opacity: 0.45; }
+        .client-subrow-inner::after { content: ''; position: absolute; left: -13px; top: 50%; width: 12px; border-top: 2px solid var(--accent); opacity: 0.45; }
+        tr.client-subrow.last .client-subrow-inner::before { bottom: 50%; }
         .client-subrow-inner .csr-identity { font-weight: bold; color: var(--accent); }
         .client-subrow-inner .csr-mac { font-family: monospace; color: var(--text-muted); }
 
@@ -584,8 +601,12 @@
         #interfaces-table tr.intf-row.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
         #interfaces-table td { vertical-align: middle; }
         #interfaces-table tr.intf-row td:first-child, #interfaces-table tr.intf-row .badge { white-space: nowrap; }
-        /* client-subrow cells carry their own background, so the highlight is repeated on them. */
-        #interfaces-table tr.client-subrow.highlight td { background: #ffff99 !important; }
+        /* A search match lights its client card, not the whole cell, so the nesting gutter stays the port's.
+           Find-highlight yellow with forced dark text, like .highlight, so it reads in either theme; the
+           client a search pick opened also gets an amber ring. */
+        #interfaces-table tr.client-subrow.csr-match .client-subrow-inner { background: #ffff99; border-color: #f39c12; }
+        #interfaces-table tr.client-subrow.csr-match .client-subrow-inner *:not(.badge):not(.type-badge):not(.vendor-tag):not(.daisy-badge):not(.ine-badge):not(.wap-badge) { color: #3a3306 !important; }
+        #interfaces-table tr.client-subrow.client-focus .client-subrow-inner { box-shadow: 0 0 0 2px #f39c12, 0 1px 6px rgba(0,0,0,0.25); }
         .intf-chev { display: inline-block; width: 12px; color: var(--text-dim); font-size: 0.7rem; transition: transform 0.15s; }
         tr.intf-row.selected .intf-chev { transform: rotate(90deg); color: var(--accent); }
         .intf-type { white-space: nowrap; }
@@ -813,6 +834,8 @@
                 <button type="button" id="settings-save-btn" onclick="window.saveSettingsPanel()">Save</button>
             </div>
             <p id="settings-status" role="status" aria-live="polite" style="font-size:0.82rem; font-weight:bold; margin:8px 0 0;"></p>
+            <!-- logs.js fills this when the local server lists its logs; hidden otherwise. -->
+            <div id="logs-panel" style="display:none;"></div>
         </div>
         </div>
 
@@ -1114,6 +1137,7 @@
     <script src="chassis.js"></script>
     <script src="drawer.js"></script>
     <script src="scan-network.js"></script>
+    <script src="logs.js"></script>
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="map.js"></script>
     <script src="app.js"></script>

@@ -27,7 +27,13 @@ param (
     # e.g. lines an AI assistant suggested). Off by default. Every apply prints a review and needs a
     # typed "yes"; config lines use commit confirmed; every change is logged to ChangeLog\changes.jsonl.
     # Console only - there is no HTTP route for changes.
-    [switch]$EnableChanges
+    [switch]$EnableChanges,
+
+    # The password the viewer's sign-in page (/login) accepts, for a browser that did not open the
+    # printed launch link. A SecureString: (Read-Host -AsSecureString) or a vault, never plain text on
+    # the command line. Default: the encryption password typed at startup; under -NoEncryption the
+    # console asks for one (blank = sign-in off, the launch link only).
+    [securestring]$WebPassword
 )
 
 # A fleet crawl holds the whole topology as live objects - roughly 1.5 GB of object graph at 350
@@ -201,6 +207,39 @@ if ($AgentContext -or $AgentContextPath) {
 $AgentContextLocations = @()
 if ($ConfigParsed -and $ConfigParsed.devices) { $AgentContextLocations = @($ConfigParsed.devices) }
 
+# The viewer's sign-in password (lib\WebServer.ps1 /login): -WebPassword when given, else the password
+# typed above to unlock the encryption (or, after a failed unlock, the snapshot password), else -
+# under -NoEncryption - one chosen now. Blank keeps sign-in off: only the printed launch link works.
+# Kept out of every log like the other passwords (Start-MapperWebServer adds it to the scrub list).
+$WebLoginPassword = $null
+$WebLoginMinLength = 8
+if ($WebPassword) {
+    $WebLoginPassword = ConvertFrom-SecurePassword -SecureString $WebPassword
+    if ($WebLoginPassword.Length -lt $WebLoginMinLength) { throw "-WebPassword is too short: use at least $WebLoginMinLength characters." }
+} elseif ($EncryptionPassword) {
+    $WebLoginPassword = $EncryptionPassword
+} elseif ($SnapshotEncryptionPassword) {
+    $WebLoginPassword = $SnapshotEncryptionPassword
+} elseif ($NoEncryption) {
+    # Only with a keyboard: a redirected or -NonInteractive start (a scheduled task, a test) keeps
+    # sign-in off instead of failing on the prompt.
+    $CanPrompt = $false
+    try { $CanPrompt = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^-NonI') } catch { $CanPrompt = $false }
+    if ($CanPrompt) {
+        Write-Host ""
+        Write-Host "The web viewer opens with the link printed below. A password also lets another browser, or a tab left from an earlier run, sign in." -ForegroundColor Cyan
+        do {
+            $Again = $false
+            $WebLoginPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Set a password for the web viewer (blank = launch link only)" -AsSecureString)
+            if ($WebLoginPassword -and $WebLoginPassword.Length -lt $WebLoginMinLength) {
+                Write-Host "Use at least $WebLoginMinLength characters, or leave it blank." -ForegroundColor Red
+                $Again = $true
+            }
+        } while ($Again)
+        if (-not $WebLoginPassword) { $WebLoginPassword = $null }
+    }
+}
+
 # The server console's diagnostics commands (diag / context / snapshots / help) reuse this session's
 # snapshot password, so the operator is not asked again; it is never printed or logged.
 $WebServerExtraArgs = @{
@@ -210,6 +249,7 @@ $WebServerExtraArgs = @{
     AgentConsoleContextPath = $(if ($AgentContextFile) { $AgentContextFile } else { Join-Path $ScriptDir "AgentContext.md" })
     EnableChanges           = [bool]$EnableChanges
     ChangeLogDir            = (Join-Path $ScriptDir "ChangeLog")
+    WebLoginPassword        = $WebLoginPassword
 }
 
 # Proceeds regardless of credentials - browsing snapshots needs none, and the rest fail cleanly.
