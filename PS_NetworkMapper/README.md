@@ -115,7 +115,9 @@ Requirements: Windows PowerShell 5.1 or PowerShell 7+, and OpenSSH's
 | Parameter | Default | Description |
 |---|---|---|
 | `-SwitchIP` | *(none)* | Seed IP to start crawling from. Omit to launch the viewer only, against existing snapshots. |
-| `-MaxConcurrent` | `25` | Max concurrent SSH sessions during a crawl (1–64). |
+| `-MaxConcurrent` | `50` | Max concurrent SSH sessions during a crawl (1–64). |
+| `-ColdStart` | off | Crawl from `-SwitchIP` over LLDP only, ignoring the previous snapshot: no device is queued from it and every configuration is fetched. See [Faster recrawls](#faster-recrawls). |
+| `-FullCrawl` | off | Fetch everything from every device this crawl (no configuration reuse), still starting from the previous snapshot's devices. One crawl a day is full automatically. |
 | `-Log` | off | Save raw device payloads to `.\RawDumps\` for debugging (configs are redacted from these). |
 | `-WebPort` | `8787` | Local port for the viewer/API server (bound to localhost only). |
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
@@ -678,7 +680,7 @@ flowchart TD
     D -- no --> W[Wait 250 ms] --> D
     D -- yes --> E[Dispatch worker<br/>Get-JunosNodeData.ps1]
 
-    E --> F[One ssh.exe session<br/>~18 show commands<br/>credentials via SSH_ASKPASS]
+    E --> F[One ssh.exe session<br/>~20 show commands<br/>credentials via SSH_ASKPASS]
     F --> G[Parse into a node record:<br/>chassis, interfaces, VLANs,<br/>clients, ARP, alarms, config]
 
     G --> H{ScanStatus}
@@ -739,11 +741,29 @@ statuses (stored as `ScanStatus` in the snapshot):
 | `Aborted` | Not scanned: the crawl stopped first (for example after repeated login failures). | Fix the reason the crawl stopped, then crawl again. |
 | `Unreachable` | Written by an older version that did not record why. | Rescan it to get the specific status. |
 
-Per device, the batch runs `show version`, `virtual-chassis`, `chassis hardware`, `route 0/0 exact`,
-`interfaces terse`, `interfaces descriptions`, `spanning-tree interface`, `poe interface`,
-`dot1x interface`, `lldp neighbors detail`, `vlans`, `ethernet-switching table`, `arp no-resolve`,
-`system uptime`, `chassis alarms`, `chassis routing-engine`, `configuration | display set`, and
+Per device, the batch runs `show version`, `lldp neighbors detail`, `system commit`, `virtual-chassis`,
+`chassis hardware`, `route 0/0 exact`, `interfaces terse`, `interfaces descriptions`,
+`spanning-tree interface`, `spanning-tree bridge`, `poe interface`, `dot1x interface detail`,
+`vlans extensive`, `ethernet-switching table`, `arp no-resolve`, `system uptime`, `chassis alarms`,
+`chassis routing-engine`, `configuration | display set` (unless reused, see below), and
 `interfaces extensive` — read-only, in one session, capped at 120 s.
+
+### Faster recrawls
+
+When a previous snapshot exists, a crawl starts on every switch it lists (inside the Allowed Scopes)
+straight away, alongside `-SwitchIP`, instead of rediscovering the network one LLDP layer at a time.
+LLDP discovery still runs and adds new switches, and a known switch that no longer answers is
+reported like any unreachable switch. Each switch is asked for its LLDP neighbours first, and they are
+queued while the rest of its scan runs. A switch whose newest commit (`show system commit`: time,
+user, client) matches the previous snapshot keeps its saved configuration and is not asked for it
+again (`ConfigSource` is `previous`). `show interfaces extensive` is still run every time, because no
+lighter command reports the error counters and statistics the diagnostics read. Crawls are **warm**
+by default, **full** (everything fetched, still started from the previous snapshot) with `-FullCrawl`
+or automatically when the last full crawl is more than 24 hours old, and **cold** (LLDP from
+`-SwitchIP` only, everything fetched) with `-ColdStart` or when there is no previous snapshot.
+Web-triggered and `-Unattended` crawls follow the same rules. The snapshot's `CrawlInfo` records the
+mode, total time and the five slowest switches, which the end-of-crawl summary also prints. Every
+switch records per-section timings (`SectionSeconds`). `-MaxConcurrent` now defaults to 50.
 
 ### At runtime
 
