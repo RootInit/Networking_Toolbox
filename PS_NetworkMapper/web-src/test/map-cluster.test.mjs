@@ -328,14 +328,10 @@ test('a bundle carries the VLAN if any of its links does, and draws problems ove
 
 // ---- the Layers toggle ----
 
-test('"Group nearby racks" is a Map layer, on by default, and on for a state saved before it existed', () => {
+test('"Group nearby racks" is a Map layer, on by default', () => {
   assert.ok(TL.MAP_LAYERS.some(l => l.id === 'map.group' && l.section === 'display'));
   assert.equal(TL.defaultState(TL.MAP_LAYERS).layers['map.group'], true);
   const mem = (raw) => ({ getItem: () => raw, setItem() {}, removeItem() {} });
-  const old = JSON.stringify({ layers: { 'map.badges': false, 'link.trunk': true }, open: true, labelMode: 'all', rackDetail: 'full' });
-  const st = TL.readState(mem(old), TL.MAP_KEY, TL.MAP_LAYERS);
-  assert.equal(st.layers['map.group'], true, 'migrates to on');
-  assert.equal(st.layers['map.badges'], false, 'and the rest of the saved state is kept');
   assert.equal(TL.readState(mem(JSON.stringify({ layers: { 'map.group': false } })), TL.MAP_KEY, TL.MAP_LAYERS).layers['map.group'], false, 'off is remembered');
   assert.equal(TL.readState(mem(JSON.stringify({ layers: { 'map.group': 'no' } })), TL.MAP_KEY, TL.MAP_LAYERS).layers['map.group'], true, 'a bad value falls back to on');
   assert.equal(TL.MAP_KEY, 'psnm.layers.map.v1');

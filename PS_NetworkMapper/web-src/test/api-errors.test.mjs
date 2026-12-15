@@ -75,12 +75,6 @@ test('a 403 for the launch token raises the session-ended banner and returns its
   assert.equal(body.children.length, 1);
 });
 
-test('the older server wording (no sign-in yet) still counts as the session ending', () => {
-  reset();
-  const old = 'Session token missing or stale. The token changes every time the mapper starts: reopen the viewer from the link printed in the PowerShell window.';
-  assert.equal(w.apiErrorText({ status: 403 }, { error: old }), w.SESSION_ENDED_MESSAGE);
-});
-
 test('the server text is escaped when it goes into the banner', () => {
   reset();
   w.apiErrorText({ status: 403 }, { error: 'stale token <img src=x onerror="alert(1)"> & more' });

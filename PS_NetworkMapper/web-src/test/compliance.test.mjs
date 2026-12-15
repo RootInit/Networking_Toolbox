@@ -1,5 +1,5 @@
 // Fleet compliance: the Junos version comparator, model patterns, every config baseline check (ELS and
-// non-ELS where the syntax differs), redaction of the evidence, the settings' validation and migration,
+// non-ELS where the syntax differs), redaction of the evidence, the settings' validation and normalisation,
 // the compliance rules' outcomes in the engine, and their plain-language wording.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -329,9 +329,9 @@ test('redactLine mirrors the PowerShell redactor', () => {
 });
 
 // ---------------------------------------------------------------------------------------------------
-// Settings: migration and validation
+// Settings: normalisation and validation
 
-test('a config saved before this feature loads as no targets and the default, quiet baseline', () => {
+test('a config without compliance settings loads as no targets and the default, quiet baseline', () => {
     const s = C.normalizeSettings({ cpuWarnPct: 70, allowedScopes: ['10.'] });
     assert.deepEqual(s.firmwareTargets, []);
     assert.deepEqual(s.configBaseline, C.defaultBaseline());
@@ -445,7 +445,7 @@ test('the firmware table groups by model, counts versions and sorts by any colum
     const fleet = [
         vcNode('10.0.0.1', 'a1', 'ex2300-48p', '23.4R2-S3.5'), vcNode('10.0.0.2', 'a2', 'ex2300-48p', '21.4R3-S5.4'),
         vcNode('10.0.0.3', 'a3', 'ex2300-24t', '23.4R2-S3.5'), vcNode('10.0.0.4', 'b1', 'ex4300-48p', '22.4R3-S2.11'),
-        vcNode('10.0.0.5', 'c1', 'ex3400-48p', '21.4R3'), vcNode('10.0.0.6', 'dead', 'ex3400-48p', '21.4R3', 1, { ScanStatus: 'Unreachable' }),
+        vcNode('10.0.0.5', 'c1', 'ex3400-48p', '21.4R3'), vcNode('10.0.0.6', 'dead', 'ex3400-48p', '21.4R3', 1, { ScanStatus: 'Timeout' }),
     ];
     const model = C.firmwareModel(fleet, TARGETS);
     assert.equal(model.devices.length, 5, 'an unreachable switch is left out');
@@ -676,7 +676,7 @@ test('Settings save refuses a bad target and names the row and field', async () 
     assert.match(env.elements['settings-status'].textContent, /Settings not saved\. Firmware target row 2: target version "23\.4" is not a Junos version/);
 });
 
-test('without the editor (older bundle) the stored compliance settings are carried over untouched', async () => {
+test('without the editor the stored compliance settings are carried over untouched', async () => {
     const stored = { firmwareTargets: [{ pattern: 'ex2300-*', target: '23.4R2-S3', minimum: null }], configBaseline: { checks: { lldp: { enabled: false } } } };
     const env = settingsEnv({ loadedSettings: stored });
     await env.window.saveSettingsPanel();

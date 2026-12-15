@@ -398,7 +398,7 @@ window.renderNewDevicesTable = function() {
     var tbody = document.getElementById('new-devices-tbody');
     var history = window.updateDeviceHistory();
 
-    // Older localStorage entries may be unparseable; sort those to the bottom and show "unknown".
+    // An entry with an unparseable timestamp sorts to the bottom and shows "unknown".
     var rows = Object.keys(history).map(mac => Object.assign({ mac: mac }, history[mac]));
     rows.sort((a, b) => {
         var am = window.parseTimestampMs(a.firstSeen), bm = window.parseTimestampMs(b.firstSeen);

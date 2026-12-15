@@ -417,9 +417,7 @@ function Invoke-FleetCrawl {
     # Retry pass for a device lost to a transient fault: the failed IP goes to the BACK of the same
     # queue, reusing dispatch, discovery, periodic writes and the circuit breaker. AuthFailed is
     # deliberately absent - retrying a bad credential locks the account out; Aborted, we're stopping.
-    # C1 split Unreachable into four; all four retry, because C1 is a classification change and
-    # Unreachable retried. Unreachable stays listed for a node carried over from an earlier attempt.
-    $RetryableStatuses = @("Timeout", "Partial", "Error", "Unreachable", "Refused", "NoRoute", "DnsFailed")
+    $RetryableStatuses = @("Timeout", "Partial", "Error", "Refused", "NoRoute", "DnsFailed")
     $MaxAttempts = 2
     $Attempts = @{}
     # A Partial carries real data, so if the retry produces nothing the stashed node is still better.

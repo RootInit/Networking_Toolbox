@@ -217,16 +217,6 @@
         return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     }
 
-    // ---- the "Device labels" setting ----
-
-    // A stored boolean from before the three-way setting: on meant "show them", now Auto.
-    function migrateLabelMode(value) {
-        if (MODES.indexOf(value) !== -1) return value;
-        if (value === true) return 'auto';
-        if (value === false) return 'off';
-        return 'auto';
-    }
-
     // ---- painters (one per surface, both from LABEL) ----
 
     // Canvas: ctx in a transform where one unit is `scale` screen pixels; (cx, cy) the icon centre.
@@ -283,7 +273,7 @@
     var LabelDeclutter = {
         LABEL: LABEL, ANCHORS: ANCHORS, MODES: MODES, HYSTERESIS_BONUS: HYSTERESIS_BONUS,
         labelPriority: labelPriority, labelSize: labelSize, anchorOffset: anchorOffset, overlaps: overlaps,
-        declutter: declutter, overlayRects: overlayRects, migrateLabelMode: migrateLabelMode, drawLabel: drawLabel, css: css, Grid: Grid,
+        declutter: declutter, overlayRects: overlayRects, drawLabel: drawLabel, css: css, Grid: Grid,
     };
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = LabelDeclutter;

@@ -734,7 +734,7 @@ window.durationWords = function(ms) {
     return age === 'just now' ? 'less than a minute' : String(age).replace(/ ago$/, '');
 };
 
-// A down port with no LastFlappedSeconds (an older snapshot, or "Never") is Unknown rather than 0.
+// A down port with no LastFlappedSeconds ("Never", or not reported) is Unknown rather than 0.
 window.inactiveForText = function(intf) {
     if (String(intf.Link).toLowerCase() === "up") return "-";
     var secs = intf.LastFlappedSeconds;

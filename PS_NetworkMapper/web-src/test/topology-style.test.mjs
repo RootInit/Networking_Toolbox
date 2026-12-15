@@ -65,8 +65,8 @@ test('healthLevel ranks errors over a failed or partial scan over warnings', () 
   assert.equal(TS.healthLevel(ok, { errors: ['x'], warnings: 2 }), 'error');
   assert.equal(TS.healthLevel({ scanned: true, scanStatus: 'Partial' }, { errors: [], warnings: 3 }), 'partial');
   assert.equal(TS.healthLevel({ scanned: true, scanStatus: 'ParseError' }, { errors: [] }), 'failed');
-  assert.equal(TS.healthLevel({ scanned: true, scanStatus: 'Unreachable' }, { errors: ['x'] }), 'error');
-  assert.equal(TS.healthLevel({ scanned: true, scanStatus: null }, null), 'ok', 'an old snapshot with no status');
+  assert.equal(TS.healthLevel({ scanned: true, scanStatus: 'Timeout' }, { errors: ['x'] }), 'error');
+  assert.equal(TS.healthLevel({ scanned: true, scanStatus: null }, null), 'ok', 'no status recorded');
   assert.equal(TS.healthLevel({ scanned: false, reachable: false }, null), 'unreachable');
   assert.equal(TS.healthLevel({ scanned: false }, null), 'unknown');
   for (const level of ['error', 'failed', 'unreachable', 'partial', 'warn', 'ok', 'unknown']) {

@@ -182,13 +182,6 @@ test('the grid finds overlaps across cell borders and ignores an item\'s own ico
   assert.equal(g.hits({ x: -100, y: -100, w: 300, h: 300 }, 'b'), true, 'negative coordinates too');
 });
 
-test('a stored labels checkbox migrates to a label mode', () => {
-  assert.equal(LD.migrateLabelMode(true), 'auto');
-  assert.equal(LD.migrateLabelMode(false), 'off');
-  assert.equal(LD.migrateLabelMode('all'), 'all');
-  assert.equal(LD.migrateLabelMode('junk'), 'auto');
-});
-
 test('the DOM label stylesheet and the canvas painter use the same fonts and colours', () => {
   const css = LD.css();
   for (const k of Object.keys(LD.LABEL.colors)) assert.ok(css.includes(LD.LABEL.colors[k]), k);

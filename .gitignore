@@ -38,13 +38,6 @@ PS_NetworkMapper/**/*.log
 # at PS_NetworkMapper/RawDumps/.
 PS_NetworkMapper/**/RawDumps/
 
-# Files a v0.1 install leaves behind (encrypted config/snapshots, Protect-MapperFile.ps1 -Decrypt
-# output with plaintext credentials). Nothing reads them any more; kept ignored so an upgraded folder
-# cannot commit them.
-PS_NetworkMapper/Configuration.json.enc
-PS_NetworkMapper/Network_Maps/NetworkMap_*.json.enc
-PS_NetworkMapper/**/*.decrypted.json
-
 # AI-agent export (the server console's diag/context commands, -AgentContext): plaintext topology, MACs, IPs,
 # switch names and (redacted) config excerpts - same sensitivity as Network_Maps/.
 PS_NetworkMapper/**/AgentDumps/

@@ -88,8 +88,8 @@ test('"Problems only" keeps problem devices, problem links and the healthy devic
   assert.deepEqual([...v.kept].sort(), ['acc2', 'acc3', 'core', 'dist'], 'shown only as the end of a problem link');
   assert.ok(v.hiddenNodes.has('acc3') === false && v.hiddenNodes.has('nbr') && v.hiddenNodes.has('cluster:dist'));
   // The preset leaves the overlays alone.
-  const custom = { ...allOn(), 'ov.labels': false };
-  assert.equal(TL.PRESETS.problems.apply(custom)['ov.labels'], false);
+  const custom = { ...allOn(), 'ov.ports': false };
+  assert.equal(TL.PRESETS.problems.apply(custom)['ov.ports'], false);
 });
 
 test('a problem link does not bring back an end whose DEVICE layer is off', () => {
@@ -148,7 +148,7 @@ test('counts: one per device row and status row, one per link row, zero where no
   assert.equal(c['link.trunk'], 2);
   assert.equal(c['link.down'], 1);
   assert.equal(c['link.degraded'], 0);
-  assert.equal(c['ov.labels'], undefined, 'overlays have no count');
+  assert.equal(c['ov.ports'], undefined, 'overlays have no count');
   assert.equal(TL.problemCount(c), 1 + 1 + 1 + 1, 'warn + failed + down + blocked');
   assert.deepEqual(TL.countLayers([], []), Object.fromEntries(TL.DIAGRAM_LAYERS.filter(l => l.section !== 'overlays').map(l => [l.id, 0])));
 });
@@ -201,22 +201,14 @@ test('the Map state validates its rack-detail choice', () => {
   assert.equal(read(JSON.stringify({ layers: { 'map.nope': false } })).layers['map.nope'], undefined, 'unknown layers are dropped');
 });
 
-// "Device labels" was a checkbox; it is now Auto / All / Off. A stored boolean carries over.
-test('the label mode defaults to auto, is validated, and migrates the old labels checkbox', () => {
-  for (const [key, spec, legacy] of [[TL.DIAGRAM_KEY, TL.DIAGRAM_LAYERS, 'ov.labels'], [TL.MAP_KEY, TL.MAP_LAYERS, 'map.labels']]) {
+test('the label mode defaults to auto and is validated', () => {
+  for (const [key, spec] of [[TL.DIAGRAM_KEY, TL.DIAGRAM_LAYERS], [TL.MAP_KEY, TL.MAP_LAYERS]]) {
     const read = raw => TL.readState(memStorage({ [key]: raw }), key, spec);
     assert.equal(TL.defaultState(spec).labelMode, 'auto');
     assert.equal(read(null).labelMode, 'auto');
     for (const m of ['auto', 'all', 'off']) assert.equal(read(JSON.stringify({ labelMode: m })).labelMode, m);
     assert.equal(read(JSON.stringify({ labelMode: '<b>' })).labelMode, 'auto');
-    assert.equal(read(JSON.stringify({ layers: { [legacy]: true } })).labelMode, 'auto', 'labels on -> auto');
-    assert.equal(read(JSON.stringify({ layers: { [legacy]: false } })).labelMode, 'off', 'labels off -> off');
-    assert.equal(read(JSON.stringify({ labelMode: 'all', layers: { [legacy]: false } })).labelMode, 'all', 'an explicit mode wins');
-    assert.equal(read(JSON.stringify({ layers: { [legacy]: false } })).layers[legacy], undefined, 'the old layer is gone');
   }
-  assert.equal(TL.migrateLabelMode(true), 'auto');
-  assert.equal(TL.migrateLabelMode(false), 'off');
-  assert.equal(TL.migrateLabelMode(undefined), 'auto');
 });
 
 // ---- the panels in index.html: the legend IS the switcher ----

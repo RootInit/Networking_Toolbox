@@ -180,10 +180,7 @@
     // indistinguishable from a real zero, and a real zero is what produces NEVER_USED_THIS_EPOCH. The
     // fixture happens to blank these itself; the guarantee has to be this module's, not the fixture's.
     function sectionPresent(sections, name) {
-        // An empty list is "nothing was recorded about sections", not "no section arrived": snapshots
-        // written before R15 carry no SectionsCaptured at all, and refusing to read them would make
-        // every port in an old snapshot UNKNOWN.
-        return !sections.length || sections.indexOf(name) !== -1;
+        return sections.indexOf(name) !== -1;
     }
 
     // Every error counter a rule compares across two snapshots, null where unmeasured. PCS is summed

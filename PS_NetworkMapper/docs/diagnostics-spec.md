@@ -127,7 +127,7 @@ Six levels, used consistently. Revision 1 defined four and then used a fifth.
   of both, any hard-coded field list rots on every addition.
   **Requirement (R15): record which section keys actually arrived — `$DataDict` already knows — into
   the snapshot as `SectionsCaptured[]`.** Every gate and guard reads that, not a field list.
-- **G-NOSCAN.** `ScanStatus` in `AuthFailed | Unreachable | Error | Timeout | Aborted`: the device
+- **G-NOSCAN.** `ScanStatus` in `AuthFailed | Error | Timeout | Aborted`: the device
   contributes nothing, and no two-ended rule may read its absence as "the far end is fine".
 - **G-BASELINE.** Before any counter delta, detect a reset. **This gate depends on `Uptime`, which is
   fifth-from-last in the batch and may itself be missing on a `Partial` node** — so G-SECTIONS runs

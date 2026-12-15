@@ -700,7 +700,7 @@ window.extractVlans = function() {
     globalTopologyData.forEach(device => {
         if (device.TrueClients) {
             window.asArray(device.TrueClients).forEach(c => {
-                if (c.VLAN_Tag && String(c.VLAN_Tag).toLowerCase() !== "unknown") {
+                if (c.VLAN_Tag) {
                     allVlans.set(String(c.VLAN_Tag), c.VLAN_Name || "Unknown");
                 }
             });

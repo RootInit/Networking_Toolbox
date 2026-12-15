@@ -249,19 +249,6 @@ test('a truncated capture gates each source, so a blank counter is never read as
     assert.ok(r.caveats.includes('section-not-captured:INTERFACES_EXT'));
 });
 
-test('a snapshot older than R15 carries no section list and is read in full, not refused', () => {
-    // SectionsCaptured did not exist before R15. An empty list means "nothing was recorded about
-    // sections", and treating it as "no section arrived" would make every port in an old snapshot
-    // UNKNOWN - a regression dressed up as caution.
-    const r = run(onePortHistory({
-        ScanStatus: 'Ok',
-        SectionsCaptured: [],
-        row: { Port: 'ge-0/0/12', Admin: 'up', Link: 'up', InputBytes: 0, InputPackets: 0 },
-    }));
-    assert.equal(r.state, STATE.NEVER_USED_THIS_EPOCH);
-    assert.ok(!r.caveats.some(c => c.startsWith('section-not-captured')));
-});
-
 test('an Unknown uptime is neither a reset nor a continuation, and says so', () => {
     const r = run(history([
         obs({ tsMs: T0 - 7 * DAY, inputBytes: 1e9, inputPackets: 1e6, uptimeSeconds: 30 * 86400 }),
@@ -361,7 +348,7 @@ test('a port in no loaded snapshot is a different UNKNOWN from one whose data wa
     const absent = run(history([]));
     assert.equal(absent.state, STATE.UNKNOWN);
     assert.equal(absent.reason, UNKNOWN_REASON.NOT_PRESENT);
-    const unusable = run(history([obs({ scanStatus: 'Unreachable' })]));
+    const unusable = run(history([obs({ scanStatus: 'Timeout' })]));
     assert.equal(unusable.reason, UNKNOWN_REASON.NO_USABLE_OBSERVATION);
 });
 
@@ -546,8 +533,8 @@ test('the per-device port index gives the per-port scan\'s answers on every port
             for (const row of [].concat(device.Interfaces || [])) {
                 if (!row || !row.Port) continue;
                 const o = PortLastUsed.observationFor(device, row, T0, sections);
-                const hasLldp = !sections.length || sections.includes('LLDP');
-                const hasMac = !sections.length || sections.includes('MAC_TABLE');
+                const hasLldp = sections.includes('LLDP');
+                const hasMac = sections.includes('MAC_TABLE');
                 assert.deepEqual(o.lldpAgeSeconds, hasLldp ? naiveLldpAge(device, String(row.Port)) : null, `${device.DeviceIP} ${row.Port} LLDP age`);
                 assert.deepEqual(o.macs, hasMac ? naiveMacs(device, String(row.Port)) : { dynamic: 0, total: 0 }, `${device.DeviceIP} ${row.Port} MACs`);
                 compared += 1;
@@ -561,19 +548,19 @@ test('the per-device port index gives the per-port scan\'s answers on every port
 
 test('the port index is rebuilt when a device\'s MAC table is replaced, and callers cannot edit it', () => {
     const device = {
-        DeviceIP: '10.0.0.1', SectionsCaptured: [],
+        DeviceIP: '10.0.0.1', SectionsCaptured: ['LLDP', 'MAC_TABLE'],
         MacTable: [{ PhysicalPort: 'ge-0/0/1', Flags: 'D' }],
         Neighbors: [{ LocalPort: 'ge-0/0/1.0', AgeSeconds: 40 }, { LocalPort: 'ge-0/0/1', AgeSeconds: 12 }],
     };
     const row = { Port: 'ge-0/0/1' };
-    const first = PortLastUsed.observationFor(device, row, T0, []);
+    const first = PortLastUsed.observationFor(device, row, T0, ['LLDP', 'MAC_TABLE']);
     assert.deepEqual(first.macs, { dynamic: 1, total: 1 });
     assert.equal(first.lldpAgeSeconds, 12);
     first.macs.total = 99;
-    assert.deepEqual(PortLastUsed.observationFor(device, row, T0, []).macs, { dynamic: 1, total: 1 });
+    assert.deepEqual(PortLastUsed.observationFor(device, row, T0, ['LLDP', 'MAC_TABLE']).macs, { dynamic: 1, total: 1 });
     device.MacTable = [{ PhysicalPort: 'ge-0/0/1', Flags: 'S' }, { Interface: 'ge-0/0/1.0', Flags: 'D,SE' }];
     device.Neighbors = [];
-    const second = PortLastUsed.observationFor(device, row, T0, []);
+    const second = PortLastUsed.observationFor(device, row, T0, ['LLDP', 'MAC_TABLE']);
     assert.deepEqual(second.macs, { dynamic: 1, total: 2 });
     assert.equal(second.lldpAgeSeconds, null);
 });

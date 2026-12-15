@@ -1256,26 +1256,9 @@ function ConvertTo-JunosPoeHintRecord {
     param($Node)
     if ($null -eq $Node) { return $null }
     $Models = @(Get-JunosNodeModels -Node $Node)
-    $HadData = [string](Get-JunosPoeHintField $Node 'PoeEvidence') -eq 'Data'
-    if (-not $HadData) {
-        foreach ($Iface in @(Get-JunosPoeHintField $Node 'Interfaces')) {
-            if ($null -eq $Iface) { continue }
-            $Oper = Get-JunosPoeHintField $Iface 'PoeOperStatus'
-            $Admin = Get-JunosPoeHintField $Iface 'PoeAdminStatus'
-            $Display = [string](Get-JunosPoeHintField $Iface 'PoE')
-            # The display string is "<oper> (<watts>)" only when a PoE row was read; "Unknown" otherwise.
-            if ($null -ne $Oper -or $null -ne $Admin -or $Display -match '\(\d') { $HadData = $true; break }
-        }
-    }
     $Evidence = [string](Get-JunosPoeHintField $Node 'PoeEvidence')
-    if ($HadData) { $Evidence = 'Data' }
-    if (-not $Evidence) {
-        # A snapshot from before PoeEvidence existed still says it: the refusal is in SectionErrors.
-        $Errors = Get-JunosPoeHintField $Node 'SectionErrors'
-        $PoeError = [string](Get-JunosPoeHintField $Errors 'POE')
-        if ($PoeError -match $Script:JunosPoeAbsentPattern) { $Evidence = 'Refused' }
-    }
     if (-not $Evidence) { $Evidence = $null }
+    $HadData = $Evidence -eq 'Data'
     return @{ Models = $Models; HadPoeData = $HadData; Evidence = $Evidence }
 }
 

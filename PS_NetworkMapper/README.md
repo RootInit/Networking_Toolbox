@@ -684,7 +684,7 @@ flowchart TD
     F --> G[Parse into a node record:<br/>chassis, interfaces, VLANs,<br/>clients, ARP, alarms, config]
 
     G --> H{ScanStatus}
-    H -- "Timeout / Partial /<br/>Error / Unreachable" --> R{Attempt 1 of 2?}
+    H -- "Timeout / Partial / Error /<br/>Refused / NoRoute / DnsFailed" --> R{Attempt 1 of 2?}
     R -- yes --> C
     R -- no --> P2[Record the stashed partial,<br/>or a placeholder carrying<br/>the status and error]
     P2 --> K
@@ -739,7 +739,6 @@ statuses (stored as `ScanStatus` in the snapshot):
 | `Timeout` | No answer in time; the switch may be down, filtered or very slow. | Ping it. If it answers, look for an ACL or firewall dropping port 22, or a busy routing engine. |
 | `Error` | No usable output, or an internal error. | Look up the IP in `Mapper_Debug.log`; `RawDumps\Raw_<ip>.txt` / `RawErr_<ip>.txt` hold what the switch and ssh sent. |
 | `Aborted` | Not scanned: the crawl stopped first (for example after repeated login failures). | Fix the reason the crawl stopped, then crawl again. |
-| `Unreachable` | Written by an older version that did not record why. | Rescan it to get the specific status. |
 
 Per device, the batch runs `show version`, `lldp neighbors detail`, `system commit`, `virtual-chassis`,
 `chassis hardware`, `route 0/0 exact`, `interfaces terse`, `interfaces descriptions`,

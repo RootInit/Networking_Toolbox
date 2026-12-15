@@ -2,8 +2,7 @@
 // on. The histories are derived caches: PowerShell never writes them, and a reload rebuilds them.
 
 // --- Theme ---
-// Dark mode only: index.html stamps data-theme="dark" at first paint and nothing changes it. There is
-// no toggle; a darkMode key left in an older Configuration.json is ignored (and dropped on next save).
+// Dark mode only: index.html stamps data-theme="dark" at first paint and nothing changes it.
 
 // --- Configurable Thresholds (#sidebar-tab-settings) --- persisted in Configuration.json.
 // The layout values must mirror index.html's static defaults, the fallback until a config loads.
@@ -51,14 +50,14 @@ function parseScopeList(text) {
 
 // Firmware targets and the config baseline (compliance.js, edited by compliance-view.js's
 // ComplianceEditor). Also outside DEFAULT_SETTINGS: they are a list and a nested object, not numbers.
-// Stored as settings.firmwareTargets and settings.configBaseline; a config saved before they existed
-// has neither, which Compliance.normalizeSettings reads as "no targets, default checks".
+// Stored as settings.firmwareTargets and settings.configBaseline; a config that has neither reads, through
+// Compliance.normalizeSettings, as "no targets, default checks".
 function complianceEditor() {
     return window.ComplianceEditor && window.Compliance && window.ComplianceEditor.mounted() ? window.ComplianceEditor : null;
 }
 
 // {firmwareTargets, configBaseline} from the form, or {error} naming the row and field to fix. With no
-// editor on the page (an older bundle, a test stub) the stored values are carried over untouched.
+// editor mounted (a test stub) the stored values are carried over untouched.
 function readComplianceSettings() {
     var editor = complianceEditor();
     if (!editor) {
@@ -157,10 +156,6 @@ window.saveSettingsPanel = async function() {
             return;
         }
         settings.allowedScopes = scopes;
-    } else {
-        // Field absent (older bundle): preserve whatever is already stored rather than clearing it.
-        var priorSettings = window.getLoadedSettings ? window.getLoadedSettings() : {};
-        if (priorSettings && priorSettings.allowedScopes) settings.allowedScopes = priorSettings.allowedScopes;
     }
 
     var compliance = readComplianceSettings();
@@ -238,17 +233,6 @@ function tryPersist(key, text) {
     }
 }
 
-// Removes a superseded storage key (already read into memory); true if there was one to remove.
-function dropLegacyKey(key) {
-    try {
-        if (localStorage.getItem(key) === null) return false;
-        localStorage.removeItem(key);
-        return true;
-    } catch (e) {
-        return false;
-    }
-}
-
 function setHistoryStorageProblem(label, message) {
     if (message) {
         historyStorageProblems[label] = message;
@@ -287,10 +271,9 @@ function readStoredJson(key) {
 }
 
 // --- Device (client MAC) history ---
-// v2 is the compact form: each distinct timestamp string is stored once, and an entry is a short array,
-// about 70 characters against v1's 170. v1 is read once and migrated.
+// A compact form: each distinct timestamp string is stored once, and an entry is a short array of
+// about 70 characters.
 var DEVICE_HISTORY_STORAGE_KEY = 'ps_networkmapper_device_history_v2';
-var DEVICE_HISTORY_STORAGE_KEY_V1 = 'ps_networkmapper_device_history_v1';
 // MACs seen in a loaded snapshot are never evicted, whatever the count: they are what "new" is judged
 // against. The cap bounds only the MACs remembered from snapshots no longer loaded, oldest lastSeen
 // first; 25,000 entries is about 1.75M characters, leaving room for the alarm history beside it.
@@ -316,29 +299,20 @@ function encodeDeviceHistory(history) {
 
 function decodeDeviceHistory(stored) {
     var history = {};
-    if (!plainObject(stored)) return history;
-    if (stored.v === 2 && plainObject(stored.m) && Array.isArray(stored.ts)) {
-        Object.keys(stored.m).forEach(function (mac) {
-            var a = stored.m[mac];
-            if (!Array.isArray(a)) return;
-            history[mac] = {
-                firstSeen: stored.ts[a[0]] || null, lastSeen: stored.ts[a[1]] || null,
-                lastDeviceIp: a[2], lastPort: a[3], lastIp: a[4], lastVlan: a[5],
-            };
-        });
-        return history;
-    }
-    // v1: { mac: {firstSeen, lastSeen, ...} }. Entries that are not objects are dropped, not trusted.
-    Object.keys(stored).forEach(function (mac) {
-        if (plainObject(stored[mac])) history[mac] = stored[mac];
+    if (!plainObject(stored) || stored.v !== 2 || !plainObject(stored.m) || !Array.isArray(stored.ts)) return history;
+    Object.keys(stored.m).forEach(function (mac) {
+        var a = stored.m[mac];
+        if (!Array.isArray(a)) return;
+        history[mac] = {
+            firstSeen: stored.ts[a[0]] || null, lastSeen: stored.ts[a[1]] || null,
+            lastDeviceIp: a[2], lastPort: a[3], lastIp: a[4], lastVlan: a[5],
+        };
     });
     return history;
 }
 
 function loadDeviceHistory() {
-    var stored = readStoredJson(DEVICE_HISTORY_STORAGE_KEY);
-    if (stored) return decodeDeviceHistory(stored);
-    return decodeDeviceHistory(readStoredJson(DEVICE_HISTORY_STORAGE_KEY_V1));
+    return decodeDeviceHistory(readStoredJson(DEVICE_HISTORY_STORAGE_KEY));
 }
 
 // Evicts the oldest remembered MACs beyond `cap`, never one in `pinned` (seen in a loaded snapshot).
@@ -367,13 +341,9 @@ function saveDeviceHistory(history, pinned) {
     for (;;) {
         var outcome = tryPersist(DEVICE_HISTORY_STORAGE_KEY, encodeDeviceHistory(history));
         if (outcome === 'ok') {
-            try { localStorage.removeItem(DEVICE_HISTORY_STORAGE_KEY_V1); } catch (e) {}
             setHistoryStorageProblem('device', null);
             return true;
         }
-        // The v1 copy is already merged into `history`, and at 170 characters an entry it can be most
-        // of the quota by itself: it goes before anything that is still only here.
-        if (outcome === 'quota' && dropLegacyKey(DEVICE_HISTORY_STORAGE_KEY_V1)) continue;
         var pinnedCount = pinned ? pinned.size : 0;
         if (outcome === 'quota' && cap > pinnedCount) {
             cap = pinnedCount + Math.floor((cap - pinnedCount) / 2);
@@ -408,8 +378,8 @@ window.updateDeviceHistory = function() {
                 if (!entry) {
                     history[mac] = { firstSeen: ts, lastSeen: ts, lastDeviceIp: device.DeviceIP, lastPort: c.Port, lastIp: c.IP, lastVlan: c.VLAN_Tag };
                 } else {
-                    // firstSeen/lastSeen can be unparseable: the storage key was never version-bumped,
-                    // so a null parse means the comparison is meaningless - treat it as "replace".
+                    // firstSeen/lastSeen can be missing (a damaged stored entry): a null parse means the
+                    // comparison is meaningless - treat it as "replace".
                     var firstSeenMs = window.parseTimestampMs(entry.firstSeen);
                     if (firstSeenMs === null || tsMs < firstSeenMs) entry.firstSeen = ts;
                     var lastSeenMs = window.parseTimestampMs(entry.lastSeen);
@@ -439,13 +409,12 @@ window.updateDeviceHistory = function() {
 
 // --- Reliability Heatmap history --- keyed by window.resolveDeviceIdentity.
 //
-// v3 stores only what is not quiet. One list of crawled dates for the whole fleet, and per device the
+// Only what is not quiet is stored. One list of crawled dates for the whole fleet, and per device the
 // first and last crawled date it was seen on, the crawled dates in between it was missing from, and
 // the days it had an alarm or a reboot. A quiet day is reconstructed on load as "crawled, seen, no
-// entry". v2 stored a {alarmCount:0, rebooted:false} per device per day, which at 350 devices x 550
-// days was 9M characters, past the quota, after which nothing was saved at all.
+// entry": storing a {alarmCount:0, rebooted:false} per device per day would be 9M characters at 350
+// devices x 550 days, past the quota.
 var ALARM_HISTORY_STORAGE_KEY = 'ps_networkmapper_alarm_history_v3';
-var ALARM_HISTORY_STORAGE_KEY_V2 = 'ps_networkmapper_alarm_history_v2';
 // The window, in calendar days back from the newest crawled date (not from "now", so opening an old
 // archive does not wipe it).
 var MAX_ALARM_HISTORY_DAYS = 550;
@@ -461,7 +430,7 @@ function dayNumber(date) {
 
 // Stored form -> the in-memory shape the heatmap reads: { crawled: [dates], devices: { id: {
 // days: {date: {alarmCount, rebooted}}, firstSeen, lastSeen, lastHostname, lastIp } } }.
-function decodeAlarmHistory(stored, legacy) {
+function decodeAlarmHistory(stored) {
     var crawled = new Set();
     var devices = {};
     if (plainObject(stored) && stored.v === 3 && plainObject(stored.devices)) {
@@ -485,22 +454,6 @@ function decodeAlarmHistory(stored, legacy) {
                 });
             }
             devices[id] = { days: days, firstSeen: e.first, lastSeen: e.last, lastHostname: e.host, lastIp: e.ip };
-        });
-    } else if (plainObject(legacy)) {
-        // v2: { id: { days: {date: {alarmCount, rebooted}}, lastHostname, lastIp } }, quiet days stored.
-        Object.keys(legacy).forEach(function (id) {
-            var e = legacy[id];
-            if (!plainObject(e) || !plainObject(e.days)) return;
-            var days = {};
-            Object.keys(e.days).forEach(function (d) {
-                var v = e.days[d];
-                if (!plainObject(v) || dayNumber(d) === null) return;
-                days[d] = { alarmCount: Number(v.alarmCount) || 0, rebooted: !!v.rebooted };
-                crawled.add(d);
-            });
-            var keys = Object.keys(days).sort();
-            if (!keys.length) return;
-            devices[id] = { days: days, firstSeen: keys[0], lastSeen: keys[keys.length - 1], lastHostname: e.lastHostname, lastIp: e.lastIp };
         });
     }
     return { crawled: crawled, devices: devices };
@@ -577,9 +530,7 @@ function pruneAlarmHistory(model, loadedDates, loadedIdentities, maxChars) {
 }
 
 function loadAlarmHistory() {
-    var stored = readStoredJson(ALARM_HISTORY_STORAGE_KEY);
-    if (stored) return decodeAlarmHistory(stored, null);
-    return decodeAlarmHistory(null, readStoredJson(ALARM_HISTORY_STORAGE_KEY_V2));
+    return decodeAlarmHistory(readStoredJson(ALARM_HISTORY_STORAGE_KEY));
 }
 
 function saveAlarmHistory(model, loadedDates, loadedIdentities) {
@@ -588,11 +539,9 @@ function saveAlarmHistory(model, loadedDates, loadedIdentities) {
     for (;;) {
         var outcome = tryPersist(ALARM_HISTORY_STORAGE_KEY, text);
         if (outcome === 'ok') {
-            try { localStorage.removeItem(ALARM_HISTORY_STORAGE_KEY_V2); } catch (e) {}
             setHistoryStorageProblem('alarm', null);
             return true;
         }
-        if (outcome === 'quota' && dropLegacyKey(ALARM_HISTORY_STORAGE_KEY_V2)) continue;
         // The quota is shared, so a fit under our own bound can still fail: halve and retry while that
         // still removes something.
         if (outcome === 'quota' && limit > 1000) {

@@ -1186,7 +1186,7 @@ Test-Case "the retryable statuses exclude AuthFailed and Aborted" {
     if ($FleetCrawlSrc -notmatch '\$RetryableStatuses\s*=\s*@\(([^\)]*)\)') { throw "Could not find `$RetryableStatuses in FleetCrawl.ps1" }
     $List = $Matches[1]
     ($List -match 'Timeout') -and ($List -match 'Partial') -and ($List -match 'Error') -and
-    ($List -match 'Unreachable') -and ($List -notmatch 'AuthFailed') -and ($List -notmatch 'Aborted')
+    ($List -notmatch 'AuthFailed') -and ($List -notmatch 'Aborted')
 }
 
 Write-Host "`n--- 10. Resolve-PathForDotNetIo (FileHelpers.ps1) ---" -ForegroundColor Cyan
@@ -5448,16 +5448,11 @@ $PoePrevVc = @{
     ChassisInventory = @([PSCustomObject]@{ Item = 'Chassis'; Description = 'Virtual Chassis' }, [PSCustomObject]@{ Item = 'FPC 1'; Description = 'EX4300-48P' })
     Interfaces = @([PSCustomObject]@{ Port = 'ge-1/0/0'; PoE = 'ON (6.4W)'; PoeOperStatus = 'ON'; PoeAdminStatus = 'Enabled' })
     SectionErrors = @{}
+    PoeEvidence = 'Data'
 }
 Test-Case "previous-snapshot hint: every VC member's model, and whether PoE data came back" {
     $R = ConvertTo-JunosPoeHintRecord -Node $PoePrevVc
     (@($R.Models) -join ',') -eq 'ex4300-48t,ex4300-48p' -and $R.HadPoeData -and $R.Evidence -eq 'Data'
-}
-Test-Case "previous-snapshot hint: a pre-feature snapshot's 'syntax error' SectionError reads as a device refusal" {
-    # As ConvertFrom-Json hands it back: PSCustomObjects all the way down.
-    $Legacy = '{"DeviceIP":"10.9.0.6","StackMembers":[{"Model":"ex2300-24t"}],"Interfaces":[{"Port":"ge-0/0/0","PoE":"Unknown","PoeOperStatus":null}],"SectionErrors":{"POE":"syntax error, expecting <command>."}}' | ConvertFrom-Json
-    $R = ConvertTo-JunosPoeHintRecord -Node $Legacy
-    (@($R.Models) -join ',') -eq 'ex2300-24t' -and -not $R.HadPoeData -and $R.Evidence -eq 'Refused'
 }
 Test-Case "Resolve-JunosPoeHint: all-No models skip; a mixed VC, an unknown model and no model all send" {
     $AllNo = Resolve-JunosPoeHint -Previous @{ Models = @('ex4300-48t', 'ex4300-24t'); HadPoeData = $false; Evidence = $null }
@@ -5686,7 +5681,7 @@ try {
     $PoePrevTopology = @(
         @{ DeviceIP = '10.9.0.1'; Hostname = 'core'; StackMembers = @(@{ FPC = '0'; Model = 'ex4300-48t' }); PoeEvidence = 'Refused'; Interfaces = @()
            Neighbors = @(@{ ManagementIP = '10.9.0.3'; Description = 'Juniper Networks, Inc. ex2300-c-12t Ethernet Switch, kernel JUNOS 21.4R3' }) }
-        @{ DeviceIP = '10.9.0.2'; Hostname = 'acc'; StackMembers = @(@{ FPC = '0'; Model = 'ex2300-24t' }); Interfaces = @(@{ Port = 'ge-0/0/0'; PoeOperStatus = 'ON' }) }
+        @{ DeviceIP = '10.9.0.2'; Hostname = 'acc'; StackMembers = @(@{ FPC = '0'; Model = 'ex2300-24t' }); PoeEvidence = 'Data'; Interfaces = @(@{ Port = 'ge-0/0/0'; PoeOperStatus = 'ON' }) }
         # A placeholder for a device that never answered: no record.
         @{ DeviceIP = '10.9.0.4'; StackMembers = @(); Interfaces = @(); ScanStatus = 'Timeout' }
     )
@@ -5746,7 +5741,7 @@ return @{ Node = $Node; Logs = @() }
     Test-Case "CLI/web crawl: a device new to the snapshot is hinted from the LLDP description it was discovered through" {
         $PoeByIp['10.9.0.5'].Skip -and $PoeByIp['10.9.0.5'].Source -eq 'LLDP' -and -not $PoeByIp['10.9.0.6'].Skip -and $PoeByIp['10.9.0.6'].Capability -eq 'Yes'
     }
-    Test-Case "a worker without -PoeHint (an older or fake worker) is dispatched without it" {
+    Test-Case "a worker without -PoeHint (a test fake) is dispatched without it" {
         -not (Test-JunosWorkerTakesPoeHint -WorkerPath (Join-Path $LibDir 'Connect-Switch.ps1')) -and (Test-JunosWorkerTakesPoeHint -WorkerPath $PoeWorker)
     }
 } finally {

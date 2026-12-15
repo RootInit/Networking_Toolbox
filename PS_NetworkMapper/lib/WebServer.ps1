@@ -146,7 +146,7 @@ function Invoke-ClientErrorAction {
 }
 
 # Request-body caps. Every /api/* body is a small JSON object; save-config carries the whole
-# Configuration.json (devices, scopes, credentials envelope), so it gets more room.
+# Configuration.json (devices, scopes, credentials), so it gets more room.
 $script:MaxRequestBodyBytes = 1MB
 $script:MaxSaveConfigBodyBytes = 8MB
 

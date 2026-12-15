@@ -532,12 +532,12 @@
     }
 
     // -------------------------------------------------------------------------------------------
-    // Settings: firmware targets and baseline, normalised (migration) and validated (save)
+    // Settings: firmware targets and baseline, normalised (load) and validated (save)
     // -------------------------------------------------------------------------------------------
     //
     // Stored in Configuration.json under settings.firmwareTargets (array of {pattern, target, minimum})
     // and settings.configBaseline ({checks: {id: {enabled, ...params}}}). Absent keys mean no targets
-    // and the default baseline - a config saved before this feature loads unchanged.
+    // and the default baseline.
 
     function defaultBaseline() {
         var checks = {};
@@ -692,14 +692,13 @@
         return s === '' || s === 'Unknown' ? null : s;
     }
 
-    // Per-member versions. The crawler records ONE version per device (the master's "show version"
-    // block), so members carry no version today; this reads a member's JunosVersion (or Version) when
-    // a capture provides it. Returns {applies, known, members, mixed}: applies when the device is a
+    // Per-member versions: each member's JunosVersion, null where "show version" did not name that
+    // member. Returns {applies, known, members, mixed}: applies when the device is a
     // multi-member virtual chassis, known when at least two members report a version.
     function memberVersions(device) {
         var members = list(device && device.StackMembers).filter(function (m) { return m && !/^notprsnt$/i.test(String(m.Status || '')); });
         var rows = members.map(function (m) {
-            var v = m.JunosVersion !== undefined ? m.JunosVersion : m.Version;
+            var v = m.JunosVersion;
             v = v === null || v === undefined || String(v).trim() === '' || v === 'Unknown' ? null : String(v).trim();
             return { fpc: m.FPC === undefined ? null : String(m.FPC), model: m.Model || null, version: v };
         });
@@ -745,7 +744,7 @@
     // The firmware table: one row per model, its devices, the versions found with counts, the target,
     // and each device's status. Devices that contributed nothing to the scan are left out (they have no
     // version to report and are listed on the scan's own error view).
-    var NO_CONTRIBUTION = ['AuthFailed', 'Unreachable', 'Error', 'Timeout', 'Aborted'];
+    var NO_CONTRIBUTION = ['AuthFailed', 'Error', 'Timeout', 'Aborted'];
     function firmwareModel(devices, targets) {
         var byModel = new Map();
         var all = [];

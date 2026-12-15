@@ -197,12 +197,6 @@ test('formatVlanTag renders an absent tag as Unknown rather than "null"', () => 
   assert.equal(formatVlanTag(undefined), 'Unknown');
 });
 
-// A snapshot written before C4 carries the string, and it still has to render as itself.
-test('formatVlanTag passes a pre-C4 string tag through, and maps its "Unknown" to Unknown', () => {
-  assert.equal(formatVlanTag('110'), '110');
-  assert.equal(formatVlanTag('Unknown'), 'Unknown');
-});
-
 test('formatVlanTag does not mistake tag 0 for an absent tag', () => {
   assert.equal(formatVlanTag(0), '0');
 });
@@ -218,10 +212,6 @@ test('scanStatusMeaning distinguishes all four C1 classes', () => {
   assert.ok(four.every(Boolean), 'every C1 class needs a meaning');
   assert.equal(new Set(four).size, 4, 'two classes share wording, so the split says nothing to a reader');
   assert.match(scanStatusMeaning('NoRoute'), /scan host/i, 'NoRoute is a fault on the scan host, not the target');
-});
-
-test('scanStatusMeaning still explains the pre-C1 Unreachable an old snapshot carries', () => {
-  assert.match(scanStatusMeaning('Unreachable'), /Refused/);
 });
 
 test('scanStatusMeaning returns null for Ok and for an unknown status, so callers can omit it', () => {

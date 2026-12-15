@@ -1,8 +1,7 @@
 // The Settings tab's "Logs" panel: lists the logs the mapper wrote (GET /api/logs, WebServer.ps1) and
 // downloads an anonymized copy of one (GET /api/logs/anonymized?name=...), made on the server by the
 // same engine as the console's `anonymize` command. Shown only when the page is served by the local
-// server and the server answers /api/logs - not on a page opened from disk, and not on an older
-// server without the route. Self-contained: it starts itself, and hooks the Settings tab button to
+// server and the server answers /api/logs - not on a page opened from disk. Self-contained: it starts itself, and hooks the Settings tab button to
 // refresh the list, so app.js needs no change.
 (function () {
     'use strict';
@@ -132,8 +131,7 @@
         try {
             var resp = await fetch('/api/logs', { cache: 'no-store' });
             if (!resp.ok) {
-                // A session that ended raises the banner through utils.js's fetch watch; an older
-                // server (404) simply has no Logs panel.
+                // A session that ended raises the banner through utils.js's fetch watch.
                 if (panel.style.display !== 'none') setStatus(panel, await window.readApiError(resp), 'red');
                 return false;
             }

@@ -246,10 +246,7 @@ function Protect-JunosLogLine {
 function Clear-StaleJunosTempFiles {
     param([int]$MaxAgeHours = 4)
     $Cutoff = (Get-Date).AddHours(-$MaxAgeHours)
-# ssh_out_/ssh_err_ were the batch's redirected stdout/stderr before it owned ssh.exe's pipes; it no
-# longer writes them, but an older build's leftovers can remain, and ssh_out_ held raw
-# `show configuration | display set` output with none of Save-RawDump's redaction.
-    $Patterns = @("junos_cred_*.json", "ssh_pass_*.txt", "ssh_askpass_*.bat", "ssh_out_*.txt", "ssh_err_*.txt")
+    $Patterns = @("junos_cred_*.json", "ssh_pass_*.txt", "ssh_askpass_*.bat")
     foreach ($Pattern in $Patterns) {
         try {
             Get-ChildItem -LiteralPath $env:TEMP -Filter $Pattern -File -ErrorAction SilentlyContinue |
@@ -325,8 +322,6 @@ function Get-JunosScanStatusHelp {
                           'Use the management IP address instead, or fix DNS on this computer.')
         'Timeout'     = @('no answer in time; the switch may be down, filtered, or very slow',
                           'Ping it from this computer. If it answers, look for an ACL or firewall dropping SSH (port 22), or a busy routing engine.')
-        'Unreachable' = @('could not connect (recorded by an older version that did not record why)',
-                          'Rescan it to get the specific reason.')
         'Error'       = @('the scan could not finish (no usable output, or an internal error)',
                           "Look up this device's IP in Mapper_Debug.log; RawDumps\Raw_<ip>.txt or RawErr_<ip>.txt holds what the switch and ssh sent.")
         'Aborted'     = @('not scanned - the crawl stopped before this device was finished',

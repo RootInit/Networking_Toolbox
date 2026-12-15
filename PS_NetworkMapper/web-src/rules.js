@@ -55,7 +55,7 @@ var OUTCOME = { FIRED: 'FIRED', PASSED: 'PASSED', SUPPRESSED: 'SUPPRESSED', NOT_
 
 // G-NOSCAN (section 2.4). The device contributed nothing, so no rule may read its blank fields as
 // health - and no two-ended rule may read the absence as "the far end is fine".
-var NO_CONTRIBUTION = ['AuthFailed', 'Unreachable', 'Error', 'Timeout', 'Aborted'];
+var NO_CONTRIBUTION = ['AuthFailed', 'Error', 'Timeout', 'Aborted'];
 
 // Which capture section supplies each field a rule reads. The worker's $DataDict keys, so a rule names
 // the section a human would look for in the transcript. Parity with the fixture's own section-blanking
@@ -473,7 +473,7 @@ function shortHostname(name) {
 // VLAN tag -> the IRB prefixes routing it, fleet-wide (client-outside-vlan-subnet, routed-unit-down).
 // The VLAN -> l3-interface binding is Vlans[].L3Interface, which the worker reads from "show vlans
 // extensive" ("Layer 3 interface: irb.N") or, where that did not print it, from the configuration's
-// "set vlans X l3-interface irb.N". It is used when present, and is otherwise (older snapshots, or a
+// "set vlans X l3-interface irb.N". It is used when present, and is otherwise (a
 // VLANS/CONFIG pair that did not carry it) inferred from the gateway's own tables: an ARP entry learned on irb.N names a MAC, and the
 // same device's MAC table says which VLAN that MAC is in. The majority VLAN per unit wins.
 function irbVlanMap(devices, factsByIp) {
@@ -784,10 +784,10 @@ var dot1xConfigured = function (ctx) { return !hasSection(ctx, 'DOT1X') || asLis
 var neighborsHere = function (ctx) { return asList(ctx.facts.neighborsByPort.get(ctx.port)); };
 
 // The capabilities an LLDP neighbour has ENABLED ("Enabled : Bridge Router"), stored by the worker as
-// Neighbors[].Capabilities (an array of names). Null on a neighbour that printed no Enabled line and on
-// snapshots older than the field, and then the fallback below applies.
+// Neighbors[].Capabilities (an array of names). Null on a neighbour that printed no Enabled line, and
+// then the fallback below applies.
 function neighborCapabilities(neighbor) {
-    var caps = neighbor ? (neighbor.Capabilities !== undefined ? neighbor.Capabilities : neighbor.EnabledCapabilities) : null;
+    var caps = neighbor ? neighbor.Capabilities : null;
     if (caps === null || caps === undefined) return null;
     var list = [];
     asList(caps).forEach(function (entry) {
@@ -1966,7 +1966,7 @@ var RULES = [
         // The DETECTED remote fault, from the autonegotiation exchange: "Link partner: ... Remote fault:
         // OK" and "Local resolution: ... Remote fault: Link OK". The Link-level line's "Remote fault:
         // Online" this used to read is the CONFIGURED option, not a detection. A copper port whose
-        // partner stanza printed neither value (or a snapshot older than the two fields) reports
+        // partner stanza printed neither value reports
         // NOT_EVALUATED here rather than a clean bill it never measured.
         id: 'remote-fault', layer: 'L1', severity: 'error', scope: 'port',
         title: 'Remote fault reported on the link',
@@ -2435,11 +2435,7 @@ var RULES = [
         hint: 'Check power and the virtual-chassis cables to the missing member, then \'show virtual-chassis\'.',
         only: function (ctx) { return !hasSection(ctx, 'VIRTUAL_CHASSIS') || stackMembers(ctx).length > 0; },
         guard: function (ctx) {
-            var gap = needDevice(ctx, 'StackMembers');
-            if (gap) return gap;
-            // A snapshot from before R11 carries members with no Status at all: unmeasured, not present.
-            var unmeasured = stackMembers(ctx).some(function (m) { return m.Status === null || m.Status === undefined; });
-            return unmeasured ? 'Device.StackMembers[].Status' : null;
+            return needDevice(ctx, 'StackMembers');
         },
         when: function (ctx) { return absentMembers(ctx).length > 0; },
         datum: 'Device.StackMembers[].Status',

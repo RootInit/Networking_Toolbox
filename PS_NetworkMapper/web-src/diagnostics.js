@@ -1366,7 +1366,7 @@ function inferVlanTag(resolution) {
     var tags = new Set();
     (resolution.matches || []).forEach(function (match) {
         if (match.transit) return;
-        if (match.vlanTag === null || match.vlanTag === undefined || match.vlanTag === 'Unknown') return;
+        if (match.vlanTag === null || match.vlanTag === undefined) return;
         var tag = Number(match.vlanTag);
         if (isFinite(tag)) tags.add(tag);
     });

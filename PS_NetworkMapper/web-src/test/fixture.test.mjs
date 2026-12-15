@@ -1013,7 +1013,7 @@ test('C3: a placeholder node Interfaces is an empty array, the shape a real scan
 
 // C1. The four classes each say something different about where the fault is; the fixture's own error
 // text has to be a shape that classifies as the status it claims.
-test('C1: failure statuses are the post-split set, and each carries text consistent with it', () => {
+test('C1: failure statuses each carry text consistent with them', () => {
     const EXPECT = {
         Refused: /connection refused/i,
         NoRoute: /no route to host|network is unreachable|host is down/i,
@@ -1023,7 +1023,6 @@ test('C1: failure statuses are the post-split set, and each carries text consist
     };
     const failed = topology.filter(d => d.ScanStatus !== 'Ok');
     const seen = new Set(failed.map(d => d.ScanStatus));
-    assert.equal(seen.has('Unreachable'), false, 'Unreachable was split into four and must not be emitted');
     for (const d of failed) {
         assert.ok(d.ScanError, `${d.ScanStatus} needs an error string`);
         if (EXPECT[d.ScanStatus]) {
@@ -1038,7 +1037,6 @@ test('C1: failure statuses are the post-split set, and each carries text consist
     for (const cls of ['Refused', 'NoRoute', 'Timeout', 'DnsFailed']) {
         assert.match(declared, new RegExp(`'${cls}'`), `the generator cannot emit ${cls}`);
     }
-    assert.equal(/'Unreachable'/.test(declared), false, 'the generator still lists the pre-split status');
 });
 
 // C4. Clients[].VLAN_Tag and Vlans[].Tag were a string-or-"Unknown" and an int-or-null for the same

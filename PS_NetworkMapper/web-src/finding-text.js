@@ -550,7 +550,6 @@
     };
     var SCAN_WORDS = {
         AuthFailed: 'the switch could not be scanned (login failed)',
-        Unreachable: 'the switch could not be reached',
         Timeout: 'the scan of the switch timed out',
         Aborted: 'the scan of the switch was stopped before it finished',
         Error: 'the scan of the switch failed',

@@ -179,12 +179,12 @@ test('a non-number reaching a numeric comparator is NOT_EVALUATED', () => {
 
 test('G-NOSCAN stops every rule on a device that contributed nothing', () => {
     const result = evaluate(oneSwitch([detailRow('ge-0/0/0', { Duplex: 'Half-duplex' })], {
-        ScanStatus: 'Unreachable', ScanError: 'ssh: connect to host 10.30.9.10 port 22: No route to host',
+        ScanStatus: 'Timeout', ScanError: 'ssh: connect to host 10.30.9.10 port 22: Connection timed out',
     }));
     assert.deepEqual(result.findings, []);
     const evaluated = result.records.filter(r => r.outcome !== OUTCOME.NOT_EVALUATED);
     assert.deepEqual(evaluated, []);
-    for (const record of result.records) assert.equal(record.missing, 'scan:Unreachable');
+    for (const record of result.records) assert.equal(record.missing, 'scan:Timeout');
 });
 
 test('a two-ended rule reads a blank far end as unknown, never as agreement', () => {
@@ -1098,7 +1098,7 @@ test('a chassis alarm is a finding only once the alarm command has answered', ()
     assert.equal(blind.record.missing, 'section:ALARMS');
 });
 
-test('a listed stack member that is not present is a finding; a member with no status is unmeasured', () => {
+test('a listed stack member that is not present is a finding', () => {
     const id = 'stack-member-not-present';
     const member = (fpc, status) => ({ FPC: fpc, Model: 'ex4300-48p', Serial: 'PE' + fpc, Role: fpc === '0' ? 'Master' : 'Linecard',
         Status: status, MasterPriority: 129, IsMaster: fpc === '0', NeighborList: [] });
@@ -1107,8 +1107,6 @@ test('a listed stack member that is not present is a finding; a member with no s
     const absent = on([member('0', 'Prsnt'), member('1', 'NotPrsnt')]);
     assert.equal(absent.record.outcome, OUTCOME.FIRED);
     assert.deepEqual(absent.finding.evidence.members.map(m => m.fpc), ['1']);
-    // A snapshot from before R11 has no Status: that is not "present".
-    assert.equal(on([member('0', undefined)]).record.missing, 'Device.StackMembers[].Status');
     assert.equal(on([member('0', 'Prsnt')], { SectionsCaptured: CAPTURE_SECTIONS.filter(s => s !== 'VIRTUAL_CHASSIS') }).record.missing,
         'section:VIRTUAL_CHASSIS');
 });

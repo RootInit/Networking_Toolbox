@@ -113,27 +113,24 @@ test('V1: the cap evicts only remembered MACs, oldest lastSeen first and oldest 
     assert.deepEqual(Object.keys(h).sort(), ['pinned1', 'pinned2'], 'pinned MACs outlive even a cap below their count');
 });
 
-test('V1: v1 storage is migrated to the compact form, and a full quota sheds remembered MACs first', () => {
+test('V1: a full quota sheds remembered MACs first, keeping the loaded ones', () => {
     const storage = makeStorage();
-    const v1 = {};
-    for (let i = 0; i < 2000; i++) v1[mac(i)] = { firstSeen: '2026-01-01T00:00:00Z', lastSeen: '2026-01-02T00:00:00Z', lastDeviceIp: '10.0.0.9', lastPort: 'ge-0/0/2', lastIp: '10.1.1.2', lastVlan: 20 };
-    storage.setItem('ps_networkmapper_device_history_v1', JSON.stringify(v1));
-    const v1Size = storage.getItem('ps_networkmapper_device_history_v1').length;
+    const old = Array.from({ length: 2000 }, (_, i) => mac(i));
+    loadPersistence(storage, [clientSnapshot('2026-01-01T00:00:00Z', old)]).window.updateDeviceHistory();
+    const stored = storage.getItem('ps_networkmapper_device_history_v2');
     const p = loadPersistence(storage, [clientSnapshot('2026-09-01T10:00:00Z', [mac(5000), mac(5001)])]);
     const h = p.window.updateDeviceHistory();
     assert.equal(Object.keys(h).length, 2002);
-    assert.deepEqual(h[mac(7)], v1[mac(7)]);
-    assert.equal(storage.getItem('ps_networkmapper_device_history_v1'), null, 'v1 removed once v2 is written');
-    assert.ok(storage.getItem('ps_networkmapper_device_history_v2').length < v1Size / 2, 'v2 is the compact form');
+    assert.equal(h[mac(7)].firstSeen, '2026-01-01T00:00:00Z');
     assert.deepEqual(p.window.getHistoryStorageProblems(), []);
 
     // A quota that holds about a third of it: the loaded MACs stay, older ones go, no notice.
-    const tight = makeStorage(Math.floor(storage.getItem('ps_networkmapper_device_history_v2').length / 3));
-    tight.store.set('ps_networkmapper_device_history_v1', JSON.stringify(v1)); // already over quota, as a real one can be
+    const tight = makeStorage(Math.floor(stored.length / 3));
+    tight.store.set('ps_networkmapper_device_history_v2', stored); // already over quota, as a real one can be
     const q = loadPersistence(tight, [clientSnapshot('2026-09-01T10:00:00Z', [mac(5000), mac(5001)])]);
     const kept = q.window.updateDeviceHistory();
     assert.ok(kept[mac(5000)] && kept[mac(5001)]);
-    assert.ok(tight.getItem('ps_networkmapper_device_history_v2'), 'a smaller history was saved');
+    assert.ok(tight.getItem('ps_networkmapper_device_history_v2').length < stored.length, 'a smaller history was saved');
     assert.deepEqual(q.window.getHistoryStorageProblems(), []);
 });
 
@@ -148,8 +145,8 @@ test('V1: a quota too small even for the loaded MACs shows a notice instead of o
 test('V8: a corrupt stored value ("null", an array, a bad entry) is an empty history, not a throw', () => {
     for (const bad of ['null', '[]', '42', '"x"', '{not json', JSON.stringify({ 'aa:bb:cc:dd:ee:ff': null })]) {
         const storage = makeStorage();
-        storage.setItem('ps_networkmapper_device_history_v1', bad);
-        storage.setItem('ps_networkmapper_alarm_history_v2', bad);
+        storage.setItem('ps_networkmapper_device_history_v2', bad);
+        storage.setItem('ps_networkmapper_alarm_history_v3', bad);
         const p = loadPersistence(storage, [clientSnapshot('2026-09-01T10:00:00Z', ['aa:bb:cc:dd:ee:ff'])]);
         const h = p.window.updateDeviceHistory();
         assert.equal(h['aa:bb:cc:dd:ee:ff'].firstSeen, '2026-09-01T10:00:00Z', `stored ${bad}`);
@@ -195,7 +192,7 @@ test('V5: devices not seen for 180 days are retired, and the stored size is boun
     const h = p.window.updateAlarmHistory();
     assert.deepEqual(Object.keys(h), ['hostname:sw1'], 'sw2 and sw3 were last seen 243 days before the newest crawl');
 
-    // 350 devices with a standing alarm every day for 550 days was 9M characters in v2.
+    // 350 devices with a standing alarm every day for 550 days: 9M characters if quiet days were stored.
     const big = makeStorage();
     const ids = Array.from({ length: 350 }, (_, i) => i + 1);
     const q = loadPersistence(big, []);
@@ -215,16 +212,6 @@ test('V5: a failed alarm-history save is reported on screen', () => {
     const h = p.window.updateAlarmHistory();
     assert.equal(h['hostname:sw1'].days['2026-09-01'].alarmCount, 1, 'the loaded days still render');
     assert.match(p.window.historyStorageNoticeHtml(), /alarm\/reboot history could not be saved/);
-});
-
-test('V5: a v2 history is migrated, quiet days included', () => {
-    const storage = makeStorage();
-    storage.setItem('ps_networkmapper_alarm_history_v2', JSON.stringify({
-        'hostname:sw1': { days: { '2026-08-01': { alarmCount: 0, rebooted: false }, '2026-08-02': { alarmCount: 4, rebooted: true } }, lastHostname: 'sw1', lastIp: '10.0.0.1' },
-    }));
-    const h = loadPersistence(storage, []).window.updateAlarmHistory();
-    assert.deepEqual(h['hostname:sw1'].days, { '2026-08-01': { alarmCount: 0, rebooted: false }, '2026-08-02': { alarmCount: 4, rebooted: true } });
-    assert.equal(storage.getItem('ps_networkmapper_alarm_history_v2'), null);
 });
 
 // ---------------------------------------------------------------------------------------------

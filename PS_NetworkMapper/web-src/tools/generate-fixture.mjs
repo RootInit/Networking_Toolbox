@@ -251,9 +251,9 @@ const VLANS = [
 const BRIDGE_PRIORITY = { CORE: 4096, DIST: 8192, ACC: 32768 };
 
 const JUNOS_VERSIONS = ['21.4R3-S5.4', '22.2R3-S3.8', '22.4R3.25', '23.2R2-S1.5', '20.4R3-S9.2'];
-// Everything but Ok is a placeholder node - a device with a status and nothing else. C1 split the old
-// catch-all Unreachable into four, and each text here is a shape Get-JunosScanFailureClass classifies
-// as that status: the fixture asserted a status its own error text no longer implies otherwise.
+// Everything but Ok is a placeholder node - a device with a status and nothing else. Each text here is
+// a shape Get-JunosScanFailureClass classifies as that status, so the fixture never asserts a status its
+// own error text does not imply.
 const FAILURE_STATUSES = ['Refused', 'NoRoute', 'Timeout', 'DnsFailed', 'AuthFailed', 'Aborted', 'ParseError'];
 const FAILURE_TEXT = {
     Refused: 'ssh: connect to host {ip} port 22: Connection refused',
