@@ -59,3 +59,6 @@ PS_NetworkMapper/**/ChangeLog/
 # zips are meant to be shared but are still internal-ish; map_*.json(.enc) maps every pseudonym back to
 # the real hostname/IP/MAC/user - same sensitivity as Network_Maps/.
 PS_NetworkMapper/**/AnonymizedLogs/
+
+# Release zips built by tools/Build-Release.ps1
+PS_NetworkMapper/dist/

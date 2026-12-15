@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'ccr-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  powershell:
+    # Windows PowerShell 5.1 is the production target and has bugs pwsh 7 does not reproduce,
+    # so both shells run the same suites.
+    name: PowerShell tests (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      # The runner's default autocrlf=true rewrites line endings, which the byte-exact
+      # tests (e.g. the Anonymize-Log.ps1 drift check) would then see as changes.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Host
+        run: $PSVersionTable | Format-Table -AutoSize | Out-String -Width 200
+      - name: PS_NetworkMapper (Run-Tests.ps1)
+        working-directory: PS_NetworkMapper
+        run: .\Run-Tests.ps1
+      - name: PS_IPv4Scanner (Test-Ipv4Scan.ps1)
+        if: success() || failure()
+        working-directory: PS_IPv4Scanner
+        run: .\Test-Ipv4Scan.ps1
+      - name: Windows Server (Test-WindowsServerScripts.ps1)
+        if: success() || failure()
+        working-directory: Windows Server
+        run: .\Test-WindowsServerScripts.ps1
+
+  viewer:
+    name: Viewer tests and build check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: PS_NetworkMapper/web-src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: PS_NetworkMapper/web-src/package-lock.json
+      - run: npm ci
+      - name: node --test
+        run: node --test
+      # The committed lib/Network_Visualizer.html is what ships; it must equal a fresh build.
+      - name: Committed build is current
+        run: |
+          npm run build
+          git diff --stat --exit-code -- ../lib/Network_Visualizer.html || {
+            echo "::error file=PS_NetworkMapper/lib/Network_Visualizer.html::Stale build. Run 'npm run build' in PS_NetworkMapper/web-src and commit the result."
+            exit 1
+          }
+
+  package:
+    name: Release zip builds under Windows PowerShell 5.1
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Build-Release.ps1
+        shell: powershell
+        run: .\PS_NetworkMapper\tools\Build-Release.ps1 -Version v0.0.0 -OutDir "$env:RUNNER_TEMP\dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS_NetworkMapper-${{ github.sha }}
+          path: ${{ runner.temp }}/dist/*.zip
+          retention-days: 14
