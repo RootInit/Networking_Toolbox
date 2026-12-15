@@ -5566,7 +5566,9 @@ try {
             @($N.SectionsAttempted | Where-Object { $_ -ne 'COMMIT' }).Count -eq @(Get-JunosBatchSectionKeys).Count -and @($N.Interfaces).Count -eq 2
     }
     Test-Case "the refusal is logged as one plain line, not as an error" {
-        $PoeLines = @($PoeRun1.Logs | Where-Object { $_ -match 'PoE' })
+        # Case-sensitive: the TIMING line names the POE section whenever it is among the slowest three,
+        # which made a case-insensitive match fail now and then.
+        $PoeLines = @($PoeRun1.Logs | Where-Object { $_ -cmatch 'PoE' })
         $PoeLines.Count -eq 1 -and $PoeLines[0] -match 'ex2300-24t has no PoE hardware' -and
             -not ($PoeRun1.Logs | Where-Object { $_ -match '(?i)syntax error|CRITICAL|PARTIAL' })
     }
@@ -5589,7 +5591,7 @@ try {
             $null -ne $_.PoeOperStatus -or $null -ne $_.PoeAdminStatus -or $null -ne $_.PoeMaxPower -or $null -ne $_.PoePowerConsumption -or $null -ne $_.PoeClass })
     }
     Test-Case "the skip is one plain log line: 'PoE: skipped, <model> has no PoE hardware'" {
-        @($PoeRun2.Logs | Where-Object { $_ -match 'PoE' }).Count -eq 1 -and ($PoeRun2.Logs -match 'PoE: skipped, ex2300-24t has no PoE hardware')
+        @($PoeRun2.Logs | Where-Object { $_ -cmatch 'PoE' }).Count -eq 1 -and ($PoeRun2.Logs -match 'PoE: skipped, ex2300-24t has no PoE hardware')
     }
 
     # 3. A wrong hint (the LLDP model was a non-PoE master, the switch is PoE): not captured, not Partial.
