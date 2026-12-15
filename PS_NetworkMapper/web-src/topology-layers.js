@@ -44,6 +44,8 @@
         { id: 'link.blocked',  section: 'links',   label: 'STP blocking' },
         { id: 'link.degraded', section: 'links',   label: 'LAG degraded' },
         { id: 'link.down',     section: 'links',   label: 'Down / error-disabled' },
+        // Default on; a state saved before it existed has no entry, so readState leaves it on.
+        { id: 'map.group',     section: 'display', label: 'Group nearby racks' },
         { id: 'map.badges',    section: 'display', label: 'LAG member badges' },
         { id: 'map.health',    section: 'display', label: 'Health stripe and dot' },
         { id: 'map.focus',     section: 'display', label: 'Dim non-neighbours on hover' },

@@ -187,11 +187,14 @@ test('the dark basemap filters the tile pane only, over the same OSM host', () =
   assert.deepEqual([...new Set(hosts)], ['{s}.tile.openstreetmap.org']);
 });
 
-test('edges are drawn on the canvas renderer, one line per pair of racks', () => {
+test('edges are drawn on the canvas renderer, one line per pair of drawn markers', () => {
   assert.match(mapSrc, /L\.map\('mapview', \{[^}]*preferCanvas: true/);
   const render = mapSrc.match(/window\.renderMapMarkers = function[\s\S]*?\n\};/)[0];
   assert.match(render, /if \(ka === kb\) return;/, 'a link inside one rack has no length');
-  assert.match(render, /interactive: false/);
+  // Bundled per pair of drawn ends (racks or group bubbles), and never hit-tested.
+  const rebuild = mapSrc.match(/function rebuildMapEdges\(\)[\s\S]*?\n\}/)[0];
+  assert.match(rebuild, /MapCluster\.aggregateLinks\(mapRawLinks,/);
+  assert.match(rebuild, /L\.polyline\(\[from, to\], Object\.assign\(\{ interactive: false \}/);
 });
 
 test('every IP in a rack maps to the rack marker, so selection and reveal find it', () => {

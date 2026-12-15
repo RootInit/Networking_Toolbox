@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 const src = fs.readFileSync(new URL('../map.js', import.meta.url), 'utf8');
 const require = createRequire(import.meta.url);
 const MapRacks = require('../map-racks.js');
+const MapCluster = require('../map-cluster.js');
 
 function load() {
   const L = { divIcon: (opts) => opts };
@@ -30,17 +31,33 @@ function load() {
     pick(/var mapPathIps = \[\];/),
     pick(/var SELECTED_RACK_Z = \d+;/),
     pick(/function rackHoldsSelection\(state\)[\s\S]*?\n\}/),
+    pick(/function bubbleHoldsSelection\(state\)[\s\S]*?\n\}/),
+    pick(/var mapDimmedIps = new Set\(\);/),
+    pick(/function bubbleIcon\(state\)[\s\S]*?\n\}/),
     pick(/function mapSelectedIps\(\)[\s\S]*?\n\}/),
     pick(/function rackIcon\(state\)[\s\S]*?\n\}/),
     pick(/window\.updateMapSelection = function[\s\S]*?\n\};/),
     pick(/function repaintRacksOf\(ips\)[\s\S]*?\n\}/),
     'var mapFocusKey = "";',
     'function mapLayerOn() { return true; } function applyMapFocus() { calls.focus++; } function scheduleMapLabels() { calls.labels++; }',
-    'return { rackIcon, updateMapSelection: window.updateMapSelection, SELECTED_RACK_Z, get selectedMapIp() { return selectedMapIp; } };',
+    'function revealIfGrouped(ip) { calls.reveal.push(ip); }',
+    'return { rackIcon, bubbleIcon, updateMapSelection: window.updateMapSelection, SELECTED_RACK_Z, get selectedMapIp() { return selectedMapIp; }, setDimmed(s) { mapDimmedIps = s; } };',
   ].join('\n');
-  const calls = { focus: 0, labels: 0 };
-  const api = new Function('L', 'mapMarkersByIp', 'window', 'calls', body)(L, markers, { MapRacks }, calls);
-  return { ...api, markers, mkMarker, mkRack, calls };
+  const calls = { focus: 0, labels: 0, reveal: [] };
+  const clusters = new Map();
+  // A group bubble over these racks, as applyClusters makes one.
+  const mkBubble = (id, rackMarkers) => {
+    const racks = rackMarkers.map(m => m._rackState.rack);
+    const entries = racks.flatMap(r => r.devices);
+    const b = { id, racks, ips: entries.map(e => e.ip), model: MapCluster.bubbleModel(entries) };
+    const m = { _bubble: b, icon: null, setIconCalls: 0, z: 0 };
+    m.setIcon = (icon) => { m.icon = icon; m.setIconCalls++; };
+    m.setZIndexOffset = (z) => { m.z = z; };
+    clusters.set(id, m);
+    return m;
+  };
+  const api = new Function('L', 'mapMarkersByIp', 'mapClusterMarkers', 'window', 'calls', body)(L, markers, clusters, { MapRacks, MapCluster }, calls);
+  return { ...api, markers, mkMarker, mkRack, mkBubble, calls };
 }
 
 // Whether the given device's block in a rack icon carries the selection ring.
@@ -117,6 +134,38 @@ test('closing the drawer clears the highlight, and re-selecting the same device 
 
   updateMapSelection(null);
   assert.ok(!ringed(a.icon, '10.0.0.1'));
+});
+
+test('a selected device inside a group bubble gives the bubble the selection ring, and asks to reveal it', () => {
+  const api = load();
+  const a = api.mkMarker('10.0.0.1', SCANNED, false);
+  const b = api.mkMarker('10.0.0.2', { scanned: true, isStack: false, hostname: 'sw2' }, false);
+  const other = api.mkMarker('10.0.0.9', SCANNED, false);
+  const bubble = api.mkBubble('cl:a', [a, b]);
+  const lone = api.mkBubble('cl:z', [other]);
+  assert.doesNotMatch(api.bubbleIcon(bubble._bubble).html, /class="dm-ring"/);
+  api.updateMapSelection('10.0.0.2');
+  assert.match(bubble.icon.html, /class="dm dmc selected/);
+  assert.match(bubble.icon.html, /class="dm-ring"/);
+  assert.equal(bubble.z, api.SELECTED_RACK_Z, 'lifted like a selected rack');
+  assert.equal(lone.setIconCalls, 0, 'a bubble without the selection is left alone');
+  assert.deepEqual(api.calls.reveal, ['10.0.0.2'], 'the selection asks the map to bring its rack out of the bubble');
+  api.updateMapSelection(null);
+  assert.doesNotMatch(bubble.icon.html, /class="dm-ring"/);
+  assert.equal(bubble.z, 0);
+});
+
+test('a bubble is VLAN-dimmed only when every member is', () => {
+  const api = load();
+  const a = api.mkMarker('10.0.0.1', SCANNED, false);
+  const b = api.mkMarker('10.0.0.2', SCANNED, false);
+  const bubble = api.mkBubble('cl:a', [a, b]);
+  api.setDimmed(new Set(['10.0.0.1']));
+  assert.doesNotMatch(api.bubbleIcon(bubble._bubble).html, /vlan-dimmed/);
+  api.setDimmed(new Set(['10.0.0.1', '10.0.0.2']));
+  const html = api.bubbleIcon(bubble._bubble).html;
+  assert.match(html, /class="dm dmc vlan-dimmed"/);
+  assert.match(html, /class="dm-label vlan-dimmed"/);
 });
 
 test('selecting a device whose marker is not on the map is still remembered', () => {
