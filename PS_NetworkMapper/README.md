@@ -128,10 +128,11 @@ Requirements: Windows PowerShell 5.1 or PowerShell 7+, and OpenSSH's
 | `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
 | `-QuickCheck` | off | With `-Unattended` (no `-SwitchIP` needed): a [quick check](#quick-checks-between-crawls) instead of a crawl - status only, one SSH login per switch already in the newest snapshot. |
 | `-SaveUnattendedSecret` | off | Prompt once and store the secrets `-Unattended` needs, protected with Windows DPAPI for the current account, then exit. Windows only. |
+| `-FieldCheck <ip>` | *(none)* | Check the parsers against one real switch (read-only), write a report and an anonymized copy, and exit with 0 / 1 / 2 - see [Checking a real switch](#checking-a-real-switch). |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
-`snapshots`, `help`), `compare` ([the change report](#the-change-report)) and `anonymize` ([Sharing logs safely](#sharing-logs-safely)) — no extra parameter
-is needed. The switch-change commands (`change`, `plan`,
+`snapshots`, `help`), `compare` ([the change report](#the-change-report)), `anonymize` ([Sharing logs safely](#sharing-logs-safely)) and `fieldcheck`
+([Checking a real switch](#checking-a-real-switch)) — no extra parameter is needed. The switch-change commands (`change`, `plan`,
 `discard`, `apply`, `changes`) need `-EnableChanges`.
 
 ### Debugging with an AI assistant
@@ -472,6 +473,59 @@ git-ignored.
 Independently of the export, the session's passwords, the switch login in its `user@host` form and the
 askpass/credential temp-file paths are scrubbed from `Mapper_Debug.log` and the crawl log as they are
 written, and a browser error report is logged without the page URL's query string and fragment.
+
+### Checking a real switch
+
+Some parsers were written from Juniper's documentation rather than from a switch this project has seen:
+the `show system commit` line on older EX releases, the `(Bpdu-Incon)` marker in
+`show spanning-tree interface`, the column layout of `show lldp neighbors` and how it shortens long
+names, `show virtual-chassis` on a standalone switch (`NotPrsnt` rows), the per-member versions in the
+`fpcN:` blocks of `show version`, the `show dot1x interface detail` stanzas, the second half of the batch
+typed after the commit check, the early LLDP hand-off behind `{master:N}` prompts, and the ways a switch
+echoes `show poe interface`. The field check tells you, for one switch of yours, whether they read it
+correctly:
+
+```powershell
+# In the running Start-NetworkMapper window:
+fieldcheck 10.20.0.5
+
+# Or on its own (exits when done):
+.\Start-NetworkMapper.ps1 -FieldCheck 10.20.0.5
+```
+
+It is **read-only**. It logs in twice with your saved login (Settings tab) and the same Allowed Scopes
+fence as a crawl: once with the crawl's full batch and once with the quick check's batch, through the
+same worker code a crawl uses. Only `show` commands are sent, plus `set cli screen-length 0` /
+`set cli screen-width 0` (which change that SSH session's terminal only) and `quit`; nothing enters
+configuration mode, and the tests check both batches for that.
+
+For every section of both batches it reports one of:
+
+| Verdict | Meaning |
+|---|---|
+| **pass** | Parsed, with plausible counts (ports, members, neighbours, entries). |
+| **empty** | The section came back (or the command was refused) but the parser read nothing from it. |
+| **mismatch** | Two readings disagree: the quick and the full parse (port states, STP states, virtual-chassis members, alarms, LLDP brief against detail), or the parser against the text (the switch says 2 alarms, 1 was read). |
+| **missing** | The section never came back: the session ended before the command, or its echo was not recognised. |
+
+It also reports the switch's model and Junos version, how long each section took in each batch,
+whether the commit record was read (and so whether later crawls can reuse an unchanged configuration),
+how soon the LLDP section was handed over to the crawl, whether the second phase was echoed, and how
+the PoE command was echoed. A command refused because the switch lacks the feature (no PoE, no 802.1X,
+no virtual chassis) counts as an answer, not a failure.
+
+It writes two files to `Network_Maps`:
+
+- `FieldCheck_<host>_<time>.md` - the full report, with real names. Keep it.
+- `FieldCheck_sw-0001_<time>_anonymized.md` - the same report through the [log anonymizer](#sharing-logs-safely),
+  with the raw text of **only** the sections that did not pass, so an AI assistant can fix the parser.
+  **Upload this one.** It is only written when its leak check is clean.
+
+The configuration is never included in either file, and secrets (your password, SNMP communities,
+keys, hashes) are redacted in both. The console prints a short summary and the path of the file to
+upload. `-FieldCheck` exits with **0** when everything passed, **1** when there are findings, and **2**
+for a login or configuration error (no saved login, no Allowed Scopes, an address outside them, or a
+login the switch refused) - nothing is written then.
 
 ### Settings > Scheduled crawls
 
@@ -1054,6 +1108,8 @@ plan — is the entire reason this exists.
 - `lib/PoeHints.ps1` — per-device PoE hints read from the previous snapshot, so `show poe interface`
   is not sent to a switch whose model has no PoE hardware (the model table is
   `Get-JunosPoeCapability` in `lib/JunosParsers.ps1`).
+- `lib/FieldCheck.ps1` — the console's `fieldcheck` and `-FieldCheck`: the parsers against one real
+  switch, read-only, with a report to share ([Checking a real switch](#checking-a-real-switch)).
 - `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
 - `lib/LogAnonymizer.ps1`, `lib/Export-AnonymizedLogs.ps1` — the console's `anonymize` command and its
   standalone twin: anonymized log exports for sharing, written to `AnonymizedLogs/`.
@@ -1062,7 +1118,8 @@ plan — is the entire reason this exists.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
   `lib/Network_Visualizer.html` after changing anything here.
 - `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing, and
-  (after unattended runs) the `ChangeReport_<time>.md` / `.json` beside it.
+  (after unattended runs) the `ChangeReport_<time>.md` / `.json` beside it, and the field check's
+  `FieldCheck_<host>_<time>.md` reports.
 - `Configuration.json` — Juniper login, allowed scopes, device locations (building, room, notes,
   map pins) and dashboard thresholds. Editable from the viewer's Settings tab.
 

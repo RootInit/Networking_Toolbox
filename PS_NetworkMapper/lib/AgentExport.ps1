@@ -25,6 +25,8 @@ $script:AgentExportLibDir = $PSScriptRoot
 # The console's `anonymize` command (log anonymization for sharing). After AgentExportLibDir is set:
 # LogAnonymizer.ps1 dot-sources this file when loaded on its own, and that guard stops the loop.
 . (Join-Path $PSScriptRoot "LogAnonymizer.ps1")
+# The console's `fieldcheck <ip>`: the parsers against one real switch, read-only. After LogAnonymizer.ps1.
+. (Join-Path $PSScriptRoot "FieldCheck.ps1")
 $script:AgentOuiCache = $null
 $script:AgentExportSchemaVersion = 1
 
@@ -2033,7 +2035,8 @@ Options:
 Values are literal: quote text with spaces ("-Find 'HP LaserJet'"), separate lists with commas (-Vlan 400,401). Parameter
 names may be shortened while unambiguous. The console uses the server's in-memory device locations, so it does not
 prompt. With no selectors 'diag' writes a fleet overview (every device's summary plus fleet-wide high/medium
-findings). Other console commands: 'context' (rewrite this file from the newest snapshot), 'snapshots' (list), 'help'.
+findings). Other console commands: 'context' (rewrite this file from the newest snapshot), 'snapshots' (list),
+'fieldcheck <ip>' (check the parsers against one real switch, read-only), 'help'.
 '@
 }
 
@@ -2964,6 +2967,8 @@ function Get-AgentConsoleCommandSpecs {
             AnonymizeVlanNames = @{ Type = 'switch' }; NoSeed = @{ Type = 'switch' }; Force = @{ Type = 'switch' }
             MapFile = @{ Type = 'string' }; SnapshotDir = @{ Type = 'string' }
         }
+        # The parsers against one real switch, read-only (lib\FieldCheck.ps1). 'fieldcheck <ip>'.
+        fieldcheck = [ordered]@{ IP = @{ Type = 'string' } }
         help      = [ordered]@{}
     }
 }
@@ -3069,6 +3074,14 @@ function ConvertFrom-AgentConsoleLineCore {
             $Out.Parameters['Snapshot'] = [string]$R.Value
             $I++; continue
         }
+        if ($Name -eq 'fieldcheck' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
+            # 'fieldcheck 10.20.0.5': a bare value is the switch, like -IP.
+            $R = ConvertFrom-AgentConsoleValueAst $E
+            if ($R.Error) { $Out.Error = $R.Error; return $Out }
+            if ($R.IsList -or $Out.Parameters.ContainsKey('IP')) { $Out.Error = "fieldcheck checks one switch (got '$($E.Extent.Text)')."; return $Out }
+            $Out.Parameters['IP'] = [string]$R.Value
+            $I++; continue
+        }
         if ($Name -eq 'anonymize' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
             # 'anonymize ScanNetwork_Debug.log': a bare value names a log to convert, like -Path.
             $R = ConvertFrom-AgentConsoleValueAst $E
@@ -3172,8 +3185,10 @@ Change switches (only when started with -EnableChanges; nothing is sent until yo
 Share logs safely:
   anonymize [options]             Zip anonymized copies of the logs (it also writes a map file - never upload the map).
   anonymize <log name>            Convert one existing log, e.g. anonymize ScanNetwork_Debug.log
+  fieldcheck <ip>                 Check the parsers against one real switch (read-only show commands) and write
+                                  a report, plus an anonymized copy to give an AI assistant.
 
-More detail: help diag | help compare | help change | help anonymize | help all
+More detail: help diag | help compare | help change | help anonymize | help fieldcheck | help all
 Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).
 Nothing typed here runs as PowerShell.
 '@
@@ -3242,6 +3257,21 @@ Options:
 Examples: anonymize -Since 24h
           anonymize ScanNetwork_Debug.log
 '@
+    $FieldCheck = @'
+fieldcheck <ip>
+  Checks the parsers against one real switch, read-only. Logs in twice with the saved login - the crawl's
+  full batch and the quick check's batch - through the real worker. Only show commands are sent (plus
+  'set cli screen-length 0' / 'screen-width 0' for this session's terminal, and quit); nothing enters
+  configuration mode. Every section gets a verdict: pass (parsed), empty (captured, nothing read),
+  mismatch (quick and full, or parser and raw text, disagree) or missing (never captured). It also
+  reports the Junos version and model, per-section timings, whether the commit record allows configuration
+  reuse, how fast the LLDP section was handed over, whether the second phase was echoed, and the PoE echo.
+  Writes Network_Maps\FieldCheck_<host>_<time>.md and an anonymized copy (..._anonymized.md) with the raw
+  text of only the sections that need attention - upload that one. Configuration text is never included;
+  secrets are redacted. Outside the console: .\Start-NetworkMapper.ps1 -FieldCheck <ip> (exit 0 all passed,
+  1 findings, 2 login or configuration error).
+  Example:  fieldcheck 10.20.0.5
+'@
     $T = ([string]$Topic).Trim().ToLowerInvariant()
     switch -Regex ($T) {
         '^$' { return $Overview }
@@ -3251,11 +3281,12 @@ Examples: anonymize -Since 24h
         '^(compare|changes-since|diff)$' { return $Compare }
         '^(change|changes|plan|discard|apply)$' { return (Get-JunosChangeHelp) + $ChangeExamples }
         '^anonymi[sz]e$' { return $Anonymize }
+        '^(fieldcheck|field-check)$' { return $FieldCheck }
         '^all$' {
             return ($Overview, '', ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples, $Context, $Snapshots, $Compare,
-                ((Get-JunosChangeHelp) + $ChangeExamples), $Anonymize) -join "`n"
+                ((Get-JunosChangeHelp) + $ChangeExamples), $Anonymize, $FieldCheck) -join "`n"
         }
-        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, compare, change, anonymize, all.`n`n$Overview" }
+        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, compare, change, anonymize, fieldcheck, all.`n`n$Overview" }
     }
 }
 
@@ -3327,7 +3358,7 @@ function Invoke-AgentCompareCommand {
 # and the caller must now ask for a typed yes (lib\WebServer.ps1 does).
 function Invoke-AgentConsoleCommand {
     param([AllowNull()][AllowEmptyString()][string]$Line, [hashtable]$Session = @{})
-    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null; Anonymize = $null; ChangeReport = $null }
+    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null; Anonymize = $null; ChangeReport = $null; FieldCheck = $null }
     try {
         $Parsed = ConvertFrom-AgentConsoleLine -Line $Line
         $Res.Command = $Parsed.Command
@@ -3355,6 +3386,21 @@ function Invoke-AgentConsoleCommand {
             $A = Invoke-LogAnonymizerConsoleCommand -Parameters $P -Session $Session
             $Res.Anonymize = $A
             if (-not $A.Ok) { throw $A.Error }
+            $Res.Ok = $true
+            return $Res
+        }
+        if ($Parsed.Command -eq 'fieldcheck') {
+            if (-not $P.ContainsKey('IP')) { throw 'fieldcheck needs the switch address, e.g. fieldcheck 10.20.0.5' }
+            $FcArgs = @{
+                IP = $P.IP; Username = [string]$Session.JunosUsername; Password = [string]$Session.JunosPassword
+                AllowedScopes = @($Session.AllowedScopes); SnapshotDir = [string]$Session.SnapshotDir; DebugLogPath = [string]$Session.DebugLogPath
+            }
+            # Tests only: a fake ssh behind an interpreter.
+            if ($Session.FieldCheckSshExe) { $FcArgs.SshExe = [string]$Session.FieldCheckSshExe; $FcArgs.SshPrefixArgs = [string[]]@($Session.FieldCheckSshPrefixArgs) }
+            Write-Host 'Working... (the web viewer waits until this finishes)' -ForegroundColor DarkGray
+            $Fc = Invoke-MapperFieldCheck @FcArgs
+            $Res.FieldCheck = $Fc
+            if ($Fc.ExitCode -eq 2) { $Res.Error = $Fc.Error; Write-Host "Type 'help fieldcheck' for what it needs." -ForegroundColor DarkGray; return $Res }
             $Res.Ok = $true
             return $Res
         }

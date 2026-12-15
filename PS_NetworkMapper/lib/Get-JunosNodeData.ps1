@@ -37,6 +37,11 @@ param (
     # decision, no PoE. The node it returns is only ever merged into the previous snapshot, never saved.
     [switch]$Quick,
 
+    # The field check (lib\FieldCheck.ps1): the result also carries Capture - the raw text, every echo
+    # with its arrival time, and when the early LLDP hand-off and the second phase happened. Never set
+    # by a crawl or a quick check: the raw text holds the configuration.
+    [switch]$FieldCheck,
+
     # Tests only: a fake ssh behind an interpreter, as Open-JunosCliSession takes. Production leaves
     # both unset and ssh.exe is found on PATH.
     [string]$SshExe,
@@ -49,6 +54,7 @@ $WorkerScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD }
 
 # Everything below runs inside a try/finally so the plaintext askpass files are always removed.
 $AskPass = $null
+$Capture = $null
 try {
 
 $AskPass = New-JunosAskPass -Password $Password
@@ -105,7 +111,8 @@ function Get-StreamTaskText {
 # Streaming state shared by the helpers below - a hashtable, because a function cannot assign its
 # caller's variables. Echoes: one @{ Key; At } per echoed command, in arrival order.
 $Stream = @{ Echoes = [System.Collections.Generic.List[object]]::new(); ScanFrom = 0; KeyOrder = $null
-             LldpPublished = $false; ConfigReused = $false }
+             LldpPublished = $false; ConfigReused = $false
+             LldpAt = $null; LldpAtEnd = $false; Phase2At = $null; Phase2Reason = $null }
 # An echoed command behind a real prompt, as Split-JunosCaptureSections recognises one. The streaming
 # form needs the line's newline (a partial line is rescanned next time); the final pass also accepts
 # end of stream, where the closing quit often has none.
@@ -140,8 +147,11 @@ function Test-SectionDone {
 }
 
 function Publish-EarlyLldp {
-    param([System.Text.StringBuilder]$Buffer, [double]$AtSeconds)
+    # -AtEnd: the session ended before the section was seen complete (read by the field check).
+    param([System.Text.StringBuilder]$Buffer, [double]$AtSeconds, [switch]$AtEnd)
     $Stream.LldpPublished = $true
+    $Stream.LldpAt = [Math]::Round($AtSeconds, 2)
+    $Stream.LldpAtEnd = [bool]$AtEnd
     try {
         $Dict = Split-JunosCaptureSections -RawOutput ($Buffer.ToString() -replace "`r`n", "`n")
         $Early = @(Get-JunosLldpEarlyNeighbors -Text $Dict["LLDP"] -TargetIP $TargetIP)
@@ -245,7 +255,10 @@ function Invoke-InteractiveBatch {
 
         foreach ($Cmd in $Plan.Phase1) { $Process.StandardInput.WriteLine($Cmd) }
         $Phase2Written = $false
-        if (-not $DecideConfig) { Write-Phase2 -Process $Process -Commands $Plan.Phase2; $Phase2Written = $true }
+        if (-not $DecideConfig) {
+            Write-Phase2 -Process $Process -Commands $Plan.Phase2; $Phase2Written = $true
+            $Stream.Phase2At = 0; $Stream.Phase2Reason = 'with the first phase'
+        }
 
         $Eof = $false
         $LastOutputAt = $null
@@ -267,6 +280,8 @@ function Invoke-InteractiveBatch {
                 # for input) or 30 s passed without a readable record.
                 $Idle = ($null -ne $LastOutputAt) -and ($Now - $LastOutputAt -gt 5)
                 if ((Test-SectionDone -Key 'COMMIT') -or $Idle -or $Now -gt 30) {
+                    $Stream.Phase2At = [Math]::Round($Now, 2)
+                    $Stream.Phase2Reason = if (Test-SectionDone -Key 'COMMIT') { 'commit record complete' } elseif ($Idle) { 'output idle for 5 s' } else { 'no commit record after 30 s' }
                     $Phase2 = Resolve-ConfigDecision -Buffer $OutBuffer -Plan $Plan
                     try { Write-Phase2 -Process $Process -Commands $Phase2 } catch { Write-LogMsg "Could not write the rest of the batch (the session already ended): $($_.Exception.Message)" }
                     $Phase2Written = $true
@@ -297,7 +312,7 @@ function Invoke-InteractiveBatch {
 
         $Output = $OutBuffer.ToString()
         Update-EchoLog -Buffer $OutBuffer -AtSeconds $EndSeconds -Final
-        if (-not $Stream.LldpPublished -and $OutBuffer.Length -gt 0) { Publish-EarlyLldp -Buffer $OutBuffer -AtSeconds $EndSeconds }
+        if (-not $Stream.LldpPublished -and $OutBuffer.Length -gt 0) { Publish-EarlyLldp -Buffer $OutBuffer -AtSeconds $EndSeconds -AtEnd }
         # Named $ErrText, not $Error - $Error is PowerShell's automatic error-history variable.
         $ErrText = Get-StreamTaskText -Task $ErrTask
         try { $ExitCode = $Process.ExitCode } catch { $ExitCode = $null }
@@ -360,6 +375,13 @@ try {
     $RawOutput = $Result.Output
     # Normalize to bare LF so no regex below has to tolerate a mix.
     if ($RawOutput) { $RawOutput = $RawOutput -replace "`r`n", "`n" }
+    if ($FieldCheck) {
+        $Capture = @{
+            RawOutput = $RawOutput; Echoes = @($Stream.Echoes); ExitCode = $Result.ExitCode; TimedOut = $Result.TimedOut
+            LldpAt = $Stream.LldpAt; LldpAtEnd = $Stream.LldpAtEnd; Phase2At = $Stream.Phase2At; Phase2Reason = $Stream.Phase2Reason
+            DecideConfig = [bool]$DecideConfig; ConfigReused = [bool]$Stream.ConfigReused
+        }
+    }
 
     if ($Log -and -not [string]::IsNullOrWhiteSpace($RawOutput)) {
         $RawLogPath = Save-RawDump -RawOutput $RawOutput
@@ -415,6 +437,7 @@ try {
         # Classified from $Result.Error, not $ErrSummary - the latter carries the explanation and tag.
         $NodeData.ScanStatus = $FailClass
         $NodeData.ScanError = $ErrSummary
+        if ($FieldCheck) { return @{ Node = $NodeData; Logs = $Logs; Capture = $Capture } }
         return @{ Node = $NodeData; Logs = $Logs }
     }
 
@@ -511,6 +534,7 @@ if ($HumanReadable) {
 # Partial (a timeout or an early ssh exit that still delivered output) was decided inside
 # ConvertFrom-JunosCapture, before the human-readable report above.
 
+if ($FieldCheck) { return @{ Node = $NodeData; Logs = $Logs; Capture = $Capture } }
 return @{ Node = $NodeData; Logs = $Logs }
 
 } finally {

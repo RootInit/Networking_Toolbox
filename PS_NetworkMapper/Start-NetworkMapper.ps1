@@ -55,7 +55,14 @@ param (
 
     # Prompts once for the switch login, stores it DPAPI-protected (current Windows account only) in
     # UnattendedSecrets.json, and exits. Windows only: it refuses rather than store plaintext.
-    [switch]$SaveUnattendedSecret
+    [switch]$SaveUnattendedSecret,
+
+    # Checks the parsers against one real switch, read-only, then exits: the crawl's full batch and the
+    # quick check's batch, each in one SSH login with the saved login (only show commands). Writes
+    # Network_Maps\FieldCheck_<host>_<time>.md and an anonymized copy to give an AI assistant.
+    # Exit 0 everything passed, 1 findings, 2 login or configuration error. The same as typing
+    # 'fieldcheck <ip>' in the running console.
+    [string]$FieldCheck
 )
 
 # A fleet crawl holds the whole topology as live objects - roughly 1.5 GB of object graph at 350
@@ -145,6 +152,17 @@ if (Test-Path -LiteralPath $ConfigPath) {
         Write-Host "Could not read $ConfigPath ($_)." -ForegroundColor Red
         Write-Host "Continuing without a saved login or Allowed Scopes. Fix or delete the file, or re-enter them in the viewer's Settings tab (saving rewrites the file)." -ForegroundColor Yellow
     }
+}
+
+# Before any prompt: -FieldCheck checks one switch and exits with its own code.
+if ($PSBoundParameters.ContainsKey('FieldCheck')) {
+    if (-not (Get-Command -Name Invoke-MapperFieldCheck -ErrorAction SilentlyContinue)) {
+        Write-Host "Cannot run the field check: lib\AgentExport.ps1 did not load (see the warning above). Copy the complete lib folder next to Start-NetworkMapper.ps1." -ForegroundColor Red
+        exit 2
+    }
+    $FieldCheckRun = Invoke-MapperFieldCheck -IP $FieldCheck -Username $JunosUsername -Password $JunosPassword -AllowedScopes $AllowedScopes `
+        -WorkerPath $WorkerPath -SnapshotDir $SnapshotDir -DebugLogPath $DebugLog
+    exit $FieldCheckRun.ExitCode
 }
 
 # The agent context is written by Invoke-FleetCrawl after its final snapshot write; a failure there

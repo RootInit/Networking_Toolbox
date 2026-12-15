@@ -8506,6 +8506,262 @@ return @{ Node = $Node; Logs = @() }
     Remove-Item -LiteralPath $QcDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ===================================================================================================
+Write-Host "`n--- 33. Field check (lib\FieldCheck.ps1: fieldcheck <ip>, Start-NetworkMapper.ps1 -FieldCheck) ---" -ForegroundColor Cyan
+# Captured fixture output: a two-member virtual chassis (fpc0 master) behind {master:0} prompts, as a
+# real EX answers the full and the quick batch.
+function New-FcBodies {
+    $B = [ordered]@{}
+    $B['show version'] = "fpc0:`n--------------------------------------------------------------------------`nHostname: fc-acc01`nModel: ex4300-48p`nJunos: 21.4R3-S5.4`n`nfpc1:`n--------------------------------------------------------------------------`nHostname: fc-acc01`nModel: ex4300-48p`nJunos: 21.4R3-S5.4"
+    $B['show lldp neighbors detail'] = "LLDP Neighbor Information:`nLocal Information:`nIndex: 1 Time to live: 120 Time mark: Tue Dec 15 10:00:00 2026 Age: 15 secs`nLocal Interface    : xe-0/1/0`nParent Interface   : -`nLocal Port ID      : 600`n`nNeighbour Information:`nChassis type       : Mac address`nChassis ID         : 28:8a:1c:11:22:33`nPort type          : Locally assigned`nPort ID            : xe-0/1/1`nSystem name        : fc-dist01.campus-fc.edu`nSystem Description : Juniper Networks, Inc. ex4600-40f Ethernet Switch`n`nSystem capabilities`n        Supported  : Bridge Router`n        Enabled    : Bridge Router`n`nManagement address`n        Address Type  : IPv4(1)`n        Address       : 10.44.0.2`n"
+    $B['show system commit'] = "0   2026-12-10 10:00:00 UTC by netops via cli`n1   2026-12-09 09:00:00 UTC by netops via cli"
+    $B['show virtual-chassis'] = "Virtual Chassis ID: 1234.5678.9abc`nVirtual Chassis Mode: Enabled`n                                                Mstr           Mixed Route Neighbor List`nMember ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface`n0 (FPC 0)  Prsnt    PE3714100501 ex4300-48p     129   Master*      N  VC   1  vcp-255/1/0`n1 (FPC 1)  Prsnt    PE3714100502 ex4300-48p     128   Backup       N  VC   0  vcp-255/1/0"
+    $B['show chassis hardware'] = "Hardware inventory:`nItem             Version  Part number  Serial number     Description`nChassis                                NW0217450501      Virtual Chassis`nFPC 0            REV 12   650-044931   PE3714100501      EX4300-48P`n  PIC 0          REV 12   BUILTIN      BUILTIN           48x 10/100/1000 Base-T"
+    $B['show route 0/0 exact'] = "inet.0: 12 destinations, 12 routes (12 active, 0 holddown, 0 hidden)`n+ = Active Route, - = Last Active, * = Both`n`n0.0.0.0/0          *[Static/5] 1w2d 03:04:05`n                    >  to 10.44.0.254 via irb.10"
+    $B['show interfaces terse'] = "Interface               Admin Link Proto    Local                 Remote`nge-0/0/1                up    up`nge-0/0/1.0              up    up   eth-switch`nge-0/0/2                up    down`nxe-0/1/0                up    up`nxe-0/1/0.0              up    up   eth-switch`nirb.10                  up    up   inet     10.44.0.1/24"
+    $B['show interfaces descriptions'] = "Interface       Admin Link Description`nge-0/0/1        up    up   Room 101 printer`nxe-0/1/0        up    up   UPLINK-DIST"
+    $B['show spanning-tree interface'] = "Spanning tree interface parameters for instance 0`n`nInterface    Port ID    Designated       Designated         Port    State  Role`n                         port ID           bridge ID         Cost`nge-0/0/1     128:513    128:513   32768.0019e2b0c380         20000  BLK    DIS (Bpdu-Incon)`nge-0/0/2     128:514    128:514   32768.0019e2b0c380         20000  DIS    DIS`nxe-0/1/0     128:600    128:600   32768.0019e2b0c380          2000  FWD    ROOT"
+    $B['show spanning-tree bridge'] = "STP bridge parameters`nRouting instance name               : GLOBAL`nContext ID                          : 0`nEnabled protocol                    : RSTP`n  Root ID                           : 32768.00:19:e2:b0:c3:80`n  Root cost                         : 2000`n  Root port                         : xe-0/1/0`n  Number of topology changes        : 4`n  Time since last topology change   : 3600 seconds"
+    $B['show poe interface'] = "Interface    Admin       Oper    Pair/mode  Max        Priority  Power          Class`n                                             power               consumption`nge-0/0/1     Enabled     ON      2-pair     30.0W      Low       6.4W           4`nge-0/0/2     Enabled     OFF     2-pair     30.0W      Low       0.0W           not-applicable"
+    $B['show dot1x interface detail'] = "ge-0/0/1.0`n  Role: Authenticator`n  Administrative state: Auto`n  Supplicant mode: Multiple`n  Number of connected supplicants: 1`n    Supplicant: fcuser7, f8:0d:ac:11:22:33`n      Operational state: Authenticated`n      Authentication method: Radius`n      Authenticated VLAN: DATA"
+    $B['show vlans extensive'] = "Routing instance: default-switch`nVLAN Name: DATA                           State: Active`nTag: 10`nInterfaces: ge-0/0/1.0*,untagged,access`n            xe-0/1/0.0*,tagged,trunk"
+    $B['show ethernet-switching table'] = "Ethernet switching table : 1 entries, 1 learned`nRouting instance : default-switch`n   Vlan                MAC                 MAC         Age    Logical                NH        RTR`n   name                address             flags              interface              Index     ID`n   DATA                f8:0d:ac:11:22:33   D             -    ge-0/0/1.0             0         0"
+    $B['show arp no-resolve expiration-time'] = "MAC Address       Address         Interface                Flags    TTE`nf8:0d:ac:11:22:33 10.44.0.50      irb.10 [ge-0/0/1.0]      none     1157`nTotal entries: 1"
+    $B['show system uptime'] = "fpc0:`n--------------------------------------------------------------------------`nCurrent time: 2026-12-15 10:00:00 UTC`nSystem booted: 2026-12-01 10:00:00 UTC (2w0d 00:00 ago)`nLast configured: 2026-12-10 10:00:00 UTC (5d 00:00 ago) by netops`n`nfpc1:`n--------------------------------------------------------------------------`nCurrent time: 2026-12-15 10:00:00 UTC`nSystem booted: 2026-12-01 10:00:00 UTC (2w0d 00:00 ago)"
+    $B['show chassis alarms'] = 'No alarms currently active'
+    $B['show chassis routing-engine'] = "Routing Engine status:`nSlot 0:`n    Current state                  Master`n    Memory utilization          35 percent`n    Idle                        75 percent"
+    $B['show configuration | display set'] = "set system host-name fc-acc01`nset snmp community FcS3cretComm authorization read-only`nset vlans DATA vlan-id 10"
+    $B['show interfaces extensive'] = "Physical interface: ge-0/0/1, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: 1000mbps`n  Last flapped   : Never`n`nPhysical interface: xe-0/1/0, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 9216, Speed: 10Gbps`n  Last flapped   : Never"
+    # Quick batch only.
+    $B['show lldp neighbors'] = "Local Interface    Parent Interface    Chassis Id          Port info          System Name`nxe-0/1/0           -                   28:8a:1c:11:22:33   xe-0/1/1           fc-dist01.campus-fc"
+    return $B
+}
+$FcPassword = 'FcTestPw-77'
+$FcTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("fieldcheck_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $FcTmp -Force | Out-Null
+$FcMaps = Join-Path $FcTmp 'Network_Maps'
+New-Item -ItemType Directory -Path $FcMaps -Force | Out-Null
+# A switch that answers line by line, with a {master:0} line above every prompt. The scenario can
+# override bodies for the quick batch (told apart by its first command), stop before a command (no
+# echo: the session ends there) or refuse the login.
+$FcFakeSsh = Join-Path $FcTmp 'FakeFieldSsh.ps1'
+Set-Content -LiteralPath $FcFakeSsh -Encoding utf8 -Value @'
+$ScenarioPath = $null
+for ($I = 0; $I -lt $args.Count; $I++) { if ($args[$I] -eq '-Scenario') { $ScenarioPath = $args[$I + 1]; $I++ } }
+$Sc = [System.IO.File]::ReadAllText($ScenarioPath) | ConvertFrom-Json
+if ($Sc.authFail) { [Console]::Error.WriteLine('admin@10.44.0.1: Permission denied (publickey,password).'); exit 255 }
+$Mode = $null
+while ($null -ne ($L = [Console]::In.ReadLine())) {
+    $L = $L.TrimEnd("`r")
+    if (-not $Mode -and $L -like 'show *') { if ($L -eq 'show interfaces terse') { $Mode = 'quick' } else { $Mode = 'full' } }
+    [System.IO.File]::AppendAllText($Sc.transcript, "$L`n")
+    if ($Sc.stopAt -and $Mode -eq 'full' -and $L -eq $Sc.stopAt) { exit 0 }
+    [Console]::Out.Write("`n{master:0}`nadmin@fc-acc01> $L`n"); [Console]::Out.Flush()
+    if ($L -eq 'quit') { break }
+    $B = $null
+    if ($Mode -eq 'quick' -and $Sc.quick) { $B = $Sc.quick.PSObject.Properties[$L] }
+    if (-not $B -and $Mode -eq 'full' -and $Sc.full) { $B = $Sc.full.PSObject.Properties[$L] }
+    if (-not $B) { $B = $Sc.bodies.PSObject.Properties[$L] }
+    if ($B) { [Console]::Out.Write(([string]$B.Value).Replace("`r", '') + "`n") }
+    [Console]::Out.Flush()
+}
+exit 0
+'@
+$FcEngine = (Get-Process -Id $PID).Path
+function New-FcScenario {
+    param([string]$Name, [hashtable]$Full = @{}, [hashtable]$Quick = @{}, [string]$StopAt, [switch]$AuthFail)
+    $Path = Join-Path $FcTmp "$Name.json"
+    $Transcript = Join-Path $FcTmp "$Name.transcript"
+    [System.IO.File]::WriteAllText($Transcript, '')
+    [System.IO.File]::WriteAllText($Path, (@{ transcript = $Transcript; bodies = (New-FcBodies); full = $Full; quick = $Quick; stopAt = $StopAt; authFail = [bool]$AuthFail } | ConvertTo-Json -Depth 5))
+    return @{ Path = $Path; Transcript = $Transcript; Prefix = @('-NoProfile', '-NonInteractive', '-File', $FcFakeSsh, '-Scenario', $Path) }
+}
+function Invoke-FcCheck {
+    param($Scenario, [string]$IP = '10.44.0.1', [string]$User = 'fcadmin', [string]$Password = $FcPassword, [string[]]$Scopes = @('10.44.'))
+    Invoke-MapperFieldCheck -IP $IP -Username $User -Password $Password -AllowedScopes $Scopes -SnapshotDir $FcMaps `
+        -DebugLogPath (Join-Path $FcTmp 'Mapper_Debug.log') -SshExe $FcEngine -SshPrefixArgs $Scenario.Prefix 6>$null 3>$null
+}
+# A worker result built from fixture text with the real parser, as the worker returns it under -FieldCheck.
+function New-FcResult {
+    param([System.Collections.Specialized.OrderedDictionary]$Bodies, [switch]$Quick, [switch]$NoQuit)
+    $Raw = New-TestJunosCapture -Bodies $Bodies -Prompt 'admin@fc-acc01>' -Marker '{master:0}' -NoQuit:$NoQuit
+    $Node = ConvertFrom-JunosCapture -RawOutput $Raw -TargetIP '10.44.0.1' -ExitCode 0 -Quick:$Quick
+    $Node.ScanSeconds = 1.5; $Node.SectionSeconds = @{ LLDP = 0.2; VERSION = 0.1 }
+    $Echoes = @(@($Bodies.Keys) | ForEach-Object -Begin { $T = 0 } -Process { $T += 0.1; @{ Key = (Get-JunosSectionKeyForCommand -Command $_); At = $T } })
+    if (-not $NoQuit) { $Echoes += @{ Key = 'QUIT'; At = ($Echoes.Count + 1) * 0.1 } }
+    $Cap = @{ RawOutput = $Raw; Echoes = $Echoes; ExitCode = 0; TimedOut = $false; LldpAt = 0.25; LldpAtEnd = $false
+              Phase2At = 0.35; Phase2Reason = 'commit record complete'; DecideConfig = (-not $Quick); ConfigReused = $false }
+    return @{ Node = $Node; Logs = @(); Capture = $Cap }
+}
+function Get-FcBodies {
+    param([switch]$Quick, [hashtable]$Override = @{})
+    $All = New-FcBodies
+    $Cmds = @((Get-MapperFieldCheckPlans).full | Where-Object { $_ -like 'show *' })
+    if ($Quick) { $Cmds = @((Get-MapperFieldCheckPlans).quick | Where-Object { $_ -like 'show *' }) }
+    $B = [ordered]@{}
+    foreach ($C in $Cmds) { $B[$C] = $All[$C] }
+    foreach ($K in $Override.Keys) { if ($null -eq $Override[$K]) { $B.Remove($K) } else { $B[$K] = $Override[$K] } }
+    return $B
+}
+function Get-FcRow { param($Analysis, [string]$Batch, [string]$Section) @($Analysis.Rows | Where-Object { $_.Batch -eq $Batch -and $_.Section -eq $Section })[0] }
+
+try {
+    # --- Read-only: every command either batch can send.
+    Test-Case "field check: both batch plans send only show commands (plus the two 'set cli' terminal settings and quit), nothing that enters configuration mode" {
+        $P = Get-MapperFieldCheckPlans
+        $All = @(@($P.full) + @($P.quick))
+        $Other = @($All | Where-Object { $_ -notmatch '^show\s' })
+        @(Get-MapperFieldCheckUnsafeCommands -Commands $All).Count -eq 0 -and @($P.full).Count -gt 20 -and @($P.quick).Count -ge 7 -and
+            (($Other | Sort-Object -Unique) -join '|') -eq 'quit|set cli screen-length 0|set cli screen-width 0' -and
+            @($All | Where-Object { $_ -match '(?i)^\s*(configure|edit|commit|request|clear|restart|delete|rollback|load|start)\b' }).Count -eq 0 -and
+            @(Get-MapperFieldCheckUnsafeCommands -Commands @((Get-JunosBatchPlan -SkipPoe).Phase1 + (Get-JunosBatchPlan -SkipConfig).Phase2)).Count -eq 0
+    }
+    Test-Case "field check: the read-only guard flags configure, commit, request, set (other than the terminal settings) and 'show ... | save'" {
+        $Bad = @(Get-MapperFieldCheckUnsafeCommands -Commands @('configure', 'commit and-quit', 'request system reboot', 'set system host-name x', 'show configuration | save /tmp/x', 'set cli screen-length 0', 'show version', 'quit', 'clear interfaces statistics all'))
+        ($Bad -join '|') -eq 'configure|commit and-quit|request system reboot|set system host-name x|show configuration | save /tmp/x|clear interfaces statistics all'
+    }
+
+    # --- Verdicts from fixture captures, without a session.
+    $FcGood = Get-MapperFieldCheckAnalysis -Full (New-FcResult -Bodies (Get-FcBodies)) -Quick (New-FcResult -Bodies (Get-FcBodies -Quick) -Quick)
+    Test-Case "field check verdicts: a complete fixture capture passes every section and cross-check (VC members, interface and STP states, LLDP brief vs detail)" {
+        $FcGood.Findings -eq 0 -and $FcGood.Counts.pass -eq @($FcGood.Rows).Count -and @($FcGood.Rows).Count -eq 31 -and
+            (Get-FcRow $FcGood 'full' 'COMMIT').Detail -match 'newest commit 2026-12-10 10:00:00 UTC by netops via cli' -and
+            (Get-FcRow $FcGood 'full' 'VERSION (members)').Detail -eq 'fpc0 21.4R3-S5.4, fpc1 21.4R3-S5.4' -and
+            (Get-FcRow $FcGood 'full' 'STP').Detail -match '1 inconsistent' -and (Get-FcRow $FcGood 'full' 'DOT1X').Detail -match '1 supplicant\(s\), detail form' -and
+            (Get-FcRow $FcGood 'quick vs full' 'LLDP brief vs detail').Detail -match 'truncated at 19 characters' -and
+            $FcGood.Facts.Model -eq 'ex4300-48p' -and $FcGood.Facts.JunosVersion -eq '21.4R3-S5.4'
+    }
+    Test-Case "field check verdicts: worker checks read the commit record, the early LLDP hand-off with {master:0} prompts, the second phase and the PoE echo" {
+        $C = @{}; foreach ($K in $FcGood.Checks) { $C[$K.Name] = $K }
+        $C['Commit record and configuration reuse'].Ok -and $C['Commit record and configuration reuse'].Detail -match 'reuse the configuration while it is unchanged: yes' -and
+            $C['Early LLDP hand-off'].Ok -and $C['Early LLDP hand-off'].Detail -match 'prompts preceded by \{master:0\}' -and
+            $C['Second phase (typed ahead after the commit check)'].Ok -and $C['Second phase (typed ahead after the commit check)'].Detail -match 'CONFIG at .*INTERFACES_EXT at .*QUIT at' -and
+            $C['PoE echo'].Ok -and $C['PoE echo'].Detail -match "one echo: 'show poe interface'"
+    }
+    $FcBad = Get-MapperFieldCheckAnalysis `
+        -Full (New-FcResult -Bodies (Get-FcBodies -Override @{
+            # An older release's commit line, a refused dot1x, a table the parser cannot read, a section never echoed.
+            'show system commit' = "0   Thu Dec 10 10:00:00 2026 UTC by netops via cli"
+            'show dot1x interface detail' = "error: the dot1x subsystem is not responding"
+            'show poe interface' = "Interface    Admin       Oper`nge-0/0/1     on          ON"
+            'show interfaces extensive' = $null })) `
+        -Quick (New-FcResult -Quick -Bodies (Get-FcBodies -Quick -Override @{
+            'show virtual-chassis' = ((New-FcBodies)['show virtual-chassis'] -replace '1 \(FPC 1\)  Prsnt    PE3714100502 ex4300-48p     128   Backup       N  VC   0  vcp-255/1/0', '1 (FPC 1)  NotPrsnt PE3714100502 ex4300-48p')
+            'show lldp neighbors' = "Local Interface    Parent Interface    Chassis Id          Port info          System Name`nxe-0/1/0           -                   28:8a:1c:11:22:33   xe-0/1/1           somebody-else" }))
+    Test-Case "field check verdicts: empty (old commit format, refused or unreadable table), missing (never echoed) and mismatch (quick vs full) are each reported" {
+        (Get-FcRow $FcBad 'full' 'COMMIT').Verdict -eq 'empty' -and (Get-FcRow $FcBad 'full' 'DOT1X').Verdict -eq 'pass' -and
+            (Get-FcRow $FcBad 'full' 'DOT1X').Detail -match 'refused' -and (Get-FcRow $FcBad 'full' 'POE').Verdict -eq 'empty' -and
+            (Get-FcRow $FcBad 'full' 'INTERFACES_EXT').Verdict -eq 'missing' -and
+            (Get-FcRow $FcBad 'quick vs full' 'Virtual-chassis members').Verdict -eq 'mismatch' -and
+            (Get-FcRow $FcBad 'quick vs full' 'Virtual-chassis members').Detail -match 'fpc1 NotPrsnt' -and
+            (Get-FcRow $FcBad 'quick vs full' 'LLDP brief vs detail').Verdict -eq 'mismatch' -and
+            -not @($FcBad.Checks | Where-Object { $_.Name -eq 'Commit record and configuration reuse' })[0].Ok -and
+            $FcBad.Counts.empty -eq 2 -and $FcBad.Counts.missing -eq 1 -and $FcBad.Counts.mismatch -eq 2 -and $FcBad.Findings -ge 5
+    }
+    Test-Case "field check verdicts: a VC whose 'show version' names a version for one present member only is a member-version mismatch" {
+        $V = Get-FcBodies -Override @{ 'show version' = ((New-FcBodies)['show version'] -replace '(?s)(fpc1:.*?)Junos: 21\.4R3-S5\.4', '$1') }
+        $A = Get-MapperFieldCheckAnalysis -Full (New-FcResult -Bodies $V) -Quick (New-FcResult -Bodies (Get-FcBodies -Quick) -Quick)
+        (Get-FcRow $A 'full' 'VERSION (members)').Verdict -eq 'mismatch' -and (Get-FcRow $A 'full' 'VERSION (members)').Detail -match 'without a version: fpc1'
+    }
+    Test-Case "field check verdicts: a standalone switch (one member, no fpc blocks) passes; a '(Bpdu-Incon)' the parser missed is a mismatch" {
+        $S = Get-FcBodies -Override @{
+            'show version' = "Hostname: fc-acc01`nModel: ex2300-24p`nJunos: 20.4R3-S4.8"
+            'show virtual-chassis' = "Virtual Chassis ID: 1234.5678.9abc`nMember ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface`n0 (FPC 0)  Prsnt    HV3620330002 ex2300-24p     128   Master*      N  VC"
+            'show spanning-tree interface' = ((New-FcBodies)['show spanning-tree interface'] + "`nge-0/0/3     odd-layout (Bpdu-Incon)") }
+        $Q = Get-FcBodies -Quick -Override @{ 'show virtual-chassis' = $S['show virtual-chassis']; 'show spanning-tree interface' = $S['show spanning-tree interface'] }
+        $A = Get-MapperFieldCheckAnalysis -Full (New-FcResult -Bodies $S) -Quick (New-FcResult -Bodies $Q -Quick)
+        (Get-FcRow $A 'full' 'VERSION (members)').Verdict -eq 'pass' -and (Get-FcRow $A 'full' 'VERSION (members)').Detail -match 'no fpcN blocks' -and
+            (Get-FcRow $A 'full' 'VIRTUAL_CHASSIS').Verdict -eq 'pass' -and (Get-FcRow $A 'full' 'STP').Verdict -eq 'mismatch' -and
+            (Get-FcRow $A 'full' 'STP').Detail -match "text has 2 '\(\.\.\.-Incon\)' marker"
+    }
+    Test-Case "field check: the report carries the raw text of only the sections that need attention, never the configuration, with secrets redacted" {
+        $T = Format-MapperFieldCheckMarkdown -Analysis $FcBad -Secrets @($FcPassword) -Generated 'now'
+        $T -match '### full: COMMIT' -and $T -match 'Thu Dec 10 10:00:00 2026' -and $T -match '### full: POE' -and $T -match '### quick: VIRTUAL_CHASSIS' -and
+            $T -match '### full: INTERFACES_EXT' -and $T -match '\[configuration not included\]' -and $T -notmatch 'FcS3cretComm' -and
+            $T -notmatch '### full: VERSION' -and $T -notmatch '### full: ARP_TABLE' -and $T -notmatch 'Room 101 printer'
+    }
+
+    # --- End to end: the real worker, both batches, behind the fake switch.
+    $FcScA = New-FcScenario -Name 'pass'
+    $FcConsole = Invoke-AgentConsoleCommand -Line 'fieldcheck 10.44.0.1' -Session @{
+        SnapshotDir = $FcMaps; JunosUsername = 'fcadmin'; JunosPassword = $FcPassword; AllowedScopes = @('10.44.'); DebugLogPath = (Join-Path $FcTmp 'Mapper_Debug.log')
+        FieldCheckSshExe = $FcEngine; FieldCheckSshPrefixArgs = $FcScA.Prefix } 6>$null 3>$null
+    $FcA = $FcConsole.FieldCheck
+    $FcASent = @(Get-Content -LiteralPath $FcScA.Transcript)
+    Test-Case "fieldcheck <ip> (console): the real worker runs the full and the quick batch; everything passes - exit code 0, report and anonymized copy in Network_Maps" {
+        $FcConsole.Ok -and $FcConsole.Command -eq 'fieldcheck' -and $FcA.ExitCode -eq 0 -and $FcA.Analysis.Findings -eq 0 -and
+            (Split-Path -Leaf $FcA.ReportPath) -match '^FieldCheck_fc-acc01_\d{4}-\d{2}-\d{2}_\d{6}\.md$' -and
+            (Split-Path -Leaf $FcA.AnonymizedPath) -match '^FieldCheck_sw-0001_\d{4}-\d{2}-\d{2}_\d{6}_anonymized\.md$' -and
+            (Split-Path -Parent $FcA.AnonymizedPath) -eq $FcMaps -and ([System.IO.File]::ReadAllText($FcA.AnonymizedPath)) -match 'None: every section passed'
+    }
+    Test-Case "fieldcheck end to end: only the planned read-only commands reached the switch, the full batch in two phases (configuration after the commit check)" {
+        $P = Get-MapperFieldCheckPlans
+        @(Get-MapperFieldCheckUnsafeCommands -Commands $FcASent).Count -eq 0 -and $FcASent.Count -eq (@($P.full).Count + @($P.quick).Count) -and
+            @($FcASent | Where-Object { $P.full -notcontains $_ -and $P.quick -notcontains $_ }).Count -eq 0 -and
+            $FcA.Analysis.Full.Capture.Phase2Reason -eq 'commit record complete' -and $FcA.Analysis.Full.Node.ConfigSource -eq 'device' -and
+            -not $FcA.Analysis.Full.Capture.LldpAtEnd -and $null -ne $FcA.Analysis.Full.Capture.LldpAt
+    }
+    Test-Case "fieldcheck end to end: timings, version, model and the worker checks are in the report; no password, config secret, address or host name in the anonymized copy" {
+        $Plain = [System.IO.File]::ReadAllText($FcA.ReportPath); $Anon = [System.IO.File]::ReadAllText($FcA.AnonymizedPath)
+        $Plain -match '## Section timings' -and $Plain -match '\| LLDP \| [0-9.]+ \|' -and $Plain -match 'ex4300-48p, Junos 21\.4R3-S5\.4' -and
+            $Plain -match 'Early LLDP hand-off \| ok' -and $Plain -match 'fc-acc01' -and
+            -not $Plain.Contains($FcPassword) -and -not $Anon.Contains($FcPassword) -and -not $Anon.Contains('FcS3cretComm') -and
+            -not $Anon.Contains('10.44.0.1') -and -not $Anon.Contains('fc-acc01') -and -not $Anon.Contains('PE3714100501') -and $Anon -match 'sw-0001'
+    }
+
+    $FcScB = New-FcScenario -Name 'findings' -StopAt 'show interfaces extensive' -Full @{
+        'show system commit' = "0   Thu Dec 10 10:00:00 2026 UTC by netops via cli"
+        'show chassis alarms' = "2 alarms currently active`nAlarm time               Class  Description`n2026-12-15 12:00:00 UTC  Major  FPC 1 PEM 0 Not Powered`nmystery alarm row FcTestPw-77 key `$9`$abcDEF123ghiJKL" } -Quick @{
+        'show chassis alarms' = "2 alarms currently active`nAlarm time               Class  Description`n2026-12-15 12:00:00 UTC  Major  FPC 1 PEM 0 Not Powered`nmystery alarm row" }
+    $FcB = Invoke-FcCheck -Scenario $FcScB
+    Test-Case "fieldcheck end to end: findings (old commit format, a section never captured, an alarm count the parser misread) - exit code 1, raw text in the anonymized copy, secrets redacted" {
+        $Anon = [System.IO.File]::ReadAllText($FcB.AnonymizedPath); $Plain = [System.IO.File]::ReadAllText($FcB.ReportPath)
+        $FcB.ExitCode -eq 1 -and (Get-FcRow $FcB.Analysis 'full' 'COMMIT').Verdict -eq 'empty' -and (Get-FcRow $FcB.Analysis 'full' 'INTERFACES_EXT').Verdict -eq 'missing' -and
+            (Get-FcRow $FcB.Analysis 'full' 'ALARMS').Verdict -eq 'mismatch' -and $Anon -match '### full: COMMIT' -and $Anon -match 'Thu Dec 10 10:00:00 2026' -and
+            $Anon -match 'mystery alarm row <REDACTED>' -and -not $Anon.Contains('abcDEF123') -and -not $Plain.Contains('abcDEF123') -and -not $Plain.Contains($FcPassword) -and
+            -not $Anon.Contains('FcS3cretComm') -and -not $Plain.Contains('FcS3cretComm') -and $Anon -notmatch '### full: VERSION'
+    }
+
+    $FcScC = New-FcScenario -Name 'auth' -AuthFail
+    $FcC = Invoke-FcCheck -Scenario $FcScC
+    Test-Case "fieldcheck end to end: a rejected login is exit code 2, nothing written, the quick batch never tried" {
+        $FcC.ExitCode -eq 2 -and $null -eq $FcC.ReportPath -and $FcC.Error -match 'Could not log in' -and $FcC.Error -match 'AuthFailed' -and
+            @(Get-Content -LiteralPath $FcScC.Transcript).Count -eq 0
+    }
+    Test-Case "fieldcheck: configuration errors are exit code 2 before any login (no login saved, no scopes, outside the scopes, not an address)" {
+        $Before = @(Get-ChildItem -LiteralPath $FcMaps).Count
+        $R1 = Invoke-FcCheck -Scenario $FcScA -Password ''
+        $R2 = Invoke-FcCheck -Scenario $FcScA -Scopes @()
+        $R3 = Invoke-FcCheck -Scenario $FcScA -IP '10.99.0.1'
+        $R4 = Invoke-FcCheck -Scenario $FcScA -IP 'sw1; configure'
+        $R1.ExitCode -eq 2 -and $R1.Error -match 'No Juniper login' -and $R2.ExitCode -eq 2 -and $R2.Error -match 'No Allowed Scopes' -and
+            $R3.ExitCode -eq 2 -and $R3.Error -match 'outside the Allowed Scopes' -and $R4.ExitCode -eq 2 -and $R4.Error -match 'IPv4 address' -and
+            @(Get-ChildItem -LiteralPath $FcMaps).Count -eq $Before
+    }
+    Test-Case "fieldcheck console: a bare address is -IP; two addresses or none are refused; help lists it" {
+        $P = ConvertFrom-AgentConsoleLine -Line 'fieldcheck 10.44.0.9'
+        $P2 = ConvertFrom-AgentConsoleLine -Line 'fieldcheck 10.44.0.9 10.44.0.8'
+        $R = Invoke-AgentConsoleCommand -Line 'fieldcheck' -Session @{ SnapshotDir = $FcMaps } 6>$null
+        $P.Command -eq 'fieldcheck' -and $P.Parameters.IP -eq '10.44.0.9' -and $P2.Error -match 'one switch' -and -not $R.Ok -and $R.Error -match 'needs the switch address' -and
+            (Get-AgentConsoleHelp) -match 'fieldcheck <ip>' -and (Get-AgentConsoleHelp -Topic fieldcheck) -match '-FieldCheck <ip>' -and @((Get-AgentConsoleHelp) -split "`n").Count -le 30
+    }
+    Test-Case "Start-NetworkMapper.ps1 -FieldCheck: exits 2 with no saved login, before any prompt or the web server" {
+        $Copy = Join-Path $FcTmp 'app'
+        New-Item -ItemType Directory -Path $Copy -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Destination $Copy
+        Copy-Item -LiteralPath $LibDir -Destination (Join-Path $Copy 'lib') -Recurse
+        $Text = & $FcEngine -NoProfile -NonInteractive -File (Join-Path $Copy 'Start-NetworkMapper.ps1') -FieldCheck 10.44.0.1 -NoBrowser 2>&1 | Out-String
+        $Code = $LASTEXITCODE
+        $Code -eq 2 -and $Text -match 'No Juniper login is saved' -and $Text -notmatch 'Viewer:\s+http'
+    }
+    Test-Case "Start-NetworkMapper.ps1 passes the field check's exit code through" {
+        $Src = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        $Src -match '\[string\]\$FieldCheck' -and $Src -match '(?s)Invoke-MapperFieldCheck -IP \$FieldCheck.*?exit \$FieldCheckRun\.ExitCode'
+    }
+} finally {
+    Remove-Item -LiteralPath $FcTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green
