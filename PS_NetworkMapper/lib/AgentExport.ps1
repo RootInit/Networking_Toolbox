@@ -728,7 +728,8 @@ function New-AgentFleetIndex {
         }
     }
     if ($Suffixes.Count -gt 0) {
-        $Top = $Suffixes.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 1
+        # The Key breaks ties: 5.1's Sort-Object is not stable, and hashtable order differs by runtime.
+        $Top = $Suffixes.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key' } | Select-Object -First 1
         if ($Top.Value -ge [math]::Max(2, [math]::Ceiling($Index.Devices.Count / 2))) { $Index.DomainSuffix = $Top.Key }
     }
 
@@ -2152,7 +2153,9 @@ function New-AgentContextMarkdown {
     [void]$Sb.Append("- This file has no per-port data. It exists so you can pick the right diagnostics command.$Nl$Nl")
 
     # Example values drawn from this fleet so the examples are runnable as written.
-    $Access = @($Index.Devices | Where-Object { $_.Node.ScanStatus -eq 'Ok' } | Sort-Object -Property @{ Expression = { @(ConvertTo-AgentList $_.Node.Clients).Count }; Descending = $true })
+    # Ties broken by name: Windows PowerShell 5.1's Sort-Object is not stable, so equal client counts
+    # came out in a different order there and the examples named another switch than on pwsh 7.
+    $Access = @($Index.Devices | Where-Object { $_.Node.ScanStatus -eq 'Ok' } | Sort-Object -Property @{ Expression = { @(ConvertTo-AgentList $_.Node.Clients).Count }; Descending = $true }, @{ Expression = { [string]$_.Name } })
     $Ex1 = if ($Access.Count -gt 0) { & $Dn $Access[0] } else { '<switch>' }
     $Ex2 = if ($Access.Count -gt 1) { & $Dn $Access[1] } else { '<other-switch>' }
     $ExMac = 'aa:bb:cc:dd:ee:ff'; $ExIp = '10.0.0.50'; $ExPort = 'ge-0/0/12'
@@ -2166,8 +2169,8 @@ function New-AgentContextMarkdown {
     $VlanCount = @{}
     foreach ($D in $Index.Devices) { foreach ($V in @(ConvertTo-AgentList $D.Node.Vlans)) { $K = "$($V.Name)"; if ($VlanCount.ContainsKey($K)) { $VlanCount[$K]++ } else { $VlanCount[$K] = 1 } } }
     $ExVlan = 'VLAN_NAME'
-    $PrinterVlan = $VlanCount.Keys | Where-Object { $_ -match '(?i)print' } | Select-Object -First 1
-    if ($VlanCount.Count -gt 0) { $ExVlan = ($VlanCount.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key }
+    $PrinterVlan = $VlanCount.Keys | Where-Object { $_ -match '(?i)print' } | Sort-Object | Select-Object -First 1
+    if ($VlanCount.Count -gt 0) { $ExVlan = ($VlanCount.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key' } | Select-Object -First 1).Key }
     $ExPrinterVlan = if ($PrinterVlan) { $PrinterVlan } else { $ExVlan }
     # Typed into the console, whose parser takes literal values only: quote anything unusual.
     $Q = { param($V) Format-AgentConsoleValue $V }
@@ -2215,7 +2218,9 @@ function New-AgentContextMarkdown {
     # Device table
     [void]$Sb.Append("$Nl## Devices$Nl$Nl")
     [void]$Sb.Append("| Host | IP | Model | Junos | Scan | Location | Up/Ports | Clients | Alarms |$Nl|---|---|---|---|---|---|---|---|---|$Nl")
-    foreach ($D in ($Index.Devices | Sort-Object -Property Name)) {
+    # A scriptblock, not -Property Name: the devices are hashtables, and 5.1's Sort-Object does not
+    # read hashtable keys as properties (every key was $null, so the table was not sorted at all).
+    foreach ($D in ($Index.Devices | Sort-Object -Property @{ Expression = { [string]$_.Name } })) {
         $R = Get-AgentDeviceSummaryRow -Index $Index -Dev $D
         $Model = $R.model
         if ($D.MemberCount -gt 1) { $Model = "$Model x$($D.PresentMembers)/$($D.MemberCount)" }

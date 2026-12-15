@@ -3136,13 +3136,14 @@ Test-Case "JSON writer: single-item and empty arrays stay arrays, nulls stay nul
 
 # --- context
 $AgContext = New-AgentContextMarkdown -Topology $AgTopology -SnapshotFile 'NetworkMap_2026-01-01_000000.json' -ScanTimestamp '2026-01-01T00:00:00Z' -Locations @([ordered]@{ key = 'SER-swa.example.net'; keyType = 'serial'; building = 'Bldg A'; room = '101' })
-$DiagPats = @('## Instructions for the AI agent', '`diag -Device swa', '## Devices', '\| swa \| 10\.0\.0\.1 \|', 'Bldg A / 101', '## VLAN catalog', 'PRN \(400\)', 'swa:xe-0/1/0 <-> swb:xe-0/1/0', '## Gateways and L3 interfaces', 'null means NOT MEASURED')
-Write-Host "DIAG ctx: $((@($DiagPats | ForEach-Object { "$_=$($AgContext -match $_)" })) -join ' ; ')"
-Write-Host "DIAG ctx lines: $((@(($AgContext -split "`n") | Where-Object { $_ -match 'diag -Device|<->|\| swa|\| sw|Bldg' })) -join ' || ')"
 Test-Case "context file: has the agent instructions, CLI reference, device table, VLAN catalog, LLDP and gateway sections" {
     $AgContext -match '## Instructions for the AI agent' -and $AgContext -match '`diag -Device swa' -and $AgContext -match '## Devices' -and
         $AgContext -match '\| swa \| 10\.0\.0\.1 \|' -and $AgContext -match 'Bldg A / 101' -and $AgContext -match '## VLAN catalog' -and $AgContext -match 'PRN \(400\)' -and
         $AgContext -match 'swa:xe-0/1/0 <-> swb:xe-0/1/0' -and $AgContext -match '## Gateways and L3 interfaces' -and $AgContext -match 'null means NOT MEASURED'
+}
+Test-Case "context file: the device table is in name order and equal client counts pick the examples' switch by name (5.1 sorted neither)" {
+    $Rows = @(($AgContext -split "`n") | Where-Object { $_ -match '^\| (island|sw[a-d]) \| 10\.' } | ForEach-Object { ($_ -split '\|')[1].Trim() })
+    ($Rows -join ',') -eq 'island,swa,swb,swc,swd' -and $AgContext -match 'Printers on swa are not working'
 }
 Test-Case "context file: never carries config text or secrets" {
     $AgContext -notmatch 'QwErTy|hunter2|set system' -and $AgContext -cnotmatch 'REDACTED'
@@ -3588,8 +3589,6 @@ try {
             $H = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
             (Invoke-AgLiveRequest -Path '/api/ping' -Method 'POST' -Headers $H -Body $Big).Status -eq 413
         }
-        $DiagDebug = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
-        Write-Host "DIAG debuglog: $(if ($DiagDebug) { (($DiagDebug -split "`n") | Where-Object { $_ -match 'REFUSED|LOGIN|SERVER' }) -join ' || ' } else { '<none>' }) tokeninlog=$(if ($DiagDebug -and $AgToken) { $DiagDebug.Contains($AgToken) } else { 'n/a' })"
         Test-Case "live gate: the token is never written to Mapper_Debug.log" {
             $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
             # localhost is ::1 first on Windows (HttpWebRequest connects over IPv6), 127.0.0.1 elsewhere.
@@ -4546,8 +4545,6 @@ try {
     $X1 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Label the printer port"" -Command 'set interfaces ge-0/0/1 description ""Printer room 101""'")
     $T1 = Get-ChTranscript '10.0.0.1'
     $Id1 = $X1.Req.ChangeId
-    Write-Host "DIAG X1 status=$($X1.Exec.Results[0].Status) err=$($X1.Exec.Results[0].Error) inenc=$([Console]::InputEncoding.CodePage)/$([Console]::InputEncoding.GetPreamble().Length)"
-    Write-Host "DIAG X1 tx: $((@($T1 | ForEach-Object { $_ + ' [' + ((@([int[]][char[]]$_ | Select-Object -First 6)) -join ',') + ']' })) -join ' || ')"
     Test-Case "execute: config change commits confirmed in session 1, then a FRESH login confirms it (applied-confirmed)" {
         $S1 = @($T1 | Where-Object { $_ -like '1|*' } | ForEach-Object { $_.Substring(2) })
         $S2 = @($T1 | Where-Object { $_ -like '2|*' } | ForEach-Object { $_.Substring(2) })
@@ -4680,7 +4677,6 @@ try {
     Set-ChScenario @{ '10.0.0.1' = @{ commitHangSec = 60 } }
     $S12 = New-ChSession; $S12.ChangeCommitTimeoutSec = 3
     $X12 = Invoke-ChApply $S12 @("change -Device swa -Purpose ""Slow commit"" -Command 'set interfaces ge-0/0/2 description ""w""'")
-    Write-Host "DIAG X12 status=$($X12.Exec.Results[0].Status) error=$($X12.Exec.Results[0].Error) note=$($X12.Exec.Results[0].Note)"; Write-Host "DIAG X12 out:`n$($X12.Out)"; Write-Host "DIAG X12 tx: $((Get-ChTranscript '10.0.0.1') -join ' || ')"
     Test-Case "commit: a commit that times out is 'unknown-check-switch' (checked, never called failed)" {
         $R = $X12.Exec.Results[0]
         $R.Status -eq 'unknown-check-switch' -and $R.Error -match 'commit result unknown' -and $R.Note -match "Check 'show system commit'" -and -not $X12.Exec.Ok
@@ -4711,7 +4707,6 @@ try {
     # --- identity (M3)
     Set-ChScenario @{ '10.0.0.1' = @{ hostName = 'swz' } }
     $X14 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Wrong box"" -Command 'set interfaces ge-0/0/4 disable'")
-    Write-Host "DIAG X14 status=$($X14.Exec.Results[0].Status) err=$($X14.Exec.Results[0].Error) tx: $((@(Get-ChTranscript '10.0.0.1' | ForEach-Object { $_ + ' [' + ((@([int[]][char[]]$_ | Select-Object -First 6)) -join ',') + ']' })) -join ' || ')"
     Test-Case "identity: a login whose prompt names another switch is aborted before ANY line is sent" {
         $R = $X14.Exec.Results[0]
         $R.Status -eq 'failed' -and $R.Error -match "Identity check failed: 10\.0\.0\.1 answered as 'admin@swz'.*swa\.example\.net" -and
@@ -5420,7 +5415,6 @@ Set-Content -LiteralPath (Join-Path $AlData 'Mapper_Debug.log') -Value $AlLog -E
 Set-Content -LiteralPath (Join-Path $AlData 'Raw_10.40.1.10.txt') -Value "Supplicant: CAMPUS\jsmith, f8:0d:ac:11:22:33 at 10.40.1.10" -Encoding utf8
 $AlProcOut = & $AlEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $AlAlone 'Anonymize-Log.ps1') (Join-Path $AlData 'Mapper_Debug.log') (Join-Path $AlData 'Raw_10.40.1.10.txt') 2>&1 | Out-String
 $AlProcExit = $LASTEXITCODE
-Write-Host "DIAG anon exit=$AlProcExit files=$((@(Get-ChildItem -LiteralPath $AlData | ForEach-Object { $_.Name })) -join ',') out:`n$AlProcOut"
 Test-Case "standalone: runs as its own process from a folder holding only itself (-File), and anonymizes" {
     $Out = Join-Path $AlData 'Mapper_Debug.anon.log'
     $T = ''
@@ -5880,7 +5874,6 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-11-01_000000.json'), '{"Topology":[]}')
     [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-12-02_000000.123.abc.tmp.json'), 'not json')
     $PoeTable = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir
-    Write-Host "DIAG poe table error=$($PoeTable.Error) file=$($PoeTable.File) records=$($PoeTable.Records.Count)"
     Test-Case "the newest finished snapshot is read: device records and the LLDP descriptions others saw" {
         -not $PoeTable.Error -and $PoeTable.File -eq 'NetworkMap_2026-12-01_000000.json' -and $PoeTable.Records.Count -eq 2 -and
             $PoeTable.Records['10.9.0.1'].Evidence -eq 'Refused' -and $PoeTable.Records['10.9.0.2'].HadPoeData -and
