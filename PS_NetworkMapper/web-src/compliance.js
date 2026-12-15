@@ -744,7 +744,7 @@
     // The firmware table: one row per model, its devices, the versions found with counts, the target,
     // and each device's status. Devices that contributed nothing to the scan are left out (they have no
     // version to report and are listed on the scan's own error view).
-    var NO_CONTRIBUTION = ['AuthFailed', 'Error', 'Timeout', 'Aborted'];
+    var NO_CONTRIBUTION = ['AuthFailed', 'Refused', 'NoRoute', 'DnsFailed', 'Timeout', 'Error', 'Aborted'];
     function firmwareModel(devices, targets) {
         var byModel = new Map();
         var all = [];

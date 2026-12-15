@@ -1206,3 +1206,10 @@ test('the findings a faulted fleet grows are exactly the faults the manifest nam
 test.after(() => {
     for (const run of [clean, faulted]) fs.rmSync(run.dir, { recursive: true, force: true });
 });
+
+test('G-NOSCAN: every connect-failure status counts as "contributed nothing"', () => {
+    for (const status of ['AuthFailed', 'Refused', 'NoRoute', 'DnsFailed', 'Timeout', 'Error', 'Aborted']) {
+        assert.ok(Rules.NO_CONTRIBUTION.includes(status), `${status} missing from NO_CONTRIBUTION`);
+    }
+    assert.ok(!Rules.NO_CONTRIBUTION.includes('Partial'), 'Partial devices did contribute some sections');
+});

@@ -55,7 +55,7 @@ var OUTCOME = { FIRED: 'FIRED', PASSED: 'PASSED', SUPPRESSED: 'SUPPRESSED', NOT_
 
 // G-NOSCAN (section 2.4). The device contributed nothing, so no rule may read its blank fields as
 // health - and no two-ended rule may read the absence as "the far end is fine".
-var NO_CONTRIBUTION = ['AuthFailed', 'Error', 'Timeout', 'Aborted'];
+var NO_CONTRIBUTION = ['AuthFailed', 'Refused', 'NoRoute', 'DnsFailed', 'Timeout', 'Error', 'Aborted'];
 
 // Which capture section supplies each field a rule reads. The worker's $DataDict keys, so a rule names
 // the section a human would look for in the transcript. Parity with the fixture's own section-blanking
