@@ -133,6 +133,7 @@ param(
 begin {
 $ErrorActionPreference = 'Stop'
 $AnonLogInputs = [System.Collections.Generic.List[string]]::new()
+$AnonLogProcessRan = $false
 
 #@@LIBRARY@@
 
@@ -191,11 +192,16 @@ function Format-AnonLogCounts {
 }
 
 process {
+    $AnonLogProcessRan = $true
     foreach ($P in $Path) { if ($P) { $AnonLogInputs.Add($P) } }
 }
 
 end {
 $ExitCode = 0
+# powershell.exe -File with a redirected but empty stdin (a scheduled task, CI, a parent that pipes
+# its output) hands the script an empty pipeline, and then process {} never runs: the -Path given on
+# the command line was silently dropped and only -MorePaths were anonymized.
+if (-not $AnonLogProcessRan -and $PSBoundParameters.ContainsKey('Path')) { foreach ($P in $Path) { if ($P) { $AnonLogInputs.Add($P) } } }
 foreach ($P in $MorePaths) { if ($P) { $AnonLogInputs.Add($P) } }
 try {
     if ($OutFile -and $OutDir) { throw '-OutFile and -OutDir cannot be used together.' }

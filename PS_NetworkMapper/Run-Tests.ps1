@@ -3136,6 +3136,9 @@ Test-Case "JSON writer: single-item and empty arrays stay arrays, nulls stay nul
 
 # --- context
 $AgContext = New-AgentContextMarkdown -Topology $AgTopology -SnapshotFile 'NetworkMap_2026-01-01_000000.json' -ScanTimestamp '2026-01-01T00:00:00Z' -Locations @([ordered]@{ key = 'SER-swa.example.net'; keyType = 'serial'; building = 'Bldg A'; room = '101' })
+$DiagPats = @('## Instructions for the AI agent', '`diag -Device swa', '## Devices', '\| swa \| 10\.0\.0\.1 \|', 'Bldg A / 101', '## VLAN catalog', 'PRN \(400\)', 'swa:xe-0/1/0 <-> swb:xe-0/1/0', '## Gateways and L3 interfaces', 'null means NOT MEASURED')
+Write-Host "DIAG ctx: $((@($DiagPats | ForEach-Object { "$_=$($AgContext -match $_)" })) -join ' ; ')"
+Write-Host "DIAG ctx lines: $((@(($AgContext -split "`n") | Where-Object { $_ -match 'diag -Device|<->|\| swa|\| sw|Bldg' })) -join ' || ')"
 Test-Case "context file: has the agent instructions, CLI reference, device table, VLAN catalog, LLDP and gateway sections" {
     $AgContext -match '## Instructions for the AI agent' -and $AgContext -match '`diag -Device swa' -and $AgContext -match '## Devices' -and
         $AgContext -match '\| swa \| 10\.0\.0\.1 \|' -and $AgContext -match 'Bldg A / 101' -and $AgContext -match '## VLAN catalog' -and $AgContext -match 'PRN \(400\)' -and
@@ -3527,7 +3530,8 @@ try {
         param([string]$Path, [hashtable]$Headers = @{}, [string]$Method = 'GET', [byte[]]$Body, [string]$ContentType = 'application/json')
         $R = [System.Net.HttpWebRequest]::Create("http://localhost:$AgPort$Path")
         $R.Proxy = $null; $R.Timeout = 10000; $R.AllowAutoRedirect = $false; $R.Method = $Method
-        foreach ($K in $Headers.Keys) { $R.Headers.Add($K, $Headers[$K]) }
+        # Referer is a restricted header on .NET Framework (5.1): Headers.Add throws, the property sets it.
+        foreach ($K in $Headers.Keys) { if ($K -eq 'Referer') { $R.Referer = $Headers[$K] } else { $R.Headers.Add($K, $Headers[$K]) } }
         if ($null -ne $Body) { $R.ContentType = $ContentType; $R.ContentLength = $Body.Length; $S = $R.GetRequestStream(); try { $S.Write($Body, 0, $Body.Length) } catch {} finally { try { $S.Dispose() } catch {} } }
         try { $Resp = $R.GetResponse() } catch [System.Net.WebException] { $Resp = $_.Exception.Response; if ($null -eq $Resp) { throw } }
         $Rd = [System.IO.StreamReader]::new($Resp.GetResponseStream()); $Text = $Rd.ReadToEnd(); $Rd.Dispose()
@@ -3584,10 +3588,13 @@ try {
             $H = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
             (Invoke-AgLiveRequest -Path '/api/ping' -Method 'POST' -Headers $H -Body $Big).Status -eq 413
         }
+        $DiagDebug = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
+        Write-Host "DIAG debuglog: $(if ($DiagDebug) { (($DiagDebug -split "`n") | Where-Object { $_ -match 'REFUSED|LOGIN|SERVER' }) -join ' || ' } else { '<none>' }) tokeninlog=$(if ($DiagDebug -and $AgToken) { $DiagDebug.Contains($AgToken) } else { 'n/a' })"
         Test-Case "live gate: the token is never written to Mapper_Debug.log" {
             $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
+            # localhost is ::1 first on Windows (HttpWebRequest connects over IPv6), 127.0.0.1 elsewhere.
             [bool]$DebugText -and $DebugText -match 'REQUEST REFUSED \[no-token\]' -and $DebugText -notmatch $AgToken -and
-                $DebugText -match 'WEB LOGIN FAILED from 127\.0\.0\.1' -and $DebugText -match 'WEB LOGIN OK' -and -not $DebugText.Contains($AgWebPassword)
+                $DebugText -match 'WEB LOGIN FAILED from (127\.0\.0\.1|::1) ' -and $DebugText -match 'WEB LOGIN OK' -and -not $DebugText.Contains($AgWebPassword)
         }
     } else {
         Test-Case "live gate: the console printed a viewer link carrying the session token" { $false }
@@ -4539,6 +4546,8 @@ try {
     $X1 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Label the printer port"" -Command 'set interfaces ge-0/0/1 description ""Printer room 101""'")
     $T1 = Get-ChTranscript '10.0.0.1'
     $Id1 = $X1.Req.ChangeId
+    Write-Host "DIAG X1 status=$($X1.Exec.Results[0].Status) err=$($X1.Exec.Results[0].Error) inenc=$([Console]::InputEncoding.CodePage)/$([Console]::InputEncoding.GetPreamble().Length)"
+    Write-Host "DIAG X1 tx: $((@($T1 | ForEach-Object { $_ + ' [' + ((@([int[]][char[]]$_ | Select-Object -First 6)) -join ',') + ']' })) -join ' || ')"
     Test-Case "execute: config change commits confirmed in session 1, then a FRESH login confirms it (applied-confirmed)" {
         $S1 = @($T1 | Where-Object { $_ -like '1|*' } | ForEach-Object { $_.Substring(2) })
         $S2 = @($T1 | Where-Object { $_ -like '2|*' } | ForEach-Object { $_.Substring(2) })
@@ -4666,9 +4675,12 @@ try {
         $R.Status -eq 'failed' -and -not $R.Result.Committed -and $R.Note -match 'Verified with a fresh login' -and $R.Error -match 'Could not commit' -and
             @(Get-Content -LiteralPath (Join-Path $ChState '10.0.0.1.logins')).Count -eq 2 -and -not (Test-Path -LiteralPath (Join-Path $ChState '10.0.0.1.pending'))
     }
-    Set-ChScenario @{ '10.0.0.1' = @{ commitHangSec = 8 } }
+    # The hang must outlast the 3 s timeout PLUS Close-JunosCliSession's 5 s wait before it kills the
+    # fake: at 8 s the fake could wake and record the commit just before the kill (a race Windows lost).
+    Set-ChScenario @{ '10.0.0.1' = @{ commitHangSec = 60 } }
     $S12 = New-ChSession; $S12.ChangeCommitTimeoutSec = 3
     $X12 = Invoke-ChApply $S12 @("change -Device swa -Purpose ""Slow commit"" -Command 'set interfaces ge-0/0/2 description ""w""'")
+    Write-Host "DIAG X12 status=$($X12.Exec.Results[0].Status) error=$($X12.Exec.Results[0].Error) note=$($X12.Exec.Results[0].Note)"; Write-Host "DIAG X12 out:`n$($X12.Out)"; Write-Host "DIAG X12 tx: $((Get-ChTranscript '10.0.0.1') -join ' || ')"
     Test-Case "commit: a commit that times out is 'unknown-check-switch' (checked, never called failed)" {
         $R = $X12.Exec.Results[0]
         $R.Status -eq 'unknown-check-switch' -and $R.Error -match 'commit result unknown' -and $R.Note -match "Check 'show system commit'" -and -not $X12.Exec.Ok
@@ -4699,6 +4711,7 @@ try {
     # --- identity (M3)
     Set-ChScenario @{ '10.0.0.1' = @{ hostName = 'swz' } }
     $X14 = Invoke-ChApply (New-ChSession) @("change -Device swa -Purpose ""Wrong box"" -Command 'set interfaces ge-0/0/4 disable'")
+    Write-Host "DIAG X14 status=$($X14.Exec.Results[0].Status) err=$($X14.Exec.Results[0].Error) tx: $((@(Get-ChTranscript '10.0.0.1' | ForEach-Object { $_ + ' [' + ((@([int[]][char[]]$_ | Select-Object -First 6)) -join ',') + ']' })) -join ' || ')"
     Test-Case "identity: a login whose prompt names another switch is aborted before ANY line is sent" {
         $R = $X14.Exec.Results[0]
         $R.Status -eq 'failed' -and $R.Error -match "Identity check failed: 10\.0\.0\.1 answered as 'admin@swz'.*swa\.example\.net" -and
@@ -4763,6 +4776,22 @@ Test-Case "no Invoke-Expression / AddScript / ScriptBlock::Create in the change 
 Test-Case "the session layer reuses the crawl's ssh choke point and askpass, and kills ssh on close" {
     $ChChangeSrc -match 'Get-JunosSshArgs -Username \$Username -TargetIP \$TargetIP' -and $ChChangeSrc -match 'New-JunosAskPass -Password' -and
         $ChChangeSrc -match 'Remove-JunosAskPass -AskPassContext' -and $ChChangeSrc -match '\.Kill\(\)'
+}
+Test-Case "stdin of ssh: a UTF-8 console encoding WITH a BOM is swapped for code page 65001 without one (5.1 wrote the BOM to the switch)" {
+    $Saved = [Console]::InputEncoding
+    try {
+        [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+        $Before = [Console]::InputEncoding.GetPreamble().Length
+        Repair-JunosStdinEncoding
+        $After = [Console]::InputEncoding
+        $Before -eq 3 -and $After.CodePage -eq 65001 -and $After.GetPreamble().Length -eq 0
+    } finally { try { [Console]::InputEncoding = $Saved } catch {} }
+}
+Test-Case "stdin of ssh: both Process.Start sites (change session, crawl worker) repair the stdin encoding right before starting" {
+    $Cli = Get-Content (Join-Path $LibDir 'JunosCliSession.ps1') -Raw
+    $Worker = Get-Content (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
+    $Cli -match 'Repair-JunosStdinEncoding\s+try \{ \$Process = \[System\.Diagnostics\.Process\]::Start\(\$ProcInfo\)' -and
+        $Worker -match 'Repair-JunosStdinEncoding\s+\$Process = \[System\.Diagnostics\.Process\]::Start\(\$ProcInfo\)'
 }
 Test-Case "argument quoting for the 5.1 Arguments string (spaces, quotes, trailing backslashes)" {
     (ConvertTo-JunosProcessArgument 'a b') -eq '"a b"' -and (ConvertTo-JunosProcessArgument 'plain') -eq 'plain' -and
@@ -5391,6 +5420,7 @@ Set-Content -LiteralPath (Join-Path $AlData 'Mapper_Debug.log') -Value $AlLog -E
 Set-Content -LiteralPath (Join-Path $AlData 'Raw_10.40.1.10.txt') -Value "Supplicant: CAMPUS\jsmith, f8:0d:ac:11:22:33 at 10.40.1.10" -Encoding utf8
 $AlProcOut = & $AlEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $AlAlone 'Anonymize-Log.ps1') (Join-Path $AlData 'Mapper_Debug.log') (Join-Path $AlData 'Raw_10.40.1.10.txt') 2>&1 | Out-String
 $AlProcExit = $LASTEXITCODE
+Write-Host "DIAG anon exit=$AlProcExit files=$((@(Get-ChildItem -LiteralPath $AlData | ForEach-Object { $_.Name })) -join ',') out:`n$AlProcOut"
 Test-Case "standalone: runs as its own process from a folder holding only itself (-File), and anonymizes" {
     $Out = Join-Path $AlData 'Mapper_Debug.anon.log'
     $T = ''
@@ -5416,6 +5446,14 @@ Test-Case "standalone: pseudonyms are consistent across the files of one run (sa
     $Ip -and $Mac -and $User -and $A.Contains("[$Ip]") -and $A.Contains($Mac) -and $A.Contains("C:\Users\$User\")
 }
 
+Test-Case "standalone: a -Path given with an empty pipeline (powershell.exe -File with redirected stdin) is still anonymized" {
+    $D = New-AlDir 'emptypipe'
+    Set-Content -LiteralPath (Join-Path $D 'first.log') -Value 'user: bbanner from 10.70.1.7' -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $D 'second.log') -Value 'seen 10.70.1.8' -Encoding utf8
+    $R = Invoke-AlScript @{ Path = (Join-Path $D 'first.log'); MorePaths = @((Join-Path $D 'second.log')) } -PipeIn @()
+    $R.Exit -eq 0 -and (Test-Path -LiteralPath (Join-Path $D 'first.anon.log')) -and (Test-Path -LiteralPath (Join-Path $D 'second.anon.log')) -and
+        (Test-Path -LiteralPath (Join-Path $D 'first.anon-map.json'))
+}
 Test-Case "standalone: -Map continues an earlier run (known values keep their token, new ones are numbered after them, map updated in place)" {
     $D = New-AlDir 'cont'
     Set-Content -LiteralPath (Join-Path $D 'one.log') -Value 'user: pparker from 10.50.1.7' -Encoding utf8
@@ -5796,6 +5834,35 @@ Test-Case "a refusal on a model the table does not know does not by itself make 
     -not (Resolve-JunosPoeHint -Previous @{ Models = @('ex8208'); HadPoeData = $false; Evidence = 'Refused' }).Skip
 }
 
+Test-Case "Get-JunosPoeHintField reads every dictionary a snapshot can arrive as (5.1's Dictionary[string,object] has no callable Contains)" {
+    $Dict = [System.Collections.Generic.Dictionary[string, object]]::new(); $Dict['PoeEvidence'] = 'Refused'
+    $Ord = [ordered]@{ PoeEvidence = 'Data' }
+    (Get-JunosPoeHintField $Dict 'PoeEvidence') -eq 'Refused' -and $null -eq (Get-JunosPoeHintField $Dict 'Missing') -and
+        (Get-JunosPoeHintField $Ord 'PoeEvidence') -eq 'Data' -and $null -eq (Get-JunosPoeHintField $Ord 'Missing') -and
+        (Get-JunosPoeHintField @{ PoeEvidence = 'Model' } 'PoeEvidence') -eq 'Model' -and
+        (Get-JunosPoeHintField ([pscustomobject]@{ PoeEvidence = 'X' }) 'PoeEvidence') -eq 'X'
+}
+Test-Case "the snapshot read through 5.1's parser (JavaScriptSerializer dictionaries) still yields records and LLDP hints" {
+    $J = '{"Topology":[{"DeviceIP":"10.9.9.1","StackMembers":[{"FPC":"0","Model":"ex4300-48t"}],"PoeEvidence":"Refused","Neighbors":[{"ManagementIP":"10.9.9.3","Description":"Juniper Networks, Inc. ex2300-c-12t Ethernet Switch"}]}]}'
+    $Parsed = $null
+    try {
+        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        $Parsed = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($J)
+    } catch {
+        # pwsh off Windows has no System.Web.Extensions: build the same shapes by hand.
+        $Nb = [System.Collections.Generic.Dictionary[string, object]]::new(); $Nb['ManagementIP'] = '10.9.9.3'; $Nb['Description'] = 'Juniper Networks, Inc. ex2300-c-12t Ethernet Switch'
+        $Mb = [System.Collections.Generic.Dictionary[string, object]]::new(); $Mb['FPC'] = '0'; $Mb['Model'] = 'ex4300-48t'
+        $Nd = [System.Collections.Generic.Dictionary[string, object]]::new(); $Nd['DeviceIP'] = '10.9.9.1'; $Nd['StackMembers'] = [object[]]@($Mb); $Nd['PoeEvidence'] = 'Refused'; $Nd['Neighbors'] = [object[]]@($Nb)
+        $Parsed = [System.Collections.Generic.Dictionary[string, object]]::new(); $Parsed['Topology'] = [object[]]@($Nd)
+    }
+    $Rec = $null; $Lldp = $null
+    foreach ($Node in @(Get-JunosPoeHintField $Parsed 'Topology')) {
+        $Rec = ConvertTo-JunosPoeHintRecord -Node $Node
+        $Lldp = Get-JunosPoeHintField @(Get-JunosPoeHintField $Node 'Neighbors')[0] 'Description'
+    }
+    $null -ne $Rec -and $Rec.Evidence -eq 'Refused' -and @($Rec.Models) -contains 'ex4300-48t' -and $Lldp -match 'ex2300-c-12t'
+}
+
 # --- The previous snapshot on disk: plain and encrypted.
 $PoeSnapDir = Join-Path ([System.IO.Path]::GetTempPath()) ("poesnap_" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $PoeSnapDir -Force | Out-Null
@@ -5813,6 +5880,7 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-11-01_000000.json'), '{"Topology":[]}')
     [System.IO.File]::WriteAllText((Join-Path $PoeSnapDir 'NetworkMap_2026-12-02_000000.123.abc.tmp.json'), 'not json')
     $PoeTable = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir
+    Write-Host "DIAG poe table error=$($PoeTable.Error) file=$($PoeTable.File) records=$($PoeTable.Records.Count)"
     Test-Case "the newest finished snapshot is read: device records and the LLDP descriptions others saw" {
         -not $PoeTable.Error -and $PoeTable.File -eq 'NetworkMap_2026-12-01_000000.json' -and $PoeTable.Records.Count -eq 2 -and
             $PoeTable.Records['10.9.0.1'].Evidence -eq 'Refused' -and $PoeTable.Records['10.9.0.2'].HadPoeData -and

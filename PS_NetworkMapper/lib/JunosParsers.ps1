@@ -1210,7 +1210,12 @@ function Get-JunosPoeHintField {
     param($Object, [string]$Name)
     if ($null -eq $Object) { return $null }
     if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Name)) { return $Object[$Name] }
+        # Not .Contains(): Dictionary[string,object] (what 5.1's JavaScriptSerializer returns) only
+        # has IDictionary.Contains as an explicit interface member, which PowerShell cannot call, so
+        # it threw and the whole snapshot read as "no hints". OrderedDictionary has no ContainsKey.
+        $Has = $false
+        if ($null -ne $Object.PSObject.Methods['ContainsKey']) { $Has = $Object.ContainsKey($Name) } else { $Has = $Object.Contains($Name) }
+        if ($Has) { return $Object[$Name] }
         return $null
     }
     $Prop = $Object.PSObject.Properties[$Name]

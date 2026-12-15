@@ -123,6 +123,8 @@ function Invoke-InteractiveBatch {
     try {
         # A missing ssh.exe throws a Win32Exception naming nothing actionable - rethrow with the path.
         try {
+            # 5.1 would otherwise send a UTF-8 BOM ahead of the first line (SshHelpers.ps1).
+            Repair-JunosStdinEncoding
             $Process = [System.Diagnostics.Process]::Start($ProcInfo)
         } catch {
             throw "Could not start ssh.exe ('$SshExe'): $_. Install the Windows OpenSSH client (Settings > Apps > Optional features > OpenSSH Client) or put ssh.exe on PATH."

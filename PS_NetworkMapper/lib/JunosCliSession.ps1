@@ -195,6 +195,8 @@ function Open-JunosCliSession {
         $ProcInfo.RedirectStandardError = $true
         $ProcInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         foreach ($K in $AskPass.EnvironmentVariables.Keys) { $ProcInfo.EnvironmentVariables[$K] = $AskPass.EnvironmentVariables[$K] }
+        # 5.1 would otherwise send a UTF-8 BOM ahead of the first line (SshHelpers.ps1).
+        Repair-JunosStdinEncoding
         try { $Process = [System.Diagnostics.Process]::Start($ProcInfo) }
         catch { throw "Could not start ssh ('$SshExe'): $_" }
         $Process.StandardInput.AutoFlush = $true

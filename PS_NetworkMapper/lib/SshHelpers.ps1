@@ -285,6 +285,24 @@ function Get-JunosSshArgs {
     return $BaseArgs + @("$Username@$TargetIP")
 }
 
+# Call right before Process.Start() of any process whose stdin is redirected (ssh.exe).
+# .NET Framework (Windows PowerShell 5.1) builds Process.StandardInput with [Console]::InputEncoding
+# and writes that encoding's preamble the moment the process starts. On a UTF-8 console (chcp 65001:
+# Windows Terminal's UTF-8 setting, CI runners, a profile that sets it) that preamble is a BOM, so the
+# switch received EF BB BF glued to the first line ("set cli screen-length 0" became an unknown
+# command, and a closed-without-writing stdin still delivered a stray line). .NET Core strips the
+# preamble itself. Here the same code page is swapped in WITHOUT a preamble: what the console reads
+# and writes is unchanged, only the BOM goes. Process-wide and idempotent, so concurrent crawl
+# workers calling it at once is harmless. Never throws (no console attached is fine).
+function Repair-JunosStdinEncoding {
+    try {
+        $Enc = [Console]::InputEncoding
+        if ($null -ne $Enc -and $Enc.CodePage -eq 65001 -and $Enc.GetPreamble().Length -gt 0) {
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        }
+    } catch {}
+}
+
 # What each ScanStatus means to the operator and what to do about it - one table, so the crawl's
 # console lines and summary, a failed rescan's reason and the diag finding all say the same thing.
 # The status names themselves are data (snapshots, the viewer, AgentContext.md) and never change;
