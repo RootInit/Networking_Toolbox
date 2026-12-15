@@ -37,15 +37,14 @@ param (
 
     # Scheduled use: crawl from -SwitchIP without any prompt and without the web server, write the
     # snapshot, a change report against the previous snapshot (Network_Maps\ChangeReport_<time>.md /
-    # .json) and a run summary (UnattendedLogs\Run_<time>.log), send alerts per Unattended.json, then
-    # exit: 0 ok, 1 crawl problems or an alert failed, 2 configuration/credential error. The passwords
-    # come from UnattendedSecrets.json (Windows DPAPI) - run -SaveUnattendedSecret once first, as the
-    # same Windows account the scheduled task runs as. Register-MapperSchedule.ps1 creates the task.
+    # .json) and a run summary (UnattendedLogs\Run_<time>.log), then exit: 0 ok, 1 crawl problems,
+    # 2 configuration/credential error. The passwords come from UnattendedSecrets.json (Windows DPAPI) -
+    # run -SaveUnattendedSecret once first, as the same Windows account the scheduled task runs as. Register-MapperSchedule.ps1 creates the task.
     [switch]$Unattended,
 
-    # Prompts once for the encryption password (checked against Configuration.json.enc), the switch login
-    # and the optional SMTP password / webhook URL, stores them DPAPI-protected (current Windows account
-    # only) in UnattendedSecrets.json, and exits. Windows only: it refuses rather than store plaintext.
+    # Prompts once for the encryption password (checked against Configuration.json.enc) and the switch
+    # login, stores them DPAPI-protected (current Windows account only) in UnattendedSecrets.json, and
+    # exits. Windows only: it refuses rather than store plaintext.
     [switch]$SaveUnattendedSecret
 )
 

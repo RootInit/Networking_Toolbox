@@ -125,7 +125,7 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
 | `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Overrides the default (the encryption password; under `-NoEncryption`, the one the console asks for). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
-| `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, send alerts, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
+| `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
 | `-SaveUnattendedSecret` | off | Prompt once and store the secrets `-Unattended` needs, protected with Windows DPAPI for the current account, then exit. Windows only. |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
@@ -481,8 +481,8 @@ written, and a browser error report is logged without the page URL's query strin
 ### Unattended and scheduled crawls
 
 A crawl can also run on a schedule, with nobody at the keyboard: it writes the snapshot, compares it
-with the previous one, writes a change report and, if you set it up, sends an e-mail and/or a Microsoft
-Teams (or generic JSON) message when something notable changed. No prompt, no web server, no browser.
+with the previous one, writes a change report and a run summary, and sets an exit code that Task
+Scheduler shows as the task's *Last Run Result*. No prompt, no web server, no browser.
 
 **Setup, once, on the Windows computer that will run it, as the Windows account that will run it:**
 
@@ -510,16 +510,16 @@ Add `-NoEncryption` to steps 2-4 if you run without encryption (it must match in
 |---|---|
 | `Network_Maps\NetworkMap_<time>.json(.enc)` | The snapshot, exactly as an interactive crawl writes it. |
 | `Network_Maps\ChangeReport_<time>.md` / `.json` | The change report against the previous snapshot (same `<time>` as the snapshot). |
-| `UnattendedLogs\Run_<time>.log` | The run summary: what was read, the crawl summary, the report headline, every alert's result, the exit code. The newest 90 are kept. |
+| `UnattendedLogs\Run_<time>.log` | The run summary: what was read, the crawl summary, the report headline, the exit code. The newest 90 are kept. |
 | `Mapper_Debug.log` | The crawl's debug log as usual, plus the run summary as `UNATTENDED:` lines. |
 
 **Exit codes** (the scheduled task's *Last Run Result*):
 
 | Code | Meaning |
 |---|---|
-| `0` | Crawl complete, every device scanned `Ok`, every alert that was due was sent. |
-| `1` | The crawl had problems (it stopped early, a device was not scanned `Ok`, the snapshot was not written), or an alert could not be sent. The snapshot and report are still written; the run summary says which. |
-| `2` | Configuration or credential error: no `-SwitchIP`, no or unreadable secrets file, wrong stored encryption password, no Allowed Scopes, seed outside them, invalid `Unattended.json`. Nothing was crawled. |
+| `0` | Crawl complete, every device scanned `Ok`, the snapshot and the change report written. |
+| `1` | The crawl had problems (it stopped early, a device was not scanned `Ok`, the snapshot was not written). Whatever could be written still is; the run summary says what went wrong. |
+| `2` | Configuration or credential error: no `-SwitchIP`, no or unreadable secrets file, wrong stored encryption password, no Allowed Scopes, seed outside them. Nothing was crawled. |
 
 #### The change report
 
@@ -558,58 +558,10 @@ It lists, between the two snapshots:
 - **configuration changes** per device: a 12-hex-digit hash of the old and new configuration text
   (lines starting with `#` ignored), the number of lines added and removed, and the top-level
   hierarchies that changed (`interfaces +2/-1, snmp +1/-1`). **Configuration lines are never quoted**,
-  so no secret, hash or community string can reach the report, an e-mail or a chat message.
+  so no secret, hash or community string can reach the report.
 
 Devices are compared only when they were scanned `Ok` both times; a first run (no previous snapshot)
 is reported as the baseline, with nothing to compare.
-
-#### Alerts
-
-Alerts are off until you create `Unattended.json` next to `Start-NetworkMapper.ps1` (a separate file,
-not `Configuration.json`, because the viewer rewrites the configuration when you save Settings). It
-holds no secrets:
-
-```json
-{
-  "alerts": {
-    "threshold": "problems",
-    "maxMessageChars": 12000,
-    "smtp": {
-      "server": "smtp.example.com", "port": 587, "useTls": true,
-      "from": "network-mapper@example.com", "to": ["noc@example.com"],
-      "username": "network-mapper@example.com",
-      "subjectPrefix": "[NetworkMapper]"
-    },
-    "webhook": { "kind": "teams" }
-  }
-}
-```
-
-- `threshold`: `problems` (default - send when the report has a new `warning` or `error`), `any` (any
-  change at all, including a config or version change or an access port going down), or `never`. A
-  first run sends nothing unless the crawl itself failed.
-- `maxMessageChars` (1000-100000, default 12000) bounds every message: lists are cut to 25 items per
-  section, then the text is truncated, then (generic JSON) the problem list is halved until it fits;
-  the full report is always in the `ChangeReport_*` files.
-- `smtp`: `server`, `from` and `to` are required; `username` only if the server needs a login (the
-  password goes in the secrets file). `useTls` is STARTTLS (`EnableSsl`); implicit TLS on port 465 is
-  not supported. Leave a section out, or set `"enabled": false`, to turn that channel off.
-- `webhook.kind`: `teams` posts an Adaptive Card (`{"type":"message","attachments":[{"contentType":
-  "application/vnd.microsoft.card.adaptive", ...}]}`), which both a Teams **Workflows** "When a Teams
-  webhook request is received" flow and a classic Incoming Webhook accept; `json` posts
-  `{source, kind, severity, title, headline, current, previous, counts, problems, problemsOmitted, text}`
-  to any receiver. The URL itself goes in the secrets file: anyone who has it can post to the channel.
-
-E-mail uses .NET's `System.Net.Mail.SmtpClient`. Microsoft marks it obsolete (it has no modern
-authentication such as OAuth), but it works on Windows PowerShell 5.1 and PowerShell 7 with servers
-that accept a username and password or anonymous relay; for Exchange Online that usually means an SMTP
-relay connector or a dedicated SMTP-AUTH mailbox. The webhook is an HTTPS POST (`Invoke-RestMethod`,
-UTF-8 body); `http://` URLs are refused.
-
-Every outgoing text has the run's secret values (switch, encryption and SMTP passwords, the webhook
-URL) and anything that looks like Junos secret syntax or a crypt hash replaced with `<redacted>`, on
-top of the report never containing configuration lines. A failed send is logged in the run summary and
-the debug log (with the URL scrubbed from the error), never stops the run, and makes the exit code `1`.
 
 #### Secrets
 
@@ -618,8 +570,7 @@ A scheduled run cannot type the encryption password, so `-SaveUnattendedSecret` 
 
 - the **encryption password** (checked against `Configuration.json.enc` before it is stored; not with
   `-NoEncryption`);
-- the **switch login** (by default the one saved in the configuration; you can type another);
-- optionally the **SMTP password** and the **webhook URL** (Enter keeps a stored one, `-` removes it).
+- the **switch login** (by default the one saved in the configuration; you can type another).
 
 Each value is protected with **Windows DPAPI in CurrentUser scope** (`ConvertFrom-SecureString` without
 `-Key`). Only the **same Windows account on the same computer** can decrypt it, so the scheduled task
@@ -630,8 +581,7 @@ again. Under `-NoEncryption` the switch login is still stored with DPAPI rather 
 plaintext `Configuration.json` (the configuration's login is used only if the secrets file has none).
 
 There is **no plaintext fallback**: on Linux or macOS, `ConvertFrom-SecureString` without `-Key` merely
-hex-encodes the text, so `-SaveUnattendedSecret` and `-Unattended` refuse to run there. Plaintext
-passwords or a webhook URL in `Unattended.json` are refused too.
+hex-encodes the text, so `-SaveUnattendedSecret` and `-Unattended` refuse to run there.
 
 The trade-off, stated plainly: DPAPI protects the file against **other accounts**, a copied disk and a
 backup of the file. It does **not** protect against code running **as that account**: malware or
@@ -648,10 +598,10 @@ not used on purpose: an S4U task cannot use the account's DPAPI keys or network 
 not read the secrets file. With `-OnlyWhenLoggedOn` no password is asked for, and the task runs only
 while the account is logged on. A changed Windows password means registering the task again.
 
-The change reports, the run summaries and alert messages are **plaintext** even when snapshots are
+The change reports and the run summaries are **plaintext** even when snapshots are
 encrypted: they name devices, IPs, ports and Junos versions (never configuration lines or secrets).
 They are written readable by the current user only, and git-ignored with the rest of the run output;
-treat them, and the mailbox or channel the alerts go to, like internal network documentation.
+treat them like internal network documentation.
 
 ---
 
@@ -1020,11 +970,10 @@ plan — is the entire reason this exists.
 - `Register-MapperSchedule.ps1` — creates, updates or removes the Windows Scheduled Task for
   [unattended crawls](#unattended-and-scheduled-crawls) (the task definition itself is built by
   `lib/MapperSchedule.ps1`).
-- `lib/Unattended.ps1`, `lib/ChangeReport.ps1`, `lib/MapperAlerts.ps1` — `-Unattended` /
-  `-SaveUnattendedSecret` (the DPAPI secrets store), the change report (also the console's `compare`),
-  and the SMTP / webhook alerts.
-- `UnattendedSecrets.json`, `Unattended.json`, `UnattendedLogs/` — the DPAPI-protected secrets, the alert
-  settings and the per-run summaries of unattended crawls (all git-ignored).
+- `lib/Unattended.ps1`, `lib/ChangeReport.ps1` — `-Unattended` / `-SaveUnattendedSecret` (the DPAPI
+  secrets store) and the change report (also the console's `compare`).
+- `UnattendedSecrets.json`, `UnattendedLogs/` — the DPAPI-protected secrets and the per-run summaries of
+  unattended crawls (both git-ignored).
 - `Anonymize-Log.ps1` — anonymizes any log file for sharing; a single self-contained file, generated
   from `lib/LogAnonymizer.ps1` by `tools/Build-AnonymizeLog.ps1` (never edit it by hand).
 - `lib/AgentExport.ps1` — AI-assistant context/dump export and the server console's `diag`/`context`

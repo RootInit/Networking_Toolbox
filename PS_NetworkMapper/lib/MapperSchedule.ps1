@@ -63,7 +63,7 @@ function Get-MapperScheduleTaskSpec {
     $When = $(if ($Trigger.Kind -eq 'Daily') { "daily at $DailyAt" } else { "every $EveryHours hour(s) from $DailyAt" })
     return @{
         TaskName = $TaskName
-        Description = "PS_NetworkMapper: unattended crawl from $SwitchIP, $When. Writes a snapshot, a change report and alerts; exit code 0 ok, 1 crawl problems or an alert failed, 2 configuration error. Must run as the account that ran -SaveUnattendedSecret."
+        Description = "PS_NetworkMapper: unattended crawl from $SwitchIP, $When. Writes a snapshot and a change report; exit code 0 ok, 1 crawl problems, 2 configuration error. Must run as the account that ran -SaveUnattendedSecret."
         Execute = $PowerShellPath
         Argument = ($ArgList -join ' ')
         ArgumentList = $ArgList.ToArray()

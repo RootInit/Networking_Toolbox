@@ -6,9 +6,9 @@
     The task runs, as the current Windows account:
         powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <this folder>\Start-NetworkMapper.ps1 -SwitchIP <seed> -Unattended
     once a day (-DailyAt) or every N hours (-EveryHours). Each run writes a snapshot, a change report
-    (Network_Maps\ChangeReport_<time>.md/.json), a run summary (UnattendedLogs\Run_<time>.log) and sends
-    the alerts configured in Unattended.json. The task's "Last Run Result" is the exit code: 0 ok,
-    1 crawl problems or an alert could not be sent, 2 configuration/credential error.
+    (Network_Maps\ChangeReport_<time>.md/.json) and a run summary (UnattendedLogs\Run_<time>.log).
+    The task's "Last Run Result" is the exit code: 0 ok, 1 crawl problems, 2 configuration/credential
+    error.
 
     Before the first run, store the secrets once, interactively, AS THE SAME ACCOUNT:
         .\Start-NetworkMapper.ps1 -SaveUnattendedSecret
@@ -116,4 +116,4 @@ if ($OnlyWhenLoggedOn) {
 }
 $null = Register-ScheduledTask @Register
 Write-Host "Scheduled task '$($Spec.TaskName)' registered. Test it now with: Start-ScheduledTask -TaskName '$($Spec.TaskName)'" -ForegroundColor Green
-Write-Host "Then check UnattendedLogs\Run_<time>.log and the task's Last Run Result (0 ok, 1 crawl problems/alert failed, 2 configuration error)." -ForegroundColor DarkGray
+Write-Host "Then check UnattendedLogs\Run_<time>.log and the task's Last Run Result (0 ok, 1 crawl problems, 2 configuration error)." -ForegroundColor DarkGray

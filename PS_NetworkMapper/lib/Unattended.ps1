@@ -1,8 +1,7 @@
 # Unattended (scheduled) crawls: Start-NetworkMapper.ps1 -Unattended and -SaveUnattendedSecret.
 #
 # Secrets: an unattended run cannot type the encryption password, so -SaveUnattendedSecret stores it
-# (and the switch login, and the optional SMTP password / webhook URL) in UnattendedSecrets.json next
-# to the configuration, each value protected with Windows DPAPI in CurrentUser scope
+# (and the switch login) in UnattendedSecrets.json next to the configuration, each value protected with Windows DPAPI in CurrentUser scope
 # (ConvertFrom-SecureString without -Key). Only the same Windows account on the same computer can read
 # it back, so the scheduled task must run as the account that saved it. Nothing is ever stored in
 # plaintext: off Windows (pwsh on Linux/macOS) ConvertFrom-SecureString without -Key only hex-encodes
@@ -13,21 +12,20 @@
 # password the user types. DPAPI protects against other accounts, a copied disk or a backup of the file.
 #
 # Exit codes of an unattended run: 0 ok; 1 the crawl had problems (stopped early, a device not
-# scanned Ok, the snapshot not written) or an alert could not be sent; 2 configuration or credential
-# error (nothing was crawled).
+# scanned Ok, the snapshot not written); 2 configuration or credential error (nothing was crawled).
 #
 # Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&.
 
 . (Join-Path $PSScriptRoot 'TopologyCrypto.ps1')
 . (Join-Path $PSScriptRoot 'FileHelpers.ps1')
-. (Join-Path $PSScriptRoot 'MapperAlerts.ps1')
 # Invoke-FleetCrawl, Test-IpInAllowedScopes, and (through AgentExport.ps1) the snapshot reader and
 # lib\ChangeReport.ps1.
 . (Join-Path $PSScriptRoot 'FleetCrawl.ps1')
 
 $script:MapperSecretFormat = 'PSNetworkMapper-UnattendedSecrets'
-# The only keys the store accepts; anything else in the file is ignored.
-$script:MapperSecretKeys = @('EncryptionPassword', 'JunosUsername', 'JunosPassword', 'SmtpPassword', 'WebhookUrl')
+# The only keys the store accepts; anything else in the file is ignored (stores saved by earlier
+# versions may still hold SmtpPassword / WebhookUrl entries: they are skipped, not decrypted).
+$script:MapperSecretKeys = @('EncryptionPassword', 'JunosUsername', 'JunosPassword')
 $script:MapperUnattendedExit = @{ Ok = 0; CrawlProblems = 1; ConfigError = 2 }
 
 function Test-MapperDpapiAvailable {
@@ -147,9 +145,8 @@ function Set-MapperUnattendedSecret {
     if (-not $ReadSecret) { $ReadSecret = { param($Prompt) [System.Net.NetworkCredential]::new('', (Read-Host -Prompt $Prompt -AsSecureString)).Password } }
     if (-not $ReadLine) { $ReadLine = { param($Prompt) Read-Host -Prompt $Prompt } }
 
-    $Existing = @{}
     if (Test-Path -LiteralPath $SecretPath -PathType Leaf) {
-        try { $Existing = (Read-MapperUnattendedSecret -Path $SecretPath -Codec $C).Values } catch { Write-Host "The existing $SecretPath cannot be read ($_); it will be replaced." -ForegroundColor Yellow }
+        try { [void](Read-MapperUnattendedSecret -Path $SecretPath -Codec $C) } catch { Write-Host "The existing $SecretPath cannot be read ($_); it will be replaced." -ForegroundColor Yellow }
     }
     $Values = @{}
     $Parsed = $null
@@ -185,16 +182,6 @@ function Set-MapperUnattendedSecret {
         $Values.JunosUsername = $U; $Values.JunosPassword = $P
     }
 
-    foreach ($Pair in @(@('SmtpPassword', 'SMTP password for alerts'), @('WebhookUrl', 'Webhook URL for alerts (https://...)'))) {
-        $Key = $Pair[0]
-        $Hint = $(if ($Existing.ContainsKey($Key)) { 'Enter = keep the stored one, - = remove it' } else { 'Enter = none' })
-        $V = [string](& $ReadSecret "$($Pair[1]) ($Hint)")
-        if ($V -eq '-') { continue }
-        if ([string]::IsNullOrEmpty($V)) { if ($Existing.ContainsKey($Key)) { $Values[$Key] = $Existing[$Key] }; continue }
-        if ($Key -eq 'WebhookUrl' -and $V -notmatch '^https://\S+$') { throw 'The webhook URL must start with https:// and contain no spaces. Nothing was saved.' }
-        $Values[$Key] = $V
-    }
-
     Save-MapperUnattendedSecret -Path $SecretPath -Values $Values -Codec $C
     $Account = Get-MapperCurrentAccount
     Write-Host "Saved $SecretPath (protected with $($C.Name) for '$Account' on $([System.Environment]::MachineName))." -ForegroundColor Green
@@ -203,14 +190,26 @@ function Set-MapperUnattendedSecret {
     return @{ Path = $SecretPath; Account = $Account; Keys = @($script:MapperSecretKeys | Where-Object { $Values.ContainsKey($_) }) }
 }
 
+# Replaces every given secret value (whole, case-sensitive, 4+ characters) with <redacted>, longest
+# first. Used on the run summary and the debug-log copy of it.
+function Protect-MapperSecretText {
+    param([AllowNull()][AllowEmptyString()][string]$Text, [string[]]$Secrets)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $Out = $Text
+    foreach ($S in @($Secrets | Where-Object { $_ -and $_.Length -ge 4 } | Sort-Object -Property Length -Descending)) {
+        $Out = $Out.Replace([string]$S, '<redacted>')
+    }
+    return $Out
+}
+
 # ------------------------------------------------------------------------------------------------
 # The run
 # ------------------------------------------------------------------------------------------------
 
 # Never prompts and never throws: every failure becomes an exit code, a line in the per-run summary file
 # (UnattendedLogs\Run_<time>.log) and, once the crawl has started, a line in the debug log.
-# Returns @{ ExitCode; SummaryPath; Report; ReportFiles; Alerts; SnapshotFile }.
-# -Codec, -SmtpSender, -WebhookSender: test seams (see Run-Tests.ps1).
+# Returns @{ ExitCode; SummaryPath; Report; ReportFiles; SnapshotFile }.
+# -Codec: test seam (see Run-Tests.ps1).
 function Invoke-MapperUnattendedRun {
     param(
         [string]$SwitchIP,
@@ -223,12 +222,9 @@ function Invoke-MapperUnattendedRun {
         [string]$DebugLogPath,
         [string]$WorkerPath,
         [string]$SecretPath,
-        [string]$SettingsPath,
         [string]$RunLogDir,
         [string]$AgentContextFile,
         [hashtable]$Codec,
-        [scriptblock]$SmtpSender,
-        [scriptblock]$WebhookSender,
         [int]$KeepRunLogs = 90
     )
     $Ci = [System.Globalization.CultureInfo]::InvariantCulture
@@ -237,12 +233,11 @@ function Invoke-MapperUnattendedRun {
     if (-not $DebugLogPath) { $DebugLogPath = Join-Path $ScriptDir 'Mapper_Debug.log' }
     if (-not $WorkerPath) { $WorkerPath = Join-Path $ScriptDir 'lib\Get-JunosNodeData.ps1' }
     if (-not $SecretPath) { $SecretPath = Join-Path $ScriptDir 'UnattendedSecrets.json' }
-    if (-not $SettingsPath) { $SettingsPath = Join-Path $ScriptDir 'Unattended.json' }
     if (-not $RunLogDir) { $RunLogDir = Join-Path $ScriptDir 'UnattendedLogs' }
 
     $Started = Get-Date
     $Stamp = $Started.ToString('yyyy-MM-dd_HHmmss', $Ci)
-    $Out = @{ ExitCode = $script:MapperUnattendedExit.ConfigError; SummaryPath = $null; Report = $null; ReportFiles = $null; Alerts = @(); SnapshotFile = $null }
+    $Out = @{ ExitCode = $script:MapperUnattendedExit.ConfigError; SummaryPath = $null; Report = $null; ReportFiles = $null; SnapshotFile = $null }
     $Lines = [System.Collections.Generic.List[string]]::new()
     $Secrets = [System.Collections.Generic.List[string]]::new()
     $CrawlStarted = $false
@@ -258,12 +253,6 @@ function Invoke-MapperUnattendedRun {
         # ---- configuration and credentials (exit 2 on any problem; nothing is crawled)
         if ([string]::IsNullOrWhiteSpace($SwitchIP)) { throw [System.ArgumentException]::new('-Unattended needs -SwitchIP <seed switch address>.') }
         if ($SwitchIP -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$') { throw [System.ArgumentException]::new("-SwitchIP '$SwitchIP' is not an IP address or host name.") }
-
-        $AlertCfg = Get-MapperAlertSettings -Path $SettingsPath
-        if (@($AlertCfg.Errors).Count -gt 0) { throw [System.ArgumentException]::new("Unattended.json has problems: $(@($AlertCfg.Errors) -join ' ')") }
-        $Alerts = $AlertCfg.Settings
-        if ($Alerts.Source) { & $Note "Alert settings: $($Alerts.Source) (threshold '$($Alerts.Threshold)'; SMTP $(if ($Alerts.Smtp.Enabled) { 'on' } else { 'off' }); webhook $(if ($Alerts.Webhook.Enabled) { "on ($($Alerts.Webhook.Kind))" } else { 'off' }))." }
-        else { & $Note "No Unattended.json: alerts are off (the change report is still written)." 'DarkGray' }
 
         $Store = $null
         try { $Store = Read-MapperUnattendedSecret -Path $SecretPath -Codec $Codec }
@@ -348,13 +337,6 @@ function Invoke-MapperUnattendedRun {
                 & $Note "Change report: $($Report.headline)" $(if ($Report.hasProblems) { 'Yellow' } else { 'White' })
                 & $Note "  $($Out.ReportFiles.Markdown)"
 
-                $Sent = Send-MapperAlerts -Report $Report -Settings $Alerts -Secrets @{ SmtpPassword = [string]$SV.SmtpPassword; WebhookUrl = [string]$SV.WebhookUrl } -KnownSecrets $Secrets.ToArray() -SmtpSender $SmtpSender -WebhookSender $WebhookSender
-                $Out.Alerts = $Sent
-                foreach ($A in $Sent) {
-                    if ($A.Sent) { & $Note "Alert sent: $($A.Channel)." 'Green' }
-                    elseif ($A.Skipped) { & $Note "Alert not needed: $($A.Channel) (threshold '$($Alerts.Threshold)')." 'DarkGray' }
-                    else { & $Note "ALERT FAILED: $($A.Channel): $($A.Error)" 'Red'; $CrawlOk = $false }
-                }
             } catch {
                 & $Note "The change report could not be written: $($_.Exception.Message)" 'Red'
             }
@@ -367,11 +349,11 @@ function Invoke-MapperUnattendedRun {
         & $Note "$(if ($Code -eq 2) { 'CONFIGURATION ERROR' } else { 'ERROR' }): $($_.Exception.Message)" 'Red'
     }
 
-    $Meaning = switch ($Out.ExitCode) { 0 { 'ok' } 1 { 'crawl problems or an alert failed - see above' } default { 'configuration or credential error - nothing was crawled' } }
+    $Meaning = switch ($Out.ExitCode) { 0 { 'ok' } 1 { 'crawl problems - see above' } default { 'configuration or credential error - nothing was crawled' } }
     & $Note "Finished in $([int]((Get-Date) - $Started).TotalSeconds)s, exit code $($Out.ExitCode) ($Meaning)." $(if ($Out.ExitCode -eq 0) { 'Green' } else { 'Yellow' })
 
     # ---- the per-run summary file and the debug log (secrets scrubbed from both)
-    $Scrubbed = @(foreach ($L in $Lines) { Protect-MapperAlertText -Text $L -Secrets $Secrets.ToArray() -ValuesOnly })
+    $Scrubbed = @(foreach ($L in $Lines) { Protect-MapperSecretText -Text $L -Secrets $Secrets.ToArray() })
     try {
         if (-not (Test-Path -LiteralPath $RunLogDir)) { New-Item -ItemType Directory -Path $RunLogDir -Force | Out-Null }
         # Names are per second; a second run within the same second (a retry, a manual run next to the
