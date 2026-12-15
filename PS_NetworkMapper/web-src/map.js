@@ -19,11 +19,12 @@ window.switchCenterView = function(view) {
     window.showMapStatus('');
     document.getElementById('mynetwork').style.display = (view === 'diagram') ? 'block' : 'none';
     document.getElementById('mapview').style.display = (view === 'map') ? 'block' : 'none';
-    document.getElementById('mapUnplacedPanel').style.display = (view === 'map') ? 'block' : 'none';
+    document.getElementById('mapUnplacedPanel').style.display = (view === 'map' && mapLayerOn('map.unplaced')) ? 'block' : 'none';
     // Cleared rather than set to 'block': the stylesheet makes it the flex column its tabs scroll in.
     document.getElementById('analysisview').style.display = (view === 'analysis') ? '' : 'none';
-    // Gates the diagram-only overlays (#legend-group, #diagram-nav) via CSS.
+    // Gates the diagram-only overlays (#layers-diagram, #diagram-nav) and the Map's (#layers-map) via CSS.
     document.getElementById('center-panel').classList.toggle('view-diagram', view === 'diagram');
+    document.getElementById('center-panel').classList.toggle('view-map', view === 'map');
     ['diagram', 'map', 'analysis'].forEach(function (v) {
         var btn = document.getElementById('btn-center-view-' + v);
         btn.classList.toggle('active', view === v);
@@ -305,13 +306,55 @@ var LABEL_ALWAYS_BELOW = 20;
 // a full-size rack per closet would cover its neighbours.
 var RACK_DETAIL_MIN_ZOOM = 17;
 
-// One class, not per-label toggling: hundreds of labels can't be rebound during a pinch.
+// One class, not per-label toggling: hundreds of labels can't be rebound during a pinch. The Layers
+// control can turn the labels off outright and pin the rack detail to full or compact.
 function applyLabelVisibility() {
     if (!leafletMap) return;
-    var hide = mapMarkersByIp.size >= LABEL_ALWAYS_BELOW && leafletMap.getZoom() < LABEL_MIN_ZOOM;
+    var hide = !mapLayerOn('map.labels') || (mapMarkersByIp.size >= LABEL_ALWAYS_BELOW && leafletMap.getZoom() < LABEL_MIN_ZOOM);
     leafletMap.getContainer().classList.toggle('hide-marker-labels', hide);
-    leafletMap.getContainer().classList.toggle('map-racks-far', leafletMap.getZoom() < RACK_DETAIL_MIN_ZOOM);
+    var detail = mapLayersPanel ? mapLayersPanel.state.rackDetail : 'auto';
+    var far = detail === 'compact' || (detail !== 'full' && leafletMap.getZoom() < RACK_DETAIL_MIN_ZOOM);
+    leafletMap.getContainer().classList.toggle('map-racks-far', far);
 }
+
+// ---- Map layers (the Layers control, #layers-map; topology-layers.js MAP_LAYERS) ----
+var mapLayersPanel = null;
+function mapLayerOn(id) { return !mapLayersPanel || mapLayersPanel.on(id); }
+var mapEdgeLines = [];    // [{ line, kind }] - every drawn link, shown or not, so a toggle is no rebuild
+var mapUnplacedCount = 0;
+
+// A toggle re-files the existing polylines and flips two classes: no marker is rebuilt, so an
+// "Edit position" arming and the user's pan/zoom survive it.
+window.applyMapLayers = function () {
+    if (window.mapEdgeLayer) {
+        window.mapEdgeLayer.clearLayers();
+        mapEdgeLines.forEach(function (l) {
+            if (mapLayerOn(window.TopologyLayers.edgeLayer(l.kind))) window.mapEdgeLayer.addLayer(l.line);
+        });
+    }
+    var panel = document.getElementById('mapUnplacedPanel');
+    if (panel && activeCenterView === 'map') panel.style.display = mapLayerOn('map.unplaced') ? 'block' : 'none';
+    applyLabelVisibility();
+    if (mapLayersPanel) {
+        var counts = { 'map.unplaced': mapUnplacedCount };
+        mapEdgeLines.forEach(function (l) {
+            var id = window.TopologyLayers.edgeLayer(l.kind);
+            counts[id] = (counts[id] || 0) + 1;
+        });
+        ['link.trunk', 'link.access', 'link.unknown', 'link.blocked', 'link.degraded', 'link.down'].forEach(function (id) { counts[id] = counts[id] || 0; });
+        mapLayersPanel.setCounts(counts);
+    }
+};
+
+(function initMapLayersPanel() {
+    var root = typeof document !== 'undefined' ? document.getElementById('layers-map') : null;
+    if (!root || !window.LayersPanel || !window.TopologyLayers) return;
+    mapLayersPanel = window.LayersPanel.create({
+        root: root, spec: window.TopologyLayers.MAP_LAYERS, storageKey: window.TopologyLayers.MAP_KEY,
+        defaultOpen: function () { return false; },   // the map keeps its corners clear until asked
+        onChange: function () { window.applyMapLayers(); },
+    });
+})();
 
 // Defers rather than fitting against the 0x0 a hidden container reports; retried on return to Map.
 function maybeFitBoundsToMarkers() {
@@ -476,45 +519,69 @@ window.renderMapMarkers = function(opts) {
     });
 
     var edges = window.TopologyGraph.computeNeighborEdges(globalTopologyData);
+    // The same per-link reading the diagram uses (trunk/access, blocked, degraded, down), so the Layers
+    // control can switch the same kinds.
+    var linkDetails = window.TopologyStyle ? window.TopologyStyle.computeLinkDetails(globalTopologyData) : new Map();
     // Links trunking the selected VLAN are emphasized, others fade - matching the diagram.
     var subtreeVlanSets = selectedVlan !== 'ALL'
         ? computeMapVlanTrunkSets(Array.from(classification.keys()), edges, vlanCacheByIp)
         : null;
-    // One line per pair of racks: links between two closets' devices would otherwise stack up on one
-    // path, and a link inside one rack has no length. The emphasized style wins for the pair.
+    // One line per pair of racks and kind of link: links between two closets' devices would otherwise
+    // stack up on one path, and a link inside one rack has no length. Keeping one per kind means
+    // hiding the trunks still leaves a down link between the same two closets; problems draw on top.
     var linesByPair = new Map();
     edges.forEach(function (edge) {
         var a = placedByIp.get(edge.from), b = placedByIp.get(edge.to);
         if (!a || !b) return; // one or both ends have no resolved location - no line to draw
         var ka = rackKeyByIp.get(edge.from), kb = rackKeyByIp.get(edge.to);
         if (ka === kb) return;
-        var pairKey = ka < kb ? ka + '|' + kb : kb + '|' + ka;
-        var style = { color: MAP_EDGE_COLORS.normal, weight: 2, opacity: 0.85, rank: 1 };
+        var info = window.TopologyStyle ? linkDetails.get(window.TopologyStyle.pairKey(edge.from, edge.to)) || null : null;
+        var kind = window.TopologyStyle ? window.TopologyStyle.edgeStyle(info).kind : 'unknown';
+        if (kind === 'unscanned') kind = 'unknown';   // both ends are placed, so both were scanned
+        var style = mapEdgeStyle(kind);
         if (subtreeVlanSets) {
             var trunks = mapEdgeTrunksVlan(subtreeVlanSets, edge.from, edge.to, selectedVlan.toString());
             style = trunks ? { color: MAP_EDGE_COLORS.trunk, weight: 3, opacity: 1, rank: 2 } : { color: MAP_EDGE_COLORS.faded, weight: 1, opacity: 0.7, rank: 0 };
         }
+        var pairKey = (ka < kb ? ka + '|' + kb : kb + '|' + ka) + '|' + kind;
         var prev = linesByPair.get(pairKey);
         if (prev && prev.style.rank >= style.rank) return;
-        linesByPair.set(pairKey, { from: a, to: b, style: style });
+        linesByPair.set(pairKey, { from: a, to: b, style: style, kind: kind });
     });
-    var lines = [];
-    linesByPair.forEach(function (l) {
+    var ordered = Array.from(linesByPair.values()).sort(function (x, y) { return x.style.rank - y.style.rank || (MAP_KIND_Z[x.kind] || 0) - (MAP_KIND_Z[y.kind] || 0); });
+    mapEdgeLines = ordered.map(function (l) {
         // interactive:false - the canvas renderer would otherwise hit-test every line on mouse move.
-        lines.push(L.polyline([[l.from.lat, l.from.lng], [l.to.lat, l.to.lng]],
-            { color: l.style.color, weight: l.style.weight, opacity: l.style.opacity, interactive: false }));
+        return { kind: l.kind, line: L.polyline([[l.from.lat, l.from.lng], [l.to.lat, l.to.lng]],
+            { color: l.style.color, weight: l.style.weight, opacity: l.style.opacity, dashArray: l.style.dashArray || null, interactive: false }) };
     });
-    window.mapEdgeLayer = L.layerGroup(lines).addTo(leafletMap);
+    window.mapEdgeLayer = L.layerGroup([]).addTo(leafletMap);
 
     maybeFitBoundsToMarkers();
     // After the markers and any fit: both the zoom and the marker count decide this.
     applyLabelVisibility();
 
     window.renderUnplacedDevicesList(classification, deviceByIpLocal, placedByIp);
+    // Files the lines into the edge layer by the Layers control's state, and sets its counts.
+    window.applyMapLayers();
 };
 
-// Edge colours chosen for the dark basemap: a muted steel line, a bright trunk, a fade that recedes.
-var MAP_EDGE_COLORS = { normal: '#7f9cc0', trunk: '#4da3ff', faded: '#3a4352' };
+// Edge colours chosen for the dark basemap: a muted steel line, a bright trunk, a fade that recedes;
+// a link's state in the diagram's colours (topology-style.js EDGE_COLORS) so the two views agree.
+var MAP_EDGE_COLORS = { normal: '#7f9cc0', trunk: '#4da3ff', faded: '#3a4352',
+    access: '#5d6b7d', unknown: '#6b7787', blocked: '#e0a43a', degraded: '#ef8a3c', down: '#e5534b' };
+var MAP_KIND_Z = { access: 0, unknown: 0, trunk: 1, degraded: 2, blocked: 3, down: 4 };
+
+// The resting style of one rack-to-rack line, by the kind of link it stands for.
+function mapEdgeStyle(kind) {
+    switch (kind) {
+        case 'access': return { color: MAP_EDGE_COLORS.access, weight: 1.6, opacity: 0.85, rank: 1 };
+        case 'unknown': return { color: MAP_EDGE_COLORS.unknown, weight: 2, opacity: 0.85, rank: 1 };
+        case 'blocked': return { color: MAP_EDGE_COLORS.blocked, weight: 2.5, opacity: 0.95, rank: 1, dashArray: '8 6' };
+        case 'degraded': return { color: MAP_EDGE_COLORS.degraded, weight: 2.5, opacity: 0.95, rank: 1 };
+        case 'down': return { color: MAP_EDGE_COLORS.down, weight: 2.5, opacity: 0.95, rank: 1, dashArray: '3 6' };
+        default: return { color: MAP_EDGE_COLORS.normal, weight: 2, opacity: 0.85, rank: 1 };
+    }
+}
 
 // The unit (or device block) under the pointer names the device; the cabinet frame falls back to
 // the rack's first device. data-ip is a dataset read, never parsed back into HTML.
@@ -786,6 +853,7 @@ window.renderUnplacedDevicesList = function(classification, deviceByIpLocal, pla
     });
 
     countEl.textContent = unplaced.length + ' device' + (unplaced.length === 1 ? '' : 's') + ' with no location set';
+    mapUnplacedCount = unplaced.length;
     unplacedDevicesForExport = unplaced;
     if (exportBtn) exportBtn.style.display = unplaced.length > 0 ? '' : 'none';
 

@@ -430,11 +430,17 @@
         ctx.fillText('?', cx, cy + 0.5);
     }
 
-    // visual: { kind, name, sub, count, health, errorCount }. state: { selected, hover, dimmed, scale }.
+    // A device shown although its layer is off (selected, searched for, on a traced path): a dashed
+    // amber outline, the same note the Layers panel gives in words.
+    var REVEALED_COLOR = '#e8c27e';
+
+    // visual: { kind, name, sub, count, health, errorCount }. state: { selected, hover, dimmed, scale,
+    // labels (default true), health (default true), revealed }.
     function drawNodeCard(ctx, x, y, visual, state) {
         var size = cardSize(ctx, visual);
         var w = size.width, h = size.height, left = x - w / 2, top = y - h / 2;
-        var health = healthStyle(visual.health);
+        var showLabels = state.labels !== false, showHealth = state.health !== false;
+        var health = healthStyle(showHealth ? visual.health : (visual.health === 'unknown' ? 'unknown' : 'ok'));
         var isCluster = visual.kind === 'cluster';
         var unscanned = visual.kind === 'unscanned' || visual.kind === 'other';
         var scale = state.scale || 1;
@@ -446,17 +452,41 @@
         // distance - red/amber where something is wrong, steel for a healthy switch, grey if unscanned.
         if (scale < 0.14) {
             var bh = Math.max(h, 7 / scale), bw = Math.max(w, 14 / scale);
+            var lvl = showHealth ? visual.health : (visual.health === 'unknown' ? 'unknown' : 'ok');
             ctx.fillStyle = isCluster ? COLORS.cluster
-                : (visual.health === 'ok') ? COLORS.overviewOk
-                : (visual.health === 'unknown') ? '#5b6573'
+                : (lvl === 'ok') ? COLORS.overviewOk
+                : (lvl === 'unknown') ? '#5b6573'
                 : health.color;
             ctx.fillRect(x - bw / 2, y - bh / 2, bw, bh);
+            if (state.revealed) {
+                ctx.strokeStyle = REVEALED_COLOR; ctx.lineWidth = 2 / scale;
+                if (ctx.setLineDash) ctx.setLineDash([4 / scale, 3 / scale]);
+                ctx.strokeRect(x - bw / 2 - 6 / scale, y - bh / 2 - 6 / scale, bw + 12 / scale, bh + 12 / scale);
+                if (ctx.setLineDash) ctx.setLineDash([]);
+            }
             if (state.selected) {
                 ctx.strokeStyle = COLORS.selected; ctx.lineWidth = 3 / scale;
                 ctx.strokeRect(x - bw / 2 - 3 / scale, y - bh / 2 - 3 / scale, bw + 6 / scale, bh + 6 / scale);
             }
             ctx.restore();
             return size;
+        }
+
+        // Middle distance (a whole campus fitted to the screen): the card is drawn a little larger
+        // than its layout size, so it still reads as a card with a glyph rather than a sliver.
+        var k = midZoomInflation(scale);
+        if (k > 1) {
+            ctx.save();
+            ctx.translate(x, y); ctx.scale(k, k); ctx.translate(-x, -y);
+        }
+
+        if (state.revealed) {
+            ctx.save();
+            ctx.strokeStyle = REVEALED_COLOR; ctx.lineWidth = 1.5;
+            if (ctx.setLineDash) ctx.setLineDash([4, 3]);
+            roundRect(ctx, left - 8, top - 8, w + 16, h + 16, 11);
+            ctx.stroke();
+            ctx.restore();
         }
 
         if (state.selected) {
@@ -472,16 +502,17 @@
         ctx.fillStyle = isCluster ? COLORS.clusterCard : unscanned ? COLORS.cardUnscanned : COLORS.card;
         ctx.fill();
         if (isCluster || unscanned) { if (ctx.setLineDash) ctx.setLineDash([5, 3]); }
-        ctx.lineWidth = visual.health === 'error' ? 1.6 : 1;
+        var errorEdge = showHealth && visual.health === 'error';
+        ctx.lineWidth = errorEdge ? 1.6 : 1;
         ctx.strokeStyle = state.hover ? COLORS.cardHover
             : isCluster ? COLORS.cluster
-            : visual.health === 'error' ? health.color
+            : errorEdge ? health.color
             : unscanned ? COLORS.cardUnscannedEdge : COLORS.cardEdge;
         ctx.stroke();
         if (ctx.setLineDash) ctx.setLineDash([]);
 
         // Health accent along the left edge.
-        if (!isCluster) {
+        if (!isCluster && showHealth) {
             ctx.save();
             roundRect(ctx, left, top, w, h, 6); ctx.clip();
             ctx.fillStyle = health.color;
@@ -492,8 +523,8 @@
         // Level of detail. Close: glyph, name and IP. Middle distance: the name alone, drawn at a
         // constant ~10px on screen so an overview stays labelled. Far: the card and its accents only.
         var detailed = scale >= 0.55;
-        if (detailed) {
-            drawGlyph(ctx, visual.kind, left + 4 + ICON_W / 2, y, visual.count);
+        if (detailed) drawGlyph(ctx, visual.kind, left + 4 + ICON_W / 2, y, visual.count);
+        if (detailed && showLabels) {
             ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
             ctx.font = FONT_MAIN;
             ctx.fillStyle = isCluster ? COLORS.clusterText : unscanned ? COLORS.textUnscanned : COLORS.text;
@@ -503,23 +534,10 @@
                 ctx.font = FONT_SUB; ctx.fillStyle = COLORS.textMuted;
                 ctx.fillText(visual.sub, textX, y + 11, maxW);
             }
-        } else if (scale >= 0.14) {
-            if (scale >= 0.25) drawGlyph(ctx, visual.kind, x, y, visual.count);
-            var px = Math.min(30, 9.5 / scale);
-            ctx.font = '600 ' + px.toFixed(1) + 'px "Segoe UI", Tahoma, Arial, sans-serif';
-            // Hung under the card, as the Map hangs a hostname under its rack, so the card's health
-            // accents stay visible.
-            var ly = top + h + px * 0.75;
-            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-            ctx.lineJoin = 'round';
-            ctx.lineWidth = 3 / scale; ctx.strokeStyle = 'rgba(17,21,27,0.9)';
-            ctx.strokeText(visual.name || '', x, ly);
-            ctx.fillStyle = isCluster ? COLORS.clusterText : unscanned ? COLORS.textUnscanned : '#c9d3df';
-            ctx.fillText(visual.name || '', x, ly);
         }
-
+        if (!detailed && scale >= 0.2) drawGlyph(ctx, visual.kind, x, y, visual.count);
         // Status dot, top-right: solid for findings, a ring for an incomplete or failed scan.
-        if (health.dot && !isCluster) {
+        if (health.dot && !isCluster && showHealth) {
             var dx = left + w - 2, dy = top + 2, r = visual.errorCount ? 7 : 5;
             ctx.beginPath(); ctx.arc(dx, dy, r, 0, Math.PI * 2);
             ctx.fillStyle = health.dot === 'solid' ? health.color : COLORS.canvas;
@@ -531,8 +549,30 @@
                 ctx.fillText(visual.errorCount > 9 ? '9+' : String(visual.errorCount), dx, dy + 0.5);
             }
         }
+        if (k > 1) ctx.restore();
+        if (!detailed && scale >= 0.14 && showLabels) {
+            var px = Math.min(34, 11 / scale);
+            ctx.font = '600 ' + px.toFixed(1) + 'px "Segoe UI", Tahoma, Arial, sans-serif';
+            // Hung under the card, as the Map hangs a hostname under its rack, so the card's health
+            // accents stay visible.
+            var ly = y + h * k / 2 + px * 0.75;
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.lineJoin = 'round';
+            ctx.lineWidth = 3 / scale; ctx.strokeStyle = 'rgba(17,21,27,0.9)';
+            ctx.strokeText(visual.name || '', x, ly);
+            ctx.fillStyle = isCluster ? COLORS.clusterText : unscanned ? COLORS.textUnscanned : '#c9d3df';
+            ctx.fillText(visual.name || '', x, ly);
+        }
+
         ctx.restore();
         return size;
+    }
+
+    // How much larger than its layout size a card is drawn at middle zoom (1 = not at all). Capped so a
+    // card never grows into its neighbours at the layout's leaf spacing; graph.js hit-tests the same.
+    function midZoomInflation(scale) {
+        if (!(scale >= 0.14 && scale < 0.55)) return 1;
+        return Math.min(1.3, Math.max(1, 0.42 / scale));
     }
 
     var TopologyStyle = {
@@ -542,7 +582,7 @@
         parseSpeedMbps: parseSpeedMbps, formatSpeed: formatSpeed, pairKey: pairKey,
         computeLinkDetails: computeLinkDetails, edgeWidth: edgeWidth, edgeStyle: edgeStyle, edgeBadge: edgeBadge,
         portSummary: portSummary, edgeTooltipHtml: edgeTooltipHtml, nodeTooltipHtml: nodeTooltipHtml,
-        cardSize: cardSize, drawNodeCard: drawNodeCard,
+        cardSize: cardSize, drawNodeCard: drawNodeCard, midZoomInflation: midZoomInflation,
     };
 
     // Dual-mode export: node:test (CJS/ESM interop) vs. browser <script> (no `module`).

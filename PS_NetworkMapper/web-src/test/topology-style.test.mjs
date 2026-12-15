@@ -283,7 +283,8 @@ test('far zoom drops the text; the card keeps its dimensions at every zoom', () 
 
 test('the legend shows every edge colour and every health colour the diagram uses', () => {
   const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-  const legend = html.match(/<details id="legend-group"[\s\S]*?<\/details>/)[0].toLowerCase();
+  // The legend is the Diagram's Layers panel: one section holds every row and the highlight key.
+  const legend = html.match(/<section id="layers-diagram"[\s\S]*?<\/section>/)[0].toLowerCase();
   const edgeKinds = ['trunk', 'access', 'unknown', 'blocked', 'degraded', 'down', 'unscanned', 'vlan', 'path'];
   for (const k of edgeKinds) assert.ok(legend.includes(TS.EDGE_COLORS[k].toLowerCase()), `edge colour ${k} is in the legend`);
   for (const level of Object.keys(TS.HEALTH)) {

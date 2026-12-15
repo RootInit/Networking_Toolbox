@@ -601,7 +601,7 @@ window.processSelectedFiles = async function(files, batchOptions) {
         await window.setActiveSnapshot(bestIndex);
         if (myGeneration !== loadFilesGeneration) return;
 
-        document.getElementById('legend-group').style.display = 'block';
+        document.getElementById('layers-diagram').style.display = '';
         var firstRun = document.getElementById('first-run');
         if (firstRun) firstRun.style.display = 'none';
         var totalDevices = loadedSnapshots.reduce((sum, s) => sum + s.topology.length, 0);

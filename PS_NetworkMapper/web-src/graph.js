@@ -118,6 +118,8 @@ window.refreshDiagnosticMarks = function() {
         updates.push(decorateDeviceRow(applyDiagnosticMark({ id: node.id, color: baseNodeColor(allNodeMeta.get(node.id)) })));
     });
     nodesDataset.update(updates);
+    // A device's status may have changed, and with it which status layer it is in.
+    window.applyDiagramLayers();
     return diagnosticErrorIps.size;
 };
 
@@ -145,6 +147,143 @@ function widthBoostFor(scale) { return scale < 0.1 ? 3.2 : scale < 0.2 ? 2 : sca
 var FOCUS_DIM = 0.24;
 var VLAN_DIM = 0.3;
 var EDGE_DIM_OPACITY = 0.12;
+// Links to unscanned neighbours are long secondary spokes across the canvas; they recede further.
+var UNSCANNED_EDGE_OPACITY = 0.42;
+
+// ---- Layers: topology-layers.js decides what a layer state hides; layers-panel.js owns the checkboxes ----
+// Hiding is a `hidden` flag on the DataSet rows, never a re-layout, so every position stays put.
+var layersPanel = null;               // null until the DOM is ready (and in node:test): everything shows
+function layerOn(id) { return !layersPanel || layersPanel.on(id); }
+var pathNodeIds = [];                 // a traced path's hops: shown whatever their layers say
+var layerHidden = { nodes: new Set(), edges: new Set() };   // what the DataSets currently say
+var layerRevealed = new Set();        // shown only because selected / on the path, though its layer is off
+var layerKept = new Set();            // shown only as the end of a shown problem link
+var lastRevealKey = '';
+var layerFade = new Map();            // node id -> { from, to, start } while a toggle fades it
+var layerFadeFrame = null;
+var LAYER_FADE_MS = 160;
+var lastLayerApplyMs = null;          // the last toggle's cost, for the perf check (__debug)
+
+function layerFadeAlpha(id) {
+    var f = layerFade.get(id);
+    if (!f) return 1;
+    var t = Math.min(1, (Date.now() - f.start) / LAYER_FADE_MS);
+    t = 1 - (1 - t) * (1 - t);   // ease-out
+    return f.from + (f.to - f.from) * t;
+}
+
+// One rAF loop for every fading node; a node that finished fading out is hidden in one batch.
+function stepLayerFade() {
+    layerFadeFrame = null;
+    var now = Date.now(), hides = [];
+    layerFade.forEach(function (f, id) {
+        if (now - f.start < LAYER_FADE_MS) return;
+        layerFade.delete(id);
+        if (f.to === 0 && layerHidden.nodes.has(id)) hides.push({ id: id, hidden: true });
+    });
+    if (hides.length && nodesDataset) nodesDataset.update(hides);
+    else if (network) network.redraw();
+    if (layerFade.size) layerFadeFrame = requestAnimationFrame(stepLayerFade);
+}
+
+function startLayerFade(id, to) {
+    layerFade.set(id, { from: layerFadeAlpha(id) === 1 && to === 1 ? 0 : layerFadeAlpha(id), to: to, start: Date.now() });
+    if (!layerFadeFrame) layerFadeFrame = requestAnimationFrame(stepLayerFade);
+}
+
+function prefersReducedMotion() {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+// The drawn items, classified the way topology-layers.js wants them.
+function layerItems() {
+    var nodes = [], edges = [];
+    nodeVisuals.forEach(function (visual, id) { nodes.push({ id: id, visual: visual }); });
+    edgeBase.forEach(function (e, id) {
+        edges.push({ id: id, from: e.from, to: e.to, kind: e.base.kind, forced: highlightedPathEdgeIds.indexOf(id) !== -1 });
+    });
+    return { nodes: nodes, edges: edges };
+}
+
+function layerRevealIds() {
+    var ids = [];
+    try { if (network && network.getSelectedNodes) ids = network.getSelectedNodes().map(String); } catch (err) { ids = []; }
+    return ids.concat(pathNodeIds.map(String));
+}
+
+function layerNote() {
+    if (!layersPanel) return;
+    var parts = [];
+    if (layerRevealed.size) parts.push(layerRevealed.size + (layerRevealed.size === 1 ? ' device is' : ' devices are') + ' shown although its layer is off (selected, searched for or on the traced path).');
+    if (layerKept.size) parts.push(layerKept.size + (layerKept.size === 1 ? ' device is' : ' devices are') + ' shown as the end of a problem link.');
+    layersPanel.setNote(parts.join(' '));
+}
+
+// Sets `hidden` on freshly built rows before their one DataSet add, so a render stays one write each.
+function applyLayerFlags(nodeRows, edgeRows) {
+    var TL = window.TopologyLayers;
+    layerHidden = { nodes: new Set(), edges: new Set() };
+    layerRevealed = new Set(); layerKept = new Set();
+    layerFade.clear();
+    if (!TL) return;
+    var items = layerItems();
+    if (layersPanel) layersPanel.setCounts(TL.countLayers(items.nodes, items.edges));
+    var vis = TL.computeVisibility(items.nodes, items.edges, layersPanel ? layersPanel.state.layers : null, layerRevealIds());
+    nodeRows.forEach(function (row) { row.hidden = vis.hiddenNodes.has(String(row.id)); });
+    edgeRows.forEach(function (row) { row.hidden = vis.hiddenEdges.has(String(row.id)); });
+    layerHidden = { nodes: vis.hiddenNodes, edges: vis.hiddenEdges };
+    layerRevealed = vis.revealed; layerKept = vis.kept;
+    layerNote();
+}
+
+// A layer toggle, a preset, a selection or path change: rewrites only the rows whose `hidden` (or
+// badge, width, dimming) changed, in one update per DataSet, and fades the nodes that come and go.
+// opts: { animate, changed: [layer ids] }. Returns the milliseconds the DataSet work took.
+window.applyDiagramLayers = function (opts) {
+    var TL = window.TopologyLayers;
+    if (!TL || !nodesDataset || !edgesDataset) return null;
+    var t0 = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+    var changed = (opts && opts.changed) || [];
+    var animate = !!(opts && opts.animate) && !!network && !prefersReducedMotion();
+    var items = layerItems();
+    var vis = TL.computeVisibility(items.nodes, items.edges, layersPanel ? layersPanel.state.layers : null, layerRevealIds());
+    lastRevealKey = layerRevealIds().join(',');
+    // Statuses arrive late (the diagnostics pass is deferred) and change on a rescan.
+    if (layersPanel) layersPanel.setCounts(TL.countLayers(items.nodes, items.edges));
+
+    var nodeUpdates = [];
+    nodeVisuals.forEach(function (_, id) {
+        var was = layerHidden.nodes.has(id), now = vis.hiddenNodes.has(id);
+        if (was === now) return;
+        if (now) {
+            if (animate) startLayerFade(id, 0); else nodeUpdates.push({ id: id, hidden: true });
+        } else {
+            nodeUpdates.push({ id: id, hidden: false });
+            if (animate) startLayerFade(id, 1);
+        }
+    });
+    var badgesChanged = changed.indexOf('ov.badges') !== -1;
+    var styleChanged = badgesChanged || changed.indexOf('ov.width') !== -1 || changed.indexOf('ov.focus') !== -1;
+    if (styleChanged) lastEdgeSig.clear();
+    var edgeUpdates = [];
+    var TS = window.TopologyStyle;
+    edgeBase.forEach(function (e, id) {
+        var was = layerHidden.edges.has(id), now = vis.hiddenEdges.has(id);
+        var row = null;
+        if (was !== now) row = { id: id, hidden: now };
+        if (badgesChanged) { row = row || { id: id }; row.label = layerOn('ov.badges') ? (TS.edgeBadge(e.info) || '') : ''; }
+        if (row) edgeUpdates.push(row);
+    });
+    layerHidden = { nodes: vis.hiddenNodes, edges: vis.hiddenEdges };
+    layerRevealed = vis.revealed; layerKept = vis.kept;
+    if (nodeUpdates.length) nodesDataset.update(nodeUpdates);
+    if (edgeUpdates.length) edgesDataset.update(edgeUpdates);
+    if (styleChanged) restyleEdges();
+    if (!nodeUpdates.length && !edgeUpdates.length && network && opts) network.redraw();
+    layerNote();
+    lastLayerApplyMs = ((typeof performance !== 'undefined') ? performance.now() : Date.now()) - t0;
+    return lastLayerApplyMs;
+};
 
 function tooltipElement(html) {
     // vis-network shows a string title as plain text and an Element as-is. Every device-supplied value
@@ -187,7 +326,7 @@ function decorateDeviceRow(row) {
 function nodeDimFactor(id) {
     var f = 1;
     if (vlanDimmedNodes.has(id)) f = VLAN_DIM;
-    if (focusNodes && !focusNodes.has(id)) f = Math.min(f, FOCUS_DIM);
+    if (focusNodes && !focusNodes.has(id) && layerOn('ov.focus')) f = Math.min(f, FOCUS_DIM);
     return f < 1 ? f : 0;
 }
 
@@ -197,12 +336,19 @@ function deviceCtxRenderer(args) {
     var TS = window.TopologyStyle;
     return {
         drawNode: function () {
+            var fade = layerFadeAlpha(id);
+            if (fade <= 0.02) return;
+            var alpha = (nodeDimFactor(id) || 1) * fade;
             TS.drawNodeCard(args.ctx, args.x, args.y, visual, {
                 selected: args.state.selected, hover: args.state.hover || hoverNodeId === id,
-                dimmed: nodeDimFactor(id), scale: currentScale,
+                dimmed: alpha < 1 ? alpha : 0, scale: currentScale,
+                labels: layerOn('ov.labels'), health: layerOn('ov.health'), revealed: layerRevealed.has(id),
             });
         },
-        nodeDimensions: TS.cardSize(args.ctx, visual),
+        nodeDimensions: (function () {
+            var size = TS.cardSize(args.ctx, visual), k = TS.midZoomInflation ? TS.midZoomInflation(currentScale) : 1;
+            return k > 1 ? { width: size.width * k, height: size.height * k } : size;
+        })(),
     };
 }
 
@@ -212,6 +358,9 @@ function edgeRowFor(id) {
     var TS = window.TopologyStyle;
     var base = e.base;
     var color = base.color, width = base.width, opacity = e.secondary ? 0.8 : 1;
+    if (base.kind === 'unscanned') opacity = UNSCANNED_EDGE_OPACITY;
+    // "Thicker: faster / more members" off: one width for every link, access a touch thinner.
+    if (!layerOn('ov.width')) width = base.kind === 'access' || base.kind === 'unscanned' ? Math.min(width, 1.6) : 2;
     var isPath = highlightedPathEdgeIds.indexOf(id) !== -1;
     if (isPath) {
         color = PATH_EDGE_COLOR; width = Math.max(base.width + 2, 4.5); opacity = 1;
@@ -219,7 +368,7 @@ function edgeRowFor(id) {
         if (vlanEdgeTrunks.get(id)) { color = TS.EDGE_COLORS.vlan; width = base.width + 1; opacity = 1; }
         else opacity = 0.15;
     }
-    if (focusEdges) {
+    if (focusEdges && layerOn('ov.focus')) {
         if (focusEdges.has(id)) { opacity = 1; width = width + 0.8; }
         else if (!isPath) opacity = Math.min(opacity, EDGE_DIM_OPACITY);
     }
@@ -259,7 +408,7 @@ function buildEdgeRow(id, from, to, secondary) {
     var row = edgeRowFor(id);
     lastEdgeSig.set(id, row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color);
     row.from = from; row.to = to;
-    row.label = TS.edgeBadge(info) || undefined;
+    row.label = layerOn('ov.badges') ? (TS.edgeBadge(info) || undefined) : undefined;
     row.title = tooltipElement(TS.edgeTooltipHtml(info, nameOfIp));
     return row;
 }
@@ -298,14 +447,19 @@ function onBeforeDrawing() {
         focusRestylePending = true;
         setTimeout(function () { focusRestylePending = false; restyleEdges(); }, 0);
     }
+    // A selection made while its layer is off (search, the drawer, a neighbour link) shows that device.
+    if (layersPanel && layerRevealIds().join(',') !== lastRevealKey) {
+        lastRevealKey = layerRevealIds().join(',');
+        setTimeout(function () { window.applyDiagramLayers(); }, 0);
+    }
 }
 
 // Port names at both ends of the focused device's links, only while it is focused and legible.
 function onAfterDrawing(ctx) {
-    if (!focusSingle || currentScale < 0.45 || !focusEdges || !focusEdges.size) return;
+    if (!focusSingle || currentScale < 0.45 || !focusEdges || !focusEdges.size || !layerOn('ov.ports')) return;
     var TS = window.TopologyStyle;
     var ids = [];
-    focusEdges.forEach(function (id) { var e = edgeBase.get(id); if (e && e.info) ids.push(id); });
+    focusEdges.forEach(function (id) { var e = edgeBase.get(id); if (e && e.info && !layerHidden.edges.has(id)) ids.push(id); });
     if (!ids.length) return;
     var nodeIds = new Set();
     ids.forEach(function (id) { var e = edgeBase.get(id); nodeIds.add(e.from); nodeIds.add(e.to); });
@@ -404,6 +558,10 @@ window.__debug = {
     get primaryTree() { return primaryTree; },
     get clusterThreshold() { return getClusterThreshold(); },
     get diagnosticErrorIps() { return diagnosticErrorIps; },
+    get layersPanel() { return layersPanel; },
+    get layerHidden() { return layerHidden; },
+    get layerRevealed() { return layerRevealed; },
+    get lastLayerApplyMs() { return lastLayerApplyMs; },
 };
 
 // A failed vis.js load surfaces here rather than as a cryptic ReferenceError at first use.
@@ -417,6 +575,18 @@ document.addEventListener("DOMContentLoaded", function() {
         }
     } catch (e) {
         window.onerror(e.message, "app.js", 0, 0, e);
+    }
+    var layersRoot = document.getElementById('layers-diagram');
+    if (layersRoot && window.LayersPanel && window.TopologyLayers) {
+        layersPanel = window.LayersPanel.create({
+            root: layersRoot, spec: window.TopologyLayers.DIAGRAM_LAYERS, storageKey: window.TopologyLayers.DIAGRAM_KEY,
+            // Open where the canvas has room beside it; a narrow window starts with the pill.
+            defaultOpen: function () {
+                var centre = document.getElementById('center-panel');
+                return (centre && centre.clientWidth ? centre.clientWidth : window.innerWidth) >= 900;
+            },
+            onChange: function (state, changed) { window.applyDiagramLayers({ animate: true, changed: changed }); },
+        });
     }
 });
 
@@ -570,6 +740,7 @@ async function doRenderVisibleGraph() {
         focusKey = ''; focusNodes = null; focusEdges = null; focusSingle = null;
         // Edge ids are reissued per render, so a drawn path's ids would now name other links.
         highlightedPathEdgeIds = [];
+        pathNodeIds = [];
 
         // Added in one call each: vis redraws synchronously per dataset change and queues a repeat
         // via rAF, so n individual adds cost ~2n full repaints.
@@ -621,13 +792,15 @@ async function doRenderVisibleGraph() {
             edgeRows.push(buildEdgeRow(`secondary-${i}`, from, to, true));
         });
 
+        // Layers set `hidden` on the rows themselves, so hiding costs no extra DataSet write.
+        applyLayerFlags(nodeRows, edgeRows);
         nodesDataset.add(nodeRows);
         edgesDataset.add(edgeRows);
 
         if (fitOnNextRender) {
             fitOnNextRender = false;
             // A display:none container measures 0; resizeDiagram owns that case.
-            if (!diagramSizedWhileHidden) network.fit();
+            if (!diagramSizedWhileHidden) { network.fit(); if (typeof fitDiagram === 'function') fitDiagram(); }
         }
 
         var vlanFilterEl = document.getElementById('vlanFilter');
@@ -740,6 +913,7 @@ window.refreshNodeVisual = function(ip) {
     }
     lastEdgeSig.clear();
     restyleEdges();
+    window.applyDiagramLayers();
 };
 
 // Section 6.2's answer drawn on the diagram: the consecutive device pairs of one path. Styling only -
@@ -755,10 +929,12 @@ function edgePairKey(from, to) {
 }
 
 window.clearPathHighlight = function() {
-    if (!highlightedPathEdgeIds.length) return;
+    if (!highlightedPathEdgeIds.length && !pathNodeIds.length) return;
     highlightedPathEdgeIds = [];
+    pathNodeIds = [];
     // edgeRowFor folds the VLAN filter's styling back in, so nothing has to be handed back to it.
     restyleEdges();
+    window.applyDiagramLayers();
 };
 
 window.highlightPathOnDiagram = function(deviceIps) {
@@ -771,6 +947,9 @@ window.highlightPathOnDiagram = function(deviceIps) {
     });
     restyleEdges();
     var present = deviceIps.filter(function (ip) { return nodesDataset.get(String(ip)); }).map(String);
+    // The path's hops and links show even where their layers are off.
+    pathNodeIds = present;
+    window.applyDiagramLayers();
     if (network && present.length) network.selectNodes(present, false);
     return highlightedPathEdgeIds.length;
 };
@@ -794,9 +973,54 @@ window.resizeDiagram = function() {
     network.redraw();
     if (diagramSizedWhileHidden) {
         network.fit();
+        fitDiagram();
         diagramSizedWhileHidden = false;
     }
 };
+
+// vis's own fit() frames every node, hidden ones included, against the whole canvas - part of which
+// the open Layers panel covers. This frames the SHOWN cards in the uncovered part, tighter than vis's
+// margin, so the default view is as large as it can be. A no-op where the network has no camera API
+// (node:test's stub) or nothing is shown.
+var FIT_PAD_PX = 28;
+var FIT_MAX_SCALE = 1.1;
+function fitDiagram(animation) {
+    if (!network || typeof network.moveTo !== 'function' || typeof network.getPositions !== 'function') return false;
+    var container = document.getElementById('mynetwork');
+    var cw = container ? container.clientWidth : 0, ch = container ? container.clientHeight : 0;
+    if (!cw || !ch) return false;
+    var positions = network.getPositions();
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    Object.keys(positions).forEach(function (id) {
+        if (layerHidden.nodes.has(String(id))) return;
+        var p = positions[id], v = nodeVisuals.get(String(id));
+        var hw = (v && v._w ? v._w : 130) / 2;
+        minX = Math.min(minX, p.x - hw); maxX = Math.max(maxX, p.x + hw);
+        // The name hangs under the card at middle zoom.
+        minY = Math.min(minY, p.y - 26); maxY = Math.max(maxY, p.y + 64);
+    });
+    if (!isFinite(minX)) return false;
+    // Room the open Layers panel takes on the right, when it actually overlaps the canvas.
+    var reserve = 0;
+    var panelBody = document.querySelector('#layers-diagram.open .layers-body');
+    if (panelBody && container && document.getElementById('center-panel').classList.contains('view-diagram')) {
+        var pr = panelBody.getBoundingClientRect(), cr = container.getBoundingClientRect();
+        if (pr.width && pr.left < cr.right && pr.left > cr.left + cw / 2) reserve = cr.right - pr.left + 8;
+    }
+    // #mynetwork is 100% of the centre column but sits under the view tabs, so its bottom strip is
+    // off-screen: frame against the part that shows.
+    var visH = ch, centre = document.getElementById('center-panel');
+    if (container && centre) {
+        var crect = container.getBoundingClientRect(), prect = centre.getBoundingClientRect();
+        if (prect.bottom > crect.top) visH = Math.min(ch, prect.bottom - crect.top);
+    }
+    var availW = Math.max(cw - reserve - 2 * FIT_PAD_PX, cw * 0.4), availH = visH - 2 * FIT_PAD_PX;
+    var scale = Math.min(availW / Math.max(1, maxX - minX), availH / Math.max(1, maxY - minY), FIT_MAX_SCALE);
+    var cx = (minX + maxX) / 2 + (reserve / 2) / scale, cy = (minY + maxY) / 2 + ((ch - visH) / 2) / scale;
+    network.moveTo({ position: { x: cx, y: cy }, scale: scale, animation: animation || false });
+    return true;
+}
+window.fitDiagram = fitDiagram;
 
 // ---- Diagram navigation widget (#diagram-nav) ----
 // A ring of eight segments (pan, zoom, rotate) around a "fit to view" centre. Lives in
@@ -867,7 +1091,7 @@ window.diagramNavAction = function(action) {
         case 'right': network.moveTo({ position: { x: view.x + DIAGRAM_NAV_STEP_PX / scale, y: view.y }, animation: anim }); break;
         case 'zoomin':  network.moveTo({ scale: scale * DIAGRAM_NAV_ZOOM, animation: anim }); break;
         case 'zoomout': network.moveTo({ scale: scale / DIAGRAM_NAV_ZOOM, animation: anim }); break;
-        case 'fit': network.fit({ animation: { duration: 400, easingFunction: 'easeInOutQuad' } }); break;
+        case 'fit': if (!fitDiagram({ duration: 400, easingFunction: 'easeInOutQuad' })) network.fit({ animation: { duration: 400, easingFunction: 'easeInOutQuad' } }); break;
         case 'rotcw':  rotateDiagram(DIAGRAM_NAV_ROTATE_DEG); break;
         case 'rotccw': rotateDiagram(-DIAGRAM_NAV_ROTATE_DEG); break;
     }
