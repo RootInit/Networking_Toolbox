@@ -169,6 +169,16 @@ function pollRunningScan() {
     runPoll();
 }
 
+// Settings > Scheduled crawls (schedule.js): when the server starts a scheduled crawl, or one finished
+// while nothing was polling, hand over to the same poll a manual scan uses, which loads the new snapshot
+// through processSelectedFiles. False when a poll is already running (it will load the result itself).
+window.followRunningScan = function() {
+    if (scanNetworkPollActive) return false;
+    pollRunningScan();
+    return true;
+};
+window.isScanPollActive = function() { return scanNetworkPollActive; };
+
 // Page-load reattach: a refresh mid-crawl loses the in-memory poll state. Returns true when it
 // reattached, in which case the caller must not run autoloadLastScan - that would overwrite the
 // live poll's status and buttons with a stale archived snapshot.

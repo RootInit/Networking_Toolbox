@@ -414,6 +414,25 @@
         #settings-actions button { flex: 1; width: auto; margin-bottom: 0; padding: 8px 6px; font-size: 0.8rem; }
         #settings-reset-btn { background: var(--hover-neutral-bg); color: var(--text); }
         #settings-reset-btn:hover { background: var(--border); }
+        /* Settings > Scheduled crawls (schedule.js). */
+        .schedule-group-title { font-size: 0.85rem; font-weight: bold; color: var(--heading); margin: 4px 0 6px; }
+        .schedule-note, .schedule-empty { font-size: 0.75rem; color: var(--text-dim); margin: 0 0 8px; }
+        .schedule-status { background: var(--subtle-bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; margin: 0 0 10px; }
+        .schedule-status-row { display: flex; gap: 8px; font-size: 0.78rem; padding: 2px 0; }
+        .schedule-status-label { flex: 0 0 44%; color: var(--text-muted); font-weight: bold; }
+        .schedule-status-value { flex: 1; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+        .schedule-warning { background: var(--warn-bg); color: var(--warn-text); border-left: 3px solid var(--warn-text); padding: 8px 10px; margin: 0 0 10px; font-size: 0.78rem; border-radius: 3px; }
+        .schedule-code { display: block; font-family: monospace; font-size: 0.74rem; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 3px; padding: 5px 7px; margin: 6px 0 10px; overflow-wrap: anywhere; user-select: all; }
+        .schedule-task { border-bottom: 1px solid var(--border); padding: 7px 0; }
+        .schedule-task-name { font-size: 0.8rem; font-family: monospace; color: var(--text); overflow-wrap: anywhere; }
+        .schedule-task-meta { font-size: 0.72rem; color: var(--text-dim); margin: 2px 0 5px; }
+        .schedule-task-actions { display: flex; gap: 6px; }
+        .schedule-task-actions button { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; background: var(--hover-neutral-bg); color: var(--text); }
+        .schedule-task-actions button[data-action="delete"] { color: var(--danger-text); }
+        .schedule-task-form { margin-top: 12px; padding-top: 4px; }
+        .schedule-form-title { font-size: 0.78rem; font-weight: bold; color: var(--text); margin: 4px 0 8px; }
+        #schedule-task-add { width: auto; padding: 6px 14px; font-size: 0.8rem; margin-bottom: 0; }
+        #schedule-tasks-status { font-size: 0.8rem; font-weight: bold; margin: 8px 0 0; }
 
         /* A third tab class: querySelectorAll('.tab') must not collide across independent groups. */
         #tool-tabs .tab { flex: 1 1 auto; }
@@ -1013,6 +1032,51 @@
             <label for="minRadius" style="font-size: 0.85rem; font-weight: bold;">Minimum branch radius (px)</label>
             <input type="number" id="minRadius" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()">
 
+            <!-- ===== Scheduled crawls (schedule.js). The first group is saved with the Save button below as
+                 settings.schedule; the Windows task list acts immediately through /api/schedule/tasks. ===== -->
+            <div class="settings-subhead">Scheduled crawls</div>
+            <div id="schedule-section">
+                <div class="schedule-group-title">While the mapper is running</div>
+                <p class="schedule-note">The mapper can crawl the network again by itself, on a timer, as long as its PowerShell window stays open. It never starts while another crawl is running - it skips that turn instead.</p>
+                <div class="settings-toggle-row">
+                    <input type="checkbox" id="schedule-enabled">
+                    <label for="schedule-enabled">Recrawl automatically</label>
+                </div>
+                <div class="settings-row">
+                    <label for="schedule-startIp">Start from switch (IPv4 address)</label>
+                    <input type="text" id="schedule-startIp" placeholder="10.1.1.5" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="settings-row">
+                    <label for="schedule-mode">How often</label>
+                    <select id="schedule-mode">
+                        <option value="interval">Every few minutes or hours</option>
+                        <option value="daily">Once a day</option>
+                    </select>
+                </div>
+                <div class="settings-row" id="schedule-interval-row">
+                    <label for="schedule-every">Repeat every</label>
+                    <div class="settings-pair"><input type="number" id="schedule-every" min="1" max="1440" value="6" aria-label="Repeat every (number)"><select id="schedule-unit" aria-label="Repeat every (unit)"><option value="minutes">minutes</option><option value="hours" selected>hours</option></select></div>
+                </div>
+                <div class="settings-row" id="schedule-daily-row" style="display:none;">
+                    <label for="schedule-dailyAt">Time of day (24-hour, HH:mm)</label>
+                    <input type="text" id="schedule-dailyAt" value="02:30" placeholder="02:30" inputmode="numeric" autocomplete="off">
+                </div>
+                <div class="settings-row">
+                    <label for="schedule-crawlType">Type of crawl</label>
+                    <select id="schedule-crawlType">
+                        <option value="normal">Normal (quick, with a full crawl once a day)</option>
+                        <option value="full">Full (collect everything every time)</option>
+                    </select>
+                </div>
+                <div id="schedule-status" class="schedule-status" role="status" aria-live="polite"></div>
+                <p class="schedule-note">Changes here take effect when you click Save below.</p>
+
+                <div class="schedule-group-title">Windows scheduled tasks</div>
+                <p class="schedule-note">Windows can run a crawl at set times even when the mapper is closed. Changes here take effect right away.</p>
+                <div id="schedule-tasks-panel"></div>
+            </div>
+            <!-- ===== end Scheduled crawls ===== -->
+
             <!-- Save writes every group above; Reset restores only the numeric defaults, deliberately
                  leaving credentials and allowed scopes alone - both are fleet facts, not preferences. -->
             <div id="settings-actions" style="margin-top:18px;">
@@ -1448,6 +1512,7 @@
     <script src="chassis.js"></script>
     <script src="drawer.js"></script>
     <script src="scan-network.js"></script>
+    <script src="schedule.js"></script>
     <script src="logs.js"></script>
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="map-racks.js"></script>

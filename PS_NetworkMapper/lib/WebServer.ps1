@@ -8,6 +8,8 @@
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
 . (Join-Path $PSScriptRoot "FleetCrawl.ps1")
+# Settings > Scheduled crawls: the in-process schedule and the Windows task routes.
+. (Join-Path $PSScriptRoot "WebSchedule.ps1")
 
 $script:ContentTypes = @{
     ".html" = "text/html; charset=utf-8"
@@ -948,50 +950,53 @@ function Invoke-ScanNetworkAction {
           [string]$MaxConcurrent, [string[]]$AllowedScopes, [string]$SnapshotDir,
           [string]$AgentContextPath, [object[]]$AgentContextLocations)
 
-    if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No switch login is saved yet. Enter the Juniper username and password in the Settings tab, save, then try again." }
-        return
-    }
-
     $Parsed = $null
     try { $Parsed = $Body | ConvertFrom-Json } catch {}
     $StartIP = if ($Parsed -and $Parsed.startIp) { [string]$Parsed.startIp } else { $null }
+    $R = Start-MapperScanNetwork -StartIP $StartIP -WorkerPath $WorkerPath -JunosUsername $JunosUsername -JunosPassword $JunosPassword `
+        -MaxConcurrent $MaxConcurrent -AllowedScopes $AllowedScopes -SnapshotDir $SnapshotDir `
+        -AgentContextPath $AgentContextPath -AgentContextLocations $AgentContextLocations
+    Send-WebJson -Response $Response -StatusCode $R.Status -Object $R.Body
+}
+
+# Starts a fleet crawl in a background runspace: the one code path behind the viewer's Scan Network
+# button and the in-process schedule (lib\WebSchedule.ps1). Returns @{ Status; Body } - 202 started,
+# 400 refused (no login, bad IP, scope), 409 a scan is already running. -FullCrawl fetches everything.
+function Start-MapperScanNetwork {
+    param([AllowNull()][string]$StartIP, [string]$WorkerPath, [string]$JunosUsername, [string]$JunosPassword,
+          [string]$MaxConcurrent, [string[]]$AllowedScopes, [string]$SnapshotDir,
+          [string]$AgentContextPath, [object[]]$AgentContextLocations, [switch]$FullCrawl, [string]$Trigger = 'viewer')
+
+    if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
+        return @{ Status = 400; Body = @{ error = "No switch login is saved yet. Enter the Juniper username and password in the Settings tab, save, then try again." } }
+    }
 
     if (-not $StartIP -or $StartIP -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Enter the starting switch's management IPv4 address, for example 10.1.1.5." }
-        return
+        return @{ Status = 400; Body = @{ error = "Enter the starting switch's management IPv4 address, for example 10.1.1.5." } }
     }
 
     # Scope fence - the entry-point IP is reached before the crawl filters anything itself.
     if ($AllowedScopes.Count -eq 0) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "No crawl scope configured: nothing may be contacted until 'Allowed Scopes' is set. Add your management prefixes (for example 10.20.) in the Settings tab, save, then try again." }
-        return
+        return @{ Status = 400; Body = @{ error = "No crawl scope configured: nothing may be contacted until 'Allowed Scopes' is set. Add your management prefixes (for example 10.20.) in the Settings tab, save, then try again." } }
     }
     if (-not (Test-IpInAllowedScopes -IP $StartIP -AllowedScopes $AllowedScopes)) {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "$StartIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address, or add its prefix under Allowed Scopes in the Settings tab." }
-        return
+        return @{ Status = 400; Body = @{ error = "$StartIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address, or add its prefix under Allowed Scopes in the Settings tab." } }
     }
 
     # Reap before validating: this clears the slot the previous scan's result is polled from. Reaping
     # is also required before the 409, or a scan the browser never polled 409s every future click.
+    # The reap collects the outcome first, so a scheduled run's result is never lost to it.
     if ($script:PendingScanNetwork -and $script:PendingScanNetwork.Handle.IsCompleted) {
         $Finished = $script:PendingScanNetwork
         if (-not $Finished.Collected) {
-            try {
-                $Finished.PS.EndInvoke($Finished.Handle) | Out-Null
-                Write-MapperDebugLog "SCAN-NETWORK ORPHAN [$($Finished.StartIP)] Job completed after client abandoned poll (result discarded)"
-            } catch {
-                Write-MapperDebugLog "SCAN-NETWORK ORPHAN [$($Finished.StartIP)] Job completed after client abandoned poll but failed: $_"
-            }
-            try { $Finished.PS.Dispose() } catch {}
-            try { $Finished.Runspace.Dispose() } catch {}
+            Complete-MapperScanNetworkJob -Job $Finished
+            Write-MapperDebugLog "SCAN-NETWORK ORPHAN [$($Finished.StartIP)] Job completed after client abandoned poll (outcome kept for the schedule status only)"
         }
         $script:PendingScanNetwork = $null
     }
 
     if ($script:PendingScanNetwork) {
-        Send-WebJson -Response $Response -StatusCode 409 -Object @{ error = "A network scan from $($script:PendingScanNetwork.StartIP) is already running. Wait for it to finish (progress shows here and in the server window)."; ip = $script:PendingScanNetwork.StartIP }
-        return
+        return @{ Status = 409; Body = @{ error = "A network scan from $($script:PendingScanNetwork.StartIP) is already running. Wait for it to finish (progress shows here and in the server window)."; ip = $script:PendingScanNetwork.StartIP } }
     }
 
     # Without this, Invoke-FleetCrawl's Write-DebugLogLocal is a no-op for web-triggered scans.
@@ -1008,6 +1013,7 @@ function Invoke-ScanNetworkAction {
         AddParameter("SnapshotDir", $SnapshotDir).
         AddParameter("ProgressTable", $ProgressTable).
         AddParameter("DebugLogPath", $DebugLogPath)
+    if ($FullCrawl) { $PS.AddParameter("FullCrawl", $true) | Out-Null }
     # Start-NetworkMapper.ps1 -AgentContext: FleetCrawl.ps1 (the runspace's startup script) loads
     # AgentExport.ps1 and rewrites the context after the final snapshot write.
     if ($AgentContextPath) { $PS.AddParameter("AgentContextPath", $AgentContextPath).AddParameter("AgentContextLocations", @($AgentContextLocations)) | Out-Null }
@@ -1026,8 +1032,60 @@ function Invoke-ScanNetworkAction {
         $Runspace.Dispose()
         throw
     }
-    $script:PendingScanNetwork = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle; StartIP = $StartIP; StartTime = (Get-Date); ProgressTable = $ProgressTable; Collected = $false; Outcome = $null }
-    Send-WebJson -Response $Response -StatusCode 202 -Object @{ status = "started"; startIp = $StartIP }
+    $script:PendingScanNetwork = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle; StartIP = $StartIP; StartTime = (Get-Date); ProgressTable = $ProgressTable; Collected = $false; Outcome = $null; CrawlInfo = $null; Trigger = $Trigger; FullCrawl = [bool]$FullCrawl }
+    Write-MapperDebugLog "SCAN-NETWORK START [$StartIP] trigger=$Trigger full=$([bool]$FullCrawl)"
+    return @{ Status = 202; Body = @{ status = "started"; startIp = $StartIP } }
+}
+
+# Collects a finished crawl job once: its outcome (what /api/scan-network/status reports) and its
+# CrawlInfo (mode, duration) go onto the job; the runspace is disposed. Never throws.
+function Complete-MapperScanNetworkJob {
+    param([Parameter(Mandatory = $true)]$Job)
+    if ($Job.Collected) { return }
+    try {
+        $Result = $Job.PS.EndInvoke($Job.Handle)
+
+        if ($Job.PS.HadErrors) {
+            foreach ($ErrRecord in $Job.PS.Streams.Error) {
+                Write-MapperDebugLog "SCAN-NETWORK ERROR STREAM [$($Job.StartIP)] $ErrRecord"
+            }
+        }
+        if ($Job.PS.Streams.Warning.Count -gt 0) {
+            foreach ($WarnRecord in $Job.PS.Streams.Warning) {
+                Write-MapperDebugLog "SCAN-NETWORK WARNING STREAM [$($Job.StartIP)] $WarnRecord"
+            }
+        }
+
+        # Index explicitly: a 1-item collection unwraps to a bare object, breaking the array shape.
+        $Payload = if ($Result -and $Result.Count -gt 0) { $Result[0] } else { $null }
+
+        if (-not $Payload -or -not $Payload.Topology) {
+            $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl returned no data. Details are in Network_Maps\ScanNetwork_Debug.log." }
+        } else {
+            # Deliberately NOT carrying $Payload.Topology: it is already on disk where
+            # Invoke-GetSnapshotAction serves it, and re-serializing it per poll stalled the loop.
+            $Job.Outcome = @{
+                status = "complete"; ok = $true
+                scanTimestamp = $Payload.ScanTimestampIso
+                outputFile = (Split-Path $Payload.OutputFile -Leaf); visitedCount = $Payload.VisitedCount
+            }
+            if ($Payload.Aborted) {
+                $Job.Outcome.aborted = [bool]$Payload.Aborted
+                $Job.Outcome.abortReason = $Payload.AbortReason
+            }
+            if ($Payload.CrawlInfo) {
+                $Job.CrawlInfo = $Payload.CrawlInfo
+                $Job.Outcome.mode = [string]$Payload.CrawlInfo.Mode
+                $Job.Outcome.durationSeconds = $Payload.CrawlInfo.TotalSeconds
+            }
+        }
+    } catch {
+        $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl stopped on an internal error ($_). Details are in Network_Maps\ScanNetwork_Debug.log." }
+        Write-MapperDebugLog "SCAN-NETWORK [$($Job.StartIP)] failed: $_"
+    }
+    try { $Job.PS.Dispose() } catch {}
+    try { $Job.Runspace.Dispose() } catch {}
+    $Job.Collected = $true
 }
 
 # Polled every ~2s. No timeout ceiling: a fleet crawl can legitimately run for many minutes.
@@ -1042,48 +1100,7 @@ function Invoke-ScanNetworkStatusAction {
     $Job = $script:PendingScanNetwork
 
     if ($Job.Handle.IsCompleted) {
-        if (-not $Job.Collected) {
-            try {
-                $Result = $Job.PS.EndInvoke($Job.Handle)
-
-                if ($Job.PS.HadErrors) {
-                    foreach ($ErrRecord in $Job.PS.Streams.Error) {
-                        Write-MapperDebugLog "SCAN-NETWORK ERROR STREAM [$($Job.StartIP)] $ErrRecord"
-                    }
-                }
-                if ($Job.PS.Streams.Warning.Count -gt 0) {
-                    foreach ($WarnRecord in $Job.PS.Streams.Warning) {
-                        Write-MapperDebugLog "SCAN-NETWORK WARNING STREAM [$($Job.StartIP)] $WarnRecord"
-                    }
-                }
-
-                # Index explicitly: a 1-item collection unwraps to a bare object, breaking the array shape.
-                $Payload = if ($Result -and $Result.Count -gt 0) { $Result[0] } else { $null }
-
-                if (-not $Payload -or -not $Payload.Topology) {
-                    $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl returned no data. Details are in Network_Maps\ScanNetwork_Debug.log." }
-                } else {
-                    # Deliberately NOT carrying $Payload.Topology: it is already on disk where
-                    # Invoke-GetSnapshotAction serves it, and re-serializing it per poll stalled the loop.
-                    $Job.Outcome = @{
-                        status = "complete"; ok = $true
-                        scanTimestamp = $Payload.ScanTimestampIso
-                        outputFile = (Split-Path $Payload.OutputFile -Leaf); visitedCount = $Payload.VisitedCount
-                    }
-                    if ($Payload.Aborted) {
-                        $Job.Outcome.aborted = [bool]$Payload.Aborted
-                        $Job.Outcome.abortReason = $Payload.AbortReason
-                    }
-                }
-            } catch {
-                $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl stopped on an internal error ($_). Details are in Network_Maps\ScanNetwork_Debug.log." }
-                Write-MapperDebugLog "SCAN-NETWORK [$($Job.StartIP)] failed: $_"
-            }
-            try { $Job.PS.Dispose() } catch {}
-            try { $Job.Runspace.Dispose() } catch {}
-            $Job.Collected = $true
-        }
-
+        Complete-MapperScanNetworkJob -Job $Job
         Send-WebJson -Response $Response -StatusCode 200 -Object $Job.Outcome
         return
     }
@@ -1092,6 +1109,7 @@ function Invoke-ScanNetworkStatusAction {
         status = "running"; startIp = $Job.StartIP
         elapsedSeconds = [math]::Round(((Get-Date) - $Job.StartTime).TotalSeconds)
         visited = $Job.ProgressTable.Visited; queueDepth = $Job.ProgressTable.QueueDepth; activeJobs = $Job.ProgressTable.ActiveJobs
+        scheduled = ($Job.Trigger -eq 'schedule')
     }
 }
 
@@ -1332,6 +1350,20 @@ function Invoke-SaveConfigAction {
         }
     }
 
+    # Scheduled crawls (settings.schedule): validated and normalized here, applied live after the
+    # write. A settings object without the key means the schedule is off.
+    $NewSchedule = $null
+    if ($null -ne $Parsed.settings) {
+        $ScheduleField = Get-MapperScheduleField $Parsed.settings 'schedule'
+        $ScheduleCheck = ConvertTo-MapperInProcessSchedule $ScheduleField.Value
+        if (-not $ScheduleCheck.Ok) {
+            Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Scheduled crawls: $($ScheduleCheck.Error) Nothing was saved." }
+            return
+        }
+        $NewSchedule = $ScheduleCheck.Schedule
+        if ($ScheduleField.Has) { $Parsed.settings.schedule = [PSCustomObject]$NewSchedule }
+    }
+
     try {
         # Atomic: this is the operator's only copy of their device list and credentials.
         Set-FileContentAtomic -DestinationPath $ConfigPath -Content ($Parsed | ConvertTo-Json -Depth 10) -Encoding utf8
@@ -1351,6 +1383,7 @@ function Invoke-SaveConfigAction {
         }
         # Locations only, for the AI agent context written after the next web-triggered scan.
         $script:AgentContextLocations = @($Parsed.devices)
+        if ($null -ne $NewSchedule) { Set-MapperScheduleConfig -Schedule $NewSchedule }
 
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = "saved" }
     } catch {
@@ -1847,6 +1880,9 @@ function Start-MapperWebServer {
     $script:MapperConsoleContextPath = $(if ($AgentConsoleContextPath) { $AgentConsoleContextPath } else { Join-Path (Split-Path -Parent $SnapshotDir) 'AgentContext.md' })
     $script:MapperChangesEnabled = [bool]$EnableChanges
     $script:MapperChangeLogDir = $(if ($ChangeLogDir) { $ChangeLogDir } else { Join-Path (Split-Path -Parent $SnapshotDir) 'ChangeLog' })
+    # What a scheduled crawl starts with (lib\WebSchedule.ps1); credentials and scopes are read live.
+    $script:MapperScanSettings = @{ WorkerPath = $WorkerPath; MaxConcurrent = [string]$MaxConcurrent; SnapshotDir = $SnapshotDir }
+    Initialize-MapperScheduleState -ConfigPath $ConfigPath
     $script:MapperChangeStore = $null
     if (Get-Command -Name New-JunosChangeStore -ErrorAction SilentlyContinue) { $script:MapperChangeStore = New-JunosChangeStore }
 
@@ -1893,6 +1929,9 @@ function Start-MapperWebServer {
         }
     }
     if ($EnableChanges) { Write-MapperDebugLog "SWITCH CHANGES ENABLED (console only)" }
+    if ($script:MapperScheduleState.NextRunAt) {
+        Write-Host "Scheduled crawls are on ($(Get-MapperScheduleText $script:MapperScheduleState.Schedule)); the next one starts at $($script:MapperScheduleState.NextRunAt.ToString('yyyy-MM-dd HH:mm')) while this window stays open." -ForegroundColor Cyan
+    }
     # Shorter slices while the prompt is on, so typed keys echo promptly.
     $PollMs = $(if ($ConsoleState.Enabled) { 100 } else { 250 })
 
@@ -1903,9 +1942,12 @@ function Start-MapperWebServer {
           # Outermost per-iteration guard: anything escaping the inner try/catches dies unlogged.
           try {
             # BeginGetContext/WaitOne($PollMs), not a blocking GetContext(): a blocking call ignores Ctrl+C.
+            # Once per request too: a steady stream of requests never reaches the wait slices below.
+            Invoke-MapperScheduleTick
             try {
                 $AsyncResult = $Listener.BeginGetContext($null, $null)
                 while (-not $AsyncResult.AsyncWaitHandle.WaitOne($PollMs)) {
+                    Invoke-MapperScheduleTick
                     if ($script:PendingScanNetwork) {
                         $Progress = $script:PendingScanNetwork.ProgressTable
                         if ($Progress.Done) {
@@ -2071,6 +2113,8 @@ function Start-MapperWebServer {
                         $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxSaveConfigBodyBytes
                         Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath
                     }
+                } elseif (Invoke-MapperScheduleRoute -Request $Request -Response $Response -Port $Port) {
+                    # Answered: /api/schedule, /api/schedule/tasks, /api/schedule/tasks/action (lib\WebSchedule.ps1).
                 } elseif ($SingleFileVisualizerPath) {
                     Invoke-SingleFileVisualizer -Response $Response -AbsolutePath $Request.Url.AbsolutePath -SingleFileVisualizerPath $SingleFileVisualizerPath
                 } else {

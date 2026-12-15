@@ -3437,6 +3437,22 @@ try {
             $H = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
             (Invoke-AgLiveRequest -Path '/api/ping' -Method 'POST' -Headers $H -Body $Big).Status -eq 413
         }
+        Test-Case "live schedule: /api/schedule needs the token and the same origin, then reports the schedule as off" {
+            $NoTok = Invoke-AgLiveRequest -Path '/api/schedule' -Headers @{ Origin = "http://localhost:$AgPort" }
+            $NoOrigin = Invoke-AgLiveRequest -Path '/api/schedule' -Headers @{ 'X-PSNM-Token' = $AgToken }
+            $Ok = Invoke-AgLiveRequest -Path '/api/schedule' -Headers @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $J = $Ok.Body | ConvertFrom-Json
+            $NoTok.Status -eq 403 -and $NoOrigin.Status -eq 403 -and $Ok.Status -eq 200 -and $J.schedule.enabled -eq $false -and $null -eq $J.nextRunAt
+        }
+        Test-Case "live schedule: a cross-origin task POST is 403 and a GET of the action route is 405; the task list answers on any platform" {
+            $Body = [System.Text.Encoding]::ASCII.GetBytes('{"name":"PS_NetworkMapper crawl 10.0.0.1 daily 0230","action":"delete"}')
+            $Cross = Invoke-AgLiveRequest -Path '/api/schedule/tasks/action' -Method 'POST' -Headers @{ Origin = 'http://evil.example'; 'X-PSNM-Token' = $AgToken } -Body $Body
+            $Get = Invoke-AgLiveRequest -Path '/api/schedule/tasks/action' -Headers @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $List = Invoke-AgLiveRequest -Path '/api/schedule/tasks' -Headers @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $L = $List.Body | ConvertFrom-Json
+            $OnWin = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+            $Cross.Status -eq 403 -and $Get.Status -eq 405 -and $List.Status -eq 200 -and ($OnWin -or ($L.available -eq $false -and $L.reason -match 'only available when the mapper runs on Windows'))
+        }
         Test-Case "live gate: the token is never written to Mapper_Debug.log" {
             $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
             # localhost is ::1 first on Windows (HttpWebRequest connects over IPv6), 127.0.0.1 elsewhere.
@@ -7512,6 +7528,397 @@ Test-Case "the previous-snapshot reader returns devices in order, their commit r
             $With.Devices['10.5.0.1'].ScanStatus -eq 'Timeout' -and $null -eq $Without.Devices['10.5.0.2'].Configuration -and
             (Get-JunosPoeHintField $With.CrawlInfo 'Mode') -eq 'warm'
     } finally { Remove-Item -LiteralPath $D -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Host "`n--- 30. Scheduled crawls: in-process schedule, Windows task routes (fakes) ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'WebSchedule.ps1')
+
+function New-SchedResponse {
+    [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = @{} }
+}
+function Get-SchedJson { param($Response) [System.Text.Encoding]::UTF8.GetString($Response.OutputStream.ToArray()) | ConvertFrom-Json }
+function New-SchedRequest {
+    param([string]$Path = '/api/schedule', [string]$Method = 'GET', [hashtable]$Headers = @{ Origin = 'http://localhost:8787' }, [string]$Body = '', [string]$ContentType = 'application/json')
+    $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    $H = @{ Host = 'localhost:8787' }
+    foreach ($K in $Headers.Keys) { $H[$K] = $Headers[$K] }
+    [PSCustomObject]@{
+        Url = [uri]"http://localhost:8787$Path"; HttpMethod = $Method; Headers = $H; ContentType = $ContentType
+        ContentLength64 = [long]$Bytes.Length; InputStream = [System.IO.MemoryStream]::new($Bytes)
+        RemoteEndPoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 50000)
+    }
+}
+function Invoke-SchedRoute {
+    param([string]$Path = '/api/schedule', [string]$Method = 'GET', [hashtable]$Headers = @{ Origin = 'http://localhost:8787' }, [string]$Body = '', [string]$ContentType = 'application/json')
+    $Resp = New-SchedResponse
+    $Handled = Invoke-MapperScheduleRoute -Request (New-SchedRequest -Path $Path -Method $Method -Headers $Headers -Body $Body -ContentType $ContentType) -Response $Resp -Port 8787
+    return [PSCustomObject]@{ Handled = $Handled; Status = $Resp.StatusCode; Json = $(if ($Resp.OutputStream.ToArray().Length -gt 0) { Get-SchedJson $Resp } else { $null }); Response = $Resp }
+}
+function Test-SchedInvalid { param($Value) return (-not (ConvertTo-MapperInProcessSchedule $Value).Ok) }
+
+$SchedSaved = @{ Log = $script:DebugLogPath; Pending = $script:PendingScanNetwork; PendingScan = $script:PendingScan; State = $script:MapperScheduleState
+    Ops = $script:MapperTaskOps; Start = $script:MapperScheduleStartScan; User = $script:JunosUsername; Pass = $script:JunosPassword; Scopes = $script:AllowedScopes }
+$SchedTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_sched_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $SchedTemp -Force | Out-Null
+$script:DebugLogPath = Join-Path $SchedTemp 'Mapper_Debug.log'
+try {
+    # ---- validation
+    Test-Case "schedule: a full valid schedule is accepted and normalized; unknown keys are dropped" {
+        $C = ConvertTo-MapperInProcessSchedule ('{"enabled":true,"mode":"interval","every":30,"unit":"minutes","dailyAt":"02:30","crawlType":"full","startIp":" 10.1.1.5 ","cmd":"calc"}' | ConvertFrom-Json)
+        $C.Ok -and $C.Schedule.every -eq 30 -and $C.Schedule.startIp -eq '10.1.1.5' -and $C.Schedule.crawlType -eq 'full' -and -not (@($C.Schedule.Keys) -contains 'cmd')
+    }
+    Test-Case "schedule: a missing schedule (no key) means off, with nothing else required" {
+        $C = ConvertTo-MapperInProcessSchedule $null
+        $D = ConvertTo-MapperInProcessSchedule (@{ enabled = $false })
+        $C.Ok -and -not $C.Schedule.enabled -and $D.Ok -and $D.Schedule.startIp -eq ''
+    }
+    Test-Case "schedule: minutes outside 5-1440 and hours outside 1-24 are refused with the range in the message" {
+        $M = ConvertTo-MapperInProcessSchedule @{ every = 4; unit = 'minutes' }
+        (Test-SchedInvalid @{ every = 4; unit = 'minutes' }) -and (Test-SchedInvalid @{ every = 1441; unit = 'minutes' }) -and
+            (Test-SchedInvalid @{ every = 0; unit = 'hours' }) -and (Test-SchedInvalid @{ every = 25; unit = 'hours' }) -and
+            (ConvertTo-MapperInProcessSchedule @{ every = 5; unit = 'minutes' }).Ok -and (ConvertTo-MapperInProcessSchedule @{ every = 24; unit = 'hours' }).Ok -and
+            $M.Error -match '5 to 1440'
+    }
+    Test-Case "schedule: non-whole or non-number intervals, bad times, types, modes and on/off values are refused" {
+        (Test-SchedInvalid ('{"every":1.5}' | ConvertFrom-Json)) -and (Test-SchedInvalid @{ every = '6' }) -and (Test-SchedInvalid @{ every = $true }) -and
+            (Test-SchedInvalid @{ dailyAt = '2:30' }) -and (Test-SchedInvalid @{ dailyAt = '24:00' }) -and (Test-SchedInvalid @{ dailyAt = '02:30; calc' }) -and
+            (Test-SchedInvalid @{ crawlType = 'cold' }) -and (Test-SchedInvalid @{ crawlType = 'Full' }) -and (Test-SchedInvalid @{ mode = 'weekly' }) -and
+            (Test-SchedInvalid @{ unit = 'days' }) -and (Test-SchedInvalid @{ enabled = 'yes' }) -and (Test-SchedInvalid 'on') -and (Test-SchedInvalid @(1, 2))
+    }
+    Test-Case "schedule: the start switch must be an IPv4 address, and is required once the schedule is on" {
+        (Test-SchedInvalid @{ startIp = '10.1.1.256' }) -and (Test-SchedInvalid @{ startIp = 'core-sw1' }) -and (Test-SchedInvalid @{ startIp = 5 }) -and
+            (Test-SchedInvalid @{ enabled = $true; startIp = '' }) -and (ConvertTo-MapperInProcessSchedule @{ enabled = $true; startIp = '192.0.2.1' }).Ok
+    }
+
+    # ---- next run
+    $Every30 = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; every = 30; unit = 'minutes'; startIp = '10.1.1.1' }).Schedule
+    $Every6h = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; every = 6; unit = 'hours'; startIp = '10.1.1.1' }).Schedule
+    $Daily = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; mode = 'daily'; dailyAt = '02:30'; startIp = '10.1.1.1' }).Schedule
+    $T10 = [datetime]'2026-12-15T10:00:00'
+    Test-Case "next run: an interval counts from now; with the previous due time it keeps its rhythm and skips missed slots" {
+        (Get-MapperScheduleNextRun -Schedule $Every30 -After $T10) -eq $T10.AddMinutes(30) -and
+            (Get-MapperScheduleNextRun -Schedule $Every6h -After $T10) -eq $T10.AddHours(6) -and
+            (Get-MapperScheduleNextRun -Schedule $Every30 -After $T10 -Previous $T10.AddMinutes(-110)) -eq $T10.AddMinutes(10) -and
+            (Get-MapperScheduleNextRun -Schedule $Every30 -After $T10 -Previous $T10) -eq $T10.AddMinutes(30) -and
+            (Get-MapperScheduleNextRun -Schedule $Every30 -After $T10 -Previous $T10.AddMinutes(5)) -eq $T10.AddMinutes(5)
+    }
+    Test-Case "next run: daily is today's time when still ahead, else tomorrow's (a run exactly at the time moves to tomorrow)" {
+        (Get-MapperScheduleNextRun -Schedule $Daily -After ([datetime]'2026-12-15T01:00:00')) -eq [datetime]'2026-12-15T02:30:00' -and
+            (Get-MapperScheduleNextRun -Schedule $Daily -After $T10) -eq [datetime]'2026-12-16T02:30:00' -and
+            (Get-MapperScheduleNextRun -Schedule $Daily -After ([datetime]'2026-12-15T02:30:00')) -eq [datetime]'2026-12-16T02:30:00' -and
+            (Get-MapperScheduleNextRun -Schedule $Daily -After ([datetime]'2026-12-31T23:59:00')) -eq [datetime]'2027-01-01T02:30:00'
+    }
+    Test-Case "next run: a schedule that is off never runs" {
+        $null -eq (Get-MapperScheduleNextRun -Schedule (Get-MapperDefaultInProcessSchedule) -After $T10)
+    }
+
+    # ---- the tick: start, skip when busy, record the result
+    $script:PendingScanNetwork = $null; $script:PendingScan = $null
+    $script:MapperScheduleState = New-MapperScheduleState -ConfigPath (Join-Path $SchedTemp 'Configuration.json')
+    $SchedStarts = [System.Collections.Generic.List[object]]::new()
+    $SchedFakeJob = [PSCustomObject]@{ Handle = [PSCustomObject]@{ IsCompleted = $false }; Collected = $false; StartIP = '10.1.1.1'; StartTime = $T10.AddMinutes(30)
+        Outcome = $null; CrawlInfo = $null; Trigger = 'schedule'; FullCrawl = $true; PS = $null; Runspace = $null }
+    $script:MapperScheduleStartScan = { param($S) $SchedStarts.Add($S); $script:PendingScanNetwork = $SchedFakeJob; return @{ Status = 202; Body = @{ status = 'started' } } }
+    $FullEvery30 = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; every = 30; unit = 'minutes'; crawlType = 'full'; startIp = '10.1.1.1' }).Schedule
+    Set-MapperScheduleConfig -Schedule $FullEvery30 -Now $T10
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(29) 6>$null
+    Test-Case "tick: nothing starts before the next run time, which is shown" {
+        $SchedStarts.Count -eq 0 -and $script:MapperScheduleState.NextRunAt -eq $T10.AddMinutes(30) -and
+            (Get-MapperScheduleStatus -Now $T10).nextRunAt -eq (ConvertTo-MapperIsoTime $T10.AddMinutes(30))
+    }
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(30) 6>$null
+    Test-Case "tick: a due run starts the crawl through the shared start path with the saved crawl type, and the next run moves on" {
+        $SchedStarts.Count -eq 1 -and $SchedStarts[0].crawlType -eq 'full' -and $script:MapperScheduleState.ActiveJob -eq $SchedFakeJob -and
+            $script:MapperScheduleState.LastRun.result -eq 'running' -and $script:MapperScheduleState.NextRunAt -eq $T10.AddMinutes(60) -and
+            (Get-MapperScheduleStatus -Now $T10).scanRunningScheduled
+    }
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(60) 6>$null
+    Test-Case "tick: while a crawl is running the due run is skipped, logged, and shown - never a second crawl" {
+        $Log = [System.IO.File]::ReadAllText($script:DebugLogPath)
+        $SchedStarts.Count -eq 1 -and $script:MapperScheduleState.LastSkip.reason -match 'network scan .* is running' -and
+            $Log -match 'SCHEDULE SKIPPED \(due 2026-12-15 11:00\): A network scan' -and $script:MapperScheduleState.NextRunAt -eq $T10.AddMinutes(90)
+    }
+    # The viewer's status poll collected it first (Collected, with outcome and CrawlInfo): the tick still records it.
+    $SchedFakeJob.Handle.IsCompleted = $true; $SchedFakeJob.Collected = $true
+    $SchedFakeJob.Outcome = @{ status = 'complete'; ok = $true; outputFile = 'NetworkMap_2026-12-15_103000.json'; visitedCount = 42; mode = 'full'; durationSeconds = 95.5 }
+    $SchedFakeJob.CrawlInfo = [ordered]@{ Mode = 'full'; TotalSeconds = 95.5 }
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(62) 6>$null
+    Test-Case "tick: a finished scheduled crawl records its time, result and duration from CrawlInfo" {
+        $L = $script:MapperScheduleState.LastRun
+        $L.result -eq 'ok' -and $L.mode -eq 'full' -and $L.durationSeconds -eq 95.5 -and $L.visitedCount -eq 42 -and
+            $L.outputFile -eq 'NetworkMap_2026-12-15_103000.json' -and $L.finishedAt -eq (ConvertTo-MapperIsoTime $T10.AddMinutes(30).AddSeconds(95.5)) -and
+            $null -eq $script:MapperScheduleState.ActiveJob -and [System.IO.File]::ReadAllText($script:DebugLogPath) -match 'SCHEDULE RUN FINISHED \[10\.1\.1\.1\] result=ok mode=full'
+    }
+    Test-Case "tick: a crawl that stopped early is recorded as 'problems' with its reason" {
+        $J = [PSCustomObject]@{ Collected = $true; Handle = $null; StartIP = '10.1.1.1'; StartTime = $T10; FullCrawl = $false
+            Outcome = @{ ok = $true; aborted = $true; abortReason = 'stopped by the operator' }; CrawlInfo = @{ Mode = 'warm'; TotalSeconds = 10 } }
+        $R = Get-MapperScheduleRunRecord -Job $J -Now $T10
+        $R.result -eq 'problems' -and $R.reason -eq 'stopped by the operator' -and $R.crawlType -eq 'normal' -and $R.mode -eq 'warm'
+    }
+    $script:PendingScanNetwork = $null
+    $script:PendingScan = [PSCustomObject]@{ Collected = $false; Handle = [PSCustomObject]@{ IsCompleted = $false }; IP = '10.1.1.9' }
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(90) 6>$null
+    Test-Case "tick: a running rescan also makes the schedule skip" {
+        $SchedStarts.Count -eq 1 -and $script:MapperScheduleState.LastSkip.reason -match 'rescan of 10\.1\.1\.9'
+    }
+    $script:PendingScan = $null
+    $script:MapperScheduleStartScan = { param($S) return @{ Status = 400; Body = @{ error = 'No switch login is saved yet.' } } }
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(120) 6>$null
+    Test-Case "tick: a run the server refuses to start (no login) is shown as not started with the reason" {
+        $script:MapperScheduleState.LastRun.result -eq 'not-started' -and $script:MapperScheduleState.LastRun.reason -match 'No switch login' -and
+            $null -eq $script:MapperScheduleState.ActiveJob
+    }
+    Test-Case "tick: the real start path is Start-MapperScanNetwork, the same function the Scan Network button uses" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Sch = Get-Content -LiteralPath (Join-Path $LibDir 'WebSchedule.ps1') -Raw
+        $Web -match '\$R = Start-MapperScanNetwork -StartIP \$StartIP' -and $Sch -match 'return \(Start-MapperScanNetwork -StartIP \$Schedule\.startIp' -and
+            $Sch -match "-FullCrawl:\(\`$Schedule\.crawlType -eq 'full'\) -Trigger 'schedule'" -and
+            $Web -match 'Invoke-MapperScheduleTick\s+try \{\s+\$AsyncResult' -and $Web -match 'WaitOne\(\$PollMs\)\) \{\s+Invoke-MapperScheduleTick'
+    }
+    Test-Case "tick: Start-MapperScanNetwork still refuses without a login, before touching any running scan" {
+        $script:PendingScanNetwork = $SchedFakeJob
+        $R = Start-MapperScanNetwork -StartIP '10.1.1.1' -JunosUsername '' -JunosPassword '' -AllowedScopes @('10.') -SnapshotDir $SchedTemp -FullCrawl
+        $script:PendingScanNetwork = $null
+        $R.Status -eq 400 -and $R.Body.error -match 'No switch login'
+    }
+    $script:MapperScheduleStartScan = $null
+
+    # ---- persistence
+    $SchedCfg = Join-Path $SchedTemp 'Configuration.json'
+    $script:MapperScheduleState = New-MapperScheduleState -ConfigPath $SchedCfg
+    $R1 = New-SchedResponse
+    Invoke-SaveConfigAction -Response $R1 -ConfigPath $SchedCfg -Body '{"devices":[],"settings":{"cpuWarnPct":70,"schedule":{"enabled":true,"mode":"daily","dailyAt":"03:15","every":6,"unit":"hours","crawlType":"normal","startIp":"10.1.1.5","extra":"x"}}}'
+    Test-Case "persistence: Settings save writes settings.schedule (normalized) to Configuration.json and applies it live" {
+        $F = (Get-Content -LiteralPath $SchedCfg -Raw | ConvertFrom-Json).settings.schedule
+        $R1.StatusCode -eq 200 -and $F.enabled -eq $true -and $F.dailyAt -eq '03:15' -and $null -eq $F.PSObject.Properties['extra'] -and
+            $script:MapperScheduleState.Schedule.mode -eq 'daily' -and $script:MapperScheduleState.NextRunAt.ToString('HH:mm') -eq '03:15'
+    }
+    Test-Case "persistence: the schedule is read back from Configuration.json at server start" {
+        $S = Read-MapperScheduleFromConfig -ConfigPath $SchedCfg
+        $S.enabled -and $S.dailyAt -eq '03:15' -and $S.startIp -eq '10.1.1.5'
+    }
+    $SchedNext = $script:MapperScheduleState.NextRunAt
+    $R2 = New-SchedResponse
+    Invoke-SaveConfigAction -Response $R2 -ConfigPath $SchedCfg -Body '{"devices":[],"settings":{"cpuWarnPct":80,"schedule":{"enabled":true,"mode":"daily","dailyAt":"03:15","every":6,"unit":"hours","crawlType":"normal","startIp":"10.1.1.5"}}}'
+    Test-Case "persistence: saving other settings with the same schedule keeps the next run where it was" {
+        $R2.StatusCode -eq 200 -and $script:MapperScheduleState.NextRunAt -eq $SchedNext
+    }
+    $R3 = New-SchedResponse
+    Invoke-SaveConfigAction -Response $R3 -ConfigPath $SchedCfg -Body '{"devices":[],"settings":{"cpuWarnPct":90,"schedule":{"enabled":true,"every":2,"unit":"minutes","startIp":"10.1.1.5"}}}'
+    Test-Case "persistence: an invalid schedule is refused with a 400 naming the field; the file and the live schedule are unchanged" {
+        $F = Get-Content -LiteralPath $SchedCfg -Raw | ConvertFrom-Json
+        $R3.StatusCode -eq 400 -and (Get-MockResponseText -Response $R3) -match 'Scheduled crawls: Repeat every: minutes must be from 5' -and
+            $F.settings.cpuWarnPct -eq 80 -and $F.settings.schedule.dailyAt -eq '03:15' -and $script:MapperScheduleState.Schedule.mode -eq 'daily'
+    }
+    $R4 = New-SchedResponse
+    Invoke-SaveConfigAction -Response $R4 -ConfigPath $SchedCfg -Body '{"devices":[],"settings":{"cpuWarnPct":70}}'
+    Test-Case "persistence: settings without a schedule key mean off (no migration, no carry-over)" {
+        $R4.StatusCode -eq 200 -and -not $script:MapperScheduleState.Schedule.enabled -and $null -eq $script:MapperScheduleState.NextRunAt -and
+            -not (Read-MapperScheduleFromConfig -ConfigPath $SchedCfg).enabled
+    }
+    Test-Case "persistence: an invalid schedule in Configuration.json starts the server with the schedule off, and says why in the log" {
+        [System.IO.File]::WriteAllText($SchedCfg, '{"devices":[],"settings":{"schedule":{"enabled":true,"every":0}}}')
+        $S = Read-MapperScheduleFromConfig -ConfigPath $SchedCfg
+        -not $S.enabled -and [System.IO.File]::ReadAllText($script:DebugLogPath) -match 'SCHEDULE OFF: settings\.schedule in Configuration\.json is not valid'
+    }
+
+    # ---- routes
+    $script:MapperScheduleState = New-MapperScheduleState -ConfigPath $SchedCfg
+    Test-Case "routes: every schedule route is behind the session token (gate) and the body cap" {
+        $NoTok = foreach ($P in '/api/schedule', '/api/schedule/tasks', '/api/schedule/tasks/action') { (Get-MapperRequestRejection -Request (New-GateRequest -Path $P -Method POST) -Port 8787 -ApiToken $GateToken).Reason -eq 'no-token' }
+        $Big = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/schedule/tasks' -Method POST -ContentLength (1MB + 1) -Headers @{ 'X-PSNM-Token' = $GateToken }) -Port 8787 -ApiToken $GateToken
+        @($NoTok | Where-Object { -not $_ }).Count -eq 0 -and $Big.Status -eq 413
+    }
+    Test-Case "routes: the dispatcher reaches the schedule routes only after the gate" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Gate = $Web.IndexOf('$Rejection = Get-MapperRequestRejection'); $Route = $Web.IndexOf('elseif (Invoke-MapperScheduleRoute -Request $Request -Response $Response -Port $Port)')
+        $Gate -gt 0 -and $Route -gt $Gate
+    }
+    Test-Case "routes: a request from another page (no or foreign Origin/Referer) is 403 on GET and POST" {
+        (Invoke-SchedRoute -Headers @{}).Status -eq 403 -and (Invoke-SchedRoute -Headers @{ Origin = 'http://evil.example' }).Status -eq 403 -and
+            (Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Headers @{ Referer = 'http://localhost:8787.evil.example/' } -Body '{}').Status -eq 403
+    }
+    Test-Case "routes: the wrong method is 405 with Allow; a mutating route is POST only" {
+        $G = Invoke-SchedRoute -Path '/api/schedule/tasks/action'
+        $P = Invoke-SchedRoute -Path '/api/schedule' -Method POST -Body '{}'
+        $G.Status -eq 405 -and $G.Response.Headers['Allow'] -eq 'POST' -and $P.Status -eq 405
+    }
+    Test-Case "routes: a POST that is not JSON is 415; a JSON body that is not an object is 400" {
+        (Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body 'seed=10.0.0.1' -ContentType 'application/x-www-form-urlencoded').Status -eq 415 -and
+            (Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body '[1,2]').Status -eq 400 -and
+            (Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body 'not json').Status -eq 400
+    }
+    Test-Case "routes: a chunked body over the cap throws the 413 type the dispatcher answers" {
+        $Saved = $script:MaxRequestBodyBytes
+        try {
+            $script:MaxRequestBodyBytes = 10
+            $Req = New-SchedRequest -Path '/api/schedule/tasks' -Method POST -Body ('{"seed":"' + ('a' * 50) + '"}')
+            $Req.ContentLength64 = -1
+            try { $null = Invoke-MapperScheduleRoute -Request $Req -Response (New-SchedResponse) -Port 8787; $false } catch { $_.Exception -is [System.IO.InvalidDataException] }
+        } finally { $script:MaxRequestBodyBytes = $Saved }
+    }
+    Test-Case "routes: GET /api/schedule reports the schedule, next run and last run; another path is not handled" {
+        $R = Invoke-SchedRoute
+        $Other = Invoke-MapperScheduleRoute -Request (New-SchedRequest -Path '/api/schedules') -Response (New-SchedResponse) -Port 8787
+        $R.Status -eq 200 -and $R.Json.schedule.enabled -eq $false -and $R.Json.PSObject.Properties['nextRunAt'] -and $R.Json.PSObject.Properties['lastRun'] -and
+            $R.Response.Headers['Cache-Control'] -eq 'no-store' -and $Other -eq $false
+    }
+
+    # ---- Windows tasks, through fakes
+    $SchedCalls = [System.Collections.Generic.List[string]]::new()
+    $SchedRegistered = [System.Collections.Generic.List[object]]::new()
+    $SchedFakeTasks = [System.Collections.Generic.List[object]]::new()
+    $SchedFakeTasks.Add([PSCustomObject]@{ Name = 'PS_NetworkMapper unattended crawl'; Path = '\'; State = 'Ready'; Description = 'd'; LogonType = 'Password'; NextRunTime = $T10.AddHours(16); LastRunTime = $T10.AddHours(-8); LastTaskResult = 1 })
+    $SchedFakeTasks.Add([PSCustomObject]@{ Name = 'PS_NetworkMapper crawl 10.1.1.5 daily 0230'; Path = '\'; State = 'Disabled'; Description = 'd'; LogonType = 'Interactive'; NextRunTime = $null; LastRunTime = [datetime]'1999-11-30'; LastTaskResult = 267011 })
+    $SchedFakeTasks.Add([PSCustomObject]@{ Name = 'PS_NetworkMapperX evil'; Path = '\'; State = 'Ready'; Description = ''; LogonType = 'Interactive'; NextRunTime = $null; LastRunTime = $null; LastTaskResult = 0 })
+    $SchedFakeTasks.Add([PSCustomObject]@{ Name = 'PS_NetworkMapper crawl 10.9.9.9 daily 0100'; Path = '\Microsoft\Windows\'; State = 'Ready'; Description = ''; LogonType = 'Interactive'; NextRunTime = $null; LastRunTime = $null; LastTaskResult = 0 })
+    $SchedFakeTasks.Add([PSCustomObject]@{ Name = 'GoogleUpdateTaskMachineUA'; Path = '\'; State = 'Ready'; Description = ''; LogonType = 'Interactive'; NextRunTime = $null; LastRunTime = $null; LastTaskResult = 0 })
+    $script:MapperTaskOps = @{
+        IsAvailable = { $true }
+        Account = { 'CONTOSO\operator' }
+        List = { param($Prefix) $SchedCalls.Add("List:$Prefix"); $SchedFakeTasks.ToArray() }
+        Register = { param($Spec, $Account) $SchedCalls.Add("Register:$($Spec.TaskName)"); $SchedRegistered.Add(@{ Spec = $Spec; Account = $Account }) }
+        Enable = { param($Name) $SchedCalls.Add("Enable:$Name") }
+        Disable = { param($Name) $SchedCalls.Add("Disable:$Name") }
+        Start = { param($Name) $SchedCalls.Add("Start:$Name") }
+        Unregister = { param($Name) $SchedCalls.Add("Unregister:$Name") }
+    }
+    Test-Case "tasks: the list shows only the mapper's own root-folder tasks, with state, next/last run and result in plain words" {
+        $R = Invoke-SchedRoute -Path '/api/schedule/tasks'
+        $Names = @($R.Json.tasks | ForEach-Object { $_.name })
+        $A = @($R.Json.tasks | Where-Object { $_.name -eq 'PS_NetworkMapper unattended crawl' })[0]
+        $B = @($R.Json.tasks | Where-Object { $_.name -eq 'PS_NetworkMapper crawl 10.1.1.5 daily 0230' })[0]
+        $R.Status -eq 200 -and $R.Json.available -eq $true -and $Names.Count -eq 2 -and $R.Json.account -eq 'CONTOSO\operator' -and
+            $A.lastResultText -match 'crawl had problems' -and $A.onlyWhenLoggedOn -eq $false -and $null -ne $A.nextRun -and
+            $B.state -eq 'Disabled' -and $B.lastResultText -eq 'Has not run yet' -and $null -eq $B.lastRun -and $B.onlyWhenLoggedOn -eq $true -and
+            $SchedCalls[0] -eq 'List:PS_NetworkMapper'
+    }
+    Test-Case "tasks: no saved switch login is reported with the -SaveUnattendedSecret command; a saved one is noticed (file not read)" {
+        $Before = (Invoke-SchedRoute -Path '/api/schedule/tasks').Json
+        [System.IO.File]::WriteAllText((Join-Path $SchedTemp 'UnattendedSecrets.json'), 'not json, never parsed')
+        $After = (Invoke-SchedRoute -Path '/api/schedule/tasks').Json
+        Remove-Item -LiteralPath (Join-Path $SchedTemp 'UnattendedSecrets.json')
+        $Before.secretSaved -eq $false -and $Before.saveSecretCommand -eq '.\Start-NetworkMapper.ps1 -SaveUnattendedSecret' -and
+            $After.secretSaved -eq $true -and $Before.registerCommand -match '^\.\\Register-MapperSchedule\.ps1 '
+    }
+    $SchedCalls.Clear()
+    $C1 = Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body '{"seed":"10.20.0.1","kind":"hourly","at":"01:00","everyHours":4,"crawlType":"full"}'
+    Test-Case "tasks: a new task is built only by Get-MapperScheduleTaskSpec from the validated fields, as the current user, only when logged on" {
+        $Reg = $SchedRegistered[0]
+        $Expected = Get-MapperScheduleTaskSpec -ScriptDir $SchedTemp -SwitchIP '10.20.0.1' -TaskName 'PS_NetworkMapper crawl 10.20.0.1 every 4h from 0100 full' -DailyAt '01:00' -EveryHours 4 -FullCrawl
+        $C1.Status -eq 201 -and $C1.Json.name -eq 'PS_NetworkMapper crawl 10.20.0.1 every 4h from 0100 full' -and $SchedRegistered.Count -eq 1 -and
+            $Reg.Account -eq 'CONTOSO\operator' -and $Reg.Spec.Argument -eq $Expected.Argument -and $Reg.Spec.Execute -eq $Expected.Execute -and
+            $Reg.Spec.Argument -match ' -SwitchIP 10\.20\.0\.1 -Unattended -FullCrawl$' -and $Reg.Spec.Trigger.Kind -eq 'Hourly' -and $Reg.Spec.Trigger.EveryHours -eq 4 -and
+            $Reg.Spec.WorkingDirectory -eq $SchedTemp -and [System.IO.File]::ReadAllText($script:DebugLogPath) -match 'SCHEDULE TASK CREATED \[PS_NetworkMapper crawl 10\.20\.0\.1 every 4h from 0100 full\] as CONTOSO\\operator, only when logged on'
+    }
+    Test-Case "tasks: the real Register step uses LogonType Interactive and never a password or Get-Credential" {
+        $Src = Get-Content -LiteralPath (Join-Path $LibDir 'WebSchedule.ps1') -Raw
+        $Reg = $Src.Substring($Src.IndexOf('Register = {'), $Src.IndexOf('Enable = {') - $Src.IndexOf('Register = {'))
+        $Reg -match 'New-ScheduledTaskPrincipal -UserId \$Account -LogonType Interactive -RunLevel Limited' -and $Reg -notmatch '(?i)password|Get-Credential' -and
+            $Src -notmatch 'Get-Credential'
+    }
+    Test-Case "tasks: a daily normal task gets a daily trigger and no -FullCrawl" {
+        $C = Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body '{"seed":"core-sw1.example.net","kind":"daily","at":"02:30","everyHours":4,"crawlType":"normal"}'
+        $Reg = $SchedRegistered[$SchedRegistered.Count - 1]
+        $C.Status -eq 201 -and $C.Json.name -eq 'PS_NetworkMapper crawl core-sw1.example.net daily 0230' -and $Reg.Spec.Trigger.Kind -eq 'Daily' -and $Reg.Spec.Argument -notmatch 'FullCrawl'
+    }
+    Test-Case "tasks: injection in the seed, bad times and out-of-range intervals are refused with 400 and nothing is registered" {
+        $Count = $SchedRegistered.Count
+        $Bodies = @(
+            '{"seed":"10.0.0.1 -Log; calc","kind":"daily","at":"02:30","crawlType":"normal"}'
+            '{"seed":"10.0.0.1\" & calc","kind":"daily","at":"02:30","crawlType":"normal"}'
+            '{"seed":"10.0.0.300","kind":"daily","at":"02:30","crawlType":"normal"}'
+            '{"seed":"","kind":"daily","at":"02:30","crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"daily","at":"25:00","crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"daily","at":"2:30","crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"hourly","at":"02:30","everyHours":24,"crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"hourly","at":"02:30","everyHours":0,"crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"hourly","at":"02:30","everyHours":"4","crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"weekly","at":"02:30","crawlType":"normal"}'
+            '{"seed":"10.0.0.1","kind":"daily","at":"02:30","crawlType":"cold"}'
+            '{"seed":["10.0.0.1"],"kind":"daily","at":"02:30","crawlType":"normal"}'
+        )
+        $Codes = @(foreach ($B in $Bodies) { (Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body $B).Status })
+        @($Codes | Where-Object { $_ -ne 400 }).Count -eq 0 -and $SchedRegistered.Count -eq $Count
+    }
+    Test-Case "tasks: a browser cannot choose the command, path, task name or account (extra fields are ignored)" {
+        $C = Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body '{"seed":"10.3.3.3","kind":"daily","at":"04:00","crawlType":"normal","name":"Evil","execute":"cmd.exe","argument":"/c calc","workingDirectory":"C:\\","account":"SYSTEM","scriptDir":"C:\\evil"}'
+        $Reg = $SchedRegistered[$SchedRegistered.Count - 1]
+        $C.Status -eq 201 -and $Reg.Spec.TaskName -eq 'PS_NetworkMapper crawl 10.3.3.3 daily 0400' -and $Reg.Spec.Execute -match 'powershell\.exe$' -and
+            $Reg.Spec.Argument -notmatch 'calc' -and $Reg.Spec.WorkingDirectory -eq $SchedTemp -and $Reg.Account -eq 'CONTOSO\operator'
+    }
+    Test-Case "tasks: creating a task that already exists is 409" {
+        (Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body '{"seed":"10.1.1.5","kind":"daily","at":"02:30","crawlType":"normal"}').Status -eq 409
+    }
+    $SchedCalls.Clear()
+    Test-Case "tasks: enable, disable, run and delete reach Task Scheduler for a listed mapper task" {
+        $N = 'PS_NetworkMapper crawl 10.1.1.5 daily 0230'
+        $Codes = foreach ($A in 'enable', 'disable', 'run', 'delete') { (Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body (@{ name = $N; action = $A } | ConvertTo-Json -Compress)).Status }
+        (@($Codes) -join ',') -eq '200,200,200,200' -and (@($SchedCalls | Where-Object { $_ -notlike 'List:*' }) -join '|') -eq "Enable:$N|Disable:$N|Start:$N|Unregister:$N"
+    }
+    $SchedCalls.Clear()
+    Test-Case "tasks: the prefix guard refuses any other task (400), including look-alikes, wildcards and paths; an unknown mapper task is 404" {
+        $Bad = @('GoogleUpdateTaskMachineUA', 'PS_NetworkMapperX evil', 'PS_NetworkMapper *', 'PS_NetworkMapper ', '\Microsoft\Windows\PS_NetworkMapper x', 'ps_networkmapper crawl', 'PS_NetworkMapper crawl ..\x')
+        $Codes = @(foreach ($N in $Bad) { (Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body (@{ name = $N; action = 'delete' } | ConvertTo-Json -Compress)).Status })
+        $Unknown = Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":"PS_NetworkMapper crawl 10.7.7.7 daily 0100","action":"delete"}'
+        $Nested = Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":"PS_NetworkMapper crawl 10.9.9.9 daily 0100","action":"delete"}'
+        @($Codes | Where-Object { $_ -ne 400 }).Count -eq 0 -and $Unknown.Status -eq 404 -and $Nested.Status -eq 404 -and
+            @($SchedCalls | Where-Object { $_ -like 'Unregister:*' }).Count -eq 0
+    }
+    Test-Case "tasks: an unknown action or a non-string name is 400" {
+        (Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":"PS_NetworkMapper unattended crawl","action":"export"}').Status -eq 400 -and
+            (Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":"PS_NetworkMapper unattended crawl","action":"Delete"}').Status -eq 400 -and
+            (Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":["PS_NetworkMapper unattended crawl"],"action":"delete"}').Status -eq 400
+    }
+    Test-Case "tasks: a Task Scheduler failure is a clear 409, logged" {
+        $Saved = $script:MapperTaskOps.Start
+        $script:MapperTaskOps.Start = { param($Name) throw 'The task is disabled.' }
+        try { $R = Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":"PS_NetworkMapper unattended crawl","action":"run"}' } finally { $script:MapperTaskOps.Start = $Saved }
+        $R.Status -eq 409 -and $R.Json.error -match 'refused to run' -and [System.IO.File]::ReadAllText($script:DebugLogPath) -match 'SCHEDULE TASK RUN FAILED \[PS_NetworkMapper unattended crawl\]'
+    }
+    $SchedCalls.Clear()
+    $script:MapperTaskOps.IsAvailable = { $false }
+    Test-Case "tasks: off Windows the list explains it is unavailable and every change is refused with 400, touching nothing" {
+        $L = Invoke-SchedRoute -Path '/api/schedule/tasks'
+        $C = Invoke-SchedRoute -Path '/api/schedule/tasks' -Method POST -Body '{"seed":"10.1.1.5","kind":"daily","at":"02:30","crawlType":"normal"}'
+        $A = Invoke-SchedRoute -Path '/api/schedule/tasks/action' -Method POST -Body '{"name":"PS_NetworkMapper unattended crawl","action":"delete"}'
+        $L.Status -eq 200 -and $L.Json.available -eq $false -and $L.Json.reason -match 'only available when the mapper runs on Windows' -and @($L.Json.tasks).Count -eq 0 -and
+            $C.Status -eq 400 -and $A.Status -eq 400 -and $SchedCalls.Count -eq 0
+    }
+    Test-Case "tasks: the default seam is used when no fake is set, and reports unavailable off Windows" {
+        $script:MapperTaskOps = $null
+        $Ops = Get-MapperTaskOps
+        $OnWin = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+        @('IsAvailable', 'Account', 'List', 'Register', 'Enable', 'Disable', 'Start', 'Unregister' | Where-Object { -not $Ops.ContainsKey($_) }).Count -eq 0 -and
+            ($OnWin -or -not (& $Ops.IsAvailable))
+    }
+
+    # ---- task spec helpers
+    Test-Case "task spec: -FullCrawl adds -FullCrawl to the command line and the description" {
+        $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -FullCrawl -PowerShellPath 'p.exe'
+        $S.Argument -match '-Unattended -FullCrawl$' -and $S.Description -match 'full crawl' -and (Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -PowerShellPath 'p.exe').Argument -notmatch 'FullCrawl'
+    }
+    Test-Case "task names: the prefix guard accepts the mapper's names and nothing else" {
+        (Test-MapperScheduleTaskName 'PS_NetworkMapper unattended crawl') -and (Test-MapperScheduleTaskName (Get-MapperScheduleWebTaskName -SwitchIP 'sw-1.example.net' -EveryHours 6 -FullCrawl)) -and
+            -not (Test-MapperScheduleTaskName 'PS_NetworkMapper') -and -not (Test-MapperScheduleTaskName 'PS_NetworkMapper a*') -and -not (Test-MapperScheduleTaskName 'PS_NetworkMapper a\b') -and
+            -not (Test-MapperScheduleTaskName "PS_NetworkMapper a`nb") -and -not (Test-MapperScheduleTaskName ('PS_NetworkMapper ' + ('a' * 200))) -and -not (Test-MapperScheduleTaskName $null)
+    }
+    Test-Case "task results: exit codes and Task Scheduler codes read as plain words" {
+        (Get-MapperTaskResultText 0) -eq 'Finished OK' -and (Get-MapperTaskResultText 2) -match 'saved login' -and (Get-MapperTaskResultText 267009) -eq 'Running now' -and
+            (Get-MapperTaskResultText 267011) -eq 'Has not run yet' -and (Get-MapperTaskResultText 5) -eq 'Exit code 0x5' -and (Get-MapperTaskResultText $null) -eq 'Unknown'
+    }
+    Test-Case "logging: the schedule's log lines carry no switch password" {
+        $script:JunosPassword = 'Sched-Secret-Pass-9'
+        Write-MapperDebugLog "SCHEDULE RUN NOT STARTED (HTTP 400): login Sched-Secret-Pass-9"
+        $T = [System.IO.File]::ReadAllText($script:DebugLogPath)
+        $T -match 'SCHEDULE RUN NOT STARTED' -and -not $T.Contains('Sched-Secret-Pass-9')
+    }
+} finally {
+    $script:DebugLogPath = $SchedSaved.Log; $script:PendingScanNetwork = $SchedSaved.Pending; $script:PendingScan = $SchedSaved.PendingScan
+    $script:MapperScheduleState = $SchedSaved.State; $script:MapperTaskOps = $SchedSaved.Ops; $script:MapperScheduleStartScan = $SchedSaved.Start
+    $script:JunosUsername = $SchedSaved.User; $script:JunosPassword = $SchedSaved.Pass; $script:AllowedScopes = $SchedSaved.Scopes
+    Remove-Item -LiteralPath $SchedTemp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan

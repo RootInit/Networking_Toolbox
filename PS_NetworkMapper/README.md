@@ -472,6 +472,49 @@ Independently of the export, the session's passwords, the switch login in its `u
 askpass/credential temp-file paths are scrubbed from `Mapper_Debug.log` and the crawl log as they are
 written, and a browser error report is logged without the page URL's query string and fragment.
 
+### Settings > Scheduled crawls
+
+The viewer's **Settings** tab has a **Scheduled crawls** panel with two parts.
+
+**While the mapper is running** (any platform). Turn on *Recrawl automatically*, enter the switch to
+start from, choose *every N minutes or hours* (5-1440 minutes, 1-24 hours) or *once a day at HH:mm*,
+and the type of crawl: **Normal** (the usual warm crawl, with the automatic full crawl once a day) or
+**Full** (fetch everything every time, like `-FullCrawl`). Click **Save**; it is stored in
+`Configuration.json` as `settings.schedule` and applied at once, without a restart (no key means off).
+
+- The server starts each run through the same code as the **Scan Network** button, so the Allowed
+  Scopes and the saved switch login apply exactly as they do there.
+- A run never starts while a crawl or a rescan is running: that turn is skipped, written to
+  `Mapper_Debug.log` as `SCHEDULE SKIPPED`, and shown in the panel.
+- The panel shows the next run, and the last run's time, result, crawl mode and duration (from the
+  snapshot's `CrawlInfo`). An open viewer follows a scheduled crawl and loads the new snapshot when it
+  finishes, the same way it does after a manual scan.
+- It only runs while `Start-NetworkMapper.ps1` keeps running. To crawl with the mapper closed, use a
+  Windows scheduled task.
+
+**Windows scheduled tasks** (Windows only; elsewhere the panel says they are unavailable). The panel
+lists the mapper's own tasks (names starting `PS_NetworkMapper `) with their state, next run, last run
+and last result in plain words, and each can be turned on or off, run now or deleted. *Add a task*
+takes the switch to start from (an IPv4 address or host name), once a day at HH:mm or every 1-23 hours
+from HH:mm, and Normal or Full. Tasks added here:
+
+- run **only while you are logged on**, as the Windows account running the mapper (Task Scheduler's
+  *Interactive* logon). For *"Run whether user is logged on or not"* run `Register-MapperSchedule.ps1`
+  in a PowerShell window (below): it needs your Windows password, and the web page never asks for it;
+- need the switch login saved once with `.\Start-NetworkMapper.ps1 -SaveUnattendedSecret`. Until it is,
+  the panel shows a warning with that command, and every run stops with exit code 2;
+- get their command line from the same builder as `Register-MapperSchedule.ps1`
+  (`Get-MapperScheduleTaskSpec`), with the browser's fields validated first. The page cannot choose
+  the program, its arguments, the folder, the task name or the account, and it can only change tasks
+  whose name carries the mapper prefix.
+
+Security: every route (`GET /api/schedule`, `GET`/`POST /api/schedule/tasks`,
+`POST /api/schedule/tasks/action`) needs the session token or sign-in and the same-origin check like
+the rest of the API; changes are POST with a JSON body (`Content-Type: application/json`) under the
+normal 1 MB cap, and bad input gets a 4xx answer that says what to fix. Each change is written to
+`Mapper_Debug.log` (`SCHEDULE SET`, `SCHEDULE RUN STARTED/FINISHED`, `SCHEDULE TASK CREATED`, ...),
+with no secrets.
+
 ### Unattended and scheduled crawls
 
 A crawl can also run on a schedule, with nobody at the keyboard: it writes the snapshot, compares it
@@ -493,6 +536,7 @@ Scheduler shows as the task's *Last Run Result*. No prompt, no web server, no br
 # 4. Register the scheduled task (daily at 02:30 here; -EveryHours 4 for every four hours).
 .\Register-MapperSchedule.ps1 -SwitchIP 192.0.2.1 -DailyAt 02:30
 .\Register-MapperSchedule.ps1 -SwitchIP 192.0.2.1 -EveryHours 4 -WhatIf   # show, change nothing
+.\Register-MapperSchedule.ps1 -SwitchIP 192.0.2.1 -DailyAt 03:00 -FullCrawl # fetch everything each run
 .\Register-MapperSchedule.ps1 -Unregister                                 # remove it
 ```
 

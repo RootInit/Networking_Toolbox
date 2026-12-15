@@ -30,6 +30,8 @@
 .EXAMPLE
     .\Register-MapperSchedule.ps1 -SwitchIP 10.20.0.1 -EveryHours 4 -WhatIf
 .EXAMPLE
+    .\Register-MapperSchedule.ps1 -SwitchIP 10.20.0.1 -DailyAt 03:00 -FullCrawl
+.EXAMPLE
     .\Register-MapperSchedule.ps1 -Unregister
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -43,6 +45,8 @@ param(
     [ValidateRange(0, 24)][int]$EveryHours = 0,
     [ValidateRange(1, 64)][int]$MaxConcurrent = 50,
     [switch]$Log,
+    # Every run fetches everything (-FullCrawl) instead of the normal warm crawl.
+    [switch]$FullCrawl,
     # Only run while this account is logged on (no password asked).
     [switch]$OnlyWhenLoggedOn,
     # Remove the task instead.
@@ -74,7 +78,7 @@ if ($Unregister) {
 
 if (-not $SwitchIP) { throw 'Give -SwitchIP <seed switch address> (or -Unregister to remove the task).' }
 $Spec = Get-MapperScheduleTaskSpec -ScriptDir $ScriptDir -SwitchIP $SwitchIP -TaskName $TaskName -DailyAt $DailyAt -EveryHours $EveryHours `
-    -MaxConcurrent $MaxConcurrent -Log:$Log
+    -MaxConcurrent $MaxConcurrent -Log:$Log -FullCrawl:$FullCrawl
 
 $Account = [System.Environment]::UserName
 try { $Account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name } catch {}

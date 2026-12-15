@@ -107,6 +107,10 @@ window.populateSettingsInputs = function() {
     var editor = complianceEditor();
     if (editor) editor.populate(settings);
 
+    // Settings > Scheduled crawls (schedule.js). A missing settings.schedule means off; an empty start
+    // switch is filled in from the diagram's root.
+    if (window.PsnmSchedule) window.PsnmSchedule.populateScheduleForm(settings.schedule, null, window.PsnmSchedule.suggestedIp());
+
     // Programmatic el.value doesn't fire the layout inputs' onchange, so re-layout is triggered by
     // hand - only on a real change, since this runs twice per tab-open.
     var layoutChanged = LAYOUT_SETTING_KEYS.some(function (key, i) {
@@ -165,6 +169,16 @@ window.saveSettingsPanel = async function() {
     }
     Object.assign(settings, compliance.value);
 
+    // settings.schedule: validated here (and again by the server, which applies it live). Without the
+    // form on the page the stored schedule is carried over, since setLoadedSettings replaces the object.
+    var priorForSchedule = window.getLoadedSettings ? (window.getLoadedSettings() || {}) : {};
+    var schedule = window.PsnmSchedule ? window.PsnmSchedule.readScheduleForm(null, priorForSchedule.schedule) : { value: priorForSchedule.schedule };
+    if (schedule.error) {
+        settingsMessage("Settings not saved. " + schedule.error, "red");
+        return;
+    }
+    if (schedule.value !== undefined) settings.schedule = schedule.value;
+
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');
     window.setLoadedCredentials({
@@ -181,6 +195,7 @@ window.saveSettingsPanel = async function() {
         // The Compliance tab and Diagnostics both key their caches on these settings; repaint whichever shows.
         var complianceTab = document.getElementById('analysis-tab-compliance');
         if (complianceTab && complianceTab.classList.contains('active') && typeof window.renderCompliance === 'function') window.renderCompliance();
+        if (window.PsnmSchedule) window.PsnmSchedule.refreshStatus();
         settingsMessage("Settings saved.", "green");
     } else {
         // saveConfiguration wrote the detailed reason to #mapStatusNote, which is on the Map view;
