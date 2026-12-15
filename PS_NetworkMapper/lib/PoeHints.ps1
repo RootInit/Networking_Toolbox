@@ -24,12 +24,15 @@ function ConvertFrom-JunosPoeHintJson {
     return $Serializer.DeserializeObject($Text)
 }
 
-# The newest finished snapshot in -SnapshotDir (never a crawl's in-progress .tmp file), or $null.
+# The newest finished snapshot in -SnapshotDir (never a crawl's in-progress .tmp file), or $null. A
+# quick check's NetworkMap_<stamp>_quick.json counts: it carries the configuration, commit record,
+# LastFullAt and everything else a warm crawl reuses unchanged from the crawl it was built on
+# (lib\QuickCheck.ps1), with fresher port state.
 function Get-JunosPoeHintSnapshotFile {
     param([string]$SnapshotDir)
     if ([string]::IsNullOrWhiteSpace($SnapshotDir) -or -not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return $null }
     $Files = @(Get-ChildItem -LiteralPath $SnapshotDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}\.json$' })
+        Where-Object { $_.Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}(_quick)?\.json$' })
     if ($Files.Count -eq 0) { return $null }
     # The timestamp in the name orders them; LastWriteTime breaks ties.
     return @($Files | Sort-Object -Property @{ Expression = { $_.Name.Substring(11, 17) }; Descending = $true }, @{ Expression = 'LastWriteTimeUtc'; Descending = $true })[0]

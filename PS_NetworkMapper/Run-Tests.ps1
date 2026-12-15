@@ -7923,6 +7923,588 @@ try {
     Remove-Item -LiteralPath $SchedTemp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "`n--- 32. Quick check: status refresh between crawls (batch, merge, retention, change report, schedule, unattended) ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'FleetCrawl.ps1')
+
+# --- The quick batch and its parse.
+Test-Case "quick batch plan: setup lines, terse, alarms, virtual-chassis, STP, brief LLDP, quit - nothing else" {
+    $P = Get-JunosBatchPlan -Quick
+    (@($P.Phase1) -join '|') -eq 'set cli screen-length 0|set cli screen-width 0|show interfaces terse|show chassis alarms|show virtual-chassis|show spanning-tree interface|show lldp neighbors' -and
+        (@($P.Phase2) -join '|') -eq 'quit'
+}
+Test-Case "every quick command maps to a quick section key, and the quick keys are exactly those" {
+    $P = Get-JunosBatchPlan -Quick
+    $Keys = @(@($P.Phase1) + @($P.Phase2) | ForEach-Object { Get-JunosSectionKeyForCommand -Command $_ } | Where-Object { $_ } | Sort-Object)
+    ($Keys -join ',') -eq ((@(Get-JunosBatchSectionKeys -Quick) | Sort-Object) -join ',') -and (Get-JunosSectionKeyForCommand -Command 'show lldp neighbors detail') -eq 'LLDP'
+}
+$QcLldpBrief = @'
+Local Interface    Parent Interface    Chassis Id          Port info          System Name
+xe-0/1/0           -                   28:8a:1c:11:22:33   xe-0/1/1           dist01.example.net
+ge-0/0/5.0         -                   00:11:22:33:44:55   eth0               phone-with-a-very-long-na
+xe-0/1/2           ae0                 28:8a:1c:99:88:77   xe-0/0/1           -
+'@
+Test-Case "ConvertFrom-JunosLldpBrief: local port, parent, chassis id, port info and system name; '-' is empty" {
+    $R = @(ConvertFrom-JunosLldpBrief -Text $QcLldpBrief)
+    $R.Count -eq 3 -and $R[0].LocalPort -eq 'xe-0/1/0' -and $R[0].ChassisId -eq '28:8a:1c:11:22:33' -and $R[0].PortInfo -eq 'xe-0/1/1' -and
+        $R[0].SystemName -eq 'dist01.example.net' -and $null -eq $R[0].ParentPort -and $R[2].ParentPort -eq 'ae0' -and $null -eq $R[2].SystemName -and
+        $R[1].SystemName -eq 'phone-with-a-very-long-na'
+}
+Test-Case "ConvertFrom-JunosLldpBrief: the older layout without a Parent Interface column; empty and error text give nothing" {
+    $R = @(ConvertFrom-JunosLldpBrief -Text "Local Interface    Chassis Id          Port info          System Name`nge-0/0/1           00:aa:bb:cc:dd:ee   ge-0/0/9           acc07`n")
+    $R.Count -eq 1 -and $R[0].ChassisId -eq '00:aa:bb:cc:dd:ee' -and $R[0].SystemName -eq 'acc07' -and $null -eq $R[0].ParentPort -and
+        @(ConvertFrom-JunosLldpBrief -Text '').Count -eq 0 -and @(ConvertFrom-JunosLldpBrief -Text "error: syntax error, expecting <command>").Count -eq 0
+}
+$QcStp = @'
+Spanning tree interface parameters for instance 0
+
+Interface    Port ID    Designated       Designated         Port    State  Role
+                         port ID           bridge ID         Cost
+ge-0/0/1     128:513    128:513   32768.0019e2b0c380         20000  BLK    DIS (Bpdu-Incon)
+xe-0/1/0     128:600    128:600   32768.0019e2b0c380         20000  FWD    ROOT
+xe-0/1/2     128:601    128:601   32768.0019e2b0c380         20000  BLK    ALT
+'@
+Test-Case "STP: a port STP disabled for a BPDU reads as blocking with the reason; plain rows unchanged" {
+    $S = ConvertFrom-JunosStpInterface -Text $QcStp
+    $S['ge-0/0/1'][0].State -eq 'BLK' -and $S['ge-0/0/1'][0].Role -eq 'DIS' -and $S['ge-0/0/1'][0].Inconsistency -eq 'Bpdu-Incon' -and
+        $S['xe-0/1/0'][0].Role -eq 'ROOT' -and $null -eq $S['xe-0/1/0'][0].Inconsistency
+}
+function New-QcBodies {
+    param([switch]$NoLldp)
+    $B = [ordered]@{}
+    $B['show interfaces terse'] = "Interface               Admin Link Proto    Local                 Remote`nge-0/0/0                up    up`nge-0/0/1                up    up`nxe-0/1/0                up    down`nxe-0/1/2                up    up`nge-0/0/9                up    up"
+    $B['show chassis alarms'] = "1 alarms currently active`nAlarm time               Class  Description`n2026-12-15 12:00:00 UTC  Major  FPC 1 PEM 0 Not Powered"
+    $B['show virtual-chassis'] = "Virtual Chassis ID: 1234.5678.9abc`n                                                Mstr           Mixed Route Neighbor List`nMember ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface`n0 (FPC 0)  Prsnt    PE0001       ex4300-48p     128   Master*      N  VC   1  vcp-255/1/0`n1 (FPC 1)  NotPrsnt PE0002       ex4300-48p"
+    $B['show spanning-tree interface'] = $QcStp
+    if (-not $NoLldp) { $B['show lldp neighbors'] = $QcLldpBrief }
+    return $B
+}
+Test-Case "quick parse: Ok, terse/alarms/VC/STP/LLDP read, a BPDU-disabled port flagged, nothing else expected" {
+    $N = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-QcBodies)) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $G1 = @($N.Interfaces | Where-Object { $_.Port -eq 'ge-0/0/1' })[0]
+    $N.ScanStatus -eq 'Ok' -and $null -eq $N.ScanError -and @($N.Interfaces).Count -eq 5 -and $G1.STP -eq 'BLK' -and $G1.BpduError -eq 'Detected' -and
+        @($N.Alarms).Count -eq 1 -and @($N.StackMembers).Count -eq 2 -and @($N.StackMembers)[1].Status -eq 'NotPrsnt' -and @($N.LldpBrief).Count -eq 3 -and
+        (@($N.SectionsAttempted | Sort-Object) -join ',') -eq 'ALARMS,INTERFACES_TERSE,LLDP_BRIEF,STP,VIRTUAL_CHASSIS'
+}
+Test-Case "quick parse: a session that ended before 'show lldp neighbors' answered is Partial and says so" {
+    $N = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-QcBodies -NoLldp) -NoQuit) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $N.ScanStatus -eq 'Partial' -and $N.ScanError -match 'LLDP_BRIEF'
+}
+
+# --- The worker, end to end, through a fake ssh that answers line by line.
+$QcTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("quicktest_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $QcTmp -Force | Out-Null
+try {
+    $QcFakeSsh = Join-Path $QcTmp 'FakeSsh.ps1'
+    Set-Content -LiteralPath $QcFakeSsh -Encoding utf8 -Value @'
+$ScenarioPath = $null
+for ($I = 0; $I -lt $args.Count; $I++) { if ($args[$I] -eq '-Scenario') { $ScenarioPath = $args[$I + 1]; $I++ } }
+$Sc = [System.IO.File]::ReadAllText($ScenarioPath) | ConvertFrom-Json
+[System.IO.File]::WriteAllText($Sc.transcript, '')
+while ($null -ne ($L = [Console]::In.ReadLine())) {
+    $L = $L.TrimEnd("`r")
+    [System.IO.File]::AppendAllText($Sc.transcript, "$L`n")
+    [Console]::Out.Write("admin@QC1> $L`n"); [Console]::Out.Flush()
+    if ($L -eq 'quit') { break }
+    $B = $Sc.bodies.PSObject.Properties[$L]
+    if ($B) { [Console]::Out.Write(([string]$B.Value).Replace("`r", '') + "`n") }
+    [Console]::Out.Write("`n"); [Console]::Out.Flush()
+}
+exit 0
+'@
+    $QcScenario = Join-Path $QcTmp 'scenario.json'
+    $QcTranscript = Join-Path $QcTmp 'transcript.txt'
+    [System.IO.File]::WriteAllText($QcScenario, (@{ transcript = $QcTranscript; bodies = (New-QcBodies) } | ConvertTo-Json -Depth 5))
+    $QcWorkerRun = & (Join-Path $LibDir 'Get-JunosNodeData.ps1') -TargetIP '10.33.0.1' -Username 'admin' -Password 'QuickTestPw-1' -Quick `
+        -SshExe (Get-Process -Id $PID).Path -SshPrefixArgs @('-NoProfile', '-NonInteractive', '-File', $QcFakeSsh, '-Scenario', $QcScenario) 3>$null
+    $QcSent = @(Get-Content -LiteralPath $QcTranscript)
+    Test-Case "worker -Quick: one session sends exactly the quick batch (no version, configuration, commit or PoE) and returns an Ok node" {
+        ($QcSent -join '|') -eq ((@((Get-JunosBatchPlan -Quick).Phase1) + @((Get-JunosBatchPlan -Quick).Phase2)) -join '|') -and
+            $QcWorkerRun.Node.ScanStatus -eq 'Ok' -and @($QcWorkerRun.Node.LldpBrief).Count -eq 3 -and $null -eq $QcWorkerRun.Node.ConfigSource -and $null -eq $QcWorkerRun.Node.CommitInfo
+    }
+} finally {
+    Remove-Item -LiteralPath $QcTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+Test-Case "worker -Quick: its batch limit (40 s) stays below the quick check's abandon deadline" {
+    $Src = Get-Content -LiteralPath (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
+    $M = [regex]::Match($Src, 'if \(\$Quick\) \{\s*\$BatchTimeoutSeconds = (\d+)')
+    $M.Success -and [int]$M.Groups[1].Value -lt $script:QuickCheckAbandonSeconds -and $Src -match '\$Now -gt \$BatchTimeoutSeconds'
+}
+
+# --- The merge, on its own.
+function New-QcBaseNode {
+    param([string]$Ip = '10.33.0.1', [string]$Name = 'qc-sw1')
+    return @{
+        DeviceIP = $Ip; Hostname = $Name; ScanStatus = 'Ok'; JunosVersion = '22.4R3'; CaptureTimestamp = '2026-12-15T10:00:00Z'
+        Configuration = "set system host-name $Name"; ConfigSource = 'device'; CommitInfo = @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' }
+        Interfaces = @(
+            @{ Port = 'ge-0/0/0'; Admin = 'up'; Link = 'up'; STP = 'FWD'; Mtu = 1514; Description = 'printer' }
+            @{ Port = 'ge-0/0/1'; Admin = 'up'; Link = 'up'; STP = 'FWD'; Mtu = 1514 }
+            @{ Port = 'ge-1/0/0'; Admin = 'up'; Link = 'up'; STP = 'FWD' }
+            @{ Port = 'xe-0/1/0'; Admin = 'up'; Link = 'up'; STP = 'FWD'; Description = 'uplink' }
+            @{ Port = 'xe-0/1/2'; Admin = 'up'; Link = 'up'; STP = 'FWD' })
+        Alarms = @()
+        StackMembers = @(
+            @{ FPC = '0'; Model = 'ex4300-48p'; Serial = 'PE0001'; Role = 'Master*'; Status = 'Prsnt'; JunosVersion = '22.4R3' }
+            @{ FPC = '1'; Model = 'ex4300-48p'; Serial = 'PE0002'; Role = 'Backup'; Status = 'Prsnt'; JunosVersion = '22.4R3' })
+        Neighbors = @(
+            @{ LocalPort = 'xe-0/1/0'; RemotePort = 'xe-0/1/1'; Hostname = 'dist01.example.net'; ManagementIP = '10.33.0.254'; MacAddress = '28:8a:1c:11:22:33'; Description = 'Juniper ex4600' }
+            @{ LocalPort = 'xe-0/1/2'; RemotePort = 'xe-0/0/1'; Hostname = 'dist02'; ManagementIP = '10.33.0.253'; MacAddress = '28:8a:1c:99:88:77' }
+            @{ LocalPort = 'ge-0/0/9'; RemotePort = 'eth0'; Hostname = 'ap-07'; ManagementIP = '10.33.9.7'; MacAddress = '00:de:ad:be:ef:01' })
+        MacTable = @(@{ MAC = '00:11:22:33:44:55'; Port = 'ge-0/0/0' }); Clients = @(@{ MAC = '00:11:22:33:44:55' })
+    }
+}
+$QcQuickNode = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-QcBodies)) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+$QcMerged = Merge-MapperQuickNode -Base (New-QcBaseNode) -Quick $QcQuickNode
+function Get-QcPort { param($Node, [string]$Port) @($Node.Interfaces | Where-Object { [string]$_.Port -eq $Port })[0] }
+Test-Case "merge: link/admin and STP state are laid over; everything else on the port (MTU, description) is kept" {
+    $X = Get-QcPort $QcMerged 'xe-0/1/0'; $G0 = Get-QcPort $QcMerged 'ge-0/0/0'; $G1 = Get-QcPort $QcMerged 'ge-0/0/1'
+    $X.Link -eq 'down' -and $X.Description -eq 'uplink' -and $G0.Mtu -eq 1514 -and $G0.Description -eq 'printer' -and $G1.STP -eq 'BLK' -and $G1.BpduError -eq 'Detected'
+}
+Test-Case "merge: a port the switch no longer lists (member gone) is dropped; a new one is added from the quick check" {
+    $null -eq (Get-QcPort $QcMerged 'ge-1/0/0') -and $null -ne (Get-QcPort $QcMerged 'ge-0/0/9') -and @($QcMerged.Interfaces).Count -eq 5
+}
+Test-Case "merge: alarms replaced; virtual-chassis members' status from the check, model, serial and Junos version kept" {
+    @($QcMerged.Alarms).Count -eq 1 -and $QcMerged.Alarms[0].Class -eq 'Major' -and
+        @($QcMerged.StackMembers).Count -eq 2 -and $QcMerged.StackMembers[1].Status -eq 'NotPrsnt' -and $QcMerged.StackMembers[1].JunosVersion -eq '22.4R3' -and
+        $QcMerged.StackMembers[0].Model -eq 'ex4300-48p'
+}
+Test-Case "merge: LLDP neighbours still listed stay with their detail (MAC or a cut-short name matches); gone ones are dropped" {
+    $Ports = @($QcMerged.Neighbors | ForEach-Object { $_.LocalPort })
+    ($Ports -join ',') -eq 'xe-0/1/0,xe-0/1/2' -and $QcMerged.Neighbors[0].Description -eq 'Juniper ex4600' -and $QcMerged.Neighbors[0].ManagementIP -eq '10.33.0.254'
+}
+Test-Case "merge: configuration, commit record, version, MAC table, clients, CaptureTimestamp and ScanStatus are carried over unchanged" {
+    $QcMerged.Configuration -eq 'set system host-name qc-sw1' -and $QcMerged.CommitInfo.User -eq 'admin' -and $QcMerged.JunosVersion -eq '22.4R3' -and
+        @($QcMerged.MacTable).Count -eq 1 -and @($QcMerged.Clients).Count -eq 1 -and $QcMerged.CaptureTimestamp -eq '2026-12-15T10:00:00Z' -and $QcMerged.ScanStatus -eq 'Ok'
+}
+Test-Case "merge: a section that came back with an error leaves the base value alone (STP, VC, LLDP)" {
+    $Q = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-QcBodies)) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $Q.SectionErrors = @{ STP = 'error: x'; VIRTUAL_CHASSIS = 'error: y'; LLDP_BRIEF = 'error: z' }
+    $M = Merge-MapperQuickNode -Base (New-QcBaseNode) -Quick $Q
+    (Get-QcPort $M 'ge-0/0/1').STP -eq 'FWD' -and $M.StackMembers[1].Status -eq 'Prsnt' -and @($M.Neighbors).Count -eq 3 -and (Get-QcPort $M 'xe-0/1/0').Link -eq 'down'
+}
+Test-Case "merge: a standalone switch with no virtual-chassis rows keeps its base member record" {
+    $Q = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-QcBodies)) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $Q.StackMembers = @()
+    $M = Merge-MapperQuickNode -Base (New-QcBaseNode) -Quick $Q
+    @($M.StackMembers).Count -eq 2 -and $M.StackMembers[1].Status -eq 'Prsnt'
+}
+Test-Case "merge: works on a snapshot read back from JSON (the shape a warm crawl and Windows PowerShell 5.1 see)" {
+    $Parsed = ConvertFrom-JunosPoeHintJson -Text (@{ Topology = @(New-QcBaseNode) } | ConvertTo-Json -Depth 10 -Compress)
+    $B = @(Get-JunosPoeHintField $Parsed 'Topology')[0]
+    $M = Merge-MapperQuickNode -Base $B -Quick $QcQuickNode
+    $Ifs = @(Get-JunosPoeHintField $M 'Interfaces')
+    $X = @($Ifs | Where-Object { [string](Get-JunosPoeHintField $_ 'Port') -eq 'xe-0/1/0' })[0]
+    [string](Get-JunosPoeHintField $X 'Link') -eq 'down' -and [string](Get-JunosPoeHintField $X 'Description') -eq 'uplink' -and @(Get-JunosPoeHintField $M 'Neighbors').Count -eq 2
+}
+
+# --- The orchestrator, against a fake worker, on a folder with a finished crawl snapshot.
+$QcDir = Join-Path ([System.IO.Path]::GetTempPath()) ("quickrun_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $QcDir -Force | Out-Null
+$QcSaved = @{ Abandon = $script:QuickCheckAbandonSeconds }
+try {
+    $QcWorker = Join-Path $QcDir 'FakeQuickWorker.ps1'
+    $QcFlag = Join-Path $QcDir 'mode.txt'
+    $QcCalls = Join-Path $QcDir 'calls'
+    New-Item -ItemType Directory -Path $QcCalls -Force | Out-Null
+    Set-Content -LiteralPath $QcWorker -Encoding utf8 -Value (@'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Quick, [switch]$Log, [string]$DebugLogPath)
+$Mode = 'normal'
+if (Test-Path -LiteralPath 'FLAG') { $Mode = ([System.IO.File]::ReadAllText('FLAG')).Trim() }
+[System.IO.File]::WriteAllText((Join-Path 'CALLS' ("$TargetIP-" + [guid]::NewGuid().ToString('N'))), "quick=$([bool]$Quick)")
+$Lldp = "Local Interface    Parent Interface    Chassis Id          Port info          System Name`nxe-0/1/2           -                   28:8a:1c:99:88:77   xe-0/0/1           dist02`n"
+$Node = @{ DeviceIP = $TargetIP; Hostname = 'Unknown'; ScanStatus = 'Ok'; ScanError = $null
+    Interfaces = @(@{ Port = 'ge-0/0/0'; Admin = 'up'; Link = 'up'; STP = 'FWD' }, @{ Port = 'ge-0/0/1'; Admin = 'up'; Link = 'up'; STP = 'BLK'; BpduError = 'Detected' },
+                   @{ Port = 'xe-0/1/0'; Admin = 'up'; Link = 'down'; STP = 'Unknown' }, @{ Port = 'xe-0/1/2'; Admin = 'up'; Link = 'up'; STP = 'BLK' }, @{ Port = 'ge-0/0/9'; Admin = 'up'; Link = 'up'; STP = 'FWD' })
+    Alarms = @(@{ Time = '2026-12-15 12:00:00 UTC'; Class = 'Major'; Description = 'FPC 1 PEM 0 Not Powered' })
+    StackMembers = @(@{ FPC = '0'; Serial = 'PE0001'; Model = 'ex4300-48p'; Role = 'Master*'; Status = 'Prsnt' }, @{ FPC = '1'; Serial = 'PE0002'; Model = 'ex4300-48p'; Role = $null; Status = 'NotPrsnt' })
+    LldpBrief = @([PSCustomObject]@{ LocalPort = 'xe-0/1/2'; ParentPort = $null; ChassisId = '28:8a:1c:99:88:77'; PortInfo = 'xe-0/0/1'; SystemName = 'dist02' })
+    SectionsAttempted = @('INTERFACES_TERSE', 'ALARMS', 'VIRTUAL_CHASSIS', 'STP', 'LLDP_BRIEF'); SectionErrors = @{} }
+if ($TargetIP -eq '10.33.0.2') { $Node = @{ DeviceIP = $TargetIP; Hostname = 'Unknown'; ScanStatus = 'Timeout'; ScanError = 'Connection timed out: no answer to SSH on port 22.' } }
+if ($Mode -eq 'auth') { $Node = @{ DeviceIP = $TargetIP; Hostname = 'Unknown'; ScanStatus = 'AuthFailed'; ScanError = 'Permission denied' } }
+if ($Mode -eq 'slow' -and $TargetIP -eq '10.33.0.5') { Start-Sleep -Seconds 20 }
+return @{ Node = $Node; Logs = @() }
+'@).Replace('FLAG', $QcFlag.Replace("'", "''")).Replace('CALLS', $QcCalls.Replace("'", "''"))
+    function Reset-QcCalls { Get-ChildItem -LiteralPath $QcCalls -File | Remove-Item -Force }
+    function Get-QcCalls { @(Get-ChildItem -LiteralPath $QcCalls -File | ForEach-Object { $_.Name.Split('-')[0] } | Sort-Object) }
+
+    $QcLastFull = (Get-Date).ToUniversalTime().AddHours(-3).ToString('o')
+    $QcBaseNodes = @((New-QcBaseNode -Ip '10.33.0.1' -Name 'qc-sw1'), (New-QcBaseNode -Ip '10.33.0.2' -Name 'qc-sw2'), (New-QcBaseNode -Ip '10.33.0.5' -Name 'qc-sw5'))
+    $QcBaseNodes += @{ DeviceIP = '10.33.0.3'; Hostname = 'Unknown'; ScanStatus = 'Timeout'; Interfaces = @(); Neighbors = @() }
+    $QcBaseNodes += (New-QcBaseNode -Ip '10.99.0.9' -Name 'qc-outside')
+    $QcBaseFile = Join-Path $QcDir 'NetworkMap_2020-01-01_100000.json'
+    [System.IO.File]::WriteAllText($QcBaseFile, (@{ ScanTimestamp = '2026-12-15T10:00:00.0000000Z'
+        CrawlInfo = @{ Mode = 'warm'; LastFullAt = $QcLastFull; TotalSeconds = 120.5 }; Topology = $QcBaseNodes } | ConvertTo-Json -Depth 10 -Compress))
+    # A newer snapshot a crawl is still writing (no TotalSeconds yet): never a base.
+    [System.IO.File]::WriteAllText((Join-Path $QcDir 'NetworkMap_2020-01-01_110000.json'), (@{ ScanTimestamp = '2026-12-15T11:00:00Z'; CrawlInfo = @{ Mode = 'warm' }; Topology = @(@{ DeviceIP = '10.33.0.1'; ScanStatus = 'Ok' }) } | ConvertTo-Json -Depth 5 -Compress))
+
+    $QcProgress = @{}
+    $Qc1 = Invoke-FleetQuickCheck -AllowedScopes @('10.33.0.') -MaxConcurrent 4 -WorkerPath $QcWorker -Username 'u' -Password 'QuickSecret-77' `
+        -SnapshotDir $QcDir -ProgressTable $QcProgress -DebugLogPath (Join-Path $QcDir 'QuickCheck_Debug.log') 3>$null 6>$null
+    $Qc1Snap = Get-Content -LiteralPath $Qc1.OutputFile -Raw | ConvertFrom-Json
+    function Get-QcNode { param($Snap, [string]$Ip) @($Snap.Topology | Where-Object { $_.DeviceIP -eq $Ip })[0] }
+    Test-Case "quick check: only devices the base scanned Ok inside the scopes are contacted, once each, with -Quick" {
+        ((Get-QcCalls) -join ',') -eq '10.33.0.1,10.33.0.2,10.33.0.5' -and
+            -not (@(Get-ChildItem -LiteralPath $QcCalls -File | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -contains 'quick=False')
+    }
+    Test-Case "quick check: builds on the newest FINISHED snapshot and writes NetworkMap_<time>_quick.json" {
+        $Qc1.BaseSnapshot -eq 'NetworkMap_2020-01-01_100000.json' -and (Split-Path -Leaf $Qc1.OutputFile) -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}_quick\.json$' -and
+            @($Qc1Snap.Topology).Count -eq 5 -and $QcProgress.Done -and @($QcProgress.Summary).Count -gt 2
+    }
+    Test-Case "quick check: CrawlInfo says quick, names its base and when the details were captured, carries LastFullAt" {
+        $I = $Qc1Snap.CrawlInfo
+        $I.Mode -eq 'quick' -and $I.BaseSnapshot -eq 'NetworkMap_2020-01-01_100000.json' -and $I.DetailsMode -eq 'warm' -and
+            ([datetime]$I.DetailsFrom).ToUniversalTime() -eq ([datetime]'2026-12-15T10:00:00Z').ToUniversalTime() -and
+            ([datetime]$I.LastFullAt).ToUniversalTime() -eq ([datetime]$QcLastFull).ToUniversalTime() -and $I.Checked -eq 3 -and $I.Answered -eq 2 -and $I.Failed -eq 1 -and
+            $I.NotChecked -eq 2 -and $I.TotalSeconds -ge 0 -and $Qc1Snap.ScanTimestamp -eq $Qc1.ScanTimestampIso
+    }
+    Test-Case "quick check: an answering switch gets the fresh status and keeps everything else; QuickCheckedAt and status are set" {
+        $N = Get-QcNode $Qc1Snap '10.33.0.1'
+        $X = @($N.Interfaces | Where-Object { $_.Port -eq 'xe-0/1/0' })[0]
+        $N.QuickCheckStatus -eq 'Ok' -and $N.QuickCheckedAt -and $X.Link -eq 'down' -and $X.Description -eq 'uplink' -and $N.Configuration -eq 'set system host-name qc-sw1' -and
+            $N.CommitInfo.User -eq 'admin' -and $N.ScanStatus -eq 'Ok' -and $N.Hostname -eq 'qc-sw1' -and $N.CaptureTimestamp -eq '2026-12-15T10:00:00Z' -and @($N.Neighbors).Count -eq 1
+    }
+    Test-Case "quick check: a switch that does not answer keeps all its previous data and ScanStatus, with QuickCheckStatus saying why" {
+        $N = Get-QcNode $Qc1Snap '10.33.0.2'
+        $N.ScanStatus -eq 'Ok' -and $N.QuickCheckStatus -eq 'Timeout' -and $N.QuickCheckError -match 'timed out' -and @($N.Interfaces).Count -eq 5 -and
+            @($N.Neighbors).Count -eq 3 -and (@($N.Interfaces | Where-Object { $_.Port -eq 'xe-0/1/0' })[0]).Link -eq 'up'
+    }
+    Test-Case "quick check: devices not checked (not Ok in the base, outside the scopes) are carried with the reason" {
+        $A = Get-QcNode $Qc1Snap '10.33.0.3'; $B = Get-QcNode $Qc1Snap '10.99.0.9'
+        $A.QuickCheckStatus -eq 'NotChecked' -and $A.ScanStatus -eq 'Timeout' -and $B.QuickCheckStatus -eq 'NotChecked' -and $B.QuickCheckError -match 'Allowed Scopes' -and $B.Configuration
+    }
+    Test-Case "quick check: the change report lists what a status check can see and is written as ChangeReport_<time>_quick" {
+        $Codes = @($Qc1.Report.problems | ForEach-Object { $_.code })
+        $Qc1.Report.mode -eq 'quick' -and $Codes -contains 'uplink-down' -and $Codes -contains 'err-disabled' -and $Codes -contains 'alarm-new' -and
+            $Codes -contains 'vc-member-missing' -and $Codes -contains 'stp-blocking' -and $Codes -contains 'quick-check-failed' -and $Codes -contains 'link-removed' -and
+            (Split-Path -Leaf $Qc1.ReportFiles.Markdown) -match '^ChangeReport_\d{4}-\d{2}-\d{2}_\d{6}_quick\.md$' -and
+            [System.IO.File]::ReadAllText($Qc1.ReportFiles.Markdown) -match '# Network change report \(quick check\)'
+    }
+    Test-Case "quick check: its log is appended, not started over, and carries no switch password" {
+        $T = [System.IO.File]::ReadAllText((Join-Path $QcDir 'QuickCheck_Debug.log'))
+        $T -match 'QUICK BASE SKIPPED: NetworkMap_2020-01-01_110000\.json' -and $T -match 'QUICK DONE: 2 of 3 answered' -and -not $T.Contains('QuickSecret-77')
+    }
+
+    # The daily full-crawl cadence and warm crawls after a quick check.
+    $QcHints = Get-JunosPoeHintTable -SnapshotDir $QcDir -IncludeConfig
+    Test-Case "after a quick check the next crawl reads the quick snapshot: same configuration and commit record to reuse" {
+        $QcHints.File -eq (Split-Path -Leaf $Qc1.OutputFile) -and $QcHints.Devices['10.33.0.1'].Configuration -eq 'set system host-name qc-sw1' -and
+            $QcHints.Devices['10.33.0.1'].Commit.User -eq 'admin' -and $QcHints.DeviceOrder.Count -eq 5
+    }
+    Test-Case "a quick check never counts as a full crawl: the cadence still dates from the last real full crawl" {
+        $Warm = Get-FleetCrawlMode -PreviousTable $QcHints
+        $Later = Get-FleetCrawlMode -PreviousTable $QcHints -Now (Get-Date).AddHours(22)
+        $Warm.Mode -eq 'warm' -and ([datetime]$Warm.PreviousLastFullAt).ToUniversalTime() -eq ([datetime]$QcLastFull).ToUniversalTime() -and $Later.Mode -eq 'full'
+    }
+
+    # A second check builds on the first; details still date from the crawl.
+    Start-Sleep -Milliseconds 1100
+    Reset-QcCalls
+    $Qc2 = Invoke-FleetQuickCheck -AllowedScopes @('10.33.0.') -MaxConcurrent 4 -WorkerPath $QcWorker -Username 'u' -Password 'p' -SnapshotDir $QcDir -ProgressTable @{} 3>$null 6>$null
+    Test-Case "a quick check on a quick snapshot: base is the previous quick check, details still date from the crawl" {
+        $Qc2.CrawlInfo.BaseSnapshot -eq (Split-Path -Leaf $Qc1.OutputFile) -and $Qc2.CrawlInfo.DetailsMode -eq 'warm' -and
+            ([datetime]$Qc2.CrawlInfo.DetailsFrom).ToUniversalTime() -eq ([datetime]'2026-12-15T10:00:00Z').ToUniversalTime() -and
+            ((Get-QcCalls) -join ',') -eq '10.33.0.1,10.33.0.2,10.33.0.5'
+    }
+    Test-Case "nothing changed since the last quick check: no change report file, only the still-failing switch is not re-reported" {
+        -not $Qc2.Report.notable -and $null -eq $Qc2.ReportFiles -and @($Qc2.Report.problems).Count -eq 0
+    }
+
+    # Retention: quick snapshots older than the newest crawl go; of the rest, the newest N stay.
+    $RtDir = Join-Path $QcDir 'retention'
+    New-Item -ItemType Directory -Path $RtDir -Force | Out-Null
+    foreach ($N in @('NetworkMap_2026-12-15_080000_quick.json', 'NetworkMap_2026-12-15_090000.json', 'NetworkMap_2026-12-15_090500_quick.json', 'NetworkMap_2026-12-15_091000_quick.json',
+                     'NetworkMap_2026-12-15_091500_quick.json', 'NetworkMap_2026-12-15_092000_quick.json', 'NetworkMap_2026-12-14_090000.json', 'NetworkMap_manual.json',
+                     'ChangeReport_2026-12-15_091000_quick.md', 'ChangeReport_2026-12-15_091000_quick.json', 'ChangeReport_2026-12-15_091500_quick.md', 'ChangeReport_2026-12-15_090000.md')) {
+        [System.IO.File]::WriteAllText((Join-Path $RtDir $N), '{}')
+    }
+    $RtRemoved = Remove-MapperOldQuickSnapshots -SnapshotDir $RtDir -Keep 3 -KeepReports 1
+    $RtLeft = @(Get-ChildItem -LiteralPath $RtDir -File | ForEach-Object { $_.Name } | Sort-Object)
+    Test-Case "retention: quick snapshots before the newest crawl are deleted, then only the newest 3; crawl snapshots and reports untouched" {
+        ($RtLeft -join ',') -eq 'ChangeReport_2026-12-15_090000.md,ChangeReport_2026-12-15_091500_quick.md,NetworkMap_2026-12-14_090000.json,NetworkMap_2026-12-15_090000.json,NetworkMap_2026-12-15_091000_quick.json,NetworkMap_2026-12-15_091500_quick.json,NetworkMap_2026-12-15_092000_quick.json,NetworkMap_manual.json' -and
+            @($RtRemoved).Count -eq 4
+    }
+    Test-Case "retention: a quick check prunes its own folder after writing (the default keeps 3)" {
+        $script:MapperQuickKeep -eq 3 -and $Qc1.Removed.Count -eq 0 -and (Get-Content -LiteralPath (Join-Path $LibDir 'QuickCheck.ps1') -Raw) -match 'Remove-MapperOldQuickSnapshots -SnapshotDir \$SnapshotDir -Keep \$Keep'
+    }
+
+    # Login breaker and abandon deadline.
+    Start-Sleep -Milliseconds 1100
+    [System.IO.File]::WriteAllText($QcFlag, 'auth')
+    $QcAuth = Invoke-FleetQuickCheck -AllowedScopes @('10.33.0.') -MaxConcurrent 1 -WorkerPath $QcWorker -Username 'u' -Password 'p' -SnapshotDir $QcDir -ProgressTable @{} 3>$null 6>$null
+    Test-Case "three rejected logins stop the quick check; every device keeps its data" {
+        $QcAuth.Aborted -and $QcAuth.AbortReason -match 'rejected the login' -and $QcAuth.CrawlInfo.Answered -eq 0 -and
+            @($QcAuth.Topology | Where-Object { $_.QuickCheckStatus -eq 'AuthFailed' }).Count -eq 3 -and @($QcAuth.Topology | Where-Object { $_.ScanStatus -eq 'Ok' }).Count -eq 4
+    }
+    Start-Sleep -Milliseconds 1100
+    [System.IO.File]::WriteAllText($QcFlag, 'slow')
+    $script:QuickCheckAbandonSeconds = 3
+    $QcSlowClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $QcSlow = Invoke-FleetQuickCheck -AllowedScopes @('10.33.0.') -MaxConcurrent 4 -WorkerPath $QcWorker -Username 'u' -Password 'p' -SnapshotDir $QcDir -ProgressTable @{} 3>$null 6>$null
+    $QcSlowSeconds = $QcSlowClock.Elapsed.TotalSeconds
+    $script:QuickCheckAbandonSeconds = $QcSaved.Abandon
+    Test-Case "a switch that hangs is abandoned at the deadline as Timeout; the others are merged and the check ends" {
+        $N = @($QcSlow.Topology | Where-Object { $_.DeviceIP -eq '10.33.0.5' })[0]
+        $N.QuickCheckStatus -eq 'Timeout' -and $N.QuickCheckError -match 'within 3 s' -and $QcSlowSeconds -lt 15 -and $QcSlow.CrawlInfo.Answered -eq 1
+    }
+    [System.IO.File]::WriteAllText($QcFlag, 'normal')
+
+    $QcEmpty = Join-Path $QcDir 'empty'
+    New-Item -ItemType Directory -Path $QcEmpty -Force | Out-Null
+    Test-Case "no finished snapshot yet: nothing is contacted or written and the error says to run a crawl first" {
+        Reset-QcCalls
+        $R = Invoke-FleetQuickCheck -AllowedScopes @('10.33.0.') -MaxConcurrent 4 -WorkerPath $QcWorker -Username 'u' -Password 'p' -SnapshotDir $QcEmpty -ProgressTable @{} 3>$null 6>$null
+        $R.Error -match 'run a crawl first' -and $null -eq $R.OutputFile -and (Get-QcCalls).Count -eq 0 -and @(Get-ChildItem -LiteralPath $QcEmpty).Count -eq 0
+    }
+    Test-Case "a worker without -Quick (an incomplete lib folder) is refused before any login" {
+        $Old = Join-Path $QcDir 'OldWorker.ps1'
+        Set-Content -LiteralPath $Old -Value 'param([string]$TargetIP, [string]$Username, [string]$Password) throw "should not run"' -Encoding utf8
+        $R = Invoke-FleetQuickCheck -AllowedScopes @('10.33.0.') -MaxConcurrent 4 -WorkerPath $Old -Username 'u' -Password 'p' -SnapshotDir $QcDir -ProgressTable @{} 3>$null 6>$null
+        $R.Error -match 'no -Quick parameter' -and $null -eq $R.OutputFile
+    }
+} finally {
+    $script:QuickCheckAbandonSeconds = $QcSaved.Abandon
+}
+
+# --- The change report in quick mode, on its own.
+function New-QcCrSnap { param([object[]]$Nodes) return @{ Path = 'NetworkMap_x.json'; ScanTimestamp = 'x'; Topology = $Nodes } }
+Test-Case "quick change report: configuration, version, scan status and devices added or removed are never reported" {
+    $Old = New-QcBaseNode; $Gone = New-QcBaseNode -Ip '10.33.0.7' -Name 'gone'
+    $New = New-QcBaseNode; $New.Configuration = 'set system host-name changed'; $New.JunosVersion = '23.2R1'
+    $Added = New-QcBaseNode -Ip '10.33.0.8' -Name 'added'
+    $Prev = New-QcCrSnap @($Old, $Gone); $Cur = New-QcCrSnap @($New, $Added)
+    $Q = New-MapperChangeReport -Mode quick -Previous $Prev -Current $Cur
+    $C = New-MapperChangeReport -Previous $Prev -Current $Cur
+    $Q.counts.configChanged -eq 0 -and $Q.counts.versionChanged -eq 0 -and $Q.counts.devicesAdded -eq 0 -and $Q.counts.devicesRemoved -eq 0 -and -not $Q.notable -and
+        $C.counts.configChanged -eq 1 -and $C.counts.versionChanged -eq 1 -and $C.counts.devicesAdded -eq 1 -and $C.counts.devicesRemoved -eq 1
+}
+Test-Case "quick change report: new links are left to the next crawl; a switch that starts failing the check is a warning" {
+    $Old = New-QcBaseNode; $New = New-QcBaseNode
+    $New.Neighbors = @($New.Neighbors) + @(@{ LocalPort = 'ge-0/0/0'; RemotePort = 'x'; Hostname = 'newsw'; ManagementIP = '10.33.0.99' })
+    $New.QuickCheckStatus = 'Timeout'; $New.QuickCheckError = 'no answer'
+    $Q = New-MapperChangeReport -Mode quick -Previous (New-QcCrSnap @($Old)) -Current (New-QcCrSnap @($New))
+    $Q.counts.linksAdded -eq 0 -and @($Q.problems | Where-Object { $_.code -eq 'quick-check-failed' -and $_.severity -eq 'warning' }).Count -eq 1
+}
+
+# --- The in-process schedule: quick checks.
+. (Join-Path $LibDir 'WebSchedule.ps1')
+Test-Case "schedule: quick check is off by default, every 5 minutes; 2-60 accepted; needs no start switch" {
+    $D = Get-MapperDefaultInProcessSchedule
+    $A = ConvertTo-MapperInProcessSchedule @{ quickCheck = $true; quickEveryMinutes = 2 }
+    $B = ConvertTo-MapperInProcessSchedule @{ quickCheck = $true; quickEveryMinutes = 60 }
+    $D.quickCheck -eq $false -and $D.quickEveryMinutes -eq 5 -and $A.Ok -and $A.Schedule.quickCheck -and $A.Schedule.quickEveryMinutes -eq 2 -and $B.Ok -and
+        -not $A.Schedule.enabled
+}
+Test-Case "schedule: a quick interval outside 2-60, not a whole number, or a non-boolean switch is refused" {
+    -not (ConvertTo-MapperInProcessSchedule @{ quickEveryMinutes = 1 }).Ok -and -not (ConvertTo-MapperInProcessSchedule @{ quickEveryMinutes = 61 }).Ok -and
+        -not (ConvertTo-MapperInProcessSchedule @{ quickEveryMinutes = 2.5 }).Ok -and -not (ConvertTo-MapperInProcessSchedule @{ quickEveryMinutes = '5' }).Ok -and
+        -not (ConvertTo-MapperInProcessSchedule @{ quickCheck = 'yes' }).Ok
+}
+$QsT = [datetime]'2026-12-15T10:00:00'
+$QsOn = (ConvertTo-MapperInProcessSchedule @{ quickCheck = $true; quickEveryMinutes = 5 }).Schedule
+Test-Case "schedule: the next quick check keeps its rhythm and is never due when off" {
+    (Get-MapperQuickCheckNextRun -Schedule $QsOn -After $QsT) -eq $QsT.AddMinutes(5) -and
+        (Get-MapperQuickCheckNextRun -Schedule $QsOn -After $QsT -Previous $QsT.AddMinutes(-12)) -eq $QsT.AddMinutes(3) -and
+        $null -eq (Get-MapperQuickCheckNextRun -Schedule (Get-MapperDefaultInProcessSchedule) -After $QsT)
+}
+$QsSaved = @{ Log = $script:DebugLogPath; Pending = $script:PendingScanNetwork; PendingScan = $script:PendingScan; State = $script:MapperScheduleState
+    Start = $script:MapperScheduleStartScan; Quick = $script:MapperScheduleStartQuick; User = $script:JunosUsername; Pass = $script:JunosPassword; Scopes = $script:AllowedScopes }
+$QsTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_qsched_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $QsTemp -Force | Out-Null
+$script:DebugLogPath = Join-Path $QsTemp 'Mapper_Debug.log'
+try {
+    $script:PendingScanNetwork = $null; $script:PendingScan = $null
+    $script:MapperScheduleState = New-MapperScheduleState -ConfigPath (Join-Path $QsTemp 'Configuration.json')
+    $QsQuickStarts = [System.Collections.Generic.List[object]]::new()
+    $QsCrawlStarts = [System.Collections.Generic.List[object]]::new()
+    function New-QsJob { param([string]$Kind, [datetime]$At) [PSCustomObject]@{ Handle = [PSCustomObject]@{ IsCompleted = $false }; Collected = $false; StartIP = $(if ($Kind -eq 'quick') { 'quick check' } else { '10.1.1.1' })
+        StartTime = $At; Outcome = $null; CrawlInfo = $null; Trigger = 'schedule'; FullCrawl = $false; Kind = $Kind; PS = $null; Runspace = $null } }
+    $script:MapperScheduleStartQuick = { $J = New-QsJob -Kind 'quick' -At $QsT; $QsQuickStarts.Add($J); $script:PendingScanNetwork = $J; return @{ Status = 202; Body = @{ status = 'started' } } }
+    $script:MapperScheduleStartScan = { param($S) $J = New-QsJob -Kind 'crawl' -At $QsT; $QsCrawlStarts.Add($J); $script:PendingScanNetwork = $J; return @{ Status = 202; Body = @{ status = 'started' } } }
+
+    Set-MapperScheduleConfig -Schedule $QsOn -Now $QsT
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(4) 6>$null
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(5) 6>$null
+    Test-Case "tick: a due quick check starts through the shared job slot, shows as running, and its next run moves on" {
+        $S = Get-MapperScheduleStatus -Now $QsT
+        $QsQuickStarts.Count -eq 1 -and $QsCrawlStarts.Count -eq 0 -and $script:MapperScheduleState.QuickNextRunAt -eq $QsT.AddMinutes(10) -and
+            $S.quickRunning -and $S.scanRunningScheduled -and $S.quickLastRun.result -eq 'running' -and $S.quickNextRunAt -eq (ConvertTo-MapperIsoTime $QsT.AddMinutes(10))
+    }
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(10) 6>$null
+    Test-Case "tick: a quick check due while another runs is skipped and logged - never two at once" {
+        $Log = [System.IO.File]::ReadAllText($script:DebugLogPath)
+        $QsQuickStarts.Count -eq 1 -and $script:MapperScheduleState.QuickLastSkip.reason -match 'quick check is running' -and
+            $Log -match 'SCHEDULE QUICK SKIPPED \(due 2026-12-15 10:10\)' -and $script:MapperScheduleState.QuickNextRunAt -eq $QsT.AddMinutes(15)
+    }
+    # The quick check finishes; the tick records it in its own slot.
+    $QsQuickStarts[0].Handle.IsCompleted = $true; $QsQuickStarts[0].Collected = $true
+    $QsQuickStarts[0].Outcome = @{ status = 'complete'; ok = $true; quick = $true; mode = 'quick'; outputFile = 'NetworkMap_2026-12-15_100500_quick.json'; durationSeconds = 18.5
+        checkedCount = 40; answeredCount = 39; failedCount = 1; changes = '1 problem(s)'; hasProblems = $true }
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(11) 6>$null
+    Test-Case "tick: a finished quick check is recorded as the last quick check (time, result, duration, switches) - not as the last crawl" {
+        $Q = $script:MapperScheduleState.QuickLastRun
+        $Q.result -eq 'problems' -and $Q.durationSeconds -eq 18.5 -and $Q.checkedCount -eq 40 -and $Q.failedCount -eq 1 -and
+            $Q.outputFile -eq 'NetworkMap_2026-12-15_100500_quick.json' -and $Q.finishedAt -eq (ConvertTo-MapperIsoTime $QsT.AddSeconds(18.5)) -and
+            $null -eq $script:MapperScheduleState.LastRun -and $null -eq $script:MapperScheduleState.ActiveJob
+    }
+    # A crawl and a quick check due together: the crawl wins, the quick check is skipped for it.
+    $script:PendingScanNetwork = $null
+    $Both = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; every = 30; unit = 'minutes'; startIp = '10.1.1.1'; quickCheck = $true; quickEveryMinutes = 5 }).Schedule
+    $script:MapperScheduleState = New-MapperScheduleState -ConfigPath (Join-Path $QsTemp 'Configuration.json')
+    Set-MapperScheduleConfig -Schedule $Both -Now $QsT
+    $script:MapperScheduleState.QuickNextRunAt = $QsT.AddMinutes(30)
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(30) 6>$null
+    Test-Case "tick: a crawl and a quick check due at once - the crawl starts, the quick check is skipped for it and logged" {
+        $QsCrawlStarts.Count -eq 1 -and $QsQuickStarts.Count -eq 1 -and $script:MapperScheduleState.QuickLastSkip.reason -match 'takes priority' -and
+            $script:MapperScheduleState.QuickNextRunAt -eq $QsT.AddMinutes(35) -and $script:MapperScheduleState.NextRunAt -eq $QsT.AddMinutes(60)
+    }
+    $QsCrawlStarts[0].Handle.IsCompleted = $true; $QsCrawlStarts[0].Collected = $true
+    $QsCrawlStarts[0].Outcome = @{ status = 'complete'; ok = $true; outputFile = 'NetworkMap_2026-12-15_103000.json'; mode = 'warm'; durationSeconds = 60 }
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(31) 6>$null
+    # A quick check is running when the crawl falls due: the crawl waits for it instead of being skipped.
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(35) 6>$null
+    $QsRunningQuick = $script:PendingScanNetwork
+    $script:MapperScheduleState.NextRunAt = $QsT.AddMinutes(36)
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(36) 6>$null
+    Test-Case "tick: a crawl due while a quick check runs waits for it (not skipped, next run unchanged)" {
+        $QsQuickStarts.Count -eq 2 -and $QsRunningQuick.Kind -eq 'quick' -and $QsCrawlStarts.Count -eq 1 -and $script:MapperScheduleState.NextRunAt -eq $QsT.AddMinutes(36) -and
+            $null -eq $script:MapperScheduleState.LastSkip -and $script:MapperScheduleState.LastRun.result -eq 'ok'
+    }
+    $QsRunningQuick.Handle.IsCompleted = $true; $QsRunningQuick.Collected = $true
+    $QsRunningQuick.Outcome = @{ status = 'complete'; ok = $true; quick = $true; outputFile = 'NetworkMap_2026-12-15_103500_quick.json'; durationSeconds = 20; checkedCount = 40; answeredCount = 40; failedCount = 0 }
+    Invoke-MapperScheduleTick -Now $QsT.AddMinutes(37) 6>$null
+    Test-Case "tick: once the quick check is done the waiting crawl starts at the next tick" {
+        $QsCrawlStarts.Count -eq 2 -and $script:MapperScheduleState.QuickLastRun.result -eq 'ok' -and $script:MapperScheduleState.NextRunAt -gt $QsT.AddMinutes(37)
+    }
+    $script:PendingScanNetwork = $null
+    Test-Case "schedule: changing only the quick interval keeps the next crawl, and changing the crawl keeps the next quick check" {
+        $script:MapperScheduleState = New-MapperScheduleState -ConfigPath (Join-Path $QsTemp 'Configuration.json')
+        Set-MapperScheduleConfig -Schedule $Both -Now $QsT
+        $CrawlNext = $script:MapperScheduleState.NextRunAt; $QuickNext = $script:MapperScheduleState.QuickNextRunAt
+        $Faster = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; every = 30; unit = 'minutes'; startIp = '10.1.1.1'; quickCheck = $true; quickEveryMinutes = 3 }).Schedule
+        Set-MapperScheduleConfig -Schedule $Faster -Now $QsT.AddMinutes(1)
+        $A = ($script:MapperScheduleState.NextRunAt -eq $CrawlNext -and $script:MapperScheduleState.QuickNextRunAt -eq $QsT.AddMinutes(4))
+        $Daily = (ConvertTo-MapperInProcessSchedule @{ enabled = $true; mode = 'daily'; dailyAt = '02:30'; startIp = '10.1.1.1'; quickCheck = $true; quickEveryMinutes = 3 }).Schedule
+        Set-MapperScheduleConfig -Schedule $Daily -Now $QsT.AddMinutes(2)
+        $A -and $script:MapperScheduleState.QuickNextRunAt -eq $QsT.AddMinutes(4) -and $script:MapperScheduleState.NextRunAt -eq [datetime]'2026-12-16T02:30:00' -and $QuickNext -eq $QsT.AddMinutes(5)
+    }
+    Test-Case "persistence: Settings save keeps quickCheck and quickEveryMinutes in settings.schedule" {
+        $Cfg = Join-Path $QsTemp 'Configuration.json'
+        $script:MapperScheduleState = New-MapperScheduleState -ConfigPath $Cfg
+        $R = New-SchedResponse
+        Invoke-SaveConfigAction -Response $R -ConfigPath $Cfg -Body '{"devices":[],"settings":{"schedule":{"enabled":false,"quickCheck":true,"quickEveryMinutes":7}}}' 3>$null
+        $F = (Get-Content -LiteralPath $Cfg -Raw | ConvertFrom-Json).settings.schedule
+        $R.StatusCode -eq 200 -and $F.quickCheck -eq $true -and $F.quickEveryMinutes -eq 7 -and $script:MapperScheduleState.Schedule.quickEveryMinutes -eq 7 -and
+            (Read-MapperScheduleFromConfig -ConfigPath $Cfg).quickCheck -eq $true
+    }
+
+    # The web job: start refusals, 409 wording, and the outcome a finished quick check leaves.
+    Test-Case "Start-MapperQuickCheck refuses without a login or scopes, and while a crawl runs (409 naming it)" {
+        $A = Start-MapperQuickCheck -JunosUsername '' -JunosPassword '' -AllowedScopes @('10.') -SnapshotDir $QsTemp
+        $B = Start-MapperQuickCheck -JunosUsername 'u' -JunosPassword 'p' -AllowedScopes @() -SnapshotDir $QsTemp
+        $script:PendingScanNetwork = New-QsJob -Kind 'crawl' -At $QsT
+        $C = Start-MapperQuickCheck -JunosUsername 'u' -JunosPassword 'p' -AllowedScopes @('10.') -SnapshotDir $QsTemp
+        $script:PendingScanNetwork = New-QsJob -Kind 'quick' -At $QsT
+        $D = Start-MapperScanNetwork -StartIP '10.1.1.1' -JunosUsername 'u' -JunosPassword 'p' -AllowedScopes @('10.') -SnapshotDir $QsTemp
+        $Busy = Get-MapperCrawlBusy
+        $script:PendingScanNetwork = $null
+        $A.Status -eq 400 -and $B.Status -eq 400 -and $C.Status -eq 409 -and $C.Body.error -match 'network scan from 10\.1\.1\.1' -and
+            $D.Status -eq 409 -and $D.Body.error -match '^A quick check is already running' -and $Busy -eq 'A quick check is running'
+    }
+    Test-Case "a finished quick check job reports mode quick, the snapshot, switches checked and failed, and the change headline" {
+        $PS = [powershell]::Create().AddScript("@{ OutputFile = 'C:\maps\NetworkMap_2026-12-15_100500_quick.json'; ScanTimestampIso = '2026-12-15T10:05:00'; VisitedCount = 3; Report = @{ headline = '2 problem(s)'; hasProblems = `$true }; CrawlInfo = @{ Mode = 'quick'; TotalSeconds = 12.5; Checked = 3; Answered = 2; Failed = 1; BaseSnapshot = 'NetworkMap_2020-01-01_100000.json'; DetailsFrom = '2026-12-15T10:00:00' } }")
+        $Job = [PSCustomObject]@{ PS = $PS; Runspace = $null; Handle = $PS.BeginInvoke(); StartIP = 'quick check'; Kind = 'quick'; Collected = $false; Outcome = $null; CrawlInfo = $null }
+        while (-not $Job.Handle.IsCompleted) { Start-Sleep -Milliseconds 20 }
+        Complete-MapperScanNetworkJob -Job $Job
+        $O = $Job.Outcome
+        $O.ok -and $O.quick -and $O.mode -eq 'quick' -and $O.outputFile -eq 'NetworkMap_2026-12-15_100500_quick.json' -and $O.checkedCount -eq 3 -and $O.failedCount -eq 1 -and
+            $O.changes -eq '2 problem(s)' -and $O.durationSeconds -eq 12.5 -and $O.detailsFrom -eq '2026-12-15T10:00:00'
+    }
+    Test-Case "a quick check that had nothing to build on reports why, not ok" {
+        $PS = [powershell]::Create().AddScript("@{ OutputFile = `$null; Error = 'there is no snapshot yet - run a crawl first' }")
+        $Job = [PSCustomObject]@{ PS = $PS; Runspace = $null; Handle = $PS.BeginInvoke(); StartIP = 'quick check'; Kind = 'quick'; Collected = $false; Outcome = $null; CrawlInfo = $null }
+        while (-not $Job.Handle.IsCompleted) { Start-Sleep -Milliseconds 20 }
+        Complete-MapperScanNetworkJob -Job $Job
+        -not $Job.Outcome.ok -and $Job.Outcome.reason -match 'run a crawl first' -and $Job.Outcome.mode -eq 'quick'
+    }
+    Test-Case "the real quick start path runs Invoke-FleetQuickCheck in the FleetCrawl runspace and logs to QuickCheck_Debug.log" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Sch = Get-Content -LiteralPath (Join-Path $LibDir 'WebSchedule.ps1') -Raw
+        $Web -match "AddCommand\('Invoke-FleetQuickCheck'\)" -and $Web -match "'QuickCheck_Debug\.log'" -and $Sch -match 'return \(Start-MapperQuickCheck -WorkerPath' -and
+            (Get-Content -LiteralPath (Join-Path $LibDir 'FleetCrawl.ps1') -Raw) -match '\. \(Join-Path \$PSScriptRoot "QuickCheck\.ps1"\)'
+    }
+} finally {
+    $script:DebugLogPath = $QsSaved.Log; $script:PendingScanNetwork = $QsSaved.Pending; $script:PendingScan = $QsSaved.PendingScan
+    $script:MapperScheduleState = $QsSaved.State; $script:MapperScheduleStartScan = $QsSaved.Start; $script:MapperScheduleStartQuick = $QsSaved.Quick
+    $script:JunosUsername = $QsSaved.User; $script:JunosPassword = $QsSaved.Pass; $script:AllowedScopes = $QsSaved.Scopes
+    Remove-Item -LiteralPath $QsTemp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- Windows task spec and the unattended run.
+Test-Case "task spec -QuickCheck: '-Unattended -QuickCheck' every N minutes, no seed, its own default name" {
+    $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\Tools\PS_NetworkMapper' -QuickCheck -EveryMinutes 5 -PowerShellPath 'p.exe'
+    $S.Argument -match '-File C:\\Tools\\PS_NetworkMapper\\Start-NetworkMapper\.ps1 -Unattended -QuickCheck$' -and $S.Argument -notmatch 'SwitchIP' -and
+        $S.Trigger.Kind -eq 'Minutes' -and $S.Trigger.EveryMinutes -eq 5 -and $S.TaskName -eq 'PS_NetworkMapper quick check' -and
+        (Test-MapperScheduleTaskName $S.TaskName) -and $S.Description -match 'one SSH login per switch' -and $S.ExecutionTimeLimitHours -eq 1
+}
+Test-Case "task spec -QuickCheck: an interval outside 2-60 minutes is refused" -ExpectThrowMatch 'EveryMinutes must be from 2 to 60' {
+    $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -QuickCheck -EveryMinutes 1
+}
+Test-Case "task spec -QuickCheck with -FullCrawl is refused" -ExpectThrowMatch 'do not go together' {
+    $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -QuickCheck -FullCrawl
+}
+Test-Case "Register-MapperSchedule.ps1 -QuickCheck -WhatIf builds the quick task without a seed and changes nothing" {
+    $Out = & (Join-Path $ProjectRoot 'Register-MapperSchedule.ps1') -QuickCheck -EveryMinutes 10 -WhatIf *>&1 | Out-String
+    $Out -match 'every 10 minute\(s\)' -and $Out -match '-Unattended -QuickCheck'
+}
+Test-Case "Start-NetworkMapper.ps1 hands -QuickCheck to the unattended run and refuses it without -Unattended" {
+    $Src = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+    $Src -match '\[switch\]\$QuickCheck' -and $Src -match '-QuickCheck:\$QuickCheck' -and $Src -match 'if \(\$QuickCheck -and -not \$Unattended\) \{[^}]*exit 2'
+}
+
+$UqRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_unquick_" + [guid]::NewGuid().ToString('N'))
+$UqMaps = Join-Path $UqRoot 'Network_Maps'
+New-Item -ItemType Directory -Path $UqMaps -Force | Out-Null
+try {
+    . (Join-Path $LibDir 'Unattended.ps1')
+    [System.IO.File]::WriteAllText((Join-Path $UqRoot 'Configuration.json'), '{"settings":{"allowedScopes":["10.33.0."]},"devices":[]}')
+    Save-MapperUnattendedSecret -Path (Join-Path $UqRoot 'UnattendedSecrets.json') -Values @{ JunosUsername = 'uq'; JunosPassword = 'Uq-Pass-123' } -Codec $UnCodec
+    $UqWorker = Join-Path $UqRoot 'Worker.ps1'
+    Set-Content -LiteralPath $UqWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Quick, [switch]$Log, [string]$DebugLogPath)
+$Node = @{ DeviceIP = $TargetIP; ScanStatus = 'Ok'; Interfaces = @(@{ Port = 'ge-0/0/0'; Admin = 'up'; Link = 'up' }); SectionsAttempted = @('INTERFACES_TERSE'); SectionErrors = @{} }
+if ($TargetIP -eq '10.33.0.2') { $Node = @{ DeviceIP = $TargetIP; ScanStatus = 'Timeout'; ScanError = 'no answer' } }
+return @{ Node = $Node; Logs = @() }
+'@
+    function Invoke-UqRun { Start-Sleep -Milliseconds 1100; Invoke-MapperUnattendedRun -QuickCheck -ScriptDir $UqRoot -MaxConcurrent 2 -WorkerPath $UqWorker -Codec $UnCodec 3>$null 6>$null }
+    $Uq0 = Invoke-UqRun
+    Test-Case "unattended -QuickCheck with no snapshot yet: exit 2, nothing written but the run summary" {
+        $Uq0.ExitCode -eq 2 -and $null -eq $Uq0.SnapshotFile -and (Split-Path -Leaf $Uq0.SummaryPath) -match '^QuickRun_' -and
+            [System.IO.File]::ReadAllText($Uq0.SummaryPath) -match 'run a crawl first' -and @(Get-ChildItem -LiteralPath $UqMaps -Filter 'NetworkMap_*').Count -eq 0
+    }
+    [System.IO.File]::WriteAllText((Join-Path $UqMaps 'NetworkMap_2020-01-01_100000.json'), (@{ ScanTimestamp = '2026-12-15T10:00:00Z'; CrawlInfo = @{ Mode = 'full'; TotalSeconds = 9; LastFullAt = '2026-12-15T10:00:00Z' }
+        Topology = @(@{ DeviceIP = '10.33.0.1'; ScanStatus = 'Ok'; Interfaces = @(@{ Port = 'ge-0/0/0'; Admin = 'up'; Link = 'up' }) }) } | ConvertTo-Json -Depth 6 -Compress))
+    $Uq1 = Invoke-UqRun
+    # As if the next crawl ran after this quick check: the quick snapshot is between the two crawls.
+    $Uq1Moved = Join-Path $UqMaps 'NetworkMap_2020-01-01_120000_quick.json'
+    Test-Case "unattended -QuickCheck: every switch answered - exit 0, a _quick snapshot, QuickRun summary, no -SwitchIP needed" {
+        $Uq1.ExitCode -eq 0 -and (Split-Path -Leaf $Uq1.SnapshotFile) -match '_quick\.json$' -and (Test-Path -LiteralPath $Uq1.SnapshotFile) -and
+            (Split-Path -Leaf $Uq1.SummaryPath) -match '^QuickRun_' -and -not ([System.IO.File]::ReadAllText($Uq1.SummaryPath)).Contains('Uq-Pass-123') -and
+            (Test-Path -LiteralPath (Join-Path $UqMaps 'QuickCheck_Debug.log'))
+    }
+    Move-Item -LiteralPath $Uq1.SnapshotFile -Destination $Uq1Moved
+    [System.IO.File]::WriteAllText((Join-Path $UqMaps 'NetworkMap_2020-01-02_100000.json'), (@{ ScanTimestamp = '2026-12-15T12:00:00Z'; CrawlInfo = @{ Mode = 'full'; TotalSeconds = 9; LastFullAt = '2026-12-15T12:00:00Z' }
+        Topology = @(@{ DeviceIP = '10.33.0.1'; ScanStatus = 'Ok'; Interfaces = @() }, @{ DeviceIP = '10.33.0.2'; ScanStatus = 'Ok'; Interfaces = @() }) } | ConvertTo-Json -Depth 6 -Compress))
+    $Uq2 = Invoke-UqRun
+    Test-Case "unattended -QuickCheck: a switch that did not answer - exit 1; the older quick snapshot is pruned behind the newer crawl" {
+        $Uq2.ExitCode -eq 1 -and (Test-Path -LiteralPath $Uq2.SnapshotFile) -and -not (Test-Path -LiteralPath $Uq1Moved) -and
+            [System.IO.File]::ReadAllText($Uq2.SummaryPath) -match '1 of 2 switch\(es\) answered'
+    }
+} finally {
+    Remove-Item -LiteralPath $UqRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $QcDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

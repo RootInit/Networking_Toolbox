@@ -23,14 +23,16 @@ function ConvertTo-MapperScheduleArg {
 }
 
 # Returns @{ TaskName; Description; Execute; Argument; WorkingDirectory; Trigger = @{ Kind; At;
-# EveryHours }; ExecutionTimeLimitHours }. Throws on invalid input.
+# EveryHours; EveryMinutes }; ExecutionTimeLimitHours }. Throws on invalid input.
+#   -QuickCheck -EveryMinutes N   a quick check (Start-NetworkMapper.ps1 -Unattended -QuickCheck) every
+#                                 N minutes (2-60) from -DailyAt today; no -SwitchIP. Trigger Kind 'Minutes'.
 #   -DailyAt 'HH:mm'      once a day (default 02:30)
 #   -EveryHours N         every N hours (1-24), starting at -DailyAt today
 function Get-MapperScheduleTaskSpec {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptDir,
-        [Parameter(Mandatory = $true)][string]$SwitchIP,
-        [string]$TaskName = 'PS_NetworkMapper unattended crawl',
+        [string]$SwitchIP,
+        [string]$TaskName,
         [string]$DailyAt = '02:30',
         [int]$EveryHours = 0,
         [ValidateRange(1, 64)][int]$MaxConcurrent = 50,
@@ -38,9 +40,16 @@ function Get-MapperScheduleTaskSpec {
         # Every run fetches everything (Start-NetworkMapper.ps1 -FullCrawl) instead of the warm default.
         [switch]$FullCrawl,
         [string]$PowerShellPath,
-        [int]$ExecutionTimeLimitHours = 6
+        [int]$ExecutionTimeLimitHours = 6,
+        # A quick check every -EveryMinutes instead of a crawl.
+        [switch]$QuickCheck,
+        [int]$EveryMinutes = 5
     )
-    if (-not (Test-MapperScheduleSeed $SwitchIP)) { throw "-SwitchIP '$SwitchIP' is not an IPv4 address or a host name." }
+    if (-not $TaskName) { if ($QuickCheck) { $TaskName = 'PS_NetworkMapper quick check' } else { $TaskName = 'PS_NetworkMapper unattended crawl' } }
+    if ($QuickCheck) {
+        if ($FullCrawl) { throw '-QuickCheck and -FullCrawl do not go together: a quick check never crawls.' }
+        if ($EveryMinutes -lt 2 -or $EveryMinutes -gt 60) { throw '-EveryMinutes must be from 2 to 60.' }
+    } elseif (-not (Test-MapperScheduleSeed $SwitchIP)) { throw "-SwitchIP '$SwitchIP' is not an IPv4 address or a host name." }
     if ($DailyAt -notmatch '^([01]?\d|2[0-3]):([0-5]\d)$') { throw "-DailyAt '$DailyAt' must be a 24-hour time like 02:30." }
     if ($EveryHours -lt 0 -or $EveryHours -gt 24) { throw '-EveryHours must be from 1 to 24 (or 0 for once a day).' }
     if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -match '[\\/:*?"<>|]') { throw "-TaskName '$TaskName' is empty or contains a character Task Scheduler does not allow." }
@@ -54,16 +63,34 @@ function Get-MapperScheduleTaskSpec {
     $ArgList = [System.Collections.Generic.List[string]]::new()
     foreach ($A in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')) { $ArgList.Add($A) }
     $ArgList.Add((ConvertTo-MapperScheduleArg $Start))
-    $ArgList.Add('-SwitchIP'); $ArgList.Add($SwitchIP)
-    $ArgList.Add('-Unattended')
+    if ($QuickCheck) {
+        $ArgList.Add('-Unattended'); $ArgList.Add('-QuickCheck')
+    } else {
+        $ArgList.Add('-SwitchIP'); $ArgList.Add($SwitchIP)
+        $ArgList.Add('-Unattended')
+    }
     if ($MaxConcurrent -ne 50) { $ArgList.Add('-MaxConcurrent'); $ArgList.Add([string]$MaxConcurrent) }
     if ($Log) { $ArgList.Add('-Log') }
     if ($FullCrawl) { $ArgList.Add('-FullCrawl') }
 
     $Parts = $DailyAt.Split(':')
     $At = [datetime]::Today.AddHours([int]$Parts[0]).AddMinutes([int]$Parts[1])
-    $Trigger = @{ Kind = 'Daily'; At = $At; EveryHours = 0 }
-    if ($EveryHours -gt 0 -and $EveryHours -lt 24) { $Trigger = @{ Kind = 'Hourly'; At = $At; EveryHours = $EveryHours } }
+    $Trigger = @{ Kind = 'Daily'; At = $At; EveryHours = 0; EveryMinutes = 0 }
+    if ($EveryHours -gt 0 -and $EveryHours -lt 24) { $Trigger = @{ Kind = 'Hourly'; At = $At; EveryHours = $EveryHours; EveryMinutes = 0 } }
+    if ($QuickCheck) {
+        $Trigger = @{ Kind = 'Minutes'; At = $At; EveryHours = 0; EveryMinutes = $EveryMinutes }
+        # A quick check that has not finished in 15 minutes is stuck; Task Scheduler ends it.
+        return @{
+            TaskName = $TaskName
+            Description = "PS_NetworkMapper: quick check (port, alarm, virtual-chassis, STP and LLDP status of the switches in the newest snapshot) every $EveryMinutes minute(s) from $DailyAt. One SSH login per switch per run. Exit code 0 every switch answered, 1 some did not, 2 configuration error or no snapshot yet. Must run as the account that ran -SaveUnattendedSecret."
+            Execute = $PowerShellPath
+            Argument = ($ArgList -join ' ')
+            ArgumentList = $ArgList.ToArray()
+            WorkingDirectory = $ScriptDir
+            Trigger = $Trigger
+            ExecutionTimeLimitHours = 1
+        }
+    }
 
     $When = $(if ($Trigger.Kind -eq 'Daily') { "daily at $DailyAt" } else { "every $EveryHours hour(s) from $DailyAt" })
     if ($FullCrawl) { $When = "$When, full crawl" }
@@ -124,12 +151,15 @@ function Get-MapperTaskResultText {
 # The in-process schedule: "while the mapper is running" recrawls, stored in Configuration.json as
 # settings.schedule and run by the web server (lib\WebSchedule.ps1). A missing key means off.
 #   { enabled: bool, mode: 'interval'|'daily', every: int, unit: 'minutes'|'hours',
-#     dailyAt: 'HH:mm', crawlType: 'normal'|'full', startIp: 'a.b.c.d' }
+#     dailyAt: 'HH:mm', crawlType: 'normal'|'full', startIp: 'a.b.c.d',
+#     quickCheck: bool, quickEveryMinutes: int }
+# quickCheck runs a quick check (lib\QuickCheck.ps1) every quickEveryMinutes, with or without the
+# crawl schedule; it needs no start switch (it checks the switches of the newest snapshot).
 # ------------------------------------------------------------------------------------------------
-$script:MapperInProcessScheduleLimits = @{ MinutesMin = 5; MinutesMax = 1440; HoursMin = 1; HoursMax = 24 }
+$script:MapperInProcessScheduleLimits = @{ MinutesMin = 5; MinutesMax = 1440; HoursMin = 1; HoursMax = 24; QuickMin = 2; QuickMax = 60 }
 
 function Get-MapperDefaultInProcessSchedule {
-    return [ordered]@{ enabled = $false; mode = 'interval'; every = 6; unit = 'hours'; dailyAt = '02:30'; crawlType = 'normal'; startIp = '' }
+    return [ordered]@{ enabled = $false; mode = 'interval'; every = 6; unit = 'hours'; dailyAt = '02:30'; crawlType = 'normal'; startIp = ''; quickCheck = $false; quickEveryMinutes = 5 }
 }
 
 # One field of a parsed-JSON object or a hashtable: @{ Has; Value }.
@@ -228,7 +258,31 @@ function ConvertTo-MapperInProcessSchedule {
     if ($Out.enabled -and $Out.startIp -eq '') {
         return @{ Ok = $false; Schedule = $null; Error = 'Start from switch: enter the IPv4 address of the switch each scheduled crawl starts from.' }
     }
+    $F = Get-MapperScheduleField $Value 'quickCheck'
+    if ($F.Has) {
+        if ($F.Value -isnot [bool]) { return @{ Ok = $false; Schedule = $null; Error = "The quick check's on/off switch must be true or false." } }
+        $Out.quickCheck = $F.Value
+    }
+    $F = Get-MapperScheduleField $Value 'quickEveryMinutes'
+    if ($F.Has) {
+        $N = ConvertTo-MapperWholeNumber $F.Value
+        if ($null -eq $N -or $N -lt $L.QuickMin -or $N -gt $L.QuickMax) { return @{ Ok = $false; Schedule = $null; Error = "Quick check every: a whole number of minutes from $($L.QuickMin) to $($L.QuickMax)." } }
+        $Out.quickEveryMinutes = [int]$N
+    }
     return @{ Ok = $true; Schedule = $Out; Error = $null }
+}
+
+# When the next quick check is due, strictly after -After; $null when quick checks are off. With
+# -Previous it keeps its rhythm like an interval crawl.
+function Get-MapperQuickCheckNextRun {
+    param([Parameter(Mandatory = $true)]$Schedule, [Parameter(Mandatory = $true)][datetime]$After, [AllowNull()]$Previous)
+    if (-not $Schedule.quickCheck) { return $null }
+    $Step = [timespan]::FromMinutes([int]$Schedule.quickEveryMinutes)
+    if ($null -eq $Previous) { return $After.Add($Step) }
+    $Base = [datetime]$Previous
+    if ($Base -gt $After) { return $Base }
+    $Behind = [math]::Floor(($After - $Base).Ticks / $Step.Ticks) + 1
+    return $Base.AddTicks([long]($Behind * $Step.Ticks))
 }
 
 # When the schedule next fires, strictly after -After; $null when it is off. With -Previous (the time

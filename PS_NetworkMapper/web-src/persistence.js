@@ -190,7 +190,7 @@ window.saveSettingsPanel = async function() {
     var ok = await window.saveConfiguration();
     if (ok) {
         // Refresh threshold/layout-dependent UI in place; `network` is null pre-snapshot.
-        if (loadedSnapshots[activeSnapshotIndex]) window.renderCrawlAge(loadedSnapshots[activeSnapshotIndex].scanTimestamp);
+        if (loadedSnapshots[activeSnapshotIndex]) window.renderCrawlAge(loadedSnapshots[activeSnapshotIndex].scanTimestamp, loadedSnapshots[activeSnapshotIndex].crawlInfo);
         if (typeof window.renderVisibleGraph === 'function' && network) window.renderVisibleGraph();
         // The Compliance tab and Diagnostics both key their caches on these settings; repaint whichever shows.
         var complianceTab = document.getElementById('analysis-tab-compliance');

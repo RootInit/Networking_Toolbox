@@ -248,13 +248,21 @@ function Get-MapperCrSeverityRank {
 # -Previous: $null on a first run. -PreviousError: why the previous snapshot could not be read (the
 # report then says so instead of claiming a first run). -CrawlInfo: @{ Aborted; AbortReason } from the
 # crawl that wrote -Current, when known.
+# -Mode quick: -Current is a quick check merged over -Previous (lib\QuickCheck.ps1). A quick check
+# refreshes port, alarm, virtual-chassis, STP and LLDP-presence state only and carries everything else
+# over, so only what it can see is reported: ports and links down, error-disabled ports, new alarms,
+# missing virtual-chassis members, STP blocking, LLDP links gone - and a switch that stopped answering
+# the quick check. Devices added or removed, scan status, configuration, Junos version and new links
+# are left to the next crawl.
 function New-MapperChangeReport {
     param(
         $Previous,
         [Parameter(Mandatory = $true)]$Current,
         [string]$PreviousError,
-        [hashtable]$CrawlInfo
+        [hashtable]$CrawlInfo,
+        [ValidateSet('crawl', 'quick')][string]$Mode = 'crawl'
     )
+    $Quick = ($Mode -eq 'quick')
     $Old = Get-MapperCrIndex $Previous
     $New = Get-MapperCrIndex $Current
     $FirstRun = ($null -eq $Previous)
@@ -273,12 +281,30 @@ function New-MapperChangeReport {
 
     if ($CrawlInfo -and $CrawlInfo.Aborted) {
         $Why = [string]$CrawlInfo.AbortReason
-        $Problems.Add((New-MapperCrProblem 'error' 'crawl-aborted' $null $null $null ("The crawl stopped early" + $(if ($Why) { ": $Why" } else { '.' }))))
+        $What = 'The crawl'
+        if ($Quick) { $What = 'The quick check' }
+        $Problems.Add((New-MapperCrProblem 'error' 'crawl-aborted' $null $null $null ("$What stopped early" + $(if ($Why) { ": $Why" } else { '.' }))))
     }
 
     if (-not $FirstRun) {
-        # ---- devices
+        # ---- quick check: a switch that answered the last check (or was crawled) and not this one
+        if ($Quick) {
+            foreach ($Ip in $New.Order) {
+                if (-not $Old.ByIp.ContainsKey($Ip)) { continue }
+                $NowQ = [string]$New.ByIp[$Ip].QuickCheckStatus
+                $WasQ = [string]$Old.ByIp[$Ip].QuickCheckStatus
+                $Failing = ($NowQ -and $NowQ -ne 'Ok' -and $NowQ -ne 'NotChecked')
+                $WasFailing = ($WasQ -and $WasQ -ne 'Ok' -and $WasQ -ne 'NotChecked')
+                if ($Failing -and -not $WasFailing) {
+                    $Why = [string]$New.ByIp[$Ip].QuickCheckError
+                    $Problems.Add((New-MapperCrProblem 'warning' 'quick-check-failed' $New.NameByIp[$Ip] $Ip $null ("Did not answer the quick check ($NowQ)" + $(if ($Why) { ": $Why" } else { '.' }) + ' Its previous data is kept.')))
+                }
+            }
+        }
+
+        # ---- devices (a quick check never adds or removes one, and keeps every scan status)
         foreach ($Ip in $New.Order) {
+            if ($Quick) { break }
             $N = $New.ByIp[$Ip]
             $Name = $New.NameByIp[$Ip]
             if (-not $Old.ByIp.ContainsKey($Ip)) {
@@ -301,6 +327,7 @@ function New-MapperChangeReport {
             }
         }
         foreach ($Ip in $Old.Order) {
+            if ($Quick) { break }
             if ($New.ByIp.ContainsKey($Ip)) { continue }
             $Name = $Old.NameByIp[$Ip]
             $Removed.Add([ordered]@{ ip = $Ip; name = $Name; lastStatus = [string]$Old.ByIp[$Ip].ScanStatus })
@@ -386,6 +413,9 @@ function New-MapperChangeReport {
                 $StpRoots[$K].Add($Name)
             }
 
+            # Version and configuration are carried over by a quick check, never re-read.
+            if ($Quick) { continue }
+
             # Junos version
             $OV = Get-MapperCrKnown $O.JunosVersion; $NV = Get-MapperCrKnown $N.JunosVersion
             if ($OV -and $NV -and $OV -ne $NV) { $VersionChanges.Add([ordered]@{ device = $Name; ip = $Ip; before = $OV; now = $NV }) }
@@ -413,6 +443,8 @@ function New-MapperChangeReport {
         foreach ($K in @($NLinks.Keys | Sort-Object)) {
             $L = $NLinks[$K]
             if (-not $OLinks.ContainsKey($K)) {
+                # A quick check adds no neighbour (the next crawl reads a new one in full).
+                if ($Quick) { continue }
                 $LinksAdded.Add([ordered]@{ a = $L.A; aPort = $L.APort; b = $L.B; bPort = $L.BPort })
                 continue
             }
@@ -480,6 +512,7 @@ function New-MapperChangeReport {
     $Report = [ordered]@{
         format = $script:MapperChangeReportFormat
         version = 1
+        mode = $Mode
         current = (& $Describe $Current)
         previous = (& $Describe $Previous)
         firstRun = $FirstRun
@@ -548,7 +581,7 @@ function Format-MapperChangeReportMarkdown {
     }
     $Who = { param($Name, $Ip) if ($Name -and $Ip -and $Name -ne $Ip) { "$Name ($Ip)" } elseif ($Name) { "$Name" } else { "$Ip" } }
 
-    & $Line '# Network change report'
+    if ([string]$Report.mode -eq 'quick') { & $Line '# Network change report (quick check)' } else { & $Line '# Network change report' }
     & $Line ''
     if ($Report.current) { & $Line "Current:  $($Report.current.file) - scanned $($Report.current.scanTimestamp), $($Report.current.devices) device(s)" }
     if ($Report.previous) { & $Line "Previous: $($Report.previous.file) - scanned $($Report.previous.scanTimestamp), $($Report.previous.devices) device(s)" }

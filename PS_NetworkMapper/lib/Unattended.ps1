@@ -13,6 +13,11 @@
 #
 # Exit codes of an unattended run: 0 ok; 1 the crawl had problems (stopped early, a device not
 # scanned Ok, the snapshot not written); 2 configuration or credential error (nothing was crawled).
+# With -QuickCheck (lib\QuickCheck.ps1): 0 every switch checked answered; 1 some did not, the check
+# stopped early or its snapshot was not written; 2 configuration or credential error, or no finished
+# snapshot to build on yet (nothing was checked). A quick run's summary is UnattendedLogs\QuickRun_<time>.log
+# (the newest $script:MapperQuickRunLogKeep kept) and its log Network_Maps\QuickCheck_Debug.log, so
+# a check every few minutes never pushes the crawls' own Run_*.log files or Mapper_Debug.log out.
 #
 # Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&.
 
@@ -22,6 +27,9 @@
 . (Join-Path $PSScriptRoot 'FleetCrawl.ps1')
 
 $script:MapperSecretFormat = 'PSNetworkMapper-UnattendedSecrets'
+# Quick-check run summaries kept (UnattendedLogs\QuickRun_*.log): a day at one check an hour, or
+# four hours at one every five minutes.
+$script:MapperQuickRunLogKeep = 48
 # The only keys the store accepts; anything else in the file is ignored.
 $script:MapperSecretKeys = @('JunosUsername', 'JunosPassword')
 $script:MapperUnattendedExit = @{ Ok = 0; CrawlProblems = 1; ConfigError = 2 }
@@ -202,12 +210,15 @@ function Invoke-MapperUnattendedRun {
         [string]$RunLogDir,
         [string]$AgentContextFile,
         [hashtable]$Codec,
-        [int]$KeepRunLogs = 90
+        [int]$KeepRunLogs = 90,
+        [switch]$QuickCheck
     )
     $Ci = [System.Globalization.CultureInfo]::InvariantCulture
     if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir 'Configuration.json' }
     if (-not $SnapshotDir) { $SnapshotDir = Join-Path $ScriptDir 'Network_Maps' }
-    if (-not $DebugLogPath) { $DebugLogPath = Join-Path $ScriptDir 'Mapper_Debug.log' }
+    if (-not $DebugLogPath) {
+        if ($QuickCheck) { $DebugLogPath = Join-Path $SnapshotDir 'QuickCheck_Debug.log' } else { $DebugLogPath = Join-Path $ScriptDir 'Mapper_Debug.log' }
+    }
     if (-not $WorkerPath) { $WorkerPath = Join-Path $ScriptDir 'lib\Get-JunosNodeData.ps1' }
     if (-not $SecretPath) { $SecretPath = Join-Path $ScriptDir 'UnattendedSecrets.json' }
     if (-not $RunLogDir) { $RunLogDir = Join-Path $ScriptDir 'UnattendedLogs' }
@@ -224,12 +235,14 @@ function Invoke-MapperUnattendedRun {
         if (-not $Color) { $Color = 'White' }
         Write-Host $Text -ForegroundColor $Color
     }
-    & $Note "PS_NetworkMapper unattended run started $($Started.ToString('o', $Ci)) as $(Get-MapperCurrentAccount) on $([System.Environment]::MachineName); seed $SwitchIP." 'Cyan'
+    $What = "seed $SwitchIP"
+    if ($QuickCheck) { $What = 'quick check' }
+    & $Note "PS_NetworkMapper unattended run started $($Started.ToString('o', $Ci)) as $(Get-MapperCurrentAccount) on $([System.Environment]::MachineName); $What." 'Cyan'
 
     try {
         # ---- configuration and credentials (exit 2 on any problem; nothing is crawled)
-        if ([string]::IsNullOrWhiteSpace($SwitchIP)) { throw [System.ArgumentException]::new('-Unattended needs -SwitchIP <seed switch address>.') }
-        if ($SwitchIP -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$') { throw [System.ArgumentException]::new("-SwitchIP '$SwitchIP' is not an IP address or host name.") }
+        if (-not $QuickCheck -and [string]::IsNullOrWhiteSpace($SwitchIP)) { throw [System.ArgumentException]::new('-Unattended needs -SwitchIP <seed switch address>.') }
+        if (-not $QuickCheck -and $SwitchIP -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$') { throw [System.ArgumentException]::new("-SwitchIP '$SwitchIP' is not an IP address or host name.") }
 
         $Store = $null
         try { $Store = Read-MapperUnattendedSecret -Path $SecretPath -Codec $Codec }
@@ -250,62 +263,91 @@ function Invoke-MapperUnattendedRun {
         if (-not $User -or -not $Pass) { throw [System.ArgumentException]::new('No Juniper switch login is available: run .\Start-NetworkMapper.ps1 -SaveUnattendedSecret.') }
         $Scopes = Get-MapperAllowedScopesFromConfig -Parsed $Parsed
         if ($Scopes.Count -eq 0) { throw [System.ArgumentException]::new("No Allowed Scopes are set in $ConfigPath, so the crawl has no boundary. Add them in the viewer's Settings tab.") }
-        if (-not (Test-IpInAllowedScopes -IP $SwitchIP -AllowedScopes $Scopes)) { throw [System.ArgumentException]::new("-SwitchIP $SwitchIP is outside the Allowed Scopes ($($Scopes -join ', ')).") }
+        if (-not $QuickCheck -and -not (Test-IpInAllowedScopes -IP $SwitchIP -AllowedScopes $Scopes)) { throw [System.ArgumentException]::new("-SwitchIP $SwitchIP is outside the Allowed Scopes ($($Scopes -join ', ')).") }
         if (-not (Test-Path -LiteralPath $WorkerPath -PathType Leaf)) { throw [System.ArgumentException]::new("$WorkerPath is missing. Copy the complete lib folder next to Start-NetworkMapper.ps1.") }
         if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
 
-        # The previous snapshot, found before the crawl writes its own first file.
-        $PrevFile = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir) | Select-Object -First 1
-
-        # ---- the crawl (problems from here on are exit 1)
-        $Out.ExitCode = $script:MapperUnattendedExit.CrawlProblems
-        $CrawlStarted = $true
-        $Progress = @{}
-        $CrawlArgs = @{
-            StartIP = $SwitchIP; AllowedScopes = $Scopes; MaxConcurrent = $MaxConcurrent; WorkerPath = $WorkerPath
-            Username = $User; Password = $Pass; SnapshotDir = $SnapshotDir; ProgressTable = $Progress
-            DebugLogPath = $DebugLogPath; Log = [bool]$Log; ColdStart = [bool]$ColdStart; FullCrawl = [bool]$FullCrawl
-            ViewerHint = 'Unattended run: no viewer. The change report and the run summary are written next to the snapshot and in UnattendedLogs.'
-        }
-        if ($AgentContextFile) { $CrawlArgs.AgentContextPath = $AgentContextFile; if ($Parsed.devices) { $CrawlArgs.AgentContextLocations = @($Parsed.devices) } }
-        & $Note "Crawling from $SwitchIP (Allowed Scopes: $($Scopes -join ', '))..." 'Cyan'
-        $Result = $null
-        try { $Result = Invoke-FleetCrawl @CrawlArgs }
-        catch { & $Note "The crawl failed: $($_.Exception.Message)" 'Red' }
-        foreach ($S in @($Progress.Summary)) { if ($S -and $S.Text) { $Lines.Add("  $($S.Text)") } }
-
-        $CrawlOk = $false
-        $Topology = @()
-        if ($null -ne $Result) {
-            $Out.SnapshotFile = [string]$Result.OutputFile
-            $Topology = @($Result.Topology | Where-Object { $null -ne $_ })
-            $NotOk = @($Topology | Where-Object { [string]$_.ScanStatus -ne 'Ok' }).Count
-            $Written = (Test-Path -LiteralPath $Result.OutputFile -PathType Leaf)
-            $CrawlOk = (-not $Result.Aborted) -and $NotOk -eq 0 -and $Written -and $Topology.Count -gt 0
-            & $Note "Crawl finished: $($Topology.Count) device(s), $NotOk not scanned Ok$(if ($Result.Aborted) { ", STOPPED EARLY: $($Result.AbortReason)" })$(if (-not $Written) { ', snapshot NOT written' })." $(if ($CrawlOk) { 'Green' } else { 'Yellow' })
-        }
-
-        # ---- change report (never fails the run beyond what the crawl already decided)
-        if ($null -ne $Result -and $Topology.Count -gt 0) {
+        if ($QuickCheck) {
+            $Out.ExitCode = $script:MapperUnattendedExit.CrawlProblems
+            $CrawlStarted = $true
+            $Progress = @{}
+            & $Note "Quick check of the switches in the newest snapshot (Allowed Scopes: $($Scopes -join ', '))..." 'Cyan'
+            $Result = $null
             try {
-                $Prev = $null; $PrevErr = $null
-                if ($PrevFile) {
-                    try {
-                        $Prev = Read-AgentSnapshotFile -Path $PrevFile.FullName
-                    } catch { $PrevErr = "$(Split-Path -Leaf $PrevFile.FullName): $($_.Exception.Message)" }
-                }
-                $Current = @{ Topology = $Topology; ScanTimestamp = [string]$Result.ScanTimestampIso; Path = [string]$Result.OutputFile }
-                $Report = New-MapperChangeReport -Previous $Prev -Current $Current -PreviousError $PrevErr -CrawlInfo @{ Aborted = [bool]$Result.Aborted; AbortReason = [string]$Result.AbortReason }
-                $Out.Report = $Report
-                $Out.ReportFiles = Write-MapperChangeReportFiles -Report $Report -Directory $SnapshotDir -Stamp (Get-MapperSnapshotStamp -Path $Result.OutputFile)
-                & $Note "Change report: $($Report.headline)" $(if ($Report.hasProblems) { 'Yellow' } else { 'White' })
-                & $Note "  $($Out.ReportFiles.Markdown)"
-
-            } catch {
-                & $Note "The change report could not be written: $($_.Exception.Message)" 'Red'
+                $Result = Invoke-FleetQuickCheck -AllowedScopes $Scopes -MaxConcurrent $MaxConcurrent -WorkerPath $WorkerPath -Username $User -Password $Pass `
+                    -SnapshotDir $SnapshotDir -ProgressTable $Progress -DebugLogPath $DebugLogPath -Log:$Log
+            } catch { & $Note "The quick check failed: $($_.Exception.Message)" 'Red' }
+            foreach ($S in @($Progress.Summary)) { if ($S -and $S.Text) { $Lines.Add("  $($S.Text)") } }
+            $Ok = $false
+            if ($null -ne $Result) {
+                # Nothing to build on (no finished snapshot yet) or a worker without -Quick: nothing was
+                # checked, which is a setup problem (exit 2), not a switch problem.
+                if ($Result.Error -and -not $Result.BaseSnapshot) { $CrawlStarted = $false; throw [System.ArgumentException]::new("Nothing was quick-checked: $($Result.Error).") }
+                $Out.SnapshotFile = [string]$Result.OutputFile
+                $Out.Report = $Result.Report
+                $Out.ReportFiles = $Result.ReportFiles
+                $I = $Result.CrawlInfo
+                $Written = ($Result.OutputFile -and (Test-Path -LiteralPath $Result.OutputFile -PathType Leaf))
+                $Ok = $Written -and -not $Result.Aborted -and [int]$I.Failed -eq 0
+                & $Note "Quick check finished: $($I.Answered) of $($I.Checked) switch(es) answered$(if ($Result.Aborted) { ", STOPPED EARLY: $($Result.AbortReason)" })$(if (-not $Written) { ', snapshot NOT written' })." $(if ($Ok) { 'Green' } else { 'Yellow' })
+                if ($Result.Report) { & $Note "Changes: $($Result.Report.headline)" $(if ($Result.Report.hasProblems) { 'Yellow' } else { 'White' }) }
+                if ($Result.ReportFiles) { & $Note "  $($Result.ReportFiles.Markdown)" }
             }
+            if ($Ok) { $Out.ExitCode = $script:MapperUnattendedExit.Ok } else { $Out.ExitCode = $script:MapperUnattendedExit.CrawlProblems }
+        } else {
+            # The previous snapshot, found before the crawl writes its own first file.
+            $PrevFile = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir) | Select-Object -First 1
+
+            # ---- the crawl (problems from here on are exit 1)
+            $Out.ExitCode = $script:MapperUnattendedExit.CrawlProblems
+            $CrawlStarted = $true
+            $Progress = @{}
+            $CrawlArgs = @{
+                StartIP = $SwitchIP; AllowedScopes = $Scopes; MaxConcurrent = $MaxConcurrent; WorkerPath = $WorkerPath
+                Username = $User; Password = $Pass; SnapshotDir = $SnapshotDir; ProgressTable = $Progress
+                DebugLogPath = $DebugLogPath; Log = [bool]$Log; ColdStart = [bool]$ColdStart; FullCrawl = [bool]$FullCrawl
+                ViewerHint = 'Unattended run: no viewer. The change report and the run summary are written next to the snapshot and in UnattendedLogs.'
+            }
+            if ($AgentContextFile) { $CrawlArgs.AgentContextPath = $AgentContextFile; if ($Parsed.devices) { $CrawlArgs.AgentContextLocations = @($Parsed.devices) } }
+            & $Note "Crawling from $SwitchIP (Allowed Scopes: $($Scopes -join ', '))..." 'Cyan'
+            $Result = $null
+            try { $Result = Invoke-FleetCrawl @CrawlArgs }
+            catch { & $Note "The crawl failed: $($_.Exception.Message)" 'Red' }
+            foreach ($S in @($Progress.Summary)) { if ($S -and $S.Text) { $Lines.Add("  $($S.Text)") } }
+
+            $CrawlOk = $false
+            $Topology = @()
+            if ($null -ne $Result) {
+                $Out.SnapshotFile = [string]$Result.OutputFile
+                $Topology = @($Result.Topology | Where-Object { $null -ne $_ })
+                $NotOk = @($Topology | Where-Object { [string]$_.ScanStatus -ne 'Ok' }).Count
+                $Written = (Test-Path -LiteralPath $Result.OutputFile -PathType Leaf)
+                $CrawlOk = (-not $Result.Aborted) -and $NotOk -eq 0 -and $Written -and $Topology.Count -gt 0
+                & $Note "Crawl finished: $($Topology.Count) device(s), $NotOk not scanned Ok$(if ($Result.Aborted) { ", STOPPED EARLY: $($Result.AbortReason)" })$(if (-not $Written) { ', snapshot NOT written' })." $(if ($CrawlOk) { 'Green' } else { 'Yellow' })
+            }
+
+            # ---- change report (never fails the run beyond what the crawl already decided)
+            if ($null -ne $Result -and $Topology.Count -gt 0) {
+                try {
+                    $Prev = $null; $PrevErr = $null
+                    if ($PrevFile) {
+                        try {
+                            $Prev = Read-AgentSnapshotFile -Path $PrevFile.FullName
+                        } catch { $PrevErr = "$(Split-Path -Leaf $PrevFile.FullName): $($_.Exception.Message)" }
+                    }
+                    $Current = @{ Topology = $Topology; ScanTimestamp = [string]$Result.ScanTimestampIso; Path = [string]$Result.OutputFile }
+                    $Report = New-MapperChangeReport -Previous $Prev -Current $Current -PreviousError $PrevErr -CrawlInfo @{ Aborted = [bool]$Result.Aborted; AbortReason = [string]$Result.AbortReason }
+                    $Out.Report = $Report
+                    $Out.ReportFiles = Write-MapperChangeReportFiles -Report $Report -Directory $SnapshotDir -Stamp (Get-MapperSnapshotStamp -Path $Result.OutputFile)
+                    & $Note "Change report: $($Report.headline)" $(if ($Report.hasProblems) { 'Yellow' } else { 'White' })
+                    & $Note "  $($Out.ReportFiles.Markdown)"
+
+                } catch {
+                    & $Note "The change report could not be written: $($_.Exception.Message)" 'Red'
+                }
+            }
+            if ($CrawlOk) { $Out.ExitCode = $script:MapperUnattendedExit.Ok } else { $Out.ExitCode = $script:MapperUnattendedExit.CrawlProblems }
         }
-        if ($CrawlOk) { $Out.ExitCode = $script:MapperUnattendedExit.Ok } else { $Out.ExitCode = $script:MapperUnattendedExit.CrawlProblems }
     } catch {
         $Code = $script:MapperUnattendedExit.ConfigError
         if ($CrawlStarted) { $Code = $script:MapperUnattendedExit.CrawlProblems }
@@ -314,6 +356,7 @@ function Invoke-MapperUnattendedRun {
     }
 
     $Meaning = switch ($Out.ExitCode) { 0 { 'ok' } 1 { 'crawl problems - see above' } default { 'configuration or credential error - nothing was crawled' } }
+    if ($QuickCheck) { $Meaning = switch ($Out.ExitCode) { 0 { 'ok' } 1 { 'some switches did not answer, or the snapshot was not written - see above' } default { 'configuration or credential error, or no snapshot yet - nothing was checked' } } }
     & $Note "Finished in $([int]((Get-Date) - $Started).TotalSeconds)s, exit code $($Out.ExitCode) ($Meaning)." $(if ($Out.ExitCode -eq 0) { 'Green' } else { 'Yellow' })
 
     # ---- the per-run summary file and the debug log (secrets scrubbed from both)
@@ -322,11 +365,13 @@ function Invoke-MapperUnattendedRun {
         if (-not (Test-Path -LiteralPath $RunLogDir)) { New-Item -ItemType Directory -Path $RunLogDir -Force | Out-Null }
         # Names are per second; a second run within the same second (a retry, a manual run next to the
         # task) must not overwrite the first one's summary.
-        $Out.SummaryPath = Join-Path $RunLogDir "Run_$Stamp.log"
+        $Prefix = 'Run'; $Keep = $KeepRunLogs
+        if ($QuickCheck) { $Prefix = 'QuickRun'; $Keep = $script:MapperQuickRunLogKeep }
+        $Out.SummaryPath = Join-Path $RunLogDir "$($Prefix)_$Stamp.log"
         $Suffix = 1
-        while (Test-Path -LiteralPath $Out.SummaryPath) { $Suffix++; $Out.SummaryPath = Join-Path $RunLogDir "Run_${Stamp}_$Suffix.log" }
+        while (Test-Path -LiteralPath $Out.SummaryPath) { $Suffix++; $Out.SummaryPath = Join-Path $RunLogDir "$($Prefix)_${Stamp}_$Suffix.log" }
         [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Out.SummaryPath), (($Scrubbed -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
-        $Old = @(Get-ChildItem -LiteralPath $RunLogDir -File -Filter 'Run_*.log' | Sort-Object -Property Name -Descending | Select-Object -Skip $KeepRunLogs)
+        $Old = @(Get-ChildItem -LiteralPath $RunLogDir -File -Filter "$($Prefix)_*.log" | Sort-Object -Property Name -Descending | Select-Object -Skip $Keep)
         foreach ($F in $Old) { Remove-Item -LiteralPath $F.FullName -Force -ErrorAction SilentlyContinue }
     } catch { Write-Warning "Could not write the run summary in ${RunLogDir}: $_" }
     if ($DebugLogPath) {

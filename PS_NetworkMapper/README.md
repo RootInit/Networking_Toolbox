@@ -126,6 +126,7 @@ Requirements: Windows PowerShell 5.1 or PowerShell 7+, and OpenSSH's
 | `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Without it the console asks for one at startup (blank = launch link only). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 | `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
+| `-QuickCheck` | off | With `-Unattended` (no `-SwitchIP` needed): a [quick check](#quick-checks-between-crawls) instead of a crawl - status only, one SSH login per switch already in the newest snapshot. |
 | `-SaveUnattendedSecret` | off | Prompt once and store the secrets `-Unattended` needs, protected with Windows DPAPI for the current account, then exit. Windows only. |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
@@ -491,6 +492,12 @@ and the type of crawl: **Normal** (the usual warm crawl, with the automatic full
   finishes, the same way it does after a manual scan.
 - It only runs while `Start-NetworkMapper.ps1` keeps running. To crawl with the mapper closed, use a
   Windows scheduled task.
+- *Quick check between crawls* (off by default) runs a [quick check](#quick-checks-between-crawls)
+  every N minutes (2-60, default 5), stored as `quickCheck` and `quickEveryMinutes` in
+  `settings.schedule`. It never overlaps a crawl, a rescan or another quick check: a turn that finds
+  one running is skipped and logged as `SCHEDULE QUICK SKIPPED`, and when a scheduled crawl is due at
+  the same time the crawl goes first. The panel shows the next quick check and the last one's time,
+  result, duration and number of switches; an open viewer loads each quick check when it finishes.
 
 **Windows scheduled tasks** (Windows only; elsewhere the panel says they are unavailable). The panel
 lists the mapper's own tasks (names starting `PS_NetworkMapper `) with their state, next run, last run
@@ -808,6 +815,48 @@ Web-triggered and `-Unattended` crawls follow the same rules. The snapshot's `Cr
 mode, total time and the five slowest switches, which the end-of-crawl summary also prints. Every
 switch records per-section timings (`SectionSeconds`). `-MaxConcurrent` now defaults to 50.
 
+### Quick checks between crawls
+
+A crawl takes minutes; a quick check takes seconds and keeps the viewer's *status* current between
+crawls without SNMP or syslog. It checks only the switches the newest snapshot scanned `Ok` (inside
+the Allowed Scopes; no discovery), `-MaxConcurrent` at a time, with one SSH session per switch and five
+commands: `show interfaces terse`, `show chassis alarms`, `show virtual-chassis`,
+`show spanning-tree interface` and `show lldp neighbors`. Expect 20-40 seconds for 350 switches at the
+default 50 at a time (each switch answers in 3-5 s); one switch is given up on after 40 s.
+
+- **It updates, it does not replace.** The result, `NetworkMap_<time>_quick.json`, is the newest
+  snapshot with each answering switch's port up/down and admin state, err-disabled ports, chassis
+  alarms, virtual-chassis member presence, STP port state and role, and which LLDP neighbours are
+  still there laid over it. Everything else (configuration, version, clients, MAC/ARP, counters,
+  `ScanStatus`) is carried over. A switch that does not answer keeps its previous data; its
+  `QuickCheckStatus` says why, and every checked switch gets `QuickCheckedAt`.
+- **The viewer says so.** The header reads *Status updated 12:05 (quick check) - full details from
+  11:30*, and the snapshot list marks it *(quick check)*.
+- **It is not a crawl.** `CrawlInfo.Mode` is `quick`, with `BaseSnapshot` (the snapshot it started
+  from) and the base's `LastFullAt`, so a quick check never counts toward the daily full crawl. The next
+  warm crawl starts from it like from any snapshot (the configuration and commit record it reuses are
+  carried over together, so nothing is skipped by mistake).
+- **Changes:** links that went down, ports that became err-disabled, new alarms, missing VC members and
+  newly blocking STP ports are written to `ChangeReport_<time>_quick.md` / `.json`, only when there is
+  something to report. Configuration, version and "device removed" are left to the crawls.
+- **Retention:** quick snapshots older than the newest crawl are deleted, and of the newer ones only
+  the newest 3 stay, so the viewer's snapshot list is not flooded (it also keeps at most 3 loaded).
+  The newest 100 quick change reports are kept, and the newest 48 `UnattendedLogs\QuickRun_<time>.log`
+  summaries. The quick checks' own log is `Network_Maps\QuickCheck_Debug.log` (in the Logs panel).
+- **Running it:** *Settings > Scheduled crawls* while the mapper runs, or with the mapper closed:
+
+  ```powershell
+  .\Start-NetworkMapper.ps1 -Unattended -QuickCheck              # one check; exit 0 / 1 / 2
+  .\Register-MapperSchedule.ps1 -QuickCheck -EveryMinutes 5      # a scheduled task every 5 minutes
+  ```
+
+  Exit code 0 means every switch answered, 1 that some did not (or no snapshot could be written), 2
+  that there is no finished snapshot to start from or no login / Allowed Scopes.
+
+**AAA login volume.** Every quick check is one SSH login per switch. Every 5 minutes on 300 switches
+is 86,400 logins a day in the RADIUS/TACACS+ accounting and the switches' own logs. Choose the
+interval with that in mind, or tell whoever runs the AAA servers first.
+
 ### At runtime
 
 ```mermaid
@@ -1000,6 +1049,8 @@ plan — is the entire reason this exists.
   commands (keys are read in `lib/WebServer.ps1`'s accept loop).
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
   commands (`-EnableChanges`) and the prompt-driven SSH session they use.
+- `lib/QuickCheck.ps1` — the [quick check](#quick-checks-between-crawls): merges a light status
+  refresh into the newest snapshot (`Invoke-FleetQuickCheck`), and its retention.
 - `lib/PoeHints.ps1` — per-device PoE hints read from the previous snapshot, so `show poe interface`
   is not sent to a switch whose model has no PoE hardware (the model table is
   `Get-JunosPoeCapability` in `lib/JunosParsers.ps1`).
@@ -1022,7 +1073,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (215 tests)
+node --test test/*.test.mjs                                   # the JS test suite (740 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that

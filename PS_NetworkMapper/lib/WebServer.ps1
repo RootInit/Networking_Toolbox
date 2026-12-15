@@ -983,20 +983,9 @@ function Start-MapperScanNetwork {
         return @{ Status = 400; Body = @{ error = "$StartIP is outside the Allowed Scopes ($($AllowedScopes -join ', ')). Check the address, or add its prefix under Allowed Scopes in the Settings tab." } }
     }
 
-    # Reap before validating: this clears the slot the previous scan's result is polled from. Reaping
-    # is also required before the 409, or a scan the browser never polled 409s every future click.
-    # The reap collects the outcome first, so a scheduled run's result is never lost to it.
-    if ($script:PendingScanNetwork -and $script:PendingScanNetwork.Handle.IsCompleted) {
-        $Finished = $script:PendingScanNetwork
-        if (-not $Finished.Collected) {
-            Complete-MapperScanNetworkJob -Job $Finished
-            Write-MapperDebugLog "SCAN-NETWORK ORPHAN [$($Finished.StartIP)] Job completed after client abandoned poll (outcome kept for the schedule status only)"
-        }
-        $script:PendingScanNetwork = $null
-    }
-
+    Clear-MapperFinishedScanNetworkJob
     if ($script:PendingScanNetwork) {
-        return @{ Status = 409; Body = @{ error = "A network scan from $($script:PendingScanNetwork.StartIP) is already running. Wait for it to finish (progress shows here and in the server window)."; ip = $script:PendingScanNetwork.StartIP } }
+        return @{ Status = 409; Body = @{ error = "$(Get-MapperScanJobText -Job $script:PendingScanNetwork) is already running. Wait for it to finish (progress shows here and in the server window)."; ip = $script:PendingScanNetwork.StartIP } }
     }
 
     # Without this, Invoke-FleetCrawl's Write-DebugLogLocal is a no-op for web-triggered scans.
@@ -1032,9 +1021,82 @@ function Start-MapperScanNetwork {
         $Runspace.Dispose()
         throw
     }
-    $script:PendingScanNetwork = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle; StartIP = $StartIP; StartTime = (Get-Date); ProgressTable = $ProgressTable; Collected = $false; Outcome = $null; CrawlInfo = $null; Trigger = $Trigger; FullCrawl = [bool]$FullCrawl }
+    $script:PendingScanNetwork = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle; StartIP = $StartIP; StartTime = (Get-Date); ProgressTable = $ProgressTable; Collected = $false; Outcome = $null; CrawlInfo = $null; Trigger = $Trigger; FullCrawl = [bool]$FullCrawl; Kind = 'crawl' }
     Write-MapperDebugLog "SCAN-NETWORK START [$StartIP] trigger=$Trigger full=$([bool]$FullCrawl)"
     return @{ Status = 202; Body = @{ status = "started"; startIp = $StartIP } }
+}
+
+# Reaps a finished crawl or quick-check job from the one slot they share. Required before starting
+# another, or a scan the browser never polled 409s every future click; the reap collects the outcome
+# first, so a scheduled run's result is never lost to it.
+function Clear-MapperFinishedScanNetworkJob {
+    if ($script:PendingScanNetwork -and $script:PendingScanNetwork.Handle.IsCompleted) {
+        $Finished = $script:PendingScanNetwork
+        if (-not $Finished.Collected) {
+            Complete-MapperScanNetworkJob -Job $Finished
+            Write-MapperDebugLog "SCAN-NETWORK ORPHAN [$($Finished.StartIP)] Job completed after client abandoned poll (outcome kept for the schedule status only)"
+        }
+        $script:PendingScanNetwork = $null
+    }
+}
+
+# "A network scan from 10.1.1.5" / "A quick check", for 409s and skip messages.
+function Get-MapperScanJobText {
+    param($Job)
+    if ($Job.Kind -eq 'quick') { return 'A quick check' }
+    return "A network scan from $($Job.StartIP)"
+}
+
+# Starts a quick check (lib\QuickCheck.ps1) in a background runspace, in the same slot as a crawl, so
+# a crawl and a quick check never overlap and the viewer follows it through /api/scan-network/status
+# exactly like a crawl. Returns @{ Status; Body } - 202 started, 400 refused (no login, no scopes),
+# 409 a crawl or quick check is already running.
+function Start-MapperQuickCheck {
+    param([string]$WorkerPath, [string]$JunosUsername, [string]$JunosPassword, [string]$MaxConcurrent,
+          [string[]]$AllowedScopes, [string]$SnapshotDir, [string]$Trigger = 'schedule')
+    if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
+        return @{ Status = 400; Body = @{ error = "No switch login is saved yet. Enter the Juniper username and password in the Settings tab, save, then try again." } }
+    }
+    if ($AllowedScopes.Count -eq 0) {
+        return @{ Status = 400; Body = @{ error = "No crawl scope configured: nothing may be contacted until 'Allowed Scopes' is set in the Settings tab." } }
+    }
+    Clear-MapperFinishedScanNetworkJob
+    if ($script:PendingScanNetwork) {
+        return @{ Status = 409; Body = @{ error = "$(Get-MapperScanJobText -Job $script:PendingScanNetwork) is already running."; ip = $script:PendingScanNetwork.StartIP } }
+    }
+    $ProgressTable = [hashtable]::Synchronized(@{ Visited = 0; QueueDepth = 0; ActiveJobs = 0; Done = $false })
+    $PS = [powershell]::Create().AddCommand('Invoke-FleetQuickCheck').
+        AddParameter('AllowedScopes', $AllowedScopes).
+        AddParameter('MaxConcurrent', [int]$MaxConcurrent).
+        AddParameter('WorkerPath', $WorkerPath).
+        AddParameter('Username', $JunosUsername).
+        AddParameter('Password', $JunosPassword).
+        AddParameter('SnapshotDir', $SnapshotDir).
+        AddParameter('ProgressTable', $ProgressTable).
+        AddParameter('DebugLogPath', (Join-Path $SnapshotDir 'QuickCheck_Debug.log'))
+    $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $InitialState.StartupScripts.Add((Join-Path $PSScriptRoot 'FleetCrawl.ps1')) | Out-Null
+    $Runspace = [runspacefactory]::CreateRunspace($InitialState)
+    try {
+        $Runspace.Open()
+        $PS.Runspace = $Runspace
+        $Handle = $PS.BeginInvoke()
+    } catch {
+        $PS.Dispose()
+        $Runspace.Dispose()
+        throw
+    }
+    $script:PendingScanNetwork = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle; StartIP = 'quick check'; StartTime = (Get-Date); ProgressTable = $ProgressTable; Collected = $false; Outcome = $null; CrawlInfo = $null; Trigger = $Trigger; FullCrawl = $false; Kind = 'quick' }
+    Write-MapperDebugLog "QUICK-CHECK START trigger=$Trigger"
+    return @{ Status = 202; Body = @{ status = 'started'; quick = $true } }
+}
+
+# One console line per finished quick check (the accept loop): at one every few minutes, the full
+# end-of-crawl box would bury the console.
+function Write-MapperQuickCheckDoneLine {
+    param([object[]]$Lines)
+    $First = @($Lines | Where-Object { $null -ne $_ -and $null -ne $_.Text -and $_.Text -notmatch '^=+$' } | Select-Object -First 1)
+    if ($First.Count -gt 0) { Write-Host "`r[Quick check $((Get-Date).ToString('HH:mm'))] $($First[0].Text)" -ForegroundColor $First[0].Color }
 }
 
 # Collects a finished crawl job once: its outcome (what /api/scan-network/status reports) and its
@@ -1059,7 +1121,28 @@ function Complete-MapperScanNetworkJob {
         # Index explicitly: a 1-item collection unwraps to a bare object, breaking the array shape.
         $Payload = if ($Result -and $Result.Count -gt 0) { $Result[0] } else { $null }
 
-        if (-not $Payload -or -not $Payload.Topology) {
+        if ($Job.Kind -eq 'quick') {
+            # A quick check: its own outcome shape (what the viewer and the schedule status show).
+            if (-not $Payload) {
+                $Job.Outcome = @{ status = 'complete'; ok = $false; quick = $true; mode = 'quick'; reason = 'the quick check returned nothing. Details are in Network_Maps\QuickCheck_Debug.log.' }
+            } elseif (-not $Payload.OutputFile) {
+                $Why = [string]$Payload.Error
+                if (-not $Why) { $Why = 'no snapshot was written' }
+                $Job.Outcome = @{ status = 'complete'; ok = $false; quick = $true; mode = 'quick'; reason = $Why }
+            } else {
+                $I = $Payload.CrawlInfo
+                $Job.CrawlInfo = $I
+                $Job.Outcome = @{
+                    status = 'complete'; ok = $true; quick = $true; mode = 'quick'
+                    scanTimestamp = $Payload.ScanTimestampIso; outputFile = (Split-Path $Payload.OutputFile -Leaf)
+                    visitedCount = $Payload.VisitedCount; durationSeconds = $I.TotalSeconds
+                    checkedCount = $I.Checked; answeredCount = $I.Answered; failedCount = $I.Failed
+                    baseSnapshot = $I.BaseSnapshot; detailsFrom = $I.DetailsFrom
+                }
+                if ($Payload.Report) { $Job.Outcome.changes = [string]$Payload.Report.headline; $Job.Outcome.hasProblems = [bool]$Payload.Report.hasProblems }
+                if ($Payload.Aborted) { $Job.Outcome.aborted = $true; $Job.Outcome.abortReason = $Payload.AbortReason }
+            }
+        } elseif (-not $Payload -or -not $Payload.Topology) {
             $Job.Outcome = @{ status = "complete"; ok = $false; reason = "the crawl returned no data. Details are in Network_Maps\ScanNetwork_Debug.log." }
         } else {
             # Deliberately NOT carrying $Payload.Topology: it is already on disk where
@@ -1109,7 +1192,7 @@ function Invoke-ScanNetworkStatusAction {
         status = "running"; startIp = $Job.StartIP
         elapsedSeconds = [math]::Round(((Get-Date) - $Job.StartTime).TotalSeconds)
         visited = $Job.ProgressTable.Visited; queueDepth = $Job.ProgressTable.QueueDepth; activeJobs = $Job.ProgressTable.ActiveJobs
-        scheduled = ($Job.Trigger -eq 'schedule')
+        scheduled = ($Job.Trigger -eq 'schedule'); quick = ($Job.Kind -eq 'quick')
     }
 }
 
@@ -1532,6 +1615,7 @@ function Update-MapperConsoleLine {
 # when nothing runs.
 function Get-MapperCrawlBusy {
     if ($script:PendingScanNetwork -and -not $script:PendingScanNetwork.Collected -and -not $script:PendingScanNetwork.Handle.IsCompleted) {
+        if ($script:PendingScanNetwork.Kind -eq 'quick') { return 'A quick check is running' }
         return "A network scan (crawl from $($script:PendingScanNetwork.StartIP)) is running"
     }
     if ($script:PendingScan -and -not $script:PendingScan.Collected -and -not $script:PendingScan.Handle.IsCompleted) {
@@ -1932,6 +2016,9 @@ function Start-MapperWebServer {
     if ($script:MapperScheduleState.NextRunAt) {
         Write-Host "Scheduled crawls are on ($(Get-MapperScheduleText $script:MapperScheduleState.Schedule)); the next one starts at $($script:MapperScheduleState.NextRunAt.ToString('yyyy-MM-dd HH:mm')) while this window stays open." -ForegroundColor Cyan
     }
+    if ($script:MapperScheduleState.QuickNextRunAt) {
+        Write-Host "Quick checks are on (every $($script:MapperScheduleState.Schedule.quickEveryMinutes) min, one SSH login per switch each time); the first one starts at $($script:MapperScheduleState.QuickNextRunAt.ToString('HH:mm'))." -ForegroundColor Cyan
+    }
     # Shorter slices while the prompt is on, so typed keys echo promptly.
     $PollMs = $(if ($ConsoleState.Enabled) { 100 } else { 250 })
 
@@ -1955,7 +2042,9 @@ function Start-MapperWebServer {
                                 # The crawl runs hostless, so its summary (FleetCrawl.ps1's
                                 # Get-FleetCrawlSummary) is replayed here.
                                 $DoneLines = @($Progress.Summary)
-                                if ($DoneLines.Count -gt 0) {
+                                if ($script:PendingScanNetwork.Kind -eq 'quick') {
+                                    Write-MapperQuickCheckDoneLine $DoneLines
+                                } elseif ($DoneLines.Count -gt 0) {
                                     Write-Host "`r[Scan] Finished.                                                  "
                                     foreach ($DoneLine in $DoneLines) { if ($null -ne $DoneLine.Text) { Write-Host $DoneLine.Text -ForegroundColor $DoneLine.Color } }
                                 } else {
@@ -1966,7 +2055,7 @@ function Start-MapperWebServer {
                         } else {
                             $Snapshot = "$($Progress.Visited)|$($Progress.QueueDepth)|$($Progress.ActiveJobs)"
                             # Not while a console line is half typed: the \r redraw would overwrite it.
-                            if ($Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
+                            if ($script:PendingScanNetwork.Kind -ne 'quick' -and $Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
                                 Write-Host "`r[Scan] $($Progress.ActiveJobs) in progress, $($Progress.QueueDepth) waiting, $($Progress.Visited) visited    " -NoNewline -ForegroundColor Cyan
                                 $script:ScanProgressSnapshot = $Snapshot
                             }

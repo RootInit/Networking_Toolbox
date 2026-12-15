@@ -32,6 +32,11 @@ param (
     # otherwise Configuration is reused (ConfigSource = 'previous'). Optional: no record, always fetched.
     [hashtable]$PreviousConfig,
 
+    # The quick check (lib\QuickCheck.ps1): the short status batch of Get-JunosBatchPlan -Quick in one
+    # session, capped at 40 s rather than 120 s. No early LLDP, no configuration
+    # decision, no PoE. The node it returns is only ever merged into the previous snapshot, never saved.
+    [switch]$Quick,
+
     # Tests only: a fake ssh behind an interpreter, as Open-JunosCliSession takes. Production leaves
     # both unset and ssh.exe is found on PATH.
     [string]$SshExe,
@@ -267,11 +272,11 @@ function Invoke-InteractiveBatch {
                     $Phase2Written = $true
                 }
             }
-            if ($Now -gt 120) {
+            if ($Now -gt $BatchTimeoutSeconds) {
                 # Targets ssh.exe itself. Kill() races HasExited and throws if it exited in between.
                 try { $Process.Kill() } catch {}
                 $TimedOut = $true
-                Write-LogMsg "TIMEOUT: the command batch was still running after 120 s, so the SSH session was stopped. Output received up to that point is kept."
+                Write-LogMsg "TIMEOUT: the command batch was still running after $BatchTimeoutSeconds s, so the SSH session was stopped. Output received up to that point is kept."
                 break
             }
         }
@@ -320,7 +325,16 @@ $SkipPoe = ($null -ne $PoeHint) -and ($PoeHint.Skip -eq $true)
 # With a previous commit record and configuration, Phase 2 waits for "show system commit" to answer.
 $DecideConfig = ($null -ne $PreviousConfig) -and ($null -ne $PreviousConfig.Commit) -and
     -not [string]::IsNullOrWhiteSpace([string]$PreviousConfig.Configuration) -and ([string]$PreviousConfig.Configuration -ne 'Unknown')
-$Plan = Get-JunosBatchPlan -SkipPoe:$SkipPoe
+$Plan = Get-JunosBatchPlan -SkipPoe:$SkipPoe -Quick:$Quick
+# The session cap. INVARIANT (Run-Tests.ps1): below the orchestrators' abandon deadlines - 145 s for a
+# crawl, $script:QuickCheckAbandonSeconds for a quick check.
+$BatchTimeoutSeconds = 120
+if ($Quick) {
+    $BatchTimeoutSeconds = 40
+    $DecideConfig = $false
+    # Nothing to hand over early: the quick check follows no neighbour.
+    $Stream.LldpPublished = $true
+}
 $KeyOrder = [System.Collections.Generic.List[string]]::new()
 foreach ($Cmd in @($Plan.Phase1) + @($Plan.Phase2)) {
     $K = if ($Cmd -eq 'quit') { 'QUIT' } else { Get-JunosSectionKeyForCommand -Command $Cmd }
@@ -378,7 +392,7 @@ try {
             'NoRoute'    { 'No route: this computer has no network path to the address.' }
             'Timeout'    { 'Connection timed out: no answer to SSH on port 22.' }
             default {
-                if ($Result.TimedOut) { 'No output: the SSH session sat silent until the 120 s limit and was stopped.' }
+                if ($Result.TimedOut) { "No output: the SSH session sat silent until the $BatchTimeoutSeconds s limit and was stopped." }
                 elseif ($SshSaid -like 'nothing*') {
                     $HowEnded = if ("$($Result.ExitCode)" -eq '0') { 'ssh ended without an error' } else { "ssh exited (code $($Result.ExitCode)) without saying why" }
                     "No output: $HowEnded but the switch sent nothing back - usually the session was closed right after login (a login class without CLI access, or a forced command). Try logging in by hand with the same account."
@@ -413,7 +427,7 @@ try {
     try {
         $null = ConvertFrom-JunosCapture -RawOutput $RawOutput -TargetIP $TargetIP -NodeData $NodeData `
             -LogMessages $ParseLog -TimedOut:$Result.TimedOut -ExitCode $Result.ExitCode -PoeHint $PoeHint `
-            -ReusedConfiguration $(if ($Stream.ConfigReused) { [string]$PreviousConfig.Configuration } else { $null })
+            -ReusedConfiguration $(if ($Stream.ConfigReused) { [string]$PreviousConfig.Configuration } else { $null }) -Quick:$Quick
     } finally {
         foreach ($ParseLogLine in $ParseLog) { Write-LogMsg $ParseLogLine }
     }

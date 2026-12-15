@@ -120,12 +120,12 @@ function pollRunningScan() {
             return;
         }
         if (status.status === 'running') {
-            if (btn) btn.textContent = 'Scanning (' + status.visited + ' found)...';
+            if (btn) btn.textContent = status.quick ? 'Quick check running...' : 'Scanning (' + status.visited + ' found)...';
             scanNetworkPollTimer = setTimeout(runPoll, 2000);
             return;
         }
         if (!status.ok) {
-            finish("The scan stopped: " + (status.reason || "the server gave no reason") + ". Nothing already loaded was changed.", "red");
+            finish((status.quick ? "The quick check stopped: " : "The scan stopped: ") + (status.reason || "the server gave no reason") + ". Nothing already loaded was changed.", "red");
             return;
         }
 
@@ -153,7 +153,13 @@ function pollRunningScan() {
         // last-used window to this one capture until the folder was loaded again.
         var outputName = status.outputFile;
         var source = { name: outputName, fetchText: function () { return snapshotResp.text(); } };
-        finish("Scan complete - " + status.visitedCount + " device(s) found. Loading...", "green");
+        if (status.quick) {
+            var failed = typeof status.failedCount === 'number' ? status.failedCount : 0;
+            finish("Quick check done - " + (typeof status.answeredCount === 'number' ? status.answeredCount : status.visitedCount) + " of " + status.checkedCount + " switch(es) answered"
+                + (failed > 0 ? ", " + failed + " did not (they keep their last data)" : "") + ". Loading...", failed > 0 ? "orange" : "green");
+        } else {
+            finish("Scan complete - " + status.visitedCount + " device(s) found. Loading...", "green");
+        }
         await window.processSelectedFiles([source], { addToLoaded: true });
     };
     // poll() is fire-and-forget; an unhandled rejection would leave scanNetworkPollActive stuck true.

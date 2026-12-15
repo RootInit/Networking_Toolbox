@@ -6,6 +6,11 @@
 #    Start-MapperScanNetwork, the same code path as the viewer's Scan Network button, and is skipped
 #    (and logged) while any crawl or rescan is running. The viewer picks the new snapshot up through
 #    /api/scan-network/status exactly as after a manual scan.
+#    Quick checks (settings.schedule.quickCheck, every quickEveryMinutes) run the same way through
+#    Start-MapperQuickCheck, in the same job slot, so a quick check and a crawl never overlap. A due
+#    quick check is skipped (logged as SCHEDULE QUICK SKIPPED) while anything else runs. A due crawl
+#    takes priority: it waits for a running quick check (at most about a minute) instead of being
+#    skipped, and a quick check due at the same moment is skipped for it.
 # 2. Windows scheduled tasks: lists the tasks whose name carries the mapper prefix, creates new ones
 #    ("only when you are logged on", LogonType Interactive, as the current user) and enables, disables,
 #    runs or deletes them. The command line comes only from Get-MapperScheduleTaskSpec with validated
@@ -36,6 +41,8 @@ $script:MapperRegisterCommand = '.\Register-MapperSchedule.ps1 -SwitchIP <switch
 $script:MapperTaskOps = $null
 # Tests replace this to start a fake crawl; $null means Start-MapperScanNetwork with the live settings.
 $script:MapperScheduleStartScan = $null
+# Tests replace this to start a fake quick check; $null means Start-MapperQuickCheck with the live settings.
+$script:MapperScheduleStartQuick = $null
 
 function ConvertTo-MapperIsoTime {
     param($Value)
@@ -51,6 +58,7 @@ function New-MapperScheduleState {
     if ($ConfigPath) { $Dir = Split-Path -Parent $ConfigPath }
     return @{
         Schedule = (Get-MapperDefaultInProcessSchedule); NextRunAt = $null; LastRun = $null; LastSkip = $null
+        QuickNextRunAt = $null; QuickLastRun = $null; QuickLastSkip = $null
         ActiveJob = $null; ConfigPath = $ConfigPath; ScriptDir = $Dir
     }
 }
@@ -93,18 +101,33 @@ function Get-MapperScheduleText {
     return "$When, $($Schedule.crawlType) crawl from $($Schedule.startIp)"
 }
 
-# Applies a validated schedule live. An unchanged schedule keeps its next run, so saving some other
-# setting does not push the next crawl back.
+# The crawl part and the quick-check part of a schedule, each as text, to tell which one changed.
+function Get-MapperScheduleParts {
+    param($Schedule)
+    $Crawl = [ordered]@{}
+    foreach ($K in @($Schedule.Keys)) { if (@('quickCheck', 'quickEveryMinutes') -notcontains $K) { $Crawl[$K] = $Schedule[$K] } }
+    return @{ Crawl = ($Crawl | ConvertTo-Json -Compress); Quick = "$($Schedule.quickCheck)|$($Schedule.quickEveryMinutes)" }
+}
+
+# Applies a validated schedule live. An unchanged part keeps its next run, so saving some other
+# setting (or only the quick-check interval) does not push the next crawl back, and the other way round.
 function Set-MapperScheduleConfig {
     param([Parameter(Mandatory = $true)]$Schedule, [datetime]$Now = (Get-Date))
     $State = Get-MapperScheduleState
-    $Old = ($State.Schedule | ConvertTo-Json -Compress)
-    $New = ($Schedule | ConvertTo-Json -Compress)
-    if ($Old -eq $New -and ($null -ne $State.NextRunAt -or -not $Schedule.enabled)) { return }
+    $Old = Get-MapperScheduleParts $State.Schedule
+    $New = Get-MapperScheduleParts $Schedule
     $State.Schedule = $Schedule
-    $State.NextRunAt = Get-MapperScheduleNextRun -Schedule $Schedule -After $Now
-    $Next = $(if ($State.NextRunAt) { ' next ' + $State.NextRunAt.ToString('yyyy-MM-dd HH:mm') } else { '' })
-    Write-MapperDebugLog "SCHEDULE SET $(Get-MapperScheduleText $Schedule)$Next"
+    if ($Old.Crawl -ne $New.Crawl -or ($null -eq $State.NextRunAt -and $Schedule.enabled)) {
+        $State.NextRunAt = Get-MapperScheduleNextRun -Schedule $Schedule -After $Now
+        $Next = $(if ($State.NextRunAt) { ' next ' + $State.NextRunAt.ToString('yyyy-MM-dd HH:mm') } else { '' })
+        Write-MapperDebugLog "SCHEDULE SET $(Get-MapperScheduleText $Schedule)$Next"
+    }
+    if ($Old.Quick -ne $New.Quick -or ($null -eq $State.QuickNextRunAt -and $Schedule.quickCheck)) {
+        $State.QuickNextRunAt = Get-MapperQuickCheckNextRun -Schedule $Schedule -After $Now
+        $Text = 'off'
+        if ($Schedule.quickCheck) { $Text = "every $($Schedule.quickEveryMinutes) min, next $($State.QuickNextRunAt.ToString('yyyy-MM-dd HH:mm'))" }
+        Write-MapperDebugLog "SCHEDULE QUICK SET $Text"
+    }
 }
 
 # The record of a finished scheduled run, from the job's outcome and the crawl's CrawlInfo.
@@ -130,6 +153,35 @@ function Get-MapperScheduleRunRecord {
     }
 }
 
+# The record of a finished scheduled quick check, from the job's outcome.
+function Get-MapperQuickRunRecord {
+    param([Parameter(Mandatory = $true)]$Job, [datetime]$Now = (Get-Date))
+    $O = $Job.Outcome
+    $Duration = $null
+    if ($O -and $null -ne $O.durationSeconds) { $Duration = [double]$O.durationSeconds }
+    $Finished = $Now
+    if ($null -ne $Duration -and $Job.StartTime) { $Finished = ([datetime]$Job.StartTime).AddSeconds($Duration) }
+    $Result = 'failed'
+    if ($O -and $O.ok) { $Result = $(if ($O.aborted -or [int]$O.failedCount -gt 0) { 'problems' } else { 'ok' }) }
+    $Reason = $null
+    if ($O -and $O.reason) { $Reason = [string]$O.reason }
+    if ($O -and $O.abortReason) { $Reason = [string]$O.abortReason }
+    $Get = { param($Name) if ($O -and $null -ne $O[$Name]) { return $O[$Name] } return $null }
+    return [ordered]@{
+        startedAt = (ConvertTo-MapperIsoTime $Job.StartTime); finishedAt = (ConvertTo-MapperIsoTime $Finished)
+        result = $Result; reason = $Reason; durationSeconds = $Duration
+        checkedCount = (& $Get 'checkedCount'); answeredCount = (& $Get 'answeredCount'); failedCount = (& $Get 'failedCount')
+        outputFile = (& $Get 'outputFile'); changes = (& $Get 'changes'); hasProblems = [bool](& $Get 'hasProblems')
+    }
+}
+
+function Invoke-MapperScheduleStartQuick {
+    if ($script:MapperScheduleStartQuick) { return (& $script:MapperScheduleStartQuick) }
+    $S = $script:MapperScanSettings
+    return (Start-MapperQuickCheck -WorkerPath $S.WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword `
+        -MaxConcurrent $S.MaxConcurrent -AllowedScopes @($script:AllowedScopes) -SnapshotDir $S.SnapshotDir -Trigger 'schedule')
+}
+
 function Invoke-MapperScheduleStartScan {
     param([Parameter(Mandatory = $true)]$Schedule)
     if ($script:MapperScheduleStartScan) { return (& $script:MapperScheduleStartScan $Schedule) }
@@ -141,7 +193,9 @@ function Invoke-MapperScheduleStartScan {
 }
 
 # Called by the accept loop between requests. Collects a finished scheduled run, then starts the next
-# one when it is due - or skips it, logged, while a crawl or rescan is running. Never throws.
+# crawl or quick check when one is due - or skips it, logged, while something else is running. A due
+# crawl comes first: it waits for a running quick check rather than being skipped, and a quick check
+# due at the same time is skipped for it. Never throws.
 function Invoke-MapperScheduleTick {
     param([datetime]$Now = (Get-Date))
     $State = Get-MapperScheduleState
@@ -149,38 +203,88 @@ function Invoke-MapperScheduleTick {
         $Job = $State.ActiveJob
         if ($Job -and ($Job.Collected -or $Job.Handle.IsCompleted)) {
             Complete-MapperScanNetworkJob -Job $Job
-            $State.LastRun = Get-MapperScheduleRunRecord -Job $Job -Now $Now
             $State.ActiveJob = $null
-            Write-MapperDebugLog "SCHEDULE RUN FINISHED [$($Job.StartIP)] result=$($State.LastRun.result) mode=$($State.LastRun.mode) seconds=$($State.LastRun.durationSeconds) file=$($State.LastRun.outputFile)"
+            if ($Job.Kind -eq 'quick') {
+                $State.QuickLastRun = Get-MapperQuickRunRecord -Job $Job -Now $Now
+                $Q = $State.QuickLastRun
+                Write-MapperDebugLog "SCHEDULE QUICK FINISHED result=$($Q.result) checked=$($Q.checkedCount) failed=$($Q.failedCount) seconds=$($Q.durationSeconds) file=$($Q.outputFile)"
+            } else {
+                $State.LastRun = Get-MapperScheduleRunRecord -Job $Job -Now $Now
+                Write-MapperDebugLog "SCHEDULE RUN FINISHED [$($Job.StartIP)] result=$($State.LastRun.result) mode=$($State.LastRun.mode) seconds=$($State.LastRun.durationSeconds) file=$($State.LastRun.outputFile)"
+            }
         }
-        if (-not $State.Schedule.enabled -or $null -eq $State.NextRunAt -or $Now -lt $State.NextRunAt) { return }
+        $CrawlDue = ($State.Schedule.enabled -and $null -ne $State.NextRunAt -and $Now -ge $State.NextRunAt)
+        $QuickDue = ($State.Schedule.quickCheck -and $null -ne $State.QuickNextRunAt -and $Now -ge $State.QuickNextRunAt)
+        if (-not $CrawlDue -and -not $QuickDue) { return }
 
-        $Due = $State.NextRunAt
-        $State.NextRunAt = Get-MapperScheduleNextRun -Schedule $State.Schedule -After $Now -Previous $Due
         $Busy = Get-MapperCrawlBusy
-        if ($Busy) {
-            $State.LastSkip = [ordered]@{ at = (ConvertTo-MapperIsoTime $Now); reason = "$Busy, so this scheduled crawl was skipped." }
-            Write-MapperDebugLog "SCHEDULE SKIPPED (due $($Due.ToString('yyyy-MM-dd HH:mm'))): $Busy"
-            Write-Host "`n[Schedule] Skipped the scheduled crawl: $Busy." -ForegroundColor Yellow
+        if ($CrawlDue) {
+            $Running = $script:PendingScanNetwork
+            if ($Busy -and $Running -and $Running.Kind -eq 'quick' -and -not $Running.Collected) {
+                # Wait (NextRunAt stays put): the quick check ends within about a minute, then the crawl starts.
+                if ($QuickDue) { Skip-MapperScheduledQuick -State $State -Now $Now -Reason 'A quick check is still running' }
+                return
+            }
+            $Due = $State.NextRunAt
+            $State.NextRunAt = Get-MapperScheduleNextRun -Schedule $State.Schedule -After $Now -Previous $Due
+            if ($QuickDue) {
+                Skip-MapperScheduledQuick -State $State -Now $Now -Reason 'A scheduled crawl is due at the same time and takes priority'
+                $QuickDue = $false
+            }
+            if ($Busy) {
+                $State.LastSkip = [ordered]@{ at = (ConvertTo-MapperIsoTime $Now); reason = "$Busy, so this scheduled crawl was skipped." }
+                Write-MapperDebugLog "SCHEDULE SKIPPED (due $($Due.ToString('yyyy-MM-dd HH:mm'))): $Busy"
+                Write-Host "`n[Schedule] Skipped the scheduled crawl: $Busy." -ForegroundColor Yellow
+                return
+            }
+            $R = Invoke-MapperScheduleStartScan -Schedule $State.Schedule
+            if ($R.Status -eq 202) {
+                $State.ActiveJob = $script:PendingScanNetwork
+                $State.LastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = $null; result = 'running'; reason = $null; mode = $null
+                    durationSeconds = $null; visitedCount = $null; outputFile = $null; startIp = $State.Schedule.startIp; crawlType = $State.Schedule.crawlType }
+                Write-MapperDebugLog "SCHEDULE RUN STARTED [$($State.Schedule.startIp)] $($State.Schedule.crawlType) crawl"
+                Write-Host "`n[Schedule] Started the scheduled $($State.Schedule.crawlType) crawl from $($State.Schedule.startIp)." -ForegroundColor Cyan
+            } else {
+                $Why = [string]$R.Body.error
+                $State.LastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = (ConvertTo-MapperIsoTime $Now); result = 'not-started'; reason = $Why
+                    mode = $null; durationSeconds = $null; visitedCount = $null; outputFile = $null; startIp = $State.Schedule.startIp; crawlType = $State.Schedule.crawlType }
+                Write-MapperDebugLog "SCHEDULE RUN NOT STARTED (HTTP $($R.Status)): $Why"
+                Write-Host "`n[Schedule] Could not start the scheduled crawl: $Why" -ForegroundColor Yellow
+            }
             return
         }
-        $R = Invoke-MapperScheduleStartScan -Schedule $State.Schedule
+
+        # A quick check is due and no crawl is.
+        if ($Busy) {
+            Skip-MapperScheduledQuick -State $State -Now $Now -Reason $Busy
+            return
+        }
+        $State.QuickNextRunAt = Get-MapperQuickCheckNextRun -Schedule $State.Schedule -After $Now -Previous $State.QuickNextRunAt
+        $R = Invoke-MapperScheduleStartQuick
         if ($R.Status -eq 202) {
             $State.ActiveJob = $script:PendingScanNetwork
-            $State.LastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = $null; result = 'running'; reason = $null; mode = $null
-                durationSeconds = $null; visitedCount = $null; outputFile = $null; startIp = $State.Schedule.startIp; crawlType = $State.Schedule.crawlType }
-            Write-MapperDebugLog "SCHEDULE RUN STARTED [$($State.Schedule.startIp)] $($State.Schedule.crawlType) crawl"
-            Write-Host "`n[Schedule] Started the scheduled $($State.Schedule.crawlType) crawl from $($State.Schedule.startIp)." -ForegroundColor Cyan
+            $State.QuickLastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = $null; result = 'running'; reason = $null; durationSeconds = $null
+                checkedCount = $null; answeredCount = $null; failedCount = $null; outputFile = $null; changes = $null; hasProblems = $false }
+            Write-MapperDebugLog 'SCHEDULE QUICK STARTED'
         } else {
             $Why = [string]$R.Body.error
-            $State.LastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = (ConvertTo-MapperIsoTime $Now); result = 'not-started'; reason = $Why
-                mode = $null; durationSeconds = $null; visitedCount = $null; outputFile = $null; startIp = $State.Schedule.startIp; crawlType = $State.Schedule.crawlType }
-            Write-MapperDebugLog "SCHEDULE RUN NOT STARTED (HTTP $($R.Status)): $Why"
-            Write-Host "`n[Schedule] Could not start the scheduled crawl: $Why" -ForegroundColor Yellow
+            $State.QuickLastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = (ConvertTo-MapperIsoTime $Now); result = 'not-started'; reason = $Why; durationSeconds = $null
+                checkedCount = $null; answeredCount = $null; failedCount = $null; outputFile = $null; changes = $null; hasProblems = $false }
+            Write-MapperDebugLog "SCHEDULE QUICK NOT STARTED (HTTP $($R.Status)): $Why"
         }
     } catch {
         Write-MapperDebugLog "SCHEDULE TICK ERROR $_"
     }
+}
+
+# Records and logs a skipped quick check and moves its next run on. Not printed to the console: at
+# one check every few minutes that would flood it; the Scheduled crawls panel shows the last skip.
+function Skip-MapperScheduledQuick {
+    param([Parameter(Mandatory = $true)]$State, [datetime]$Now, [string]$Reason)
+    $Due = $State.QuickNextRunAt
+    $State.QuickNextRunAt = Get-MapperQuickCheckNextRun -Schedule $State.Schedule -After $Now -Previous $Due
+    $State.QuickLastSkip = [ordered]@{ at = (ConvertTo-MapperIsoTime $Now); reason = "$Reason, so this quick check was skipped." }
+    Write-MapperDebugLog "SCHEDULE QUICK SKIPPED (due $($Due.ToString('yyyy-MM-dd HH:mm'))): $Reason"
 }
 
 function Get-MapperScheduleStatus {
@@ -193,8 +297,12 @@ function Get-MapperScheduleStatus {
         nextRunAt = (ConvertTo-MapperIsoTime $State.NextRunAt)
         lastRun = $State.LastRun
         lastSkip = $State.LastSkip
+        quickNextRunAt = (ConvertTo-MapperIsoTime $State.QuickNextRunAt)
+        quickLastRun = $State.QuickLastRun
+        quickLastSkip = $State.QuickLastSkip
         scanRunning = $Running
         scanRunningScheduled = [bool]($Running -and $Job.Trigger -eq 'schedule')
+        quickRunning = [bool]($Running -and $Job.Kind -eq 'quick')
         serverTime = (ConvertTo-MapperIsoTime $Now)
         limits = $script:MapperInProcessScheduleLimits
     }

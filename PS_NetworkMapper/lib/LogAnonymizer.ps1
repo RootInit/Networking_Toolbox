@@ -1374,6 +1374,7 @@ function Get-LogAnonInputFiles {
         if (-not $DumpDir) { $DumpDir = Join-Path $Root 'AgentDumps' }
         $Sources.Add(@{ File = $DebugLogPath; Entry = 'Mapper_Debug.log'; Optional = $true })
         $Sources.Add(@{ File = (Join-Path $SnapshotDir 'ScanNetwork_Debug.log'); Entry = 'Network_Maps/ScanNetwork_Debug.log'; Optional = $true })
+        $Sources.Add(@{ File = (Join-Path $SnapshotDir 'QuickCheck_Debug.log'); Entry = 'Network_Maps/QuickCheck_Debug.log'; Optional = $true })
         $Sources.Add(@{ Dir = (Join-Path $Root 'RawDumps'); Prefix = 'RawDumps'; Newest = $Last; Optional = $true })
         $Sources.Add(@{ Dir = (Join-Path $SnapshotDir 'RawDumps'); Prefix = 'Network_Maps/RawDumps'; Newest = $Last; Optional = $true })
         $Sources.Add(@{ Dir = $ChangeLogDir; Prefix = 'ChangeLog'; Newest = $Last; Optional = $true })
@@ -1407,7 +1408,8 @@ function Get-LogAnonInputFiles {
 
 # The log files the mapper writes, for the web viewer's Logs panel (lib\WebServer.ps1 /api/logs) and
 # for naming one log to the console's `anonymize` (anonymize ScanNetwork_Debug.log). Only these fixed
-# places are looked in: Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log, RawDumps\ and
+# places are looked in: Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log,
+# Network_Maps\QuickCheck_Debug.log (lib\QuickCheck.ps1), RawDumps\ and
 # Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log) and AgentDumps\
 # (diag dumps). Anonymization outputs, links and non-text files are left out. Returns a list of
 # @{ Name; FullPath; Size; Modified; Kind }, newest first within each place. Name is the
@@ -1427,6 +1429,7 @@ function Get-MapperLogCatalog {
     $Sources = @(
         @{ File = (Resolve-AgentUserPath $DebugLogPath); Name = 'Mapper_Debug.log'; Kind = 'mapper-debug' }
         @{ File = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'ScanNetwork_Debug.log'); Name = 'Network_Maps/ScanNetwork_Debug.log'; Kind = 'scan-debug' }
+        @{ File = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'QuickCheck_Debug.log'); Name = 'Network_Maps/QuickCheck_Debug.log'; Kind = 'quick-debug' }
         @{ Dir = (Join-Path $Root 'RawDumps'); Prefix = 'RawDumps'; Kind = 'raw-dump' }
         @{ Dir = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'RawDumps'); Prefix = 'Network_Maps/RawDumps'; Kind = 'raw-dump' }
         @{ Dir = (Resolve-AgentUserPath $ChangeLogDir); Prefix = 'ChangeLog'; Kind = 'change-log' }

@@ -45,6 +45,14 @@ param (
     # runs as. Register-MapperSchedule.ps1 creates the task.
     [switch]$Unattended,
 
+    # With -Unattended: a quick check instead of a crawl (no -SwitchIP needed). One SSH login per
+    # switch the newest snapshot scanned Ok, reading port, alarm, virtual-chassis, STP and LLDP state
+    # only; writes Network_Maps\NetworkMap_<time>_quick.json (everything else carried over from that
+    # snapshot) and, when something changed, ChangeReport_<time>_quick.md / .json. Exit 0 every switch
+    # answered, 1 some did not, 2 configuration/credential error or no snapshot yet.
+    # Register-MapperSchedule.ps1 -QuickCheck -EveryMinutes <n> creates the task.
+    [switch]$QuickCheck,
+
     # Prompts once for the switch login, stores it DPAPI-protected (current Windows account only) in
     # UnattendedSecrets.json, and exits. Windows only: it refuses rather than store plaintext.
     [switch]$SaveUnattendedSecret
@@ -78,6 +86,10 @@ if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -
 
 # Both before any prompt: -Unattended must never wait for a keyboard, and -SaveUnattendedSecret asks
 # its own questions. Each exits with its own code; nothing below runs.
+if ($QuickCheck -and -not $Unattended) {
+    Write-Host "-QuickCheck runs with -Unattended (.\Start-NetworkMapper.ps1 -Unattended -QuickCheck). In the viewer, turn on 'Quick check every N minutes' under Settings > Scheduled crawls." -ForegroundColor Red
+    exit 2
+}
 if ($SaveUnattendedSecret -or $Unattended) {
     . (Join-Path $ScriptDir "lib\Unattended.ps1")
     $UnattendedSecretPath = Join-Path $ScriptDir "UnattendedSecrets.json"
@@ -92,9 +104,13 @@ if ($SaveUnattendedSecret -or $Unattended) {
     }
     $UnattendedContext = $null
     if ($AgentContextPath) { $UnattendedContext = $AgentContextPath } elseif ($AgentContext) { $UnattendedContext = Join-Path $ScriptDir "AgentContext.md" }
+    # A quick check logs to Network_Maps\QuickCheck_Debug.log (its default), not over the crawl's log.
+    $UnattendedLog = $DebugLog
+    if ($QuickCheck) { $UnattendedLog = $null }
     $UnattendedRun = Invoke-MapperUnattendedRun -SwitchIP $SwitchIP -ScriptDir $ScriptDir -MaxConcurrent $MaxConcurrent -Log:$Log `
         -ColdStart:$ColdStart -FullCrawl:$FullCrawl `
-        -ConfigPath $ConfigPath -SnapshotDir $SnapshotDir -DebugLogPath $DebugLog -WorkerPath $WorkerPath -SecretPath $UnattendedSecretPath `
+        -QuickCheck:$QuickCheck `
+        -ConfigPath $ConfigPath -SnapshotDir $SnapshotDir -DebugLogPath $UnattendedLog -WorkerPath $WorkerPath -SecretPath $UnattendedSecretPath `
         -AgentContextFile $UnattendedContext
     exit $UnattendedRun.ExitCode
 }

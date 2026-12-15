@@ -43,11 +43,14 @@ await import('../schedule.js');
 const S = global.window.PsnmSchedule;
 
 function formElements(values) {
-  const ids = ['schedule-enabled', 'schedule-mode', 'schedule-every', 'schedule-unit', 'schedule-dailyAt', 'schedule-crawlType', 'schedule-startIp', 'schedule-interval-row', 'schedule-daily-row'];
+  const ids = ['schedule-enabled', 'schedule-mode', 'schedule-every', 'schedule-unit', 'schedule-dailyAt', 'schedule-crawlType', 'schedule-startIp', 'schedule-interval-row', 'schedule-daily-row',
+    'schedule-quickCheck', 'schedule-quickEveryMinutes'];
   const els = {};
   for (const id of ids) { els[id] = makeElement(id.includes('row') ? 'div' : 'input'); els[id].setAttribute('id', id); }
   Object.assign(els['schedule-enabled'], { checked: !!values.enabled });
-  for (const [k, v] of Object.entries(values)) if (k !== 'enabled') els['schedule-' + k].value = v;
+  Object.assign(els['schedule-quickCheck'], { checked: !!values.quickCheck });
+  els['schedule-quickEveryMinutes'].value = '5';
+  for (const [k, v] of Object.entries(values)) if (k !== 'enabled' && k !== 'quickCheck') els['schedule-' + k].value = v;
   return { els, get: (id) => els[id] || null };
 }
 
@@ -65,7 +68,7 @@ test('validation mirrors the server: ranges, times, types and the start switch',
 
 test('the form reads into settings.schedule, and an invalid form is refused with the field named', () => {
   const ok = formElements({ enabled: true, mode: 'interval', every: '45', unit: 'minutes', dailyAt: '02:30', crawlType: 'full', startIp: '10.2.2.2' });
-  assert.deepEqual(S.readScheduleForm(ok.get).value, { enabled: true, mode: 'interval', every: 45, unit: 'minutes', dailyAt: '02:30', crawlType: 'full', startIp: '10.2.2.2' });
+  assert.deepEqual(S.readScheduleForm(ok.get).value, { enabled: true, mode: 'interval', every: 45, unit: 'minutes', dailyAt: '02:30', crawlType: 'full', startIp: '10.2.2.2', quickCheck: false, quickEveryMinutes: 5 });
   const bad = formElements({ enabled: true, mode: 'interval', every: 'abc', unit: 'hours', dailyAt: '02:30', crawlType: 'normal', startIp: '10.2.2.2' });
   assert.match(S.readScheduleForm(bad.get).error, /^Scheduled crawls: Repeat every/);
   const noIp = formElements({ enabled: true, mode: 'daily', every: '6', unit: 'hours', dailyAt: '03:00', crawlType: 'normal', startIp: '' });

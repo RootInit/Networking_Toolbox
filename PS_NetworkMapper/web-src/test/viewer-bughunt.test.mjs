@@ -356,8 +356,14 @@ function loadProcessSelectedFiles(existing) {
         closeDrawer() {}, closeLocationEditor() {}, setStatus: (m) => calls.status.push(m), showProgress() {}, hideProgress() {},
         buildSearchIndex() {}, renderSnapshotSwitcher() {}, updateDeviceHistory() {},
         setActiveSnapshot: async (i) => { calls.active = i; },
-        parseSnapshotText: async (name, text) => ({ sourceFile: name, scanTimestamp: JSON.parse(text).ScanTimestamp, topology: JSON.parse(text).Topology }),
+        parseSnapshotText: async (name, text) => ({ sourceFile: name, scanTimestamp: JSON.parse(text).ScanTimestamp, crawlInfo: JSON.parse(text).CrawlInfo || null, topology: JSON.parse(text).Topology }),
     };
+    // The real quick-check helpers from utils.js (processSelectedFiles trims quick snapshots with them).
+    const utilsSrc = read('utils.js');
+    for (const re of [/window\.isQuickCheckInfo = function[\s\S]*?\n\};/, /window\.trimQuickSnapshots = function[\s\S]*?\n\};/]) {
+        const m = utilsSrc.match(re); assert.ok(m, String(re));
+        new Function('window', m[0])(window);
+    }
     const src = read('app.js');
     const pick = (re) => { const m = src.match(re); assert.ok(m, String(re)); return m[0]; };
     const body = [
@@ -391,6 +397,17 @@ test('V7: a finished Network Scan is added beside the loaded snapshots and shown
     assert.equal(api.loaded.length, 3);
     await window.processSelectedFiles([source('NetworkMap_d.json', '2026-09-04T00:00:00Z')]);
     assert.deepEqual(api.loaded.map((s) => s.sourceFile), ['NetworkMap_d.json']);
+});
+
+test('quick check: its snapshot joins the loaded ones, says it is a quick check, and quick snapshots never pile up', async () => {
+    const quick = (name, ts) => ({ name, fetchText: async () => JSON.stringify({ ScanTimestamp: ts, CrawlInfo: { Mode: 'quick', DetailsFrom: '2026-09-01T00:00:00Z' }, Topology: [{ DeviceIP: '10.0.0.1' }] }) });
+    const { window, calls, api } = loadProcessSelectedFiles([{ sourceFile: 'NetworkMap_a.json', scanTimestamp: '2026-09-01T00:00:00Z', crawlInfo: { Mode: 'warm' }, topology: [] }]);
+    for (let i = 1; i <= 5; i++) {
+        await window.processSelectedFiles([quick('NetworkMap_q' + i + '_quick.json', '2026-09-01T00:0' + i + ':00Z')], { addToLoaded: true });
+    }
+    assert.deepEqual(api.loaded.map((s) => s.sourceFile), ['NetworkMap_a.json', 'NetworkMap_q3_quick.json', 'NetworkMap_q4_quick.json', 'NetworkMap_q5_quick.json']);
+    assert.equal(calls.active, 3);
+    assert.match(calls.status.at(-1), /^Loaded the quick check: status of 1 devices updated; other details are from the last crawl \(4 snapshots loaded\)\.$/);
 });
 
 test('V7: scan completion hands processSelectedFiles a lazy source with addToLoaded, and says so up front', () => {

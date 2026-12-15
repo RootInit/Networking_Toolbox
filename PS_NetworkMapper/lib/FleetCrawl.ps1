@@ -960,3 +960,6 @@ function Invoke-FleetCrawl {
         if (Test-Path -LiteralPath $TempOutputFile) { Remove-Item -LiteralPath $TempOutputFile -Force }
     }
 }
+
+# The quick check (status refresh between crawls) - same loader, so every crawl entry point has it.
+. (Join-Path $PSScriptRoot "QuickCheck.ps1")

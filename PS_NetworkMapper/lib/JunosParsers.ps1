@@ -352,7 +352,9 @@ function ConvertFrom-JunosStpInterface {
         if ($Line -match '(?i)^\s*Interface\s+Port\s*ID') { continue }
 
         $Record = $null
-        if ($Line -match "^\s*(?<port>$Script:JunosPhysPortPattern)\s+(?<pid>\d+:\d+)\s+(?<dpid>\d+:\d+)\s+(?<dbridge>\S+)\s+(?<cost>\d+)\s+(?<state>FWD|BLK|DIS|LRN|LST)(?:\s+(?<role>\S+))?\s*$") {
+        # A port STP has put in an inconsistent state prints the reason after the role, in brackets:
+        # "BLK  DIS (Bpdu-Incon)" on an edge port that received a BPDU, "(Loop-Incon)", "(Root-Incon)".
+        if ($Line -match "^\s*(?<port>$Script:JunosPhysPortPattern)\s+(?<pid>\d+:\d+)\s+(?<dpid>\d+:\d+)\s+(?<dbridge>\S+)\s+(?<cost>\d+)\s+(?<state>FWD|BLK|DIS|LRN|LST)(?:\s+(?<role>[^\s(]+))?(?:\s*\((?<incon>[^)]*)\))?\s*$") {
             $Record = [PSCustomObject]@{
                 Scope            = $Scope
                 Port             = (ConvertTo-JunosPhysicalPort -Port $Matches.port)
@@ -362,8 +364,9 @@ function ConvertFrom-JunosStpInterface {
                 Cost             = [int]$Matches.cost
                 State            = $Matches.state
                 Role             = if ($Matches.role) { $Matches.role } else { $null }
+                Inconsistency    = if ($Matches.incon) { $Matches.incon.Trim() } else { $null }
             }
-        } elseif ($Line -match "^\s*(?<port>$Script:JunosPhysPortPattern)\s+.*?\s(?<state>FWD|BLK|DIS|LRN|LST)(?:\s+(?<role>\S+))?\s*$") {
+        } elseif ($Line -match "^\s*(?<port>$Script:JunosPhysPortPattern)\s+.*?\s(?<state>FWD|BLK|DIS|LRN|LST)(?:\s+(?<role>[^\s(]+))?(?:\s*\((?<incon>[^)]*)\))?\s*$") {
             # Releases that drop or reorder the middle columns still carry the state, which is the one
             # field the rest of the worker depends on.
             $Record = [PSCustomObject]@{
@@ -375,6 +378,7 @@ function ConvertFrom-JunosStpInterface {
                 Cost             = $null
                 State            = $Matches.state
                 Role             = if ($Matches.role) { $Matches.role } else { $null }
+                Inconsistency    = if ($Matches.incon) { $Matches.incon.Trim() } else { $null }
             }
         }
         if ($null -eq $Record) { continue }
@@ -1842,6 +1846,9 @@ function ConvertFrom-JunosSystemUptime {
 # COMMIT is not listed: it only feeds the next crawl's configuration decision, and a release that
 # refuses or omits it is not a session that ended early.
 function Get-JunosBatchSectionKeys {
+    # -Quick: the quick check's batch (Get-JunosBatchPlan -Quick), in its order.
+    param([switch]$Quick)
+    if ($Quick) { return @('INTERFACES_TERSE', 'ALARMS', 'VIRTUAL_CHASSIS', 'STP', 'LLDP_BRIEF') }
     return @(
         'VERSION', 'LLDP', 'VIRTUAL_CHASSIS', 'CHASSIS_HARDWARE', 'ROUTE', 'INTERFACES_TERSE', 'INTERFACES_DESC',
         'STP', 'STP_BRIDGE', 'POE', 'DOT1X', 'VLANS', 'MAC_TABLE', 'ARP_TABLE',
@@ -1928,8 +1935,20 @@ function New-JunosNodeData {
 # follows so the configuration decision is made early (see Get-JunosNodeData.ps1). Phase2 is written
 # after that decision: the configuration (unless -SkipConfig), then the heaviest command last, so a
 # timeout costs the least.
+#
+# -Quick is the quick check's batch (lib\QuickCheck.ps1): the status a monitoring pass needs and nothing
+# else - port up/down, chassis alarms, virtual-chassis members, spanning-tree port states and which LLDP
+# neighbours are still there (the brief table, far cheaper on the switch than the detail form). It is
+# all written at once (Phase2 is only the quit): there is no configuration decision to wait for.
 function Get-JunosBatchPlan {
-    param([switch]$SkipPoe, [switch]$SkipConfig)
+    param([switch]$SkipPoe, [switch]$SkipConfig, [switch]$Quick)
+    if ($Quick) {
+        return @{
+            Phase1 = @('set cli screen-length 0', 'set cli screen-width 0', 'show interfaces terse', 'show chassis alarms',
+                       'show virtual-chassis', 'show spanning-tree interface', 'show lldp neighbors')
+            Phase2 = @('quit')
+        }
+    }
     $Phase1 = [System.Collections.Generic.List[string]]::new()
     foreach ($C in @('set cli screen-length 0',
                      # A forced pty with no real terminal gets sshd's default 80 columns, wrapping long records.
@@ -1980,6 +1999,52 @@ function Test-JunosCommitUnchanged {
         if ([string]::IsNullOrEmpty($A) -or $A -cne $B) { return $false }
     }
     return $true
+}
+
+# "show lldp neighbors" (the brief table the quick check sends):
+#   Local Interface    Parent Interface    Chassis Id          Port info          System Name
+#   ge-0/0/47          -                   2c:6b:f5:aa:bb:cc   ge-0/0/1           access-02
+# One row per neighbour: @{ LocalPort; ParentPort; ChassisId; PortInfo; SystemName }. Port info is
+# free text (a port description can hold spaces), so System Name is read from the header's own column
+# offset when the header is there; without one the last word is the name. Releases without the Parent
+# Interface column are read too. An empty table (no neighbours) is an empty result.
+function ConvertFrom-JunosLldpBrief {
+    param([AllowNull()][string]$Text)
+    $Rows = New-JunosList
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    $HasParent = $true
+    $NameCol = -1
+    foreach ($Line in ($Text -split "`r?`n")) {
+        if ($Line -match '(?i)^\s*Local\s*Interface\b') {
+            $HasParent = ($Line -match '(?i)Parent')
+            $NameCol = $Line.IndexOf('System Name')
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace($Line) -or $Line -match '^\s') { continue }
+        $Pattern = if ($HasParent) { '^(?<local>\S+)\s+(?<parent>\S+)\s+(?<chassis>\S+)\s*(?<rest>.*)$' } else { '^(?<local>\S+)\s+(?<chassis>\S+)\s*(?<rest>.*)$' }
+        $M = [regex]::Match($Line, $Pattern)
+        if (-not $M.Success) { continue }
+        $Local = $M.Groups['local'].Value
+        if (-not [regex]::IsMatch($Local, "^$Script:JunosAnyPortPattern$")) { continue }
+        $Parent = $null
+        if ($HasParent -and $M.Groups['parent'].Success -and $M.Groups['parent'].Value -ne '-') { $Parent = $M.Groups['parent'].Value }
+        $Chassis = $M.Groups['chassis'].Value
+        $Rest = $M.Groups['rest'].Value
+        $PortInfo = $null; $Name = $null
+        if ($NameCol -gt 0 -and $Line.Length -gt $NameCol -and $Line.Substring($NameCol - 1, 1) -match '\s') {
+            $Name = $Line.Substring($NameCol).Trim()
+            $RestEnd = $Rest.Length - ($Line.Length - $NameCol)
+            if ($RestEnd -gt 0) { $PortInfo = $Rest.Substring(0, $RestEnd).Trim() }
+        } elseif ($Rest -match '^(?<port>.*?)\s+(?<name>\S+)\s*$') {
+            $PortInfo = $Matches.port.Trim(); $Name = $Matches.name
+        } elseif ($Rest.Trim()) {
+            $PortInfo = $Rest.Trim()
+        }
+        if ([string]::IsNullOrWhiteSpace($Name) -or $Name -eq '-') { $Name = $null }
+        if ([string]::IsNullOrWhiteSpace($PortInfo) -or $PortInfo -eq '-') { $PortInfo = $null }
+        $Rows.Add([PSCustomObject]@{ LocalPort = $Local; ParentPort = $Parent; ChassisId = $Chassis; PortInfo = $PortInfo; SystemName = $Name })
+    }
+    return $Rows.ToArray()
 }
 
 # The neighbours the crawl can follow, read from an LLDP section on its own: what the worker hands the
@@ -2041,6 +2106,8 @@ function Split-JunosCaptureSections {
         }
         elseif ($Sec -match '^(?i)dot1x interface\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["DOT1X"] = $Matches.content }
         elseif ($Sec -match '^(?i)lldp neighbors detail\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["LLDP"] = $Matches.content }
+        # The brief table (the quick check): "show lldp neighbors" with nothing after it.
+        elseif ($Sec -match '^(?i)lldp neighbors[ \t]*[\r\n]+(?<content>(?s).*)$') { $DataDict["LLDP_BRIEF"] = $Matches.content }
         elseif ($Sec -match '^(?i)vlans\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VLANS"] = $Matches.content }
         elseif ($Sec -match '^(?i)ethernet-switching table\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["MAC_TABLE"] = $Matches.content }
         elseif ($Sec -match '^(?i)arp no-resolve\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ARP_TABLE"] = $Matches.content }
@@ -2076,12 +2143,15 @@ function Get-JunosCaptureTruncation {
         [AllowNull()]$ExitCode,
         # Sections the worker deliberately did not ask for (POE on a model with no PoE hardware): never
         # echoed, and not a sign of a session that ended early.
-        [AllowNull()][string[]]$SkippedSections
+        [AllowNull()][string[]]$SkippedSections,
+        # The quick check's batch (Get-JunosBatchPlan -Quick) rather than the crawl's.
+        [switch]$Quick
     )
 
     $Attempted = @($SectionsAttempted | Where-Object { $_ } | ForEach-Object { [string]$_ })
     $Skipped = @($SkippedSections | Where-Object { $_ })
-    $Missing = @(Get-JunosBatchSectionKeys | Where-Object { $Attempted -notcontains $_ -and $Skipped -notcontains $_ })
+    $AllKeys = @(Get-JunosBatchSectionKeys -Quick:$Quick)
+    $Missing = @($AllKeys | Where-Object { $Attempted -notcontains $_ -and $Skipped -notcontains $_ })
     $ExitText = if ($null -ne $ExitCode) { "ssh exit=$ExitCode" } else { "ssh exit code unknown" }
 
     if ($TimedOut) {
@@ -2090,7 +2160,7 @@ function Get-JunosCaptureTruncation {
         return $Text
     }
     if ($Missing.Count -gt 0) {
-        return "The SSH session ended early ($ExitText) - logged in, but $($Missing.Count) of $(@(Get-JunosBatchSectionKeys).Count) commands never ran, so their data is missing: $($Missing -join ', ')."
+        return "The SSH session ended early ($ExitText) - logged in, but $($Missing.Count) of $($AllKeys.Count) commands never ran, so their data is missing: $($Missing -join ', ')."
     }
     $QuitEchoed = (-not [string]::IsNullOrEmpty($RawOutput)) -and ($RawOutput -match '(?m)[^\s>#{}]+@[^\s@>#{}]+[>#][ \t]*quit[ \t\r]*$')
     $NonZeroExit = $false
@@ -2099,7 +2169,9 @@ function Get-JunosCaptureTruncation {
         if ([int]::TryParse([string]$ExitCode, [ref]$ExitInt)) { $NonZeroExit = $ExitInt -ne 0 }
     }
     if (-not $QuitEchoed -and $NonZeroExit) {
-        return "The SSH session ended early ($ExitText) before the closing 'quit' was echoed, so the last command's output ('show interfaces extensive', section INTERFACES_EXT) may be cut short."
+        $LastCommand = "'show interfaces extensive', section INTERFACES_EXT"
+        if ($Quick) { $LastCommand = "'show lldp neighbors', section LLDP_BRIEF" }
+        return "The SSH session ended early ($ExitText) before the closing 'quit' was echoed, so the last command's output ($LastCommand) may be cut short."
     }
     return $null
 }
@@ -2143,7 +2215,11 @@ function ConvertFrom-JunosCapture {
         # The previous snapshot's configuration text, given when the worker left "show configuration"
         # out because the device's newest commit matched the previous record. Used in place of the
         # CONFIG section (ConfigSource = 'previous'); CONFIG is then expected to be absent.
-        [AllowNull()][string]$ReusedConfiguration
+        [AllowNull()][string]$ReusedConfiguration,
+        # The quick check's capture (Get-JunosBatchPlan -Quick): complete when its own five sections
+        # arrived; PoE is not touched, and the brief LLDP table is returned as LldpBrief for the merge
+        # (lib\QuickCheck.ps1). Everything else parses as usual from what is there.
+        [switch]$Quick
     )
 
     if ($null -eq $NodeData) { $NodeData = New-JunosNodeData -TargetIP $TargetIP }
@@ -2456,6 +2532,9 @@ function ConvertFrom-JunosCapture {
             $CurrentRank = 0
             if ($StpStatePrecedence.ContainsKey($Iface.STP)) { $CurrentRank = $StpStatePrecedence[$Iface.STP] }
             if ($StpStatePrecedence[$Record.State] -gt $CurrentRank) { $Iface.STP = $Record.State }
+            # A BPDU-protected edge port that received a BPDU. "show interfaces extensive" says so too
+            # (BPDU Error: Detected) and wins when present; the quick check has only this line.
+            if ([string]$Record.Inconsistency -match '(?i)bpdu' -and $null -eq $Iface.BpduError) { $Iface.BpduError = 'Detected' }
         }
     }
 
@@ -2729,9 +2808,15 @@ function ConvertFrom-JunosCapture {
     }
     if ($ClientList.Count -gt 0) { $NodeData.Clients = @($NodeData.Clients) + $ClientList.ToArray() }
 
-    # Before the array conversion: it reads the port-keyed table for PoE rows.
-    $SkippedSections = @(@(Update-JunosPoeCapability -NodeData $NodeData -DataDict $DataDict -PoeHint $PoeHint `
-        -LogMessages $LogMessages -VersionText $DataDict["VERSION"]) + @($DeliberatelySkipped))
+    # Before the array conversion: it reads the port-keyed table for PoE rows. A quick check asks
+    # nothing about PoE, so it decides nothing about it either.
+    $SkippedSections = @($DeliberatelySkipped)
+    if (-not $Quick) {
+        $SkippedSections = @(@(Update-JunosPoeCapability -NodeData $NodeData -DataDict $DataDict -PoeHint $PoeHint `
+            -LogMessages $LogMessages -VersionText $DataDict["VERSION"]) + @($DeliberatelySkipped))
+    } else {
+        $NodeData.LldpBrief = @(ConvertFrom-JunosLldpBrief -Text $DataDict["LLDP_BRIEF"])
+    }
 
     $NodeData.Interfaces = ConvertTo-JunosInterfaceArray -Interfaces $NodeData.Interfaces
 
@@ -2739,7 +2824,7 @@ function ConvertFrom-JunosCapture {
     # every command the session never reached. Flagged Partial so the orchestrator retries it. Only an
     # otherwise-clean node: a parser fault ("Error") is the more urgent fact.
     if ($NodeData.ScanStatus -eq "Ok") {
-        $Truncation = Get-JunosCaptureTruncation -RawOutput $RawOutput -SectionsAttempted $NodeData.SectionsAttempted -TimedOut:$TimedOut -ExitCode $ExitCode -SkippedSections $SkippedSections
+        $Truncation = Get-JunosCaptureTruncation -RawOutput $RawOutput -SectionsAttempted $NodeData.SectionsAttempted -TimedOut:$TimedOut -ExitCode $ExitCode -SkippedSections $SkippedSections -Quick:$Quick
         if ($Truncation) {
             $NodeData.ScanStatus = "Partial"
             $NodeData.ScanError = $Truncation

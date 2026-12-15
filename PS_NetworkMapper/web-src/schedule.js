@@ -4,6 +4,8 @@
 //      GET /api/schedule shows the next run, the last run and the last skip. While the page is open it
 //      polls that route; when a scheduled crawl runs it hands over to scan-network.js
 //      (window.followRunningScan), which loads the new snapshot exactly as after a manual scan.
+//      "Quick check every N minutes" (quickCheck, quickEveryMinutes) is part of the same schedule: a
+//      light status refresh (lib/QuickCheck.ps1) whose snapshot is picked up the same way.
 //   2. Windows scheduled tasks (#schedule-tasks-panel): GET /api/schedule/tasks lists the mapper's own
 //      tasks; POST /api/schedule/tasks adds one; POST /api/schedule/tasks/action enables, disables,
 //      runs or deletes one. Off Windows the server says so and the panel explains it.
@@ -11,14 +13,14 @@
 (function () {
     'use strict';
 
-    var LIMITS = { minutesMin: 5, minutesMax: 1440, hoursMin: 1, hoursMax: 24, taskHoursMax: 23 };
+    var LIMITS = { minutesMin: 5, minutesMax: 1440, hoursMin: 1, hoursMax: 24, taskHoursMax: 23, quickMin: 2, quickMax: 60 };
     var POLL_MS = 15000;
     var IPV4 = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
     var HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
     var HOSTNAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*$/;
 
     function defaultSchedule() {
-        return { enabled: false, mode: 'interval', every: 6, unit: 'hours', dailyAt: '02:30', crawlType: 'normal', startIp: '' };
+        return { enabled: false, mode: 'interval', every: 6, unit: 'hours', dailyAt: '02:30', crawlType: 'normal', startIp: '', quickCheck: false, quickEveryMinutes: 5 };
     }
 
     function isIPv4(s) {
@@ -70,6 +72,17 @@
         if (out.enabled && out.startIp === '') {
             return { error: 'Start from switch: enter the IPv4 address of the switch each scheduled crawl starts from.' };
         }
+        if (raw.quickCheck !== undefined) {
+            if (typeof raw.quickCheck !== 'boolean') return { error: "The quick check's on/off switch must be on or off." };
+            out.quickCheck = raw.quickCheck;
+        }
+        if (raw.quickEveryMinutes !== undefined) {
+            var q = raw.quickEveryMinutes;
+            if (typeof q !== 'number' || !Number.isInteger(q) || q < LIMITS.quickMin || q > LIMITS.quickMax) {
+                return { error: 'Quick check every: a whole number of minutes from ' + LIMITS.quickMin + ' to ' + LIMITS.quickMax + '.' };
+            }
+            out.quickEveryMinutes = q;
+        }
         return { value: out };
     }
 
@@ -82,6 +95,9 @@
         var enabledEl = get('schedule-enabled');
         var everyText = String(v('schedule-every') === undefined ? '' : v('schedule-every')).trim();
         var every = /^\d+$/.test(everyText) ? parseInt(everyText, 10) : NaN;
+        var quickEl = get('schedule-quickCheck');
+        var quickText = String(v('schedule-quickEveryMinutes') === undefined ? '' : v('schedule-quickEveryMinutes')).trim();
+        var quickEvery = /^\d+$/.test(quickText) ? parseInt(quickText, 10) : NaN;
         return {
             enabled: !!(enabledEl && enabledEl.checked),
             mode: v('schedule-mode'),
@@ -90,6 +106,8 @@
             dailyAt: String(v('schedule-dailyAt') || '').trim(),
             crawlType: v('schedule-crawlType'),
             startIp: String(v('schedule-startIp') || ''),
+            quickCheck: !!(quickEl && quickEl.checked),
+            quickEveryMinutes: Number.isFinite(quickEvery) ? quickEvery : quickText,
         };
     }
 
@@ -100,6 +118,7 @@
         if (!get('schedule-enabled')) return { value: stored === undefined ? undefined : stored };
         var raw = readFormRaw(get);
         if (typeof raw.every !== 'number') return { error: 'Scheduled crawls: Repeat every: enter a whole number.' };
+        if (typeof raw.quickEveryMinutes !== 'number') return { error: 'Scheduled crawls: Quick check every: enter a whole number of minutes from ' + LIMITS.quickMin + ' to ' + LIMITS.quickMax + '.' };
         var r = validateSchedule(raw);
         if (r.error) return { error: 'Scheduled crawls: ' + r.error };
         return r;
@@ -128,6 +147,9 @@
         set('schedule-dailyAt', s.dailyAt);
         set('schedule-crawlType', s.crawlType);
         set('schedule-startIp', s.startIp || suggestedIp || '');
+        var qc = get('schedule-quickCheck');
+        if (qc) qc.checked = !!s.quickCheck;
+        set('schedule-quickEveryMinutes', String(s.quickEveryMinutes));
         syncFormRows(get);
         return s;
     }
@@ -203,18 +225,58 @@
         return text;
     }
 
+    function describeNextQuick(status, nowMs) {
+        if (!status || !status.schedule || !status.schedule.quickCheck) return 'Off';
+        var ms = parseMs(status.quickNextRunAt);
+        if (ms === null) return 'Not planned';
+        return formatWhen(ms, nowMs) + ' (' + relative(ms, nowMs) + ')';
+    }
+
+    // "Finished OK today at 12:05 - took 18 s, 40 switches" / "... 40 switches checked, 1 did not answer".
+    function describeLastQuick(last, nowMs) {
+        if (!last) return 'None yet since the mapper started';
+        var started = parseMs(last.startedAt);
+        var finished = parseMs(last.finishedAt);
+        if (last.result === 'running') return 'Running now (started ' + (started === null ? 'just now' : formatWhen(started, nowMs)) + ')';
+        var head = Object.prototype.hasOwnProperty.call(RESULT_TEXT, last.result) ? RESULT_TEXT[last.result] : 'Unknown result';
+        if (finished !== null) head += ' ' + formatWhen(finished, nowMs);
+        var extra = [];
+        var took = formatDuration(last.durationSeconds);
+        if (took) extra.push('took ' + took);
+        if (typeof last.checkedCount === 'number') {
+            var n = last.checkedCount;
+            var failed = typeof last.failedCount === 'number' ? last.failedCount : 0;
+            extra.push(n + ' switch' + (n === 1 ? '' : 'es') + (failed > 0 ? ' checked, ' + failed + ' did not answer' : ''));
+        }
+        var text = head + (extra.length ? ' - ' + extra.join(', ') : '');
+        if (last.reason && last.result !== 'ok') text += '. ' + last.reason;
+        else if (last.hasProblems && last.changes) text += '. Changes: ' + last.changes;
+        return text;
+    }
+
     function describeSkip(skip, nowMs) {
         if (!skip) return '';
         var ms = parseMs(skip.at);
         return (ms === null ? '' : formatWhen(ms, nowMs) + ': ') + (skip.reason || 'skipped');
     }
 
-    // ---- picking up a scheduled crawl's snapshot
+    // The output file of whichever finished last: the last scheduled crawl or the last quick check.
+    function newestOutput(status) {
+        var best = null, bestMs = -Infinity;
+        [status && status.lastRun, status && status.quickLastRun].forEach(function (r) {
+            if (!r || !r.finishedAt || !r.outputFile) return;
+            var ms = parseMs(r.finishedAt);
+            if (ms === null) ms = -Infinity;
+            if (ms >= bestMs) { bestMs = ms; best = String(r.outputFile); }
+        });
+        return best;
+    }
+
+    // ---- picking up a scheduled crawl's (or quick check's) snapshot
     // prevSeen: the last run's output file already seen (undefined before the first look).
     // Returns {follow, seen}: follow = hand over to scan-network.js's poll, which loads the snapshot.
     function pickUpAction(prevSeen, status, loadedNames, pollActive) {
-        var last = status && status.lastRun;
-        var key = last && last.finishedAt && last.outputFile ? String(last.outputFile) : null;
+        var key = newestOutput(status);
         if (status && status.scanRunningScheduled) return { follow: !pollActive, seen: prevSeen === undefined ? null : prevSeen };
         if (prevSeen === undefined) return { follow: false, seen: key };
         if (key && key !== prevSeen && !pollActive && (loadedNames || []).indexOf(key) === -1) return { follow: true, seen: key };
@@ -278,6 +340,13 @@
         var rows = [['Next scheduled crawl', describeNextRun(status, nowMs)], ['Last scheduled crawl', describeLastRun(status && status.lastRun, nowMs)]];
         var skip = describeSkip(status && status.lastSkip, nowMs);
         if (skip) rows.push(['Last skipped', skip]);
+        var quickOn = !!(status && status.schedule && status.schedule.quickCheck);
+        if (quickOn || (status && status.quickLastRun)) {
+            rows.push(['Next quick check', describeNextQuick(status, nowMs)]);
+            rows.push(['Last quick check', describeLastQuick(status && status.quickLastRun, nowMs)]);
+            var qskip = describeSkip(status && status.quickLastSkip, nowMs);
+            if (qskip) rows.push(['Last quick check skipped', qskip]);
+        }
         rows.forEach(function (r) {
             var row = el('div', { className: 'schedule-status-row' });
             row.appendChild(el('span', { className: 'schedule-status-label' }, r[0]));
@@ -363,7 +432,7 @@
             atRow.labelEl.textContent = kind.value === 'hourly' ? 'Starting at (24-hour time)' : 'At (24-hour time)';
         });
         var type = el('select', { id: 'schedule-task-type' });
-        type.appendChild(el('option', { value: 'normal' }, 'Normal (quick, with a full crawl once a day)'));
+        type.appendChild(el('option', { value: 'normal' }, 'Normal (faster, with a full crawl once a day)'));
         type.appendChild(el('option', { value: 'full' }, 'Full (collect everything every time)'));
         field('Type of crawl', type);
         var add = el('button', { type: 'button', id: 'schedule-task-add' }, 'Add task');
@@ -399,7 +468,8 @@
         var act = pickUpAction(state.seen, status, loadedNames(), pollActive);
         state.seen = act.seen;
         if (act.follow && typeof window.followRunningScan === 'function') {
-            if (status.scanRunningScheduled) window.setStatus('A scheduled crawl is running - its result will load here when it finishes.', 'orange');
+            if (status.quickRunning) window.setStatus('A quick check is running - the updated status will load here when it finishes.', 'orange');
+            else if (status.scanRunningScheduled) window.setStatus('A scheduled crawl is running - its result will load here when it finishes.', 'orange');
             window.followRunningScan();
         }
         return status;
@@ -488,6 +558,7 @@
         readScheduleForm: readScheduleForm, populateScheduleForm: populateScheduleForm, syncFormRows: syncFormRows,
         formatWhen: formatWhen, formatDuration: formatDuration, describeNextRun: describeNextRun,
         describeLastRun: describeLastRun, describeSkip: describeSkip, modeText: modeText,
+        describeNextQuick: describeNextQuick, describeLastQuick: describeLastQuick, newestOutput: newestOutput,
         pickUpAction: pickUpAction, validateTaskForm: validateTaskForm, taskMeta: taskMeta,
         renderStatus: renderStatus, renderTasks: renderTasks, refreshStatus: refreshStatus, refreshTasks: refreshTasks,
         suggestedIp: suggestedIp, init: init, _state: state,

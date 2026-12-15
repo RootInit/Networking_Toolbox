@@ -28,7 +28,7 @@ var currentSelectedNodeData = null;
 var searchHighlightQuery = "";
 
 // Only the rendered graph is single-snapshot; search spans every loaded snapshot.
-var loadedSnapshots = [];   // {sourceFile, scanTimestamp, topology, deviceByIp}[]
+var loadedSnapshots = [];   // {sourceFile, scanTimestamp, crawlInfo, topology, deviceByIp}[]
 var activeSnapshotIndex = -1;
 
 // Generation claim guarding window.processSelectedFiles: a manual Load and a Scan Network completion
@@ -50,7 +50,7 @@ window.setActiveSnapshot = async function(index) {
     deviceByIp = snapshot.deviceByIp;
 
     window.closeDrawer();
-    window.renderCrawlAge(snapshot.scanTimestamp);
+    window.renderCrawlAge(snapshot.scanTimestamp, snapshot.crawlInfo);
     window.extractVlans();
     await window.buildSwitchMap();
 
@@ -76,6 +76,7 @@ window.renderSnapshotSwitcher = function() {
     select.innerHTML = loadedSnapshots.map((s, idx) => {
         var tsMs = window.parseTimestampMs(s.scanTimestamp);
         var label = tsMs !== null ? new Date(tsMs).toLocaleString('en-US') : `${s.sourceFile} (no timestamp)`;
+        if (window.isQuickCheckInfo(s.crawlInfo)) label += ' (quick check)';
         return `<option value="${idx}">${esc(label)}</option>`;
     }).join('');
     container.style.display = 'block';
@@ -251,7 +252,9 @@ window.parseSnapshotText = async function(name, text) {
     // Clients arrive pre-correlated server-side.
     data.Topology.forEach(device => { device.TrueClients = window.asArray(device.Clients); });
 
-    return { sourceFile: name, scanTimestamp: data.ScanTimestamp || null, topology: data.Topology };
+    // CrawlInfo is small (mode, timings); kept so a quick check's snapshot can say so (renderCrawlAge).
+    var crawlInfo = data.CrawlInfo && typeof data.CrawlInfo === 'object' && !Array.isArray(data.CrawlInfo) ? data.CrawlInfo : null;
+    return { sourceFile: name, scanTimestamp: data.ScanTimestamp || null, crawlInfo: crawlInfo, topology: data.Topology };
 };
 
 // One snapshot from either source shape: a File the user picked, or a lazy {name, fetchText} the
@@ -465,7 +468,9 @@ window.processSelectedFiles = async function(files, batchOptions) {
             var incomingNames = new Set(newSnapshots.map(s => s.sourceFile));
             var kept = loadedSnapshots.filter(s => !incomingNames.has(s.sourceFile));
             keptCount = kept.length;
-            loadedSnapshots = kept.concat(newSnapshots);
+            // Quick checks every few minutes must not pile up in memory (window.trimQuickSnapshots).
+            loadedSnapshots = window.trimQuickSnapshots(kept.concat(newSnapshots), 3);
+            keptCount = loadedSnapshots.length - newSnapshots.filter(s => loadedSnapshots.indexOf(s) !== -1).length;
         } else {
             loadedSnapshots = newSnapshots;
         }
@@ -506,7 +511,9 @@ window.processSelectedFiles = async function(files, batchOptions) {
         if (skipped.length > 0) skipped.forEach(s => console.warn(`Skipped "${s.name}": ${s.reason}`));
         var bestSnapTs = window.parseTimestampMs(loadedSnapshots[bestIndex].scanTimestamp);
         window.setStatus(
-            addToLoaded
+            addToLoaded && window.isQuickCheckInfo(loadedSnapshots[bestIndex].crawlInfo)
+                ? `Loaded the quick check: status of ${globalTopologyData.length} devices updated; other details are from the last crawl (${loadedSnapshots.length} snapshot${loadedSnapshots.length === 1 ? '' : 's'} loaded).`
+                : addToLoaded
                 ? `Loaded the new scan: ${globalTopologyData.length} devices, added to the ${keptCount} snapshot${keptCount === 1 ? '' : 's'} already loaded (${loadedSnapshots.length} in all).`
                 : loadedSnapshots.length > 1
                 ? `Loaded ${loadedSnapshots.length} snapshots (${totalDevices} device records in all). Showing the newest, from ${bestSnapTs !== null ? new Date(bestSnapTs).toLocaleString('en-US') : loadedSnapshots[bestIndex].sourceFile}.${skippedNote}`

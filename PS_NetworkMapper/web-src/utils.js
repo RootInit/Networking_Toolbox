@@ -248,9 +248,51 @@ window.parseTimestampMs = function(ts) {
     return isNaN(ms) ? null : ms;
 };
 
+// A quick check (lib/QuickCheck.ps1) writes a snapshot whose CrawlInfo.Mode is 'quick': port, alarm,
+// virtual-chassis, STP and neighbor status as of the check, everything else carried over from the
+// crawl captured at CrawlInfo.DetailsFrom.
+window.isQuickCheckInfo = function(crawlInfo) {
+    return !!(crawlInfo && typeof crawlInfo === 'object' && crawlInfo.Mode === 'quick');
+};
+
+var MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function pad2Time(n) { return (n < 10 ? '0' : '') + n; }
+// "12:05" for a time today, "Dec 14 11:30" for another day (local time).
+window.formatClockTime = function(ms, nowMs) {
+    var d = new Date(ms), now = new Date(nowMs);
+    var hhmm = pad2Time(d.getHours()) + ':' + pad2Time(d.getMinutes());
+    var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? hhmm : MONTH_SHORT[d.getMonth()] + ' ' + d.getDate() + ' ' + hhmm;
+};
+
+// The badge text for a quick-check snapshot: "Status updated 12:05 (quick check, 3 minutes ago) -
+// full details from 11:30". Without a usable DetailsFrom the second half is left out.
+window.quickCheckAgeText = function(scanMs, nowMs, crawlInfo) {
+    var text = 'Status updated ' + window.formatClockTime(scanMs, nowMs) + ' (quick check, ' + window.formatAge(Math.max(0, nowMs - scanMs)) + ')';
+    var detailsMs = window.parseTimestampMs(crawlInfo && crawlInfo.DetailsFrom);
+    if (detailsMs !== null) text += ' - full details from ' + window.formatClockTime(detailsMs, nowMs);
+    return text;
+};
+
+// The loaded snapshots after a new one joins them, without letting quick checks pile up: a page left
+// open with a check every 5 minutes would otherwise hold another full copy of the fleet every time.
+// Like the server's retention (Remove-MapperOldQuickSnapshots): quick-check snapshots older than the
+// newest crawl snapshot are dropped, then all but the newest `keep`. Crawl snapshots are never dropped.
+window.trimQuickSnapshots = function(snapshots, keep) {
+    if (!Array.isArray(snapshots)) return [];
+    if (typeof keep !== 'number' || keep < 1) keep = 3;
+    var time = function(s) { var t = window.parseTimestampMs(s && s.scanTimestamp); return t === null ? -Infinity : t; };
+    var newestCrawl = -Infinity;
+    snapshots.forEach(function(s) { if (!window.isQuickCheckInfo(s && s.crawlInfo)) newestCrawl = Math.max(newestCrawl, time(s)); });
+    var quick = snapshots.filter(function(s) { return window.isQuickCheckInfo(s && s.crawlInfo) && time(s) >= newestCrawl; })
+        .sort(function(a, b) { return time(b) - time(a); })
+        .slice(0, keep);
+    return snapshots.filter(function(s) { return !window.isQuickCheckInfo(s && s.crawlInfo) || quick.indexOf(s) !== -1; });
+};
+
 // Re-rendered on an interval so it can't go stale. A file with no usable ScanTimestamp shows
-// "unknown" rather than an error.
-window.renderCrawlAge = function(scanTimestampIso) {
+// "unknown" rather than an error. crawlInfo: the snapshot's CrawlInfo, for the quick-check wording.
+window.renderCrawlAge = function(scanTimestampIso, crawlInfo) {
     var badge = document.getElementById('crawl-age-badge');
     if (crawlAgeInterval) { clearInterval(crawlAgeInterval); crawlAgeInterval = null; }
     if (!badge) return;
@@ -270,7 +312,9 @@ window.renderCrawlAge = function(scanTimestampIso) {
         var ageMin = ageMs / 60000;
         var freshness = ageMin < settings.crawlAgeFreshMin ? 'fresh' : (ageMin < settings.crawlAgeStaleMin ? 'stale' : 'old');
         badge.className = 'crawl-age ' + freshness;
-        badge.textContent = `Captured ${scanDate.toLocaleString('en-US')} (${window.formatAge(ageMs)})`;
+        badge.textContent = window.isQuickCheckInfo(crawlInfo)
+            ? window.quickCheckAgeText(scanDate.getTime(), Date.now(), crawlInfo)
+            : `Captured ${scanDate.toLocaleString('en-US')} (${window.formatAge(ageMs)})`;
         badge.style.display = 'block';
     }
     update();

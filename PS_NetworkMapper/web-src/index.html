@@ -1064,10 +1064,19 @@
                 <div class="settings-row">
                     <label for="schedule-crawlType">Type of crawl</label>
                     <select id="schedule-crawlType">
-                        <option value="normal">Normal (quick, with a full crawl once a day)</option>
+                        <option value="normal">Normal (faster, with a full crawl once a day)</option>
                         <option value="full">Full (collect everything every time)</option>
                     </select>
                 </div>
+                <div class="settings-toggle-row schedule-quick-toggle">
+                    <input type="checkbox" id="schedule-quickCheck">
+                    <label for="schedule-quickCheck">Quick check between crawls</label>
+                </div>
+                <div class="settings-row">
+                    <label for="schedule-quickEveryMinutes">Quick check every (minutes, 2-60)</label>
+                    <input type="number" id="schedule-quickEveryMinutes" min="2" max="60" value="5">
+                </div>
+                <p class="schedule-note">A quick check logs in to each switch the last crawl reached and reads only port, alarm, virtual-chassis, spanning-tree and neighbor status - usually well under a minute. Everything else stays as the last crawl found it. Each check is one login per switch, so your login server (RADIUS/TACACS+) logs one per switch every time. It never runs while a crawl is running.</p>
                 <div id="schedule-status" class="schedule-status" role="status" aria-live="polite"></div>
                 <p class="schedule-note">Changes here take effect when you click Save below.</p>
 
