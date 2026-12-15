@@ -328,7 +328,7 @@ function Test-MapperEntryPagePath {
 # second browser) gets a small sign-in page instead of the viewer. The right password earns the same
 # session cookie the launch link sets. The password is the one typed at startup - the encryption
 # password that unlocked Configuration.json.enc, or the web viewer password (-WebPassword, or the
-# prompt when the run is not encrypted). None set: the page says sign-in is off and points at the launch link.
+# prompt under -NoEncryption). None set: the page says sign-in is off and points at the launch link.
 #   - compared in constant time (both sides hashed to a fixed length first);
 #   - never logged, and on the MapperLogSecrets scrub list;
 #   - $script:MapperLoginMaxFailures wrong passwords in a row lock sign-in for a lockout that doubles
@@ -1836,7 +1836,7 @@ function Start-MapperWebServer {
         [switch]$DisableApiToken,
         # The password the sign-in page (/login) accepts; empty turns password sign-in off (the
         # launch link still works). Start-NetworkMapper.ps1 passes the encryption password, or the
-        # web viewer password when the run is not encrypted.
+        # web viewer password under -NoEncryption.
         [AllowNull()][AllowEmptyString()][string]$WebLoginPassword
     )
 

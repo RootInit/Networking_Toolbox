@@ -184,5 +184,5 @@ function Read-ConfirmedNewPassword {
         if ($First -ceq $Second) { return $First }
         Write-Host "The two entries do not match - type the new password twice again." -ForegroundColor Red
     }
-    throw "Stopped: no encryption password was confirmed after $MaxAttempts attempt(s). Run .\Start-NetworkMapper.ps1 -Encrypt again to choose one (or start it without -Encrypt to run without encryption)."
+    throw "Stopped: no encryption password was confirmed after $MaxAttempts attempt(s). Run .\Start-NetworkMapper.ps1 again to choose one (or add -NoEncryption to run without encryption)."
 }

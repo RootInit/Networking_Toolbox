@@ -93,18 +93,13 @@ cd PS_NetworkMapper
 .\Start-NetworkMapper.ps1 -SwitchIP 192.0.2.1
 ```
 
-Encryption is **off by default**: the configuration and snapshots are written as plain `.json`. Add
-`-Encrypt` to every run to encrypt them (see [How the credentials are protected](#how-the-credentials-are-protected) and [switching back to plain text](#encrypting-or-decrypting-a-file-offline)): the first encrypted
-run prompts for an encryption password (twice, since a typo cannot be recovered). An install that
-already has `Configuration.json.enc` from an earlier version stays encrypted without `-Encrypt`.
-
-The mapper opens the viewer through a one-time launch link (`http://localhost:8787/?psnm_launch=...`,
-also printed in the console; it changes every start, so reopen it from there after a restart). A
-browser that did not open the link - a second browser, a bookmark, a tab left from an earlier run -
-gets a **sign-in page** instead: type the web viewer password the console asked for at startup, or
-with encryption the encryption password (see [Signing in to the viewer](#signing-in-to-the-viewer)).
-Two things go in the **Settings** tab before your first crawl, and both are then saved for next time
-(encrypted with `-Encrypt`):
+The first run prompts for an encryption password (twice, since a typo cannot be recovered), then opens the
+viewer through a one-time launch link (`http://localhost:8787/?psnm_launch=...`, also printed in the
+console; it changes every start, so reopen it from there after a restart). A browser that did not
+open the link - a second browser, a bookmark, a tab left from an earlier run - gets a **sign-in page**
+instead: type the password you entered at startup (the encryption password that unlocks
+`Configuration.json.enc`, or the web viewer password, see [Signing in to the viewer](#signing-in-to-the-viewer)). Two things go
+in the **Settings** tab before your first crawl, and both are then saved — encrypted — for next time:
 
 1. **Your Juniper login.** Yours, not a shared one; see [accountability](#you-supply-your-own-credentials--there-is-no-shared-account).
 2. **Allowed scopes** — the IPv4 prefixes the crawl may follow, one per line (`10.4.`, `192.0.2.`).
@@ -123,13 +118,12 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-SwitchIP` | *(none)* | Seed IP to start crawling from. Omit to launch the viewer only, against existing snapshots. |
 | `-MaxConcurrent` | `25` | Max concurrent SSH sessions during a crawl (1–64). |
 | `-Log` | off | Save raw device payloads to `.\RawDumps\` for debugging (configs are redacted from these). |
-| `-Encrypt` | off | Encrypt the configuration and snapshots (`Configuration.json.enc`, `NetworkMap_*.json.enc`); prompts for the encryption password at startup. Not needed for an install that has only `Configuration.json.enc`: that is detected and stays encrypted. If both `Configuration.json` and `Configuration.json.enc` exist, the newer one is used and a warning names both. |
-| `-NoEncryption` | off | Accepted so older commands and scheduled tasks keep working; plain text is the default anyway. It still forces plain text when `Configuration.json.enc` exists (that file is then ignored). |
+| `-NoEncryption` | off | No password prompt; snapshots/config written as plain `.json` (uses `Configuration.json`). |
 | `-WebPort` | `8787` | Local port for the viewer/API server (bound to localhost only). |
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
 | `-AgentContext` | off | After each successful crawl (CLI or web-triggered), also write `AgentContext.md` for an AI assistant (see below). |
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
-| `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Overrides the default (the one the console asks for; with encryption, the encryption password). At least 8 characters. |
+| `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Overrides the default (the encryption password; under `-NoEncryption`, the one the console asks for). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 | `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
 | `-SaveUnattendedSecret` | off | Prompt once and store the secrets `-Unattended` needs, protected with Windows DPAPI for the current account, then exit. Windows only. |
@@ -360,11 +354,9 @@ session ends (the mapper restarted), the banner in the viewer has a **Sign in ag
 
 Which password:
 
-- without encryption (the default): the console asks *"Set a password for the web viewer (blank =
-  launch link only)"* at startup (only when there is a keyboard; a redirected or `-NonInteractive`
-  start skips it);
-- with encryption (`-Encrypt`, or an existing `Configuration.json.enc`): the **encryption password**
-  you typed at startup;
+- with encryption on (the default): the **encryption password** you typed at startup;
+- with `-NoEncryption`: the console asks *"Set a password for the web viewer (blank = launch link
+  only)"* at startup (only when there is a keyboard; a redirected or `-NonInteractive` start skips it);
 - `-WebPassword <SecureString>` sets it explicitly in either mode, for scripted starts.
 
 With no password set, the sign-in page says password sign-in is off and points at the printed link.
@@ -510,10 +502,7 @@ Scheduler shows as the task's *Last Run Result*. No prompt, no web server, no br
 .\Register-MapperSchedule.ps1 -Unregister                                 # remove it
 ```
 
-Encryption follows the same rule as an interactive start: off unless you pass `-Encrypt` or the folder
-has only `Configuration.json.enc`. For an encrypted install, `-SaveUnattendedSecret` also stores the
-encryption password, and `Register-MapperSchedule.ps1` puts `-Encrypt` on the task's command line
-(detected, or pass `-Encrypt` to it); for a plain install neither is needed.
+Add `-NoEncryption` to steps 2-4 if you run without encryption (it must match in all three).
 
 **What a run writes:**
 
@@ -579,8 +568,8 @@ is reported as the baseline, with nothing to compare.
 A scheduled run cannot type the encryption password, so `-SaveUnattendedSecret` stores what it needs in
 `UnattendedSecrets.json` next to the configuration:
 
-- for an encrypted install only, the **encryption password** (checked against `Configuration.json.enc`
-  before it is stored);
+- the **encryption password** (checked against `Configuration.json.enc` before it is stored; not with
+  `-NoEncryption`);
 - the **switch login** (by default the one saved in the configuration; you can type another).
 
 Each value is protected with **Windows DPAPI in CurrentUser scope** (`ConvertFrom-SecureString` without
@@ -588,7 +577,7 @@ Each value is protected with **Windows DPAPI in CurrentUser scope** (`ConvertFro
 must run as the account that ran `-SaveUnattendedSecret` - which is what `Register-MapperSchedule.ps1`
 registers. A run as anyone else fails with exit code 2 and a message naming the account that saved the
 file. Changing the encryption password or the switch password means running `-SaveUnattendedSecret`
-again. Without encryption the switch login is still stored with DPAPI rather than read from the
+again. Under `-NoEncryption` the switch login is still stored with DPAPI rather than read from the
 plaintext `Configuration.json` (the configuration's login is used only if the secrets file has none).
 
 There is **no plaintext fallback**: on Linux or macOS, `ConvertFrom-SecureString` without `-Key` merely
@@ -723,9 +712,9 @@ flowchart TD
     I --> J[For each LLDP neighbor:<br/>enqueue its management IP<br/>if in scope and unvisited]
     J --> C
     I --> K[Snapshot due?]
-    B2[/"Allowed scopes<br/>from Configuration.json(.enc)"/] -.-> B
+    B2[/"Allowed scopes<br/>from Configuration.json.enc"/] -.-> B
     B2 -.-> J
-    K -- "yes, >= 5 s since last" --> L[Correlate client MACs to<br/>fleet-wide ARP, serialize,<br/>encrypt if on, atomic rename]
+    K -- "yes, >= 5 s since last" --> L[Correlate client MACs to<br/>fleet-wide ARP, serialize,<br/>encrypt, atomic rename]
     L --> C
     K -- no --> C
 
@@ -780,8 +769,8 @@ flowchart LR
         BR["Browser<br/>localhost:8787"]
         WS["Start-NetworkMapper.ps1<br/>HttpListener, localhost only"]
         RP["Runspace pool<br/>N x ssh.exe"]
-        FS[("Network_Maps/<br/>*.json(.enc)")]
-        CFG[("Configuration.json(.enc)")]
+        FS[("Network_Maps/<br/>*.json.enc")]
+        CFG[("Configuration.json.enc")]
     end
     SW["Junos switches"]
     OSM["tile.openstreetmap.org<br/>(Map tab only)"]
@@ -813,9 +802,8 @@ in plaintext, and that the crawl cannot wander outside the network they intended
 
 There is no default, bundled, or embedded credential anywhere in this repository — and no default
 network prefix either. On first run the Juniper login and the allowed scopes are both blank; you type
-yours into the **Settings** tab, and they are written to `Configuration.json` (readable by your
-Windows account only), or with `-Encrypt` to `Configuration.json.enc` under an encryption password only
-you know.
+yours into the **Settings** tab, and they are written to `Configuration.json.enc` under an encryption
+password only you know.
 
 <img src="docs/screenshots/settings-credentials.png" width="560" alt="Settings tab — the operator enters their own switch login and crawl scopes">
 
@@ -863,11 +851,10 @@ flowchart TD
   be raised later without breaking old files.
 - **The same envelope format is implemented twice** — in PowerShell and in the browser's Web Crypto
   API — so an encrypted snapshot opens in the viewer without ever being written to disk in the clear.
-- **Snapshot encryption is on request (`-Encrypt`), and worth asking for:** a snapshot contains every
-  device's complete `show configuration | display set` output — unredacted, `$9$` secrets included,
-  for the whole fleet in one file. Without encryption (the default) the file is created empty,
-  ACL-hardened to your user alone, *and only then* written. An install that already has
-  `Configuration.json.enc` keeps encrypting without `-Encrypt`.
+- **Snapshot encryption is on by default, and for good reason:** a snapshot contains every device's
+  complete `show configuration | display set` output — unredacted, `$9$` secrets included, for the
+  whole fleet in one file. Turning it off takes an explicit `-NoEncryption`, and when it is off the
+  file is created empty, ACL-hardened to your user alone, *and only then* written.
 - **It fails closed.** If encryption was requested but no key material could be derived, the crawl
   refuses to run rather than silently writing plaintext. If `Configuration.json.enc` could not be
   decrypted at startup, saving settings is disabled rather than rewriting the file under an unverified
@@ -879,7 +866,7 @@ flowchart TD
     GET, because a leak decrypts every archived snapshot offline. Start the server with a password it
     can't verify and this returns nothing — the viewer prompts you instead.
   - `GET /api/config` returns `Configuration.json[.enc]` verbatim so the Settings tab can populate. Under
-    encryption that's the envelope, decrypted in the browser; without encryption it is the Juniper
+    encryption that's the envelope, decrypted in the browser; under `-NoEncryption` it is the Juniper
     password in the clear. Either way the browser ends up holding it, which is what lets the Settings
     field show as populated.
 
@@ -1005,8 +992,8 @@ plan — is the entire reason this exists.
   `lib/Network_Visualizer.html` after changing anything here.
 - `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing, and
   (after unattended runs) the `ChangeReport_<time>.md` / `.json` beside it.
-- `Configuration.json` (or `Configuration.json.enc` with encryption) — Juniper login, allowed scopes,
-  device locations (building, room, notes, map pins) and dashboard thresholds. Editable from the viewer's Settings tab.
+- `Configuration.json.enc` — Juniper login, allowed scopes, device locations (building, room, notes,
+  map pins) and dashboard thresholds. Editable from the viewer's Settings tab.
 
 ### Working on the visualizer
 
@@ -1018,7 +1005,7 @@ node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Networ
 node --test test/*.test.mjs                                   # the JS test suite (215 tests)
 ```
 
-Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
+Then `.\Start-NetworkMapper.ps1 -NoEncryption` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
 `.\Run-Tests.ps1` covers the PowerShell side.
@@ -1026,14 +1013,9 @@ fixture — the hostnames, serials and locations in them are synthetic.
 ### Encrypting or decrypting a file offline
 
 `lib/Protect-MapperFile.ps1` converts a snapshot or `Configuration.json[.enc]` between plaintext and
-the encrypted envelope, outside a live session — to inspect an encrypted file, encrypt a plain
-snapshot, rotate onto a new password, switch an encrypted install to plain text, or hand a decrypted
-copy to another tool. Nothing calls it automatically.
-
-To switch an encrypted install to plain text (the default now): decrypt the configuration with
-`.\lib\Protect-MapperFile.ps1 -InputFile .\Configuration.json.enc -Decrypt` (it writes
-`Configuration.json`), then move `Configuration.json.enc` out of the folder. Snapshots already written
-stay encrypted; the viewer asks for their password, or decrypt copies the same way.
+the encrypted envelope, outside a live session — to inspect an encrypted file, re-encrypt a
+`-NoEncryption` snapshot, rotate onto a new password, or hand a decrypted copy to another tool.
+Nothing calls it automatically.
 
 ```powershell
 cd PS_NetworkMapper\lib

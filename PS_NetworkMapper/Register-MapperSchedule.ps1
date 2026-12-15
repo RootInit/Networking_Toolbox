@@ -10,10 +10,6 @@
     The task's "Last Run Result" is the exit code: 0 ok, 1 crawl problems, 2 configuration/credential
     error.
 
-    Encryption: the task passes -Encrypt only when the install is encrypted - -Encrypt given here, or
-    this folder has Configuration.json.enc and no newer Configuration.json (the same rule
-    Start-NetworkMapper.ps1 uses). Otherwise the task runs unencrypted, the default.
-
     Before the first run, store the secrets once, interactively, AS THE SAME ACCOUNT:
         .\Start-NetworkMapper.ps1 -SaveUnattendedSecret
     They are protected with Windows DPAPI for this account on this computer, so the task must run as
@@ -45,11 +41,7 @@ param(
     [string]$DailyAt = '02:30',
     # Run every N hours (1-23) instead of once a day.
     [ValidateRange(0, 24)][int]$EveryHours = 0,
-    # The task runs encrypted (passes -Encrypt). Not needed when this folder already has only
-    # Configuration.json.enc: that is detected.
-    [switch]$Encrypt,
-    # Accepted for older commands: plain text is the default. Forces plain text (the task passes
-    # -NoEncryption) when Configuration.json.enc exists and would otherwise be detected.
+    # Pass -NoEncryption to Start-NetworkMapper.ps1 (plain .json snapshots, Configuration.json).
     [switch]$NoEncryption,
     [ValidateRange(1, 64)][int]$MaxConcurrent = 25,
     [switch]$Log,
@@ -62,7 +54,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 . (Join-Path $ScriptDir 'lib\MapperSchedule.ps1')
-. (Join-Path $ScriptDir 'lib\EncryptionMode.ps1')
 
 function Assert-MapperScheduledTasksAvailable {
     if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT -or -not (Get-Command -Name Register-ScheduledTask -ErrorAction SilentlyContinue)) {
@@ -84,12 +75,8 @@ if ($Unregister) {
 }
 
 if (-not $SwitchIP) { throw 'Give -SwitchIP <seed switch address> (or -Unregister to remove the task).' }
-$Mode = Resolve-MapperEncryptionMode -ScriptDir $ScriptDir -Encrypt:$Encrypt -NoEncryption:$NoEncryption
-foreach ($W in $Mode.Warnings) { Write-Host $W -ForegroundColor Yellow }
-# -NoEncryption on the task line only where it changes something (a Configuration.json.enc is there).
-$TaskNoEncryption = (-not $Mode.Encrypted) -and $NoEncryption -and (Test-Path -LiteralPath (Join-Path $ScriptDir 'Configuration.json.enc'))
 $Spec = Get-MapperScheduleTaskSpec -ScriptDir $ScriptDir -SwitchIP $SwitchIP -TaskName $TaskName -DailyAt $DailyAt -EveryHours $EveryHours `
-    -Encrypt:([bool]$Mode.Encrypted) -NoEncryption:$TaskNoEncryption -MaxConcurrent $MaxConcurrent -Log:$Log
+    -NoEncryption:$NoEncryption -MaxConcurrent $MaxConcurrent -Log:$Log
 
 $Account = [System.Environment]::UserName
 try { $Account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name } catch {}
@@ -98,10 +85,9 @@ Write-Host "Task:      $($Spec.TaskName)"
 Write-Host "Runs:      $When, as $Account$(if ($OnlyWhenLoggedOn) { ' (only while logged on)' } else { ' (whether logged on or not)' })"
 Write-Host "Command:   $($Spec.Execute) $($Spec.Argument)"
 Write-Host "Start in:  $($Spec.WorkingDirectory)"
-Write-Host "Encrypted: $(if ($Mode.Encrypted) { 'yes (-Encrypt)' } else { 'no' })"
 
 if (-not (Test-Path -LiteralPath (Join-Path $ScriptDir 'UnattendedSecrets.json'))) {
-    Write-Host "Note: no UnattendedSecrets.json yet. Run .\Start-NetworkMapper.ps1$(if ($Mode.Encrypted) { ' -Encrypt' } elseif ($TaskNoEncryption) { ' -NoEncryption' }) -SaveUnattendedSecret as $Account before the first run, or every run exits with code 2." -ForegroundColor Yellow
+    Write-Host "Note: no UnattendedSecrets.json yet. Run .\Start-NetworkMapper.ps1$(if ($NoEncryption) { ' -NoEncryption' }) -SaveUnattendedSecret as $Account before the first run, or every run exits with code 2." -ForegroundColor Yellow
 }
 
 if (-not $PSCmdlet.ShouldProcess($Spec.TaskName, 'Register or update scheduled task')) { return }

@@ -176,7 +176,7 @@ function Invoke-FleetCrawl {
         # Configuration.json `devices` (location entries only) for the context's location column.
         [object[]]$AgentContextLocations,
         # The password snapshots are encrypted with, used only to read the PREVIOUS snapshot for PoE
-        # hints. Without it (or with unencrypted snapshots) a plain .json is still read.
+        # hints. Without it (or with -NoEncryption snapshots) a plain .json is still read.
         [AllowNull()][AllowEmptyString()][string]$SnapshotPassword,
         # One line for the end-of-crawl summary saying how to open the viewer (Start-NetworkMapper.ps1
         # passes it; the web server's own scans leave it out - the viewer is already open).
