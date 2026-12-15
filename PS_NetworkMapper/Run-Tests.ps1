@@ -7348,6 +7348,10 @@ return @{ Node = $Node; Logs = @() }
         Save-MapperUnattendedSecret -Path (Join-Path $UnLive 'UnattendedSecrets.json') -Values @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' }
         $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption', '-MaxConcurrent', '2')
         Test-Case "Start-NetworkMapper.ps1 -Unattended (Windows): reads the real DPAPI store, crawls, writes the change report and exits 0" {
+            if ($C2.Code -ne 0) {
+                Write-Host "       child exit code: $($C2.Code)`n       child output:`n$($C2.Out)" -ForegroundColor Yellow
+                foreach ($F in @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -ErrorAction SilentlyContinue)) { Write-Host "       $($F.Name):`n$([System.IO.File]::ReadAllText($F.FullName))" -ForegroundColor Yellow }
+            }
             $C2.Code -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md').Count -eq 1 -and
                 @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log').Count -eq 1 -and $C2.Out -notmatch 'Un-Switch-Pass'
         }
@@ -7394,6 +7398,9 @@ Test-Case "schedule: Register-MapperSchedule.ps1 -WhatIf (and -Unregister -WhatI
     $Reg = Join-Path $ProjectRoot 'Register-MapperSchedule.ps1'
     $Out = & $Reg -SwitchIP '10.20.0.1' -EveryHours 6 -WhatIf 6>&1 | Out-String
     $Out2 = & $Reg -Unregister -WhatIf 6>&1 | Out-String
+    if ($Out -notmatch 'Start-NetworkMapper\.ps1 -SwitchIP 10\.20\.0\.1 -Unattended' -or $Out -notmatch 'every 6 hour' -or $Out2 -match 'Removed') {
+        Write-Host "       -WhatIf output:`n$Out`n       -Unregister -WhatIf output:`n$Out2" -ForegroundColor Yellow
+    }
     $Out -match 'Start-NetworkMapper\.ps1 -SwitchIP 10\.20\.0\.1 -Unattended' -and $Out -match 'every 6 hour' -and $Out2 -notmatch 'Removed'
 }
 Test-Case "schedule: the ScheduledTasks cmdlets are guarded, after ShouldProcess; the release packages the helper" {
