@@ -3495,7 +3495,7 @@ try {
     $Engine = (Get-Process -Id $PID).Path
     # -WebPassword is a SecureString, so it cannot ride on -File's string arguments: -Command builds it.
     $AgWebPassword = 'Live-Login-Pass-1'
-    $AgCommand = "& '$((Join-Path $AgLive 'Start-NetworkMapper.ps1').Replace("'", "''"))' -NoEncryption -NoBrowser -WebPort $AgPort -WebPassword (ConvertTo-SecureString '$AgWebPassword' -AsPlainText -Force)"
+    $AgCommand = "& '$((Join-Path $AgLive 'Start-NetworkMapper.ps1').Replace("'", "''"))' -NoBrowser -WebPort $AgPort -WebPassword (ConvertTo-SecureString '$AgWebPassword' -AsPlainText -Force)"
     $AgLiveProc = Start-Process -FilePath $Engine -PassThru -NoNewWindow -RedirectStandardInput $AgStdin -RedirectStandardOutput $AgStdout -RedirectStandardError $AgStderr `
         -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $AgCommand)
     $AgBody = $null
@@ -7274,7 +7274,7 @@ return @{ Node = $Node; Logs = @() }
     }
     if ($UnIsWindows) {
         Save-MapperUnattendedSecret -Path (Join-Path $UnLive 'UnattendedSecrets.json') -Values @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' }
-        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption', '-MaxConcurrent', '2')
+        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-MaxConcurrent', '2')
         Test-Case "Start-NetworkMapper.ps1 -Unattended (Windows): reads the real DPAPI store, crawls, writes the change report and exits 0" {
             $C2Reports = @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md' -ErrorAction SilentlyContinue).Count
             $C2Runs = @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log' -ErrorAction SilentlyContinue).Count
@@ -7290,12 +7290,25 @@ return @{ Node = $Node; Logs = @() }
                 $C2.Out -notmatch 'Un-Switch-Pass'
         }
     } else {
-        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption')
-        $C3 = Invoke-UnChild @('-SaveUnattendedSecret', '-NoEncryption')
+        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended')
+        $C3 = Invoke-UnChild @('-SaveUnattendedSecret')
         Test-Case "Start-NetworkMapper.ps1 -Unattended / -SaveUnattendedSecret off Windows: exit 2 with the DPAPI explanation, nothing stored" {
             $C2.Code -eq 2 -and $C2.Out -match 'DPAPI' -and $C3.Code -eq 2 -and $C3.Out -match 'DPAPI' -and -not (Test-Path -LiteralPath (Join-Path $UnLive 'UnattendedSecrets.json'))
         }
         Test-Case "Start-NetworkMapper.ps1 -Unattended with the real DPAPI store - Windows only (runs in Windows CI)" { $true }
+    }
+    # An existing encrypted install (only Configuration.json.enc, no -Encrypt) is detected, and the run says how to decrypt it.
+    $UnEncLive = Join-Path $UnRoot 'live-enc'
+    New-Item -ItemType Directory -Path $UnEncLive -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $UnLive 'Start-NetworkMapper.ps1') -Destination $UnEncLive
+    Copy-Item -LiteralPath (Join-Path $UnLive 'lib') -Destination (Join-Path $UnEncLive 'lib') -Recurse
+    Copy-Item -LiteralPath (Join-Path $UnEncDir 'Configuration.json.enc') -Destination $UnEncLive
+    $SavedUnLive = $UnLive; $UnLive = $UnEncLive
+    try { $C4 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended') } finally { $UnLive = $SavedUnLive }
+    Test-Case "Start-NetworkMapper.ps1 -Unattended: an install with only Configuration.json.enc stays encrypted and names the decrypt command" {
+        $Sum = @(Get-ChildItem -LiteralPath (Join-Path $UnEncLive 'UnattendedLogs') -File -Filter 'Run_*.log' -ErrorAction SilentlyContinue | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+        $C4.Code -eq 2 -and $C4.Out -match 'Found Configuration\.json\.enc' -and $C4.Out -match 'Protect-MapperFile\.ps1 -InputFile \.\\Configuration\.json\.enc -Decrypt' -and
+            $C4.Out -match '; encrypted snapshots' -and $Sum -match 'Found Configuration\.json\.enc'
     }
     Test-Case "Start-NetworkMapper.ps1: -Unattended and -SaveUnattendedSecret are handled before the first prompt" {
         $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
@@ -7314,6 +7327,12 @@ Test-Case "schedule: the task runs powershell.exe -File Start-NetworkMapper.ps1 
         $S.Argument -eq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Tools\PS_NetworkMapper\Start-NetworkMapper.ps1 -SwitchIP 10.20.0.1 -Unattended' -and
         $S.WorkingDirectory -eq 'C:\Tools\PS_NetworkMapper' -and $S.Trigger.Kind -eq 'Daily' -and $S.Trigger.At.Hour -eq 3 -and $S.Trigger.At.Minute -eq 15 -and
         $S.TaskName -eq 'PS_NetworkMapper unattended crawl' -and $S.Description -match 'exit code'
+}
+Test-Case "schedule: -Encrypt carries through (and wins over -NoEncryption); with neither the task passes no encryption flag" {
+    $E = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -Encrypt -PowerShellPath 'p.exe'
+    $B = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -Encrypt -NoEncryption -PowerShellPath 'p.exe'
+    $N = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -PowerShellPath 'p.exe'
+    $E.Argument -match ' -Unattended -Encrypt$' -and $B.Argument -match ' -Unattended -Encrypt$' -and $B.Argument -notmatch 'NoEncryption' -and $N.Argument -notmatch 'Encrypt'
 }
 Test-Case "schedule: a folder with spaces is quoted; -NoEncryption, -MaxConcurrent, -Log and -EveryHours carry through" {
     $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\My Tools\Mapper\' -SwitchIP 'core-1.example.net' -EveryHours 4 -NoEncryption -MaxConcurrent 10 -Log -PowerShellPath 'p.exe'
@@ -7337,6 +7356,74 @@ Test-Case "schedule: Register-MapperSchedule.ps1 -WhatIf (and -Unregister -WhatI
         Write-Host "       -WhatIf output:`n$Out`n       -Unregister -WhatIf output:`n$Out2" -ForegroundColor Yellow
     }
     $Out -match 'Start-NetworkMapper\.ps1 -SwitchIP 10\.20\.0\.1 -Unattended' -and $Out -match 'every 6 hour' -and $Out2 -notmatch 'Removed'
+}
+# ---- encryption off by default (lib\EncryptionMode.ps1)
+. (Join-Path $LibDir 'EncryptionMode.ps1')
+$EmRoot = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_encmode_$([guid]::NewGuid().ToString('N'))"
+try {
+    $EmDir = Join-Path $EmRoot 'mode'
+    New-Item -ItemType Directory -Path $EmDir -Force | Out-Null
+    $EmPlainCfg = Join-Path $EmDir 'Configuration.json'; $EmEncCfg = Join-Path $EmDir 'Configuration.json.enc'
+    $EmNone = Resolve-MapperEncryptionMode -ScriptDir $EmDir
+    $EmNoneEnc = Resolve-MapperEncryptionMode -ScriptDir $EmDir -Encrypt
+    $EmNoneOld = Resolve-MapperEncryptionMode -ScriptDir $EmDir -NoEncryption
+    Test-Case "encryption mode: off by default (no configuration yet); -Encrypt turns it on; -NoEncryption is accepted and changes nothing" {
+        -not $EmNone.Encrypted -and $EmNone.ConfigPath -eq $EmPlainCfg -and $EmNone.Source -eq 'default' -and @($EmNone.Warnings).Count -eq 0 -and
+            $EmNoneEnc.Encrypted -and $EmNoneEnc.ConfigPath -eq $EmEncCfg -and
+            -not $EmNoneOld.Encrypted -and $EmNoneOld.ConfigPath -eq $EmPlainCfg -and @($EmNoneOld.Warnings).Count -eq 0 -and @($EmNoneOld.Notes).Count -eq 0
+    }
+    [System.IO.File]::WriteAllText($EmEncCfg, '{}')
+    $EmOnlyEnc = Resolve-MapperEncryptionMode -ScriptDir $EmDir
+    $EmOnlyEncForced = Resolve-MapperEncryptionMode -ScriptDir $EmDir -NoEncryption
+    Test-Case "encryption mode: an install with only Configuration.json.enc stays encrypted and says how to decrypt it; -NoEncryption still forces plain text" {
+        $EmOnlyEnc.Encrypted -and $EmOnlyEnc.ConfigPath -eq $EmEncCfg -and $EmOnlyEnc.Source -eq 'existing-encrypted' -and @($EmOnlyEnc.Warnings).Count -eq 0 -and
+            ($EmOnlyEnc.Notes -join ' ') -match 'Protect-MapperFile\.ps1 -InputFile \.\\Configuration\.json\.enc -Decrypt' -and
+            -not $EmOnlyEncForced.Encrypted -and ($EmOnlyEncForced.Notes -join ' ') -match 'Configuration\.json\.enc is ignored'
+    }
+    [System.IO.File]::WriteAllText($EmPlainCfg, '{}')
+    (Get-Item -LiteralPath $EmPlainCfg).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-2)
+    (Get-Item -LiteralPath $EmEncCfg).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-1)
+    $EmBothEnc = Resolve-MapperEncryptionMode -ScriptDir $EmDir
+    (Get-Item -LiteralPath $EmPlainCfg).LastWriteTimeUtc = [datetime]::UtcNow
+    $EmBothPlain = Resolve-MapperEncryptionMode -ScriptDir $EmDir
+    $EmBothAsked = Resolve-MapperEncryptionMode -ScriptDir $EmDir -Encrypt -NoEncryption
+    Test-Case "encryption mode: with both files the newer one wins, with a warning; -Encrypt beats -NoEncryption (warned)" {
+        $EmBothEnc.Encrypted -and $EmBothEnc.Source -eq 'newer-encrypted' -and ($EmBothEnc.Warnings -join ' ') -match 'Both Configuration\.json and Configuration\.json\.enc exist' -and
+            -not $EmBothPlain.Encrypted -and $EmBothPlain.Source -eq 'newer-plain' -and ($EmBothPlain.Warnings -join ' ') -match 'Using the newer one, Configuration\.json \(plain text\)' -and
+            $EmBothAsked.Encrypted -and ($EmBothAsked.Warnings -join ' ') -match '-Encrypt wins'
+    }
+    Test-Case "encryption mode: Start-NetworkMapper.ps1 has -Encrypt, keeps -NoEncryption, and decides before the unattended branch and the first prompt" {
+        $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        $Decide = $Start.IndexOf('Resolve-MapperEncryptionMode')
+        $Start -match '\[switch\]\$Encrypt,' -and $Start -match '\[switch\]\$NoEncryption' -and $Decide -gt 0 -and
+            $Decide -lt $Start.IndexOf('if ($SaveUnattendedSecret -or $Unattended)') -and $Decide -lt $Start.IndexOf('(Read-Host -Prompt')
+    }
+    New-Item -ItemType Directory -Path (Join-Path $EmRoot 'lib') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot 'Register-MapperSchedule.ps1') -Destination $EmRoot
+    foreach ($F in @('MapperSchedule.ps1', 'EncryptionMode.ps1')) { Copy-Item -LiteralPath (Join-Path $LibDir $F) -Destination (Join-Path $EmRoot 'lib') }
+    function Get-EmRegisterOutput {
+        param([string[]]$Extra)
+        $Splat = @{ SwitchIP = '10.20.0.1'; WhatIf = $true }
+        foreach ($X in @($Extra)) { if ($X) { $Splat[$X] = $true } }
+        return (@(& (Join-Path $EmRoot 'Register-MapperSchedule.ps1') @Splat 6>&1 | ForEach-Object { [string]$_ }) -join "`n")
+    }
+    $EmPlain = Get-EmRegisterOutput
+    $EmOldCmd = Get-EmRegisterOutput @('NoEncryption')
+    $EmAsked = Get-EmRegisterOutput @('Encrypt')
+    [System.IO.File]::WriteAllText((Join-Path $EmRoot 'Configuration.json.enc'), '{}')
+    $EmDetected = Get-EmRegisterOutput
+    $EmForcedPlain = Get-EmRegisterOutput @('NoEncryption')
+    Test-Case "schedule: Register-MapperSchedule.ps1 passes -Encrypt only for an encrypted install (detected or asked for); an old -NoEncryption is harmless" {
+        $Ok = $EmPlain -match '-Unattended\r?\n' -and $EmPlain -notmatch 'Encrypt[^e]' -and $EmPlain -match 'Encrypted: no' -and
+            $EmOldCmd -match '-Unattended\r?\n' -and $EmOldCmd -notmatch '-NoEncryption' -and
+            $EmAsked -match '-Unattended -Encrypt' -and $EmAsked -match 'Encrypted: yes' -and $EmAsked -match 'Start-NetworkMapper\.ps1 -Encrypt -SaveUnattendedSecret' -and
+            $EmDetected -match '-Unattended -Encrypt' -and
+            $EmForcedPlain -match '-Unattended -NoEncryption' -and $EmForcedPlain -match 'Encrypted: no'
+        if (-not $Ok) { Write-Host "       plain:`n$EmPlain`n       detected:`n$EmDetected`n       forced plain:`n$EmForcedPlain" -ForegroundColor Yellow }
+        $Ok
+    }
+} finally {
+    Remove-Item -LiteralPath $EmRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 Test-Case "schedule: the ScheduledTasks cmdlets are guarded, after ShouldProcess; the release packages the helper" {
     $Src = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Register-MapperSchedule.ps1') -Raw

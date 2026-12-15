@@ -2852,7 +2852,7 @@ function Invoke-AgentDiagnosticsExport {
     $AgentExportPwState = @{ Snapshot = $Password; Config = $ConfigPassword; NoPrompt = [bool]$NoPrompt }
     $GetPassword = {
         if ([string]::IsNullOrEmpty($AgentExportPwState.Snapshot)) {
-            if ($AgentExportPwState.NoPrompt) { throw "This snapshot is encrypted and no encryption password is available in this session. Start the server without -NoEncryption (it then asks for the password), or decrypt a copy with lib\Protect-MapperFile.ps1 -Decrypt." }
+            if ($AgentExportPwState.NoPrompt) { throw "This snapshot is encrypted and no encryption password is available in this session. Start the server with -Encrypt (it then asks for the password), or decrypt a copy with lib\Protect-MapperFile.ps1 -Decrypt." }
             $Secure = Read-Host -Prompt 'Enter encryption password' -AsSecureString
             $Plain = [System.Net.NetworkCredential]::new('', $Secure).Password
             if ([string]::IsNullOrEmpty($Plain)) { throw 'The password cannot be empty. Nothing was written.' }

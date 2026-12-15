@@ -22,6 +22,9 @@ function ConvertTo-MapperScheduleArg {
 # EveryHours }; ExecutionTimeLimitHours }. Throws on invalid input.
 #   -DailyAt 'HH:mm'      once a day (default 02:30)
 #   -EveryHours N         every N hours (1-24), starting at -DailyAt today
+#   -Encrypt              the install is encrypted: the task passes -Encrypt
+#   -NoEncryption         the task passes -NoEncryption (plain text even if Configuration.json.enc
+#                         exists); ignored with -Encrypt. Neither: no flag, plain text is the default.
 function Get-MapperScheduleTaskSpec {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptDir,
@@ -29,6 +32,7 @@ function Get-MapperScheduleTaskSpec {
         [string]$TaskName = 'PS_NetworkMapper unattended crawl',
         [string]$DailyAt = '02:30',
         [int]$EveryHours = 0,
+        [switch]$Encrypt,
         [switch]$NoEncryption,
         [ValidateRange(1, 64)][int]$MaxConcurrent = 25,
         [switch]$Log,
@@ -51,7 +55,7 @@ function Get-MapperScheduleTaskSpec {
     $ArgList.Add((ConvertTo-MapperScheduleArg $Start))
     $ArgList.Add('-SwitchIP'); $ArgList.Add($SwitchIP)
     $ArgList.Add('-Unattended')
-    if ($NoEncryption) { $ArgList.Add('-NoEncryption') }
+    if ($Encrypt) { $ArgList.Add('-Encrypt') } elseif ($NoEncryption) { $ArgList.Add('-NoEncryption') }
     if ($MaxConcurrent -ne 25) { $ArgList.Add('-MaxConcurrent'); $ArgList.Add([string]$MaxConcurrent) }
     if ($Log) { $ArgList.Add('-Log') }
 

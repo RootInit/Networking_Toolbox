@@ -6,8 +6,13 @@ param (
     [ValidateRange(1, 64)]
     [int]$MaxConcurrent = 25,
     [switch]$Log,
-    # Disabling encryption writes plain .json and uses a plaintext Configuration.json; an existing
-    # .enc is ignored, not migrated.
+    # Encryption is off by default: plain Configuration.json and .json snapshots. -Encrypt turns it on
+    # (Configuration.json.enc, .json.enc snapshots, a password typed at startup). An install that has
+    # only Configuration.json.enc stays encrypted without -Encrypt; with both files the newer one is
+    # used, with a warning (lib\EncryptionMode.ps1).
+    [switch]$Encrypt,
+    # Accepted so older commands and scheduled tasks keep working: plain text is the default now. It
+    # still forces plain text when Configuration.json.enc exists (that file is then ignored).
     [switch]$NoEncryption,
 
     # Bound to localhost only - see WebServer.ps1's header comment.
@@ -31,7 +36,7 @@ param (
 
     # The password the viewer's sign-in page (/login) accepts, for a browser that did not open the
     # printed launch link. A SecureString: (Read-Host -AsSecureString) or a vault, never plain text on
-    # the command line. Default: the encryption password typed at startup; under -NoEncryption the
+    # the command line. Default: the encryption password typed at startup; without encryption the
     # console asks for one (blank = sign-in off, the launch link only).
     [securestring]$WebPassword,
 
@@ -68,8 +73,13 @@ if (Test-Path -LiteralPath $SingleFileVisualizerPath -PathType Leaf) {
 } else {
     $SingleFileVisualizerPath = $null
 }
-# Distinct filenames per mode so the two never collide or silently migrate into each other.
-$ConfigPath = Join-Path $ScriptDir $(if ($NoEncryption) { "Configuration.json" } else { "Configuration.json.enc" })
+# Encrypted or not: -Encrypt, -NoEncryption, or which configuration file this install has. Distinct
+# filenames per mode so the two never collide or silently migrate into each other.
+. (Join-Path $ScriptDir "lib\EncryptionMode.ps1")
+$EncryptionMode = Resolve-MapperEncryptionMode -ScriptDir $ScriptDir -Encrypt:$Encrypt -NoEncryption:$NoEncryption
+# From here on $NoEncryption means "this run is plain text", however that was decided.
+$NoEncryption = [switch](-not $EncryptionMode.Encrypted)
+$ConfigPath = $EncryptionMode.ConfigPath
 . (Join-Path $ScriptDir "lib\WebServer.ps1")
 . (Join-Path $ScriptDir "lib\TopologyCrypto.ps1")
 $DebugLog = Join-Path $ScriptDir "Mapper_Debug.log"
@@ -82,6 +92,9 @@ if ($SaveUnattendedSecret -or $Unattended) {
     . (Join-Path $ScriptDir "lib\Unattended.ps1")
     $UnattendedSecretPath = Join-Path $ScriptDir "UnattendedSecrets.json"
     if ($SaveUnattendedSecret) {
+        foreach ($W in $EncryptionMode.Warnings) { Write-Host $W -ForegroundColor Yellow }
+        foreach ($N in $EncryptionMode.Notes) { Write-Host $N -ForegroundColor DarkGray }
+        Write-Host $(if ($NoEncryption) { 'This install is not encrypted: no encryption password is stored.' } else { 'This install is encrypted: the encryption password is stored too.' }) -ForegroundColor Cyan
         try {
             $null = Set-MapperUnattendedSecret -ConfigPath $ConfigPath -SecretPath $UnattendedSecretPath -NoEncryption:$NoEncryption
             exit 0
@@ -94,7 +107,7 @@ if ($SaveUnattendedSecret -or $Unattended) {
     if ($AgentContextPath) { $UnattendedContext = $AgentContextPath } elseif ($AgentContext) { $UnattendedContext = Join-Path $ScriptDir "AgentContext.md" }
     $UnattendedRun = Invoke-MapperUnattendedRun -SwitchIP $SwitchIP -ScriptDir $ScriptDir -NoEncryption:$NoEncryption -MaxConcurrent $MaxConcurrent -Log:$Log `
         -ConfigPath $ConfigPath -SnapshotDir $SnapshotDir -DebugLogPath $DebugLog -WorkerPath $WorkerPath -SecretPath $UnattendedSecretPath `
-        -AgentContextFile $UnattendedContext
+        -AgentContextFile $UnattendedContext -ModeWarnings $EncryptionMode.Warnings -ModeNotes $EncryptionMode.Notes
     exit $UnattendedRun.ExitCode
 }
 
@@ -115,7 +128,10 @@ $JunosPassword = $null
 # nothing against an empty list, so every crawl, rescan and connect is refused until one is set.
 $AllowedScopes = @()
 
+foreach ($W in $EncryptionMode.Warnings) { Write-Host $W -ForegroundColor Yellow }
+foreach ($N in $EncryptionMode.Notes) { Write-Host $N -ForegroundColor DarkGray }
 if ($NoEncryption) {
+    Write-Host "Encryption is off: Configuration.json and new snapshots are plain text. Start with -Encrypt to encrypt them." -ForegroundColor DarkGray
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
             # -Encoding UTF8 explicit, or a BOM-less file is read as ANSI and non-ASCII is corrupted.
@@ -150,7 +166,7 @@ if ($NoEncryption) {
         # a typo is unrecoverable - so it is typed twice (Read-ConfirmedNewPassword, TopologyCrypto.ps1).
         Write-Host "First run: no Configuration.json.enc yet." -ForegroundColor Cyan
         Write-Host "Choose an encryption password. It protects the saved switch login and every snapshot, and it cannot be recovered - store it somewhere safe." -ForegroundColor Cyan
-        Write-Host "(To run without encryption instead, press Ctrl+C and start again with -NoEncryption.)" -ForegroundColor DarkGray
+        Write-Host "(To run without encryption instead, press Ctrl+C and start again without -Encrypt.)" -ForegroundColor DarkGray
         $EncryptionPassword = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt $Prompt -AsSecureString) }
     }
 
@@ -185,7 +201,7 @@ if ($NoEncryption) {
             Write-Host "Either the password is wrong, or the file is damaged. Your options:" -ForegroundColor Yellow
             Write-Host "  - Stop (answer N) and run again with the right password." -ForegroundColor Yellow
             Write-Host "  - Continue (answer y) without the saved switch login and Allowed Scopes: you can browse existing snapshots, but scanning and saving Settings stay off until you restart with the right password." -ForegroundColor Yellow
-            Write-Host "  - If the password is lost: move Configuration.json.enc aside and start again - you will be asked for a new password, then re-enter the login and scopes in Settings." -ForegroundColor Yellow
+            Write-Host "  - If the password is lost: move Configuration.json.enc aside and start again (unencrypted, or with -Encrypt to choose a new password), then re-enter the login and scopes in Settings." -ForegroundColor Yellow
             $Continue = Read-Host "Continue without the saved login and settings? (y/N)"
             if ($Continue -notmatch '^(?i)y') { throw "Stopped: Configuration.json.enc could not be opened (wrong password or damaged file). Run .\Start-NetworkMapper.ps1 again with the right password." }
 
@@ -243,7 +259,7 @@ if ($ConfigParsed -and $ConfigParsed.devices) { $AgentContextLocations = @($Conf
 
 # The viewer's sign-in password (lib\WebServer.ps1 /login): -WebPassword when given, else the password
 # typed above to unlock the encryption (or, after a failed unlock, the snapshot password), else -
-# under -NoEncryption - one chosen now. Blank keeps sign-in off: only the printed launch link works.
+# without encryption - one chosen now. Blank keeps sign-in off: only the printed launch link works.
 # Kept out of every log like the other passwords (Start-MapperWebServer adds it to the scrub list).
 $WebLoginPassword = $null
 $WebLoginMinLength = 8
@@ -292,7 +308,7 @@ if (-not $SwitchIP) {
     return
 }
 
-# Crawling needs SSH credentials regardless of -NoEncryption.
+# Crawling needs SSH credentials whether or not the run is encrypted.
 if (-not $JunosUsername -or -not $JunosPassword) {
     throw "Cannot crawl: no Juniper login is saved. Run .\Start-NetworkMapper.ps1 without -SwitchIP, enter the username and password in the viewer's Settings tab and save, then run the crawl again (or start it from the viewer)."
 }
@@ -316,9 +332,9 @@ if (-not (Test-IpInAllowedScopes -IP $SwitchIP -AllowedScopes $AllowedScopes)) {
 if (-not (Test-Path -LiteralPath $WorkerPath)) { Write-Host "Cannot crawl: $WorkerPath is missing. Copy the complete lib folder next to Start-NetworkMapper.ps1." -ForegroundColor Red; exit 1 }
 
 # Fail closed rather than downgrade: Invoke-FleetCrawl treats absent key material as "write
-# plaintext", and only an explicit -NoEncryption may ask for that.
+# plaintext", and only an unencrypted run may ask for that.
 if (-not $NoEncryption -and -not $EncKeyBytes) {
-    throw "Cannot crawl: snapshots must be encrypted but no encryption password is set for this session. Run again and enter the password, or add -NoEncryption to write unencrypted snapshots on purpose."
+    throw "Cannot crawl: snapshots must be encrypted but no encryption password is set for this session. Run again and enter the password."
 }
 
 $CrawlProgress = @{}  # unused by the CLI path - passed only because Invoke-FleetCrawl requires it

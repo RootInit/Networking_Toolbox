@@ -111,12 +111,12 @@ function Read-MapperUnattendedSecret {
 function Read-MapperConfigForUnattended {
     param([string]$ConfigPath, [switch]$NoEncryption, [string]$EncryptionPassword)
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        return @{ Parsed = $null; Error = "$ConfigPath does not exist. Run .\Start-NetworkMapper.ps1$(if ($NoEncryption) { ' -NoEncryption' }) interactively first and save the switch login and Allowed Scopes in the viewer's Settings tab." }
+        return @{ Parsed = $null; Error = "$ConfigPath does not exist. Run .\Start-NetworkMapper.ps1$(if (-not $NoEncryption) { ' -Encrypt' }) interactively first and save the switch login and Allowed Scopes in the viewer's Settings tab." }
     }
     try {
         $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $ConfigPath), [System.Text.Encoding]::UTF8)
         if ($NoEncryption) { return @{ Parsed = ($Text | ConvertFrom-Json); Error = $null } }
-        if ([string]::IsNullOrEmpty($EncryptionPassword)) { return @{ Parsed = $null; Error = 'No encryption password is stored for unattended runs. Run .\Start-NetworkMapper.ps1 -SaveUnattendedSecret (or use -NoEncryption on purpose).' } }
+        if ([string]::IsNullOrEmpty($EncryptionPassword)) { return @{ Parsed = $null; Error = 'No encryption password is stored for unattended runs. Run .\Start-NetworkMapper.ps1 -SaveUnattendedSecret (it stores the password for an encrypted install).' } }
         $Plain = Unprotect-TopologyPayload -Envelope ($Text | ConvertFrom-Json) -Password $EncryptionPassword -ExpectedFormats @('PSNetworkMapper-EncryptedConfig')
         return @{ Parsed = ($Plain | ConvertFrom-Json); Error = $null }
     } catch {
@@ -151,7 +151,7 @@ function Set-MapperUnattendedSecret {
     $Values = @{}
     $Parsed = $null
     if (-not $NoEncryption) {
-        if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { throw "$ConfigPath does not exist yet. Run .\Start-NetworkMapper.ps1 interactively first, choose the encryption password and save the switch login and Allowed Scopes in the viewer's Settings tab." }
+        if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { throw "$ConfigPath does not exist yet. Run .\Start-NetworkMapper.ps1 -Encrypt interactively first, choose the encryption password and save the switch login and Allowed Scopes in the viewer's Settings tab." }
         $Opened = $null
         for ($Attempt = 1; $Attempt -le 3 -and $null -eq $Opened; $Attempt++) {
             $Pw = [string](& $ReadSecret 'Encryption password for Configuration.json.enc and the snapshots')
@@ -225,7 +225,10 @@ function Invoke-MapperUnattendedRun {
         [string]$RunLogDir,
         [string]$AgentContextFile,
         [hashtable]$Codec,
-        [int]$KeepRunLogs = 90
+        [int]$KeepRunLogs = 90,
+        # What lib\EncryptionMode.ps1 decided and why, for the run summary.
+        [string[]]$ModeWarnings,
+        [string[]]$ModeNotes
     )
     $Ci = [System.Globalization.CultureInfo]::InvariantCulture
     if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir $(if ($NoEncryption) { 'Configuration.json' } else { 'Configuration.json.enc' }) }
@@ -247,7 +250,9 @@ function Invoke-MapperUnattendedRun {
         if (-not $Color) { $Color = 'White' }
         Write-Host $Text -ForegroundColor $Color
     }
-    & $Note "PS_NetworkMapper unattended run started $($Started.ToString('o', $Ci)) as $(Get-MapperCurrentAccount) on $([System.Environment]::MachineName); seed $SwitchIP; $(if ($NoEncryption) { 'unencrypted snapshots (-NoEncryption)' } else { 'encrypted snapshots' })." 'Cyan'
+    & $Note "PS_NetworkMapper unattended run started $($Started.ToString('o', $Ci)) as $(Get-MapperCurrentAccount) on $([System.Environment]::MachineName); seed $SwitchIP; $(if ($NoEncryption) { 'unencrypted snapshots' } else { 'encrypted snapshots' })." 'Cyan'
+    foreach ($W in @($ModeWarnings)) { if ($W) { & $Note "WARNING: $W" 'Yellow' } }
+    foreach ($N in @($ModeNotes)) { if ($N) { & $Note $N 'DarkGray' } }
 
     try {
         # ---- configuration and credentials (exit 2 on any problem; nothing is crawled)

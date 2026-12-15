@@ -211,7 +211,7 @@ function Get-JunosChangeFleetIndex {
     $Key = "$($Newest.FullName)|$($Newest.LastWriteTimeUtc.Ticks)"
     if ($Store -and $Store.IndexCache -and $Store.IndexCache.Key -eq $Key) { return $Store.IndexCache }
     $Pw = [string]$Session.Password
-    $GetPw = { if ([string]::IsNullOrEmpty($Pw)) { throw 'The newest snapshot is encrypted and no encryption password is available in this session, so switch names cannot be looked up. Start the server without -NoEncryption.' }; return $Pw }.GetNewClosure()
+    $GetPw = { if ([string]::IsNullOrEmpty($Pw)) { throw 'The newest snapshot is encrypted and no encryption password is available in this session, so switch names cannot be looked up. Start the server with -Encrypt.' }; return $Pw }.GetNewClosure()
     $Snap = Read-AgentSnapshotFile -Path $Newest.FullName -GetPassword $GetPw
     $Locations = @()
     if ($null -ne $Session.Locations) { $Locations = @(ConvertTo-AgentLocationList $Session.Locations) }
