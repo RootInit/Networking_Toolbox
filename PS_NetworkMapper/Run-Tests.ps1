@@ -7348,12 +7348,18 @@ return @{ Node = $Node; Logs = @() }
         Save-MapperUnattendedSecret -Path (Join-Path $UnLive 'UnattendedSecrets.json') -Values @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' }
         $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption', '-MaxConcurrent', '2')
         Test-Case "Start-NetworkMapper.ps1 -Unattended (Windows): reads the real DPAPI store, crawls, writes the change report and exits 0" {
-            if ($C2.Code -ne 0) {
+            $C2Reports = @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md' -ErrorAction SilentlyContinue).Count
+            $C2Runs = @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log' -ErrorAction SilentlyContinue).Count
+            if ($C2.Code -ne 0 -or $C2Reports -ne 1 -or $C2Runs -ne 2) {
+                Write-Host "       change reports: $C2Reports, run summaries: $C2Runs" -ForegroundColor Yellow
                 Write-Host "       child exit code: $($C2.Code)`n       child output:`n$($C2.Out)" -ForegroundColor Yellow
                 foreach ($F in @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -ErrorAction SilentlyContinue)) { Write-Host "       $($F.Name):`n$([System.IO.File]::ReadAllText($F.FullName))" -ForegroundColor Yellow }
             }
             $C2.Code -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md').Count -eq 1 -and
-                @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log').Count -eq 1 -and $C2.Out -notmatch 'Un-Switch-Pass'
+                # Two summaries: the -SwitchIP-less run above wrote one too (exit 2); the newest is this run's.
+                @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log').Count -eq 2 -and
+                [System.IO.File]::ReadAllText(@(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log' | Sort-Object -Property Name)[-1].FullName) -match 'exit code 0' -and
+                $C2.Out -notmatch 'Un-Switch-Pass'
         }
     } else {
         $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption')
@@ -7396,8 +7402,9 @@ Test-Case "schedule: a bad -DailyAt is refused" -ExpectThrowMatch '24-hour time'
 }
 Test-Case "schedule: Register-MapperSchedule.ps1 -WhatIf (and -Unregister -WhatIf) only shows the task, on any platform" {
     $Reg = Join-Path $ProjectRoot 'Register-MapperSchedule.ps1'
-    $Out = & $Reg -SwitchIP '10.20.0.1' -EveryHours 6 -WhatIf 6>&1 | Out-String
-    $Out2 = & $Reg -Unregister -WhatIf 6>&1 | Out-String
+    # Joined as text, not Out-String: 5.1's Out-String wraps at the console width and splits the command line.
+    $Out = @(& $Reg -SwitchIP '10.20.0.1' -EveryHours 6 -WhatIf 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $Out2 = @(& $Reg -Unregister -WhatIf 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
     if ($Out -notmatch 'Start-NetworkMapper\.ps1 -SwitchIP 10\.20\.0\.1 -Unattended' -or $Out -notmatch 'every 6 hour' -or $Out2 -match 'Removed') {
         Write-Host "       -WhatIf output:`n$Out`n       -Unregister -WhatIf output:`n$Out2" -ForegroundColor Yellow
     }
