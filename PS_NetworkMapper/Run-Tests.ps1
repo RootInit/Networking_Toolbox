@@ -3463,11 +3463,20 @@ try {
             $List = Invoke-AgLiveRequest -Path '/api/changes?limit=5' -Headers $Good
             $One = Invoke-AgLiveRequest -Path '/api/changes/ChangeReport_2026-01-01_000500_quick.json' -Headers $Good
             $Latest = Invoke-AgLiveRequest -Path '/api/changes/latest-stamp' -Headers $Good
-            $Trav = Invoke-AgLiveRequest -Path '/api/changes/..%2FConfiguration.json' -Headers $Good
             $L = $List.Body | ConvertFrom-Json
             $NoTok.Status -eq 403 -and $NoOrigin.Status -eq 403 -and $Evil.Status -eq 403 -and $List.Status -eq 200 -and @($L.reports).Count -eq 1 -and
                 $L.reports[0].mode -eq 'quick' -and $L.reports[0].counts.error -eq 1 -and $One.Status -eq 200 -and $One.Body -match 'live report' -and
-                $Latest.Status -eq 200 -and ($Latest.Body | ConvertFrom-Json).name -eq 'ChangeReport_2026-01-01_000500_quick.json' -and $Trav.Status -eq 400
+                $Latest.Status -eq 200 -and ($Latest.Body | ConvertFrom-Json).name -eq 'ChangeReport_2026-01-01_000500_quick.json'
+        }
+        Test-Case "live changes: a name that is not a change report is 400, and a traversal never serves the file" {
+            $Good = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $Md = Invoke-AgLiveRequest -Path '/api/changes/ChangeReport_2026-01-01_000500_quick.md' -Headers $Good
+            $Snap = Invoke-AgLiveRequest -Path '/api/changes/NetworkMap_2026-01-01_000000.json' -Headers $Good
+            # .NET Framework's HttpWebRequest (5.1) may un-escape %2F and drop the "..", so the request
+            # reaches /api/Configuration.json (404) rather than this route (400): either is a refusal.
+            $Trav = Invoke-AgLiveRequest -Path '/api/changes/..%2F..%2FStart-NetworkMapper.ps1' -Headers $Good
+            $Md.Status -eq 400 -and $Snap.Status -eq 400 -and $Snap.Body -notmatch 'live-sw' -and
+                @(400, 404) -contains $Trav.Status -and $Trav.Body -notmatch 'param\('
         }
         Test-Case "live gate: the token is never written to Mapper_Debug.log" {
             $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
