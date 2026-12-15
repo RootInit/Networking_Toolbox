@@ -342,6 +342,8 @@ function blankNode(deviceIp) {
         // P1. null, not 0: zero uptime reads as "booted this second", which is a reset against every
         // later snapshot. Uptime above is the raw stamp and is not the same field.
         UptimeSeconds: null, FpcUptimes: [],
+        // The commit record and configuration source the next crawl reads, and per-section timings.
+        CommitInfo: null, ConfigSource: null, SectionSeconds: {}, ScanSeconds: null,
     };
 }
 

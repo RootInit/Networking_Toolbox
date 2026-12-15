@@ -1569,9 +1569,9 @@ run in its own process.)*
 |---|---|---|
 | topology object graph (resident for the crawl) | 244 MiB | measured |
 | write transients (UTF-16 string, UTF-8 bytes, ciphertext, base64, envelope) | ~390 MiB | measured as the 634 − 244 MiB delta |
-| 25 concurrent runspaces × raw capture + redacted copy | ~50 MiB | **estimated**, not benchmarked |
+| 50 concurrent runspaces (the default since warm recrawls) × raw capture + redacted copy | ~100 MiB | **estimated**, not benchmarked |
 | PowerShell + web server baseline | ~200 MiB | measured |
-| **total live** | **≈ 0.9 GB** | **≈ 6% of 16 GB** |
+| **total live** | **≈ 0.95 GB** | **≈ 6% of 16 GB** |
 
 **Per-device streaming is not needed and is off the work order.** `-Compress` is sufficient with an
 order of magnitude to spare. Peak WS will float well above the live set on a 16 GB box — that is

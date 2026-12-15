@@ -190,8 +190,10 @@ function Invoke-MapperUnattendedRun {
     param(
         [string]$SwitchIP,
         [Parameter(Mandatory = $true)][string]$ScriptDir,
-        [int]$MaxConcurrent = 25,
+        [int]$MaxConcurrent = 50,
         [switch]$Log,
+        [switch]$ColdStart,
+        [switch]$FullCrawl,
         [string]$ConfigPath,
         [string]$SnapshotDir,
         [string]$DebugLogPath,
@@ -262,7 +264,7 @@ function Invoke-MapperUnattendedRun {
         $CrawlArgs = @{
             StartIP = $SwitchIP; AllowedScopes = $Scopes; MaxConcurrent = $MaxConcurrent; WorkerPath = $WorkerPath
             Username = $User; Password = $Pass; SnapshotDir = $SnapshotDir; ProgressTable = $Progress
-            DebugLogPath = $DebugLogPath; Log = [bool]$Log
+            DebugLogPath = $DebugLogPath; Log = [bool]$Log; ColdStart = [bool]$ColdStart; FullCrawl = [bool]$FullCrawl
             ViewerHint = 'Unattended run: no viewer. The change report and the run summary are written next to the snapshot and in UnattendedLogs.'
         }
         if ($AgentContextFile) { $CrawlArgs.AgentContextPath = $AgentContextFile; if ($Parsed.devices) { $CrawlArgs.AgentContextLocations = @($Parsed.devices) } }

@@ -4,8 +4,13 @@ param (
     [string]$SwitchIP,
 
     [ValidateRange(1, 64)]
-    [int]$MaxConcurrent = 25,
+    [int]$MaxConcurrent = 50,
     [switch]$Log,
+    # Crawl from -SwitchIP over LLDP only, ignoring the previous snapshot (by default every device it
+    # holds is queued at once and unchanged configurations are reused).
+    [switch]$ColdStart,
+    # Fetch everything from every device this crawl (one crawl a day is full automatically).
+    [switch]$FullCrawl,
 
     # Bound to localhost only - see WebServer.ps1's header comment.
     [int]$WebPort = 8787,
@@ -88,6 +93,7 @@ if ($SaveUnattendedSecret -or $Unattended) {
     $UnattendedContext = $null
     if ($AgentContextPath) { $UnattendedContext = $AgentContextPath } elseif ($AgentContext) { $UnattendedContext = Join-Path $ScriptDir "AgentContext.md" }
     $UnattendedRun = Invoke-MapperUnattendedRun -SwitchIP $SwitchIP -ScriptDir $ScriptDir -MaxConcurrent $MaxConcurrent -Log:$Log `
+        -ColdStart:$ColdStart -FullCrawl:$FullCrawl `
         -ConfigPath $ConfigPath -SnapshotDir $SnapshotDir -DebugLogPath $DebugLog -WorkerPath $WorkerPath -SecretPath $UnattendedSecretPath `
         -AgentContextFile $UnattendedContext
     exit $UnattendedRun.ExitCode
@@ -211,7 +217,7 @@ $CrawlProgress = @{}  # unused by the CLI path - passed only because Invoke-Flee
 $null = Invoke-FleetCrawl -StartIP $SwitchIP -AllowedScopes $AllowedScopes -MaxConcurrent $MaxConcurrent `
     -WorkerPath $WorkerPath -Username $JunosUsername -Password $JunosPassword `
     -SnapshotDir $SnapshotDir -ProgressTable $CrawlProgress `
-    -DebugLogPath $DebugLog -Log:$Log `
+    -DebugLogPath $DebugLog -Log:$Log -ColdStart:$ColdStart -FullCrawl:$FullCrawl `
     -AgentContextPath $AgentContextFile -AgentContextLocations $AgentContextLocations `
     -ViewerHint "Next: the viewer starts below and opens in your browser. If no tab opens, use the viewer link it prints."
 

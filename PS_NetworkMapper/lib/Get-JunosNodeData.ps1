@@ -22,6 +22,16 @@ param (
     # hardware. Optional - no hint means the command is sent.
     [hashtable]$PoeHint,
 
+    # The orchestrator's channel for early discovery: as soon as the LLDP section is complete, the
+    # neighbours it names are enqueued here as @{ SourceIP; Neighbors; AtSeconds }, so the crawl can
+    # start on them while this batch is still running. Optional.
+    [System.Collections.Concurrent.ConcurrentQueue[object]]$EarlyNeighborSink,
+
+    # The previous snapshot's record of this device: @{ Commit = @{ Time; User; Via }; Configuration }.
+    # When given, "show configuration" is sent only if the device's newest commit differs from Commit;
+    # otherwise Configuration is reused (ConfigSource = 'previous'). Optional: no record, always fetched.
+    [hashtable]$PreviousConfig,
+
     # Tests only: a fake ssh behind an interpreter, as Open-JunosCliSession takes. Production leaves
     # both unset and ssh.exe is found on PATH.
     [string]$SshExe,
@@ -87,6 +97,97 @@ function Get-StreamTaskText {
     return ""
 }
 
+# Streaming state shared by the helpers below - a hashtable, because a function cannot assign its
+# caller's variables. Echoes: one @{ Key; At } per echoed command, in arrival order.
+$Stream = @{ Echoes = [System.Collections.Generic.List[object]]::new(); ScanFrom = 0; KeyOrder = $null
+             LldpPublished = $false; ConfigReused = $false }
+# An echoed command behind a real prompt, as Split-JunosCaptureSections recognises one. The streaming
+# form needs the line's newline (a partial line is rescanned next time); the final pass also accepts
+# end of stream, where the closing quit often has none.
+$EchoPattern = '(?:\{[^{}\r\n]+\}[ \t]*)?[^\s>#{}]+@[^\s@>#{}]+[>#][ \t]*(?<cmd>show[ \t]+[^\r\n]*?|quit)[ \t]*\r?\n'
+$EchoPatternFinal = '(?:\{[^{}\r\n]+\}[ \t]*)?[^\s>#{}]+@[^\s@>#{}]+[>#][ \t]*(?<cmd>show[ \t]+[^\r\n]*?|quit)[ \t]*(?:\r?\n|\z)'
+
+function Update-EchoLog {
+    param([System.Text.StringBuilder]$Buffer, [double]$AtSeconds, [switch]$Final)
+    $Len = $Buffer.Length
+    $From = $Stream.ScanFrom
+    if ($From -ge $Len) { return }
+    $Text = $Buffer.ToString($From, $Len - $From)
+    $Pattern = if ($Final) { $EchoPatternFinal } else { $EchoPattern }
+    $LastEnd = 0
+    foreach ($M in [regex]::Matches($Text, $Pattern, 'IgnoreCase')) {
+        $Cmd = $M.Groups['cmd'].Value.Trim()
+        $Key = if ($Cmd -match '^(?i)quit$') { 'QUIT' } else { Get-JunosSectionKeyForCommand -Command $Cmd }
+        $Stream.Echoes.Add(@{ Key = $Key; At = $AtSeconds })
+        $LastEnd = $M.Index + $M.Length
+    }
+    # A prompt line is far shorter than 512 characters, so an incomplete one at the tail is rescanned.
+    $Stream.ScanFrom = [Math]::Max($From + $LastEnd, $Len - 512)
+}
+
+# A section is complete once the echo of any LATER command of the batch has arrived (or, for a command
+# the release refused without an echo of its own, once a later one did).
+function Test-SectionDone {
+    param([string]$Key)
+    $Pos = $Stream.KeyOrder.IndexOf($Key)
+    foreach ($E in $Stream.Echoes) { if ($E.Key -and $Stream.KeyOrder.IndexOf([string]$E.Key) -gt $Pos) { return $true } }
+    return $false
+}
+
+function Publish-EarlyLldp {
+    param([System.Text.StringBuilder]$Buffer, [double]$AtSeconds)
+    $Stream.LldpPublished = $true
+    try {
+        $Dict = Split-JunosCaptureSections -RawOutput ($Buffer.ToString() -replace "`r`n", "`n")
+        $Early = @(Get-JunosLldpEarlyNeighbors -Text $Dict["LLDP"] -TargetIP $TargetIP)
+        Write-LogMsg ("EARLY LLDP: {0} neighbour address(es) readable after {1:0.0} s" -f $Early.Count, $AtSeconds)
+        if ($EarlyNeighborSink -and $Early.Count -gt 0) {
+            $EarlyNeighborSink.Enqueue(@{ SourceIP = $TargetIP; Neighbors = $Early; AtSeconds = [Math]::Round($AtSeconds, 1) })
+        }
+    } catch {
+        Write-LogMsg "EARLY LLDP: the LLDP section could not be read early ($($_.Exception.Message)); its neighbours are queued when the scan finishes."
+    }
+}
+
+# Phase 2 of the batch once the newest commit is known: without "show configuration" when it matches
+# the previous snapshot's record, the whole of Phase2 otherwise.
+function Resolve-ConfigDecision {
+    param([System.Text.StringBuilder]$Buffer, [hashtable]$Plan)
+    $Current = $null
+    try {
+        $Dict = Split-JunosCaptureSections -RawOutput ($Buffer.ToString() -replace "`r`n", "`n")
+        $Current = ConvertFrom-JunosSystemCommit -Text $Dict["COMMIT"]
+    } catch {}
+    if (Test-JunosCommitUnchanged -Previous $PreviousConfig.Commit -Current $Current) {
+        $Stream.ConfigReused = $true
+        return @($Plan.Phase2 | Where-Object { $_ -notmatch '^show configuration' })
+    }
+    $Why = if ($null -eq $Current) { 'no readable commit record' } else { "newest commit $($Current.Time) by $($Current.User) differs from the previous snapshot's" }
+    Write-LogMsg "CONFIG: fetching ($Why)"
+    return $Plan.Phase2
+}
+
+function Write-Phase2 {
+    param($Process, [string[]]$Commands)
+    foreach ($Cmd in $Commands) { $Process.StandardInput.WriteLine($Cmd) }
+    $Process.StandardInput.Close()
+}
+
+# Seconds per section key: from its echo to the next echo (or the end of the stream).
+function Get-SectionSeconds {
+    param([double]$EndSeconds)
+    $Out = @{}
+    for ($I = 0; $I -lt $Stream.Echoes.Count; $I++) {
+        $Key = [string]$Stream.Echoes[$I].Key
+        if (-not $Key -or $Key -eq 'QUIT') { continue }
+        $Until = if ($I + 1 -lt $Stream.Echoes.Count) { [double]$Stream.Echoes[$I + 1].At } else { $EndSeconds }
+        $Secs = [Math]::Max(0, $Until - [double]$Stream.Echoes[$I].At)
+        if ($Out.ContainsKey($Key)) { $Out[$Key] = $Out[$Key] + $Secs } else { $Out[$Key] = $Secs }
+    }
+    foreach ($K in @($Out.Keys)) { $Out[$K] = [Math]::Round($Out[$K], 1) }
+    return $Out
+}
+
 function Invoke-InteractiveBatch {
     $SshArgs = Get-JunosSshArgs -Username $Username -TargetIP $TargetIP
     # ssh.exe is started DIRECTLY, not via `cmd.exe /c`: Windows does not kill a child with its parent
@@ -130,55 +231,68 @@ function Invoke-InteractiveBatch {
             throw "Could not start ssh.exe ('$SshExe'): $_. Install the Windows OpenSSH client (Settings > Apps > Optional features > OpenSSH Client) or put ssh.exe on PATH."
         }
         # Both reads start BEFORE the first write: reading one synchronously deadlocks on a full pipe.
-        $OutTask = $Process.StandardOutput.ReadToEndAsync()
+        # stdout is read in chunks as it arrives (not ReadToEndAsync) so the LLDP section can be handed
+        # to the orchestrator, and the configuration decision made, while the session is still running.
+        $OutBuffer = [System.Text.StringBuilder]::new()
+        $CharBuf = New-Object char[] 16384
+        $OutTask = $Process.StandardOutput.ReadAsync($CharBuf, 0, $CharBuf.Length)
         $ErrTask = $Process.StandardError.ReadToEndAsync()
 
-        $Process.StandardInput.WriteLine("set cli screen-length 0")
-        # A forced pty with no real terminal gets sshd's default 80 columns, wrapping long records.
-        $Process.StandardInput.WriteLine("set cli screen-width 0")
-        $Process.StandardInput.WriteLine("show version")
-        $Process.StandardInput.WriteLine("show virtual-chassis")
-        $Process.StandardInput.WriteLine("show chassis hardware")
-        $Process.StandardInput.WriteLine("show route 0/0 exact")
-        $Process.StandardInput.WriteLine("show interfaces terse")
-        $Process.StandardInput.WriteLine("show interfaces descriptions")
-        $Process.StandardInput.WriteLine("show spanning-tree interface")
-        # Section 4.3. One stanza per spanning-tree scope: root ID, root port, and the topology-change
-        # count and age that answer "why is this broken NOW". The only net-new command in the batch;
-        # "spanning-tree bridge" and "spanning-tree interface" are distinct prefixes, so no collision.
-        $Process.StandardInput.WriteLine("show spanning-tree bridge")
-        # Left out only on a model the orchestrator's hint says has no PoE hardware, where it answers
-        # "syntax error, expecting <command>." and nothing else. ConvertFrom-JunosCapture records the
-        # skip as an answered section with no PoE ports, so the capture is not Partial.
-        if (-not $SkipPoe) { $Process.StandardInput.WriteLine("show poe interface") }
-        # Three upgrades in place, not additions: each is a more detailed form of the command it
-        # replaces, so the section key and the batch length are unchanged and the prefix collision
-        # section 4.3 documents never arises.
-        $Process.StandardInput.WriteLine("show dot1x interface detail")
-        $Process.StandardInput.WriteLine("show lldp neighbors detail")
-        $Process.StandardInput.WriteLine("show vlans extensive")
-        $Process.StandardInput.WriteLine("show ethernet-switching table")
-        $Process.StandardInput.WriteLine("show arp no-resolve expiration-time")
-        # ORDERING: after ARP, then smallest/most-critical first, so a timeout costs the least.
-        $Process.StandardInput.WriteLine("show system uptime")
-        $Process.StandardInput.WriteLine("show chassis alarms")
-        $Process.StandardInput.WriteLine("show chassis routing-engine")
-        $Process.StandardInput.WriteLine("show configuration | display set")
-        $Process.StandardInput.WriteLine("show interfaces extensive")
-        $Process.StandardInput.WriteLine("quit")
-        $Process.StandardInput.Close()
+        foreach ($Cmd in $Plan.Phase1) { $Process.StandardInput.WriteLine($Cmd) }
+        $Phase2Written = $false
+        if (-not $DecideConfig) { Write-Phase2 -Process $Process -Commands $Plan.Phase2; $Phase2Written = $true }
 
-        $Process.WaitForExit(120000) | Out-Null
-        if (-not $Process.HasExited) {
-            # Targets ssh.exe itself. Kill() races HasExited and throws if it exited in between.
-            try { $Process.Kill() } catch {}
-            $TimedOut = $true
-            Write-LogMsg "TIMEOUT: the command batch was still running after 120 s, so the SSH session was stopped. Output received up to that point is kept."
-            # Kill() is async: ExitCode isn't valid until teardown finishes.
-            $Process.WaitForExit()
+        $Eof = $false
+        $LastOutputAt = $null
+        while ($true) {
+            if ($OutTask.Wait(200)) {
+                $Got = 0
+                try { $Got = $OutTask.Result } catch { $Got = 0 }
+                if ($Got -le 0) { $Eof = $true; break }
+                [void]$OutBuffer.Append($CharBuf, 0, $Got)
+                $LastOutputAt = $Stopwatch.Elapsed.TotalSeconds
+                Update-EchoLog -Buffer $OutBuffer -AtSeconds $LastOutputAt
+                $OutTask = $Process.StandardOutput.ReadAsync($CharBuf, 0, $CharBuf.Length)
+            }
+            $Now = $Stopwatch.Elapsed.TotalSeconds
+            if (-not $Stream.LldpPublished -and (Test-SectionDone -Key 'LLDP')) { Publish-EarlyLldp -Buffer $OutBuffer -AtSeconds $Now }
+            if (-not $Phase2Written) {
+                # Decided as soon as the commit record is complete (the next command's echo arrived). The
+                # fallbacks fetch the configuration: the output went quiet for 5 s (the CLI may be waiting
+                # for input) or 30 s passed without a readable record.
+                $Idle = ($null -ne $LastOutputAt) -and ($Now - $LastOutputAt -gt 5)
+                if ((Test-SectionDone -Key 'COMMIT') -or $Idle -or $Now -gt 30) {
+                    $Phase2 = Resolve-ConfigDecision -Buffer $OutBuffer -Plan $Plan
+                    try { Write-Phase2 -Process $Process -Commands $Phase2 } catch { Write-LogMsg "Could not write the rest of the batch (the session already ended): $($_.Exception.Message)" }
+                    $Phase2Written = $true
+                }
+            }
+            if ($Now -gt 120) {
+                # Targets ssh.exe itself. Kill() races HasExited and throws if it exited in between.
+                try { $Process.Kill() } catch {}
+                $TimedOut = $true
+                Write-LogMsg "TIMEOUT: the command batch was still running after 120 s, so the SSH session was stopped. Output received up to that point is kept."
+                break
+            }
         }
+        # After a kill the pending read completes with what was buffered, then end-of-stream.
+        if (-not $Eof) {
+            $DrainClock = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($DrainClock.Elapsed.TotalSeconds -lt 5 -and $OutTask.Wait(1000)) {
+                $Got = 0
+                try { $Got = $OutTask.Result } catch { $Got = 0 }
+                if ($Got -le 0) { break }
+                [void]$OutBuffer.Append($CharBuf, 0, $Got)
+                $OutTask = $Process.StandardOutput.ReadAsync($CharBuf, 0, $CharBuf.Length)
+            }
+        }
+        $EndSeconds = $Stopwatch.Elapsed.TotalSeconds
+        # Kill() is async: ExitCode isn't valid until teardown finishes.
+        if (-not $Process.WaitForExit(10000)) { try { $Process.Kill() } catch {}; $Process.WaitForExit() }
 
-        $Output = Get-StreamTaskText -Task $OutTask
+        $Output = $OutBuffer.ToString()
+        Update-EchoLog -Buffer $OutBuffer -AtSeconds $EndSeconds -Final
+        if (-not $Stream.LldpPublished -and $OutBuffer.Length -gt 0) { Publish-EarlyLldp -Buffer $OutBuffer -AtSeconds $EndSeconds }
         # Named $ErrText, not $Error - $Error is PowerShell's automatic error-history variable.
         $ErrText = Get-StreamTaskText -Task $ErrTask
         try { $ExitCode = $Process.ExitCode } catch { $ExitCode = $null }
@@ -193,6 +307,7 @@ function Invoke-InteractiveBatch {
     return @{
         Output = $Output; Error = $ErrText; TimedOut = $TimedOut
         ExitCode = $ExitCode; ElapsedSeconds = [Math]::Round($Stopwatch.Elapsed.TotalSeconds, 1)
+        SectionSeconds = (Get-SectionSeconds -EndSeconds $EndSeconds)
     }
 }
 
@@ -200,8 +315,18 @@ function Invoke-InteractiveBatch {
 # node from a synthetic capture. FleetCrawl.ps1's placeholder mirrors it key-for-key.
 $NodeData = New-JunosNodeData -TargetIP $TargetIP
 
-# Decided before the session: the batch is written blind, so the model cannot be read mid-session.
+# Decided before the session: the model is only read after the batch has been written.
 $SkipPoe = ($null -ne $PoeHint) -and ($PoeHint.Skip -eq $true)
+# With a previous commit record and configuration, Phase 2 waits for "show system commit" to answer.
+$DecideConfig = ($null -ne $PreviousConfig) -and ($null -ne $PreviousConfig.Commit) -and
+    -not [string]::IsNullOrWhiteSpace([string]$PreviousConfig.Configuration) -and ([string]$PreviousConfig.Configuration -ne 'Unknown')
+$Plan = Get-JunosBatchPlan -SkipPoe:$SkipPoe
+$KeyOrder = [System.Collections.Generic.List[string]]::new()
+foreach ($Cmd in @($Plan.Phase1) + @($Plan.Phase2)) {
+    $K = if ($Cmd -eq 'quit') { 'QUIT' } else { Get-JunosSectionKeyForCommand -Command $Cmd }
+    if ($K -and -not $KeyOrder.Contains($K)) { $KeyOrder.Add($K) }
+}
+$Stream.KeyOrder = $KeyOrder
 
 try {
     if ($HumanReadable) { Write-Host "`nGathering node data for $TargetIP..." -ForegroundColor Cyan }
@@ -210,6 +335,13 @@ try {
     # Set before the output is even inspected: a session that timed out still produced its partial
     # data at this moment, and an age is exactly what makes partial data usable.
     $NodeData.CaptureTimestamp = (Get-Date).ToUniversalTime().ToString("o")
+
+    $NodeData.ScanSeconds = $Result.ElapsedSeconds
+    $NodeData.SectionSeconds = $Result.SectionSeconds
+    if ($Result.SectionSeconds -and $Result.SectionSeconds.Count -gt 0) {
+        $Slowest = @($Result.SectionSeconds.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Key) $($_.Value)s" })
+        Write-LogMsg "TIMING: session $($Result.ElapsedSeconds)s; slowest sections: $($Slowest -join ', ')"
+    }
 
     $RawOutput = $Result.Output
     # Normalize to bare LF so no regex below has to tolerate a mix.
@@ -280,7 +412,8 @@ try {
     $ParseLog = [System.Collections.Generic.List[string]]::new()
     try {
         $null = ConvertFrom-JunosCapture -RawOutput $RawOutput -TargetIP $TargetIP -NodeData $NodeData `
-            -LogMessages $ParseLog -TimedOut:$Result.TimedOut -ExitCode $Result.ExitCode -PoeHint $PoeHint
+            -LogMessages $ParseLog -TimedOut:$Result.TimedOut -ExitCode $Result.ExitCode -PoeHint $PoeHint `
+            -ReusedConfiguration $(if ($Stream.ConfigReused) { [string]$PreviousConfig.Configuration } else { $null })
     } finally {
         foreach ($ParseLogLine in $ParseLog) { Write-LogMsg $ParseLogLine }
     }

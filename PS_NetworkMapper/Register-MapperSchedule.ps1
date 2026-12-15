@@ -41,7 +41,7 @@ param(
     [string]$DailyAt = '02:30',
     # Run every N hours (1-23) instead of once a day.
     [ValidateRange(0, 24)][int]$EveryHours = 0,
-    [ValidateRange(1, 64)][int]$MaxConcurrent = 25,
+    [ValidateRange(1, 64)][int]$MaxConcurrent = 50,
     [switch]$Log,
     # Only run while this account is logged on (no password asked).
     [switch]$OnlyWhenLoggedOn,

@@ -87,12 +87,81 @@ function Get-FleetArpMap {
     return @{ MacToIp = $MacToIp; Ambiguous = $Ambiguous }
 }
 
+# Whether a worker script declares a parameter. Test fakes may not, and binding an
+# unknown parameter fails the whole job.
+function Test-JunosWorkerTakesParameter {
+    param([string]$WorkerPath, [string]$Name)
+    try {
+        $Cmd = Get-Command -Name $WorkerPath -ErrorAction Stop
+        return [bool]($Cmd.Parameters -and $Cmd.Parameters.ContainsKey($Name))
+    } catch { return $false }
+}
+
+# The crawl mode, from the switches and the previous snapshot (Get-JunosPoeHintTable):
+#   cold - no previous snapshot, or -ColdStart: LLDP discovery from the seed only, everything fetched
+#   full - seeded from the previous snapshot, everything fetched: -FullCrawl, or the last full crawl is
+#          more than -FullEveryHours old (or the previous snapshot records none)
+#   warm - seeded from the previous snapshot; a device whose newest commit is unchanged reuses its
+#          configuration
+# Time-based rather than every Nth crawl, so a schedule of any frequency gets one full crawl a day.
+function Get-FleetCrawlMode {
+    param([switch]$ColdStart, [switch]$FullCrawl, $PreviousTable, [datetime]$Now = (Get-Date), [int]$FullEveryHours = 24)
+    $LastFull = $null
+    if ($PreviousTable -and $PreviousTable.CrawlInfo) {
+        $Raw = Get-JunosPoeHintField $PreviousTable.CrawlInfo 'LastFullAt'
+        if ($Raw -is [datetime]) { $LastFull = $Raw }
+        elseif ($Raw) {
+            $Parsed = [datetime]::MinValue
+            if ([datetime]::TryParse([string]$Raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$Parsed)) { $LastFull = $Parsed }
+        }
+    }
+    $LastFullIso = if ($LastFull) { $LastFull.ToString('o') } else { $null }
+    $Out = @{ Mode = 'warm'; Reason = $null; PreviousLastFullAt = $LastFullIso }
+    if ($ColdStart) { $Out.Mode = 'cold'; $Out.Reason = '-ColdStart'; return $Out }
+    if (-not $PreviousTable -or $PreviousTable.Error -or @($PreviousTable.DeviceOrder).Count -eq 0) {
+        $Out.Mode = 'cold'; $Out.Reason = 'no previous snapshot to start from'; return $Out
+    }
+    if ($FullCrawl) { $Out.Mode = 'full'; $Out.Reason = '-FullCrawl'; return $Out }
+    if (-not $LastFull) { $Out.Mode = 'full'; $Out.Reason = 'the previous snapshot records no full crawl'; return $Out }
+    $Age = $Now.ToUniversalTime() - $LastFull.ToUniversalTime()
+    if ($Age.TotalHours -ge $FullEveryHours) {
+        $Out.Mode = 'full'; $Out.Reason = "last full crawl $([int]$Age.TotalHours) h ago (one every $FullEveryHours h)"; return $Out
+    }
+    $Out.Reason = "previous snapshot $($PreviousTable.File); last full crawl $([Math]::Round($Age.TotalHours, 1)) h ago"
+    return $Out
+}
+
+# The -Count slowest devices by wall-clock job time (dispatch to result, all attempts), each with its
+# slowest section when the worker measured one.
+function Get-FleetSlowestDevices {
+    param($Topology, [hashtable]$DeviceSeconds, [int]$Count = 5)
+    $ByIp = @{}
+    foreach ($N in @($Topology)) { if ($null -ne $N -and $N.DeviceIP) { $ByIp[[string]$N.DeviceIP] = $N } }
+    $Out = [System.Collections.Generic.List[object]]::new()
+    foreach ($E in @($DeviceSeconds.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First $Count)) {
+        $Ip = [string]$E.Key
+        $Row = [ordered]@{ DeviceIP = $Ip; Hostname = $null; Seconds = [Math]::Round([double]$E.Value, 1); SlowestSection = $null; SlowestSectionSeconds = $null }
+        if ($ByIp.ContainsKey($Ip)) {
+            $N = $ByIp[$Ip]
+            $Row.Hostname = [string]$N.Hostname
+            if ($N.SectionSeconds -is [System.Collections.IDictionary] -and $N.SectionSeconds.Count -gt 0) {
+                $Top = @($N.SectionSeconds.GetEnumerator() | Sort-Object -Property Value -Descending)[0]
+                $Row.SlowestSection = [string]$Top.Key; $Row.SlowestSectionSeconds = $Top.Value
+            }
+        }
+        $Out.Add($Row)
+    }
+    return , $Out.ToArray()
+}
+
 # The end-of-crawl report: counts by status, every device that needs attention with a one-line
 # reason, what to do per failure kind, and where the files went. Returns @{ Text; Color } lines so
 # the CLI prints them in colour and the web server (whose crawl runs hostless) can replay them.
 function Get-FleetCrawlSummary {
     param($Topology, [string]$OutputFile, [string]$DebugLogPath, [bool]$Aborted, [string]$AbortReason,
-          [TimeSpan]$Elapsed, [string]$ViewerHint, [int]$MaxListed = 25)
+          [TimeSpan]$Elapsed, [string]$ViewerHint, [int]$MaxListed = 25,
+          # Invoke-FleetCrawl's CrawlInfo: the mode line and the slowest devices.
+          [System.Collections.IDictionary]$CrawlInfo)
 
     $Lines = [System.Collections.Generic.List[object]]::new()
     $Add = { param($Text, $Color) $Lines.Add(@{ Text = [string]$Text; Color = $(if ($Color) { $Color } else { 'White' }) }) }
@@ -144,6 +213,25 @@ function Get-FleetCrawlSummary {
         }
         & $Add "  Each device's exact error is in the viewer (click the device) and in the debug log." 'White'
     }
+    if ($CrawlInfo) {
+        & $Add '' 'White'
+        $ModeText = "Crawl mode: $($CrawlInfo.Mode)"
+        if ($CrawlInfo.Reason) { $ModeText = "$ModeText ($($CrawlInfo.Reason))" }
+        & $Add $ModeText 'White'
+        if ([int]$CrawlInfo.SeededFromPrevious -gt 0 -or [int]$CrawlInfo.ConfigsReused -gt 0) {
+            & $Add "  $([int]$CrawlInfo.SeededFromPrevious) device(s) queued from the previous snapshot; $([int]$CrawlInfo.ConfigsReused) configuration(s) unchanged and reused." 'White'
+        }
+        $Slow = @($CrawlInfo.SlowestDevices | Where-Object { $null -ne $_ })
+        if ($Slow.Count -gt 0) {
+            & $Add "Slowest devices:" 'White'
+            foreach ($D in $Slow) {
+                $Who = [string]$D.DeviceIP
+                if ($D.Hostname -and [string]$D.Hostname -ne 'Unknown') { $Who = "$Who $($D.Hostname)" }
+                $Part = if ($D.SlowestSection) { " (slowest section $($D.SlowestSection) $($D.SlowestSectionSeconds)s)" } else { '' }
+                & $Add ("  {0,-30} {1,6}s{2}" -f $Who, $D.Seconds, $Part) 'White'
+            }
+        }
+    }
     & $Add '' 'White'
     & $Add "Snapshot saved:  $OutputFile" 'White'
     if ($DebugLogPath) { & $Add "Debug log:       $DebugLogPath" 'White' }
@@ -171,7 +259,13 @@ function Invoke-FleetCrawl {
         [object[]]$AgentContextLocations,
         # One line for the end-of-crawl summary saying how to open the viewer (Start-NetworkMapper.ps1
         # passes it; the web server's own scans leave it out - the viewer is already open).
-        [string]$ViewerHint
+        [string]$ViewerHint,
+        # Ignore the previous snapshot for discovery and configuration reuse: crawl outward from
+        # -StartIP over LLDP alone and fetch everything (PoE hints are still read).
+        [switch]$ColdStart,
+        # Fetch everything from every device (no configuration reuse), still seeding the queue from the
+        # previous snapshot. A crawl is also full when the last full one is older than 24 hours.
+        [switch]$FullCrawl
     )
 
     # Sweep up plaintext credential/askpass files a prior crashed run left in %TEMP%.
@@ -199,7 +293,7 @@ function Invoke-FleetCrawl {
         # shrinks the retained snapshots the browser eager-loads by the same factor. Nothing reads
         # a snapshot by lines - the web server sends the file verbatim as bytes - and Configuration
         # is a JSON string with escaped newlines either way, so indentation never aided review.
-        $PlainJson = @{ Topology = $Topology; ScanTimestamp = $ScanTimestampIso } | ConvertTo-Json -Depth 100 -Compress
+        $PlainJson = @{ Topology = $Topology; ScanTimestamp = $ScanTimestampIso; CrawlInfo = $CrawlInfo } | ConvertTo-Json -Depth 100 -Compress
         # A snapshot holds every device's unredacted config, so touch the file empty and harden its
         # ACL BEFORE the content lands.
         [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Path), "")
@@ -238,6 +332,7 @@ function Invoke-FleetCrawl {
             UptimeSeconds = $null; FpcUptimes = @()
             # Nothing was asked, so nothing is known about PoE either.
             PoeCapability = 'Unknown'; PoeSkipped = $null; PoeEvidence = $null
+            CommitInfo = $null; ConfigSource = $null; SectionSeconds = @{}; ScanSeconds = $null
             ScanStatus = $Status
             ScanError  = $ScanErrorText
         }
@@ -269,22 +364,39 @@ function Invoke-FleetCrawl {
     $OutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp$OutputExtension"
     $TempOutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp.$PID.$([guid]::NewGuid().ToString('N')).tmp$OutputExtension"
 
-    # PoE hints, read before this crawl writes its own (empty) snapshot - which would otherwise be the
-    # newest file. Best-effort: no table means every device is sent "show poe interface" as before.
-    $PoeHintTable = $null
+    # The previous snapshot, read before this crawl writes its own (empty) snapshot - which would
+    # otherwise be the newest file. It supplies the PoE hints, the warm-start seed list and each
+    # device's commit record and configuration. Best-effort: no table means a cold crawl, and every
+    # device is sent "show poe interface" as before.
     $WorkerTakesPoeHint = Test-JunosWorkerTakesPoeHint -WorkerPath $WorkerPath
+    $WorkerTakesEarlySink = Test-JunosWorkerTakesParameter -WorkerPath $WorkerPath -Name 'EarlyNeighborSink'
+    $WorkerTakesPreviousConfig = Test-JunosWorkerTakesParameter -WorkerPath $WorkerPath -Name 'PreviousConfig'
     # Descriptions this crawl's own LLDP tables give for each management IP, best evidence for a
     # device the previous snapshot does not hold.
     $LivePoeLldp = @{}
-    if ($WorkerTakesPoeHint) {
-        $PoeHintClock = [System.Diagnostics.Stopwatch]::StartNew()
-        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir
-        if ($PoeHintTable.Error) {
-            Write-DebugLogLocal "POE HINTS: none from the previous snapshot ($($PoeHintTable.Error)); LLDP-only hints."
-        } else {
-            Write-DebugLogLocal "POE HINTS: $($PoeHintTable.Records.Count) device(s) from $($PoeHintTable.File) in $([Math]::Round($PoeHintClock.Elapsed.TotalSeconds, 1))s"
-        }
+    $PreviousClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir -IncludeConfig:(-not $ColdStart -and -not $FullCrawl)
+    if ($PoeHintTable.Error) {
+        Write-DebugLogLocal "PREVIOUS SNAPSHOT: none usable ($($PoeHintTable.Error)); LLDP-only PoE hints, cold crawl."
+    } else {
+        Write-DebugLogLocal "PREVIOUS SNAPSHOT: $($PoeHintTable.DeviceOrder.Count) device(s), $($PoeHintTable.Records.Count) PoE record(s) from $($PoeHintTable.File) in $([Math]::Round($PreviousClock.Elapsed.TotalSeconds, 1))s"
     }
+
+    $CrawlMode = Get-FleetCrawlMode -ColdStart:$ColdStart -FullCrawl:$FullCrawl -PreviousTable $PoeHintTable -Now $ScanDateTime
+    Write-DebugLogLocal "CRAWL MODE: $($CrawlMode.Mode) - $($CrawlMode.Reason)"
+    # Recorded in every write of this snapshot; LastFullAt moves to this crawl only once a cold or full
+    # crawl has finished without aborting.
+    $CrawlInfo = [ordered]@{
+        Mode = $CrawlMode.Mode; Reason = $CrawlMode.Reason; StartedAt = $ScanTimestampIso
+        LastFullAt = $CrawlMode.PreviousLastFullAt; TotalSeconds = $null
+        SeededFromPrevious = 0; ConfigsReused = 0; SlowestDevices = @()
+    }
+    # Each device's per-device record for -PreviousConfig, warm crawls only.
+    $ReuseConfig = ($CrawlMode.Mode -eq 'warm') -and $WorkerTakesPreviousConfig
+    # Wall-clock seconds each device's job(s) took, dispatch to result, summed over attempts.
+    $DeviceSeconds = @{}
+    $EarlySink = $null
+    if ($WorkerTakesEarlySink) { $EarlySink = [System.Collections.Concurrent.ConcurrentQueue[object]]::new() }
 
     $RunspacePool = [runspacefactory]::CreateRunspacePool(1, $MaxConcurrent)
     $RunspacePool.Open()
@@ -299,6 +411,8 @@ function Invoke-FleetCrawl {
     $Visited = [System.Collections.Generic.HashSet[string]]::new()
     $Enqueued = [System.Collections.Generic.HashSet[string]]::new()
     $TopologyList = [System.Collections.Generic.List[object]]::new()
+    # Early and final discovery both walk a switch's neighbours; one out-of-scope line per pair.
+    $OutOfScopeLogged = [System.Collections.Generic.HashSet[string]]::new()
 
     # Retry pass for a device lost to a transient fault: the failed IP goes to the BACK of the same
     # queue, reusing dispatch, discovery, periodic writes and the circuit breaker. AuthFailed is
@@ -328,7 +442,7 @@ function Invoke-FleetCrawl {
     # catch would append an "Error" placeholder that last-write-wins by DeviceIP would let clobber
     # good data.
     function Add-NeighborsToQueueLocal {
-        param($Node, [string]$SourceIP)
+        param($Node, [string]$SourceIP, [string]$How = 'neighbor')
         try {
             foreach ($Neigh in $Node.Neighbors) {
                 $NIP = $Neigh.ManagementIP
@@ -345,8 +459,8 @@ function Invoke-FleetCrawl {
                 if ($InScope -and !$Visited.Contains($NIP) -and !$Enqueued.Contains($NIP)) {
                     $Queue.Enqueue($NIP)
                     $Enqueued.Add($NIP) | Out-Null
-                    Write-DebugLogLocal "ENQUEUED: $NIP"
-                } elseif (-not $InScope) {
+                    Write-DebugLogLocal "ENQUEUED: $NIP ($How of $SourceIP)"
+                } elseif (-not $InScope -and $OutOfScopeLogged.Add("$SourceIP|$NIP")) {
                     Write-DebugLogLocal "SKIPPED (out of AllowedScopes): $NIP seen as neighbor of $SourceIP - not scanned because it is outside the Allowed Scopes in Settings"
                 }
             }
@@ -374,6 +488,23 @@ function Invoke-FleetCrawl {
 
     $Queue.Enqueue($StartIP)
     $Enqueued.Add($StartIP) | Out-Null
+    # Warm start: every device the previous snapshot scanned, inside the scopes, is queued now behind the
+    # seed instead of waiting to be rediscovered layer by layer. LLDP discovery still runs and adds new
+    # devices; one that no longer answers is recorded with whatever status its scan returns, exactly as
+    # a discovered device would be.
+    if ($CrawlMode.Mode -ne 'cold') {
+        foreach ($PrevIP in $PoeHintTable.DeviceOrder) {
+            if ($Enqueued.Contains($PrevIP)) { continue }
+            if (-not (Test-IpInAllowedScopes -IP $PrevIP -AllowedScopes $AllowedScopes)) {
+                Write-DebugLogLocal "WARM START SKIPPED (out of AllowedScopes): $PrevIP from the previous snapshot"
+                continue
+            }
+            $Queue.Enqueue($PrevIP)
+            $Enqueued.Add($PrevIP) | Out-Null
+            $CrawlInfo.SeededFromPrevious++
+        }
+        Write-DebugLogLocal "WARM START: $($CrawlInfo.SeededFromPrevious) device(s) from $($PoeHintTable.File) queued with the seed"
+    }
     $LastWriteTime = Get-Date
     $PendingWrites = 0
     # Grows adaptively with the measured cost of a write - see the periodic-write block below.
@@ -436,6 +567,8 @@ function Invoke-FleetCrawl {
 
     try {
         Write-Host "`nCrawling from $StartIP (up to $MaxConcurrent switches at a time; only addresses inside the Allowed Scopes are followed)." -ForegroundColor Cyan
+        $SeedText = if ($CrawlInfo.SeededFromPrevious -gt 0) { "; $($CrawlInfo.SeededFromPrevious) known device(s) queued from the previous snapshot" } else { '' }
+        Write-Host "Crawl mode: $($CrawlMode.Mode) ($($CrawlMode.Reason))$SeedText." -ForegroundColor DarkGray
         Write-Host "Press Ctrl+C to stop early - devices already scanned stay in the snapshot.`n" -ForegroundColor DarkGray
 
         # Inside the try so a failure here still reaches the catch and the finally reaps the .tmp.
@@ -446,6 +579,15 @@ function Invoke-FleetCrawl {
 
             # 0. Finish off any async Stop()s that completed since the last iteration.
             $null = Complete-PendingDisposalsLocal
+
+            # 0b. Neighbours a running job already read from its LLDP section (Get-JunosNodeData.ps1
+            # -EarlyNeighborSink). The finished node's neighbours are walked again; the queue dedupes.
+            if ($EarlySink) {
+                $EarlyItem = $null
+                while ($EarlySink.TryDequeue([ref]$EarlyItem)) {
+                    Add-NeighborsToQueueLocal -Node @{ Neighbors = @($EarlyItem.Neighbors) } -SourceIP ([string]$EarlyItem.SourceIP) -How "early LLDP neighbor ($($EarlyItem.AtSeconds)s)"
+                }
+            }
 
             # 1. Fill available thread slots. The circuit breaker only counts COMPLETED results, so it
             # can't stop the first wave: $MaxConcurrent jobs can be in flight against a bad credential.
@@ -476,6 +618,14 @@ function Invoke-FleetCrawl {
                         $PoeHint = Get-JunosPoeHintForDevice -IP $NextIP -Table $PoeHintTable -Previous $PriorNode -LiveLldp $LivePoeLldp
                         if ($PoeHint.Skip) { Write-DebugLogLocal "POE HINT: $NextIP - 'show poe interface' not sent: $($PoeHint.Reason)" }
                         $PS.AddParameter("PoeHint", $PoeHint) | Out-Null
+                    }
+
+                    if ($EarlySink) { $PS.AddParameter("EarlyNeighborSink", $EarlySink) | Out-Null }
+                    if ($ReuseConfig -and $PoeHintTable.Devices.ContainsKey($NextIP)) {
+                        $Prev = $PoeHintTable.Devices[$NextIP]
+                        if ($null -ne $Prev.Commit -and -not [string]::IsNullOrWhiteSpace($Prev.Configuration) -and $Prev.Configuration -ne 'Unknown') {
+                            $PS.AddParameter("PreviousConfig", @{ Commit = $Prev.Commit; Configuration = $Prev.Configuration }) | Out-Null
+                        }
                     }
 
                     $PS.RunspacePool = $RunspacePool
@@ -620,6 +770,8 @@ function Invoke-FleetCrawl {
             # uninterruptible native call, so a stuck pipeline would freeze this loop. BeginStop() returns
             # immediately; EndStop()+Dispose() are deferred to $PendingDisposal and drained by step 0.
             foreach ($DeadJob in $JobsToRemove) {
+                $JobSecs = ((Get-Date) - $DeadJob.StartTime).TotalSeconds
+                if ($DeviceSeconds.ContainsKey($DeadJob.IP)) { $DeviceSeconds[$DeadJob.IP] += $JobSecs } else { $DeviceSeconds[$DeadJob.IP] = $JobSecs }
                 try {
                     $StopHandle = $DeadJob.PS.BeginStop($null, $null)
                     $PendingDisposal.Add([PSCustomObject]@{ PS = $DeadJob.PS; Async = $StopHandle })
@@ -701,6 +853,18 @@ function Invoke-FleetCrawl {
         # Best-effort drain: the crawl is ending either way, so a wedged pipeline just gets abandoned.
         $AbandonedPipelines += Complete-PendingDisposalsLocal -OnlyCompleted:$false
 
+        # The crawl's own record, in the final write: how long it took, its slowest devices, and - for a
+        # cold or full crawl that ran to the end - the new last-full-crawl time.
+        try {
+            $CrawlInfo.TotalSeconds = [Math]::Round($CrawlClock.Elapsed.TotalSeconds, 1)
+            if (@('cold', 'full') -contains $CrawlInfo.Mode -and -not $WasAborted) { $CrawlInfo.LastFullAt = $ScanTimestampIso }
+            $CrawlInfo.ConfigsReused = @($TopologyList | Where-Object { $null -ne $_ -and $_.ConfigSource -eq 'previous' }).Count
+            $CrawlInfo.SlowestDevices = Get-FleetSlowestDevices -Topology $TopologyList -DeviceSeconds $DeviceSeconds -Count 5
+            $PendingWrites++
+        } catch {
+            Write-DebugLogLocal "CRAWL INFO FAILED (scan unaffected): $_"
+        }
+
         # A failure here must not stop the crawl reporting completion - the caller still gets the list.
         try {
             if ($PendingWrites -gt 0) {
@@ -717,7 +881,7 @@ function Invoke-FleetCrawl {
         $SummaryLines = @()
         try {
             $SummaryLines = Get-FleetCrawlSummary -Topology $TopologyList -OutputFile $OutputFile -DebugLogPath $DebugLogPath `
-                -Aborted $WasAborted -AbortReason $AbortReason -Elapsed $CrawlClock.Elapsed -ViewerHint $ViewerHint
+                -Aborted $WasAborted -AbortReason $AbortReason -Elapsed $CrawlClock.Elapsed -ViewerHint $ViewerHint -CrawlInfo $CrawlInfo
         } catch {
             Write-DebugLogLocal "SUMMARY FAILED (scan unaffected): $_"
             $SummaryLines = @(@{ Text = "Crawl finished: $($Visited.Count) device(s). Snapshot saved: $OutputFile"; Color = 'White' })
@@ -744,7 +908,7 @@ function Invoke-FleetCrawl {
         # Before Done: the web server prints these lines once it sees Done (its crawl runs hostless).
         $ProgressTable.Summary = @($SummaryLines)
         $ProgressTable.Done = $true
-        return @{ Topology = $TopologyList; ScanTimestampIso = $ScanTimestampIso; OutputFile = $OutputFile; VisitedCount = $Visited.Count; Aborted = $WasAborted; AbortReason = $AbortReason }
+        return @{ Topology = $TopologyList; ScanTimestampIso = $ScanTimestampIso; OutputFile = $OutputFile; VisitedCount = $Visited.Count; Aborted = $WasAborted; AbortReason = $AbortReason; CrawlInfo = $CrawlInfo }
     }
     catch {
         # Otherwise an unexpected throw skips the final write and leaves a web scan polling forever.

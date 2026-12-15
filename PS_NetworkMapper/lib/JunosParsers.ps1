@@ -1854,12 +1854,14 @@ function ConvertFrom-JunosSystemUptime {
 # session does. The worker dot-sources this file next to itself, in every runspace and job it runs in.
 # ===================================================================================================
 
-# Every section key the batch asks for, in batch order. A key missing from SectionsAttempted means its
-# command was never echoed back - the session ended before reaching it.
+# Every section key the batch asks for, in batch order (Get-JunosBatchPlan). A key missing from
+# SectionsAttempted means its command was never echoed back - the session ended before reaching it.
+# COMMIT is not listed: it only feeds the next crawl's configuration decision, and a release that
+# refuses or omits it is not a session that ended early.
 function Get-JunosBatchSectionKeys {
     return @(
-        'VERSION', 'VIRTUAL_CHASSIS', 'CHASSIS_HARDWARE', 'ROUTE', 'INTERFACES_TERSE', 'INTERFACES_DESC',
-        'STP', 'STP_BRIDGE', 'POE', 'DOT1X', 'LLDP', 'VLANS', 'MAC_TABLE', 'ARP_TABLE',
+        'VERSION', 'LLDP', 'VIRTUAL_CHASSIS', 'CHASSIS_HARDWARE', 'ROUTE', 'INTERFACES_TERSE', 'INTERFACES_DESC',
+        'STP', 'STP_BRIDGE', 'POE', 'DOT1X', 'VLANS', 'MAC_TABLE', 'ARP_TABLE',
         'UPTIME', 'ALARMS', 'ROUTING_ENGINE', 'CONFIG', 'INTERFACES_EXT'
     )
 }
@@ -1927,7 +1929,93 @@ function New-JunosNodeData {
         # PoeSkipped says why "show poe interface" was not sent ($null when it was); PoeEvidence is how
         # the answer was reached - 'Data', 'Refused' or 'Model' - which the next crawl's hint reads.
         PoeCapability = 'Unknown'; PoeSkipped = $null; PoeEvidence = $null
+        # The newest entry of "show system commit" (ConvertFrom-JunosSystemCommit): Time, User, Via.
+        # The next crawl compares it to decide whether the configuration can be reused.
+        CommitInfo = $null
+        # Where Configuration came from: 'device' (fetched this scan), 'previous' (the commit record was
+        # unchanged, so the previous snapshot's text was reused and the command was not sent) or $null.
+        ConfigSource = $null
+        # Seconds each section took to arrive (section key -> seconds), and the whole session's seconds.
+        SectionSeconds = @{}; ScanSeconds = $null
     }
+}
+
+# The worker's batch, in the order it is written. LLDP goes right after "show version" so the crawl can
+# queue this switch's neighbours while the rest of the batch is still running; "show system commit"
+# follows so the configuration decision is made early (see Get-JunosNodeData.ps1). Phase2 is written
+# after that decision: the configuration (unless -SkipConfig), then the heaviest command last, so a
+# timeout costs the least.
+function Get-JunosBatchPlan {
+    param([switch]$SkipPoe, [switch]$SkipConfig)
+    $Phase1 = [System.Collections.Generic.List[string]]::new()
+    foreach ($C in @('set cli screen-length 0',
+                     # A forced pty with no real terminal gets sshd's default 80 columns, wrapping long records.
+                     'set cli screen-width 0',
+                     'show version', 'show lldp neighbors detail', 'show system commit',
+                     'show virtual-chassis', 'show chassis hardware', 'show route 0/0 exact',
+                     'show interfaces terse', 'show interfaces descriptions',
+                     'show spanning-tree interface', 'show spanning-tree bridge')) { $Phase1.Add($C) }
+    # Left out only on a model the orchestrator's hint says has no PoE hardware, where it answers
+    # "syntax error, expecting <command>." and nothing else.
+    if (-not $SkipPoe) { $Phase1.Add('show poe interface') }
+    foreach ($C in @('show dot1x interface detail', 'show vlans extensive', 'show ethernet-switching table',
+                     'show arp no-resolve expiration-time', 'show system uptime', 'show chassis alarms',
+                     'show chassis routing-engine')) { $Phase1.Add($C) }
+    $Phase2 = [System.Collections.Generic.List[string]]::new()
+    if (-not $SkipConfig) { $Phase2.Add('show configuration | display set') }
+    $Phase2.Add('show interfaces extensive')
+    $Phase2.Add('quit')
+    return @{ Phase1 = $Phase1.ToArray(); Phase2 = $Phase2.ToArray() }
+}
+
+# The section key a "show ..." command lands in, through the splitter itself so the two cannot disagree.
+# $null for a command that is not a section (the "set cli" lines, quit).
+function Get-JunosSectionKeyForCommand {
+    param([string]$Command)
+    if ($Command -notmatch '^\s*show\s+(?<rest>.*)$') { return $null }
+    $Dict = Split-JunosCaptureSections -RawOutput ("k@k> show " + $Matches.rest + "`nx`n")
+    foreach ($K in $Dict.Keys) { return [string]$K }
+    return $null
+}
+
+# The newest entry of "show system commit": "0   2026-12-10 10:00:00 UTC by admin via cli". Returns
+# @{ Time; User; Via } or $null when no entry could be read.
+function ConvertFrom-JunosSystemCommit {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $M = [regex]::Match($Text, '(?m)^\s*0\s+(?<time>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z][A-Za-z0-9+:-]*)?)\s+by\s+(?<user>\S+)\s+via\s+(?<via>\S+)')
+    if (-not $M.Success) { return $null }
+    return @{ Time = ($M.Groups['time'].Value -replace '\s+', ' ').Trim(); User = $M.Groups['user'].Value; Via = $M.Groups['via'].Value }
+}
+
+# Whether two commit records name the same newest commit. Either one missing means "unknown": $false.
+function Test-JunosCommitUnchanged {
+    param([AllowNull()]$Previous, [AllowNull()]$Current)
+    if ($null -eq $Previous -or $null -eq $Current) { return $false }
+    foreach ($F in @('Time', 'User', 'Via')) {
+        $A = [string](Get-JunosPoeHintField $Previous $F); $B = [string](Get-JunosPoeHintField $Current $F)
+        if ([string]::IsNullOrEmpty($A) -or $A -cne $B) { return $false }
+    }
+    return $true
+}
+
+# The neighbours the crawl can follow, read from an LLDP section on its own: what the worker hands the
+# orchestrator as soon as the section is complete. Same address and capability rules as the full parse
+# in ConvertFrom-JunosCapture (Reachable = has a usable management address).
+function Get-JunosLldpEarlyNeighbors {
+    param([AllowNull()][string]$Text, [string]$TargetIP)
+    $Out = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($Text)) { return ,$Out.ToArray() }
+    foreach ($Block in ($Text -split "(?i)(?=Local Interface\s*:)")) {
+        if ($Block -notmatch "(?i)Local Interface\s*:") { continue }
+        if (($Block -match "Class III Device") -or ($Block -match "Bridge Telephone") -or ($Block -match "WLAN Access Point") -or ($Block -match "ArubaOS")) { continue }
+        $Ip = "Unknown"; $Desc = "Unknown"
+        if ($Block -match "(?i)(?:Management Address|Address)\s*:\s*(?<ip>\b(?:\d{1,3}\.){3}\d{1,3}\b)") { $Ip = $Matches.ip.Trim() }
+        if ($Block -match "(?i)System Description\s*:\s*(?<desc>[^\r\n]+)") { $Desc = $Matches.desc.Trim() }
+        if ($Ip -eq "Unknown" -or $Ip -eq $TargetIP -or $Ip -eq "0.0.0.0") { continue }
+        $Out.Add(@{ ManagementIP = $Ip; Description = $Desc; Reachable = $true })
+    }
+    return ,$Out.ToArray()
 }
 
 # The raw stream cut into one body per echoed command, keyed by section. Expects bare-LF text.
@@ -1973,6 +2061,7 @@ function Split-JunosCaptureSections {
         elseif ($Sec -match '^(?i)vlans\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VLANS"] = $Matches.content }
         elseif ($Sec -match '^(?i)ethernet-switching table\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["MAC_TABLE"] = $Matches.content }
         elseif ($Sec -match '^(?i)arp no-resolve\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ARP_TABLE"] = $Matches.content }
+        elseif ($Sec -match '^(?i)system commit\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["COMMIT"] = $Matches.content }
         elseif ($Sec -match '^(?i)system uptime\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["UPTIME"] = $Matches.content }
         elseif ($Sec -match '^(?i)chassis alarms\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ALARMS"] = $Matches.content }
         elseif ($Sec -match '^(?i)chassis routing-engine\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ROUTING_ENGINE"] = $Matches.content }
@@ -2067,7 +2156,11 @@ function ConvertFrom-JunosCapture {
         [AllowNull()]$ExitCode,
         # The orchestrator's PoE decision (Resolve-JunosPoeHint); Skip = $true means the batch left
         # "show poe interface" out. $null = no hint, the command was sent.
-        [AllowNull()]$PoeHint
+        [AllowNull()]$PoeHint,
+        # The previous snapshot's configuration text, given when the worker left "show configuration"
+        # out because the device's newest commit matched the previous record. Used in place of the
+        # CONFIG section (ConfigSource = 'previous'); CONFIG is then expected to be absent.
+        [AllowNull()][string]$ReusedConfiguration
     )
 
     if ($null -eq $NodeData) { $NodeData = New-JunosNodeData -TargetIP $TargetIP }
@@ -2077,12 +2170,25 @@ function ConvertFrom-JunosCapture {
 
     $DataDict = Split-JunosCaptureSections -RawOutput $RawOutput
 
-    $NodeData.SectionsCaptured = @(Get-JunosCapturedSections -DataDict $DataDict)
     # R15, extended. A key is ATTEMPTED once its echoed command line was seen, whatever it printed - so
     # a command that answered with nothing at all (a feature-absent chassis on some releases) is no
     # longer indistinguishable from a session that was cut off before reaching it.
     $NodeData.SectionsAttempted = @($DataDict.Keys | Sort-Object | ForEach-Object { [string]$_ })
     $NodeData.SectionErrors = Get-JunosSectionErrors -DataDict $DataDict
+    $NodeData.CommitInfo = ConvertFrom-JunosSystemCommit -Text $DataDict["COMMIT"]
+    # Sections deliberately not asked for this scan: never a sign of a session that ended early.
+    $DeliberatelySkipped = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($ReusedConfiguration) -and -not $DataDict.ContainsKey("CONFIG")) {
+        # Attempted and SectionErrors above are what the session printed; the reused text is data, so
+        # it is captured (and parsed below, VLAN L3 units included) like a fetched configuration.
+        $DataDict["CONFIG"] = $ReusedConfiguration
+        $NodeData.ConfigSource = 'previous'
+        $DeliberatelySkipped.Add('CONFIG')
+        $LogMessages.Add("CONFIG: unchanged since the previous snapshot (newest commit $($NodeData.CommitInfo.Time) by $($NodeData.CommitInfo.User)); reused, not fetched")
+    } elseif (-not [string]::IsNullOrWhiteSpace($DataDict["CONFIG"])) {
+        $NodeData.ConfigSource = 'device'
+    }
+    $NodeData.SectionsCaptured = @(Get-JunosCapturedSections -DataDict $DataDict)
 
     # A virtual chassis emits one "fpcN:" block per member, so a bare -match takes fpc0's, which is not
     # necessarily the master. The prompt's {master:N} marker names the RE that answered - otherwise a
@@ -2641,8 +2747,8 @@ function ConvertFrom-JunosCapture {
     if ($ClientList.Count -gt 0) { $NodeData.Clients = @($NodeData.Clients) + $ClientList.ToArray() }
 
     # Before the array conversion: it reads the port-keyed table for PoE rows.
-    $PoeSkippedSections = @(Update-JunosPoeCapability -NodeData $NodeData -DataDict $DataDict -PoeHint $PoeHint `
-        -LogMessages $LogMessages -VersionText $DataDict["VERSION"])
+    $SkippedSections = @(@(Update-JunosPoeCapability -NodeData $NodeData -DataDict $DataDict -PoeHint $PoeHint `
+        -LogMessages $LogMessages -VersionText $DataDict["VERSION"]) + @($DeliberatelySkipped))
 
     $NodeData.Interfaces = ConvertTo-JunosInterfaceArray -Interfaces $NodeData.Interfaces
 
@@ -2650,7 +2756,7 @@ function ConvertFrom-JunosCapture {
     # every command the session never reached. Flagged Partial so the orchestrator retries it. Only an
     # otherwise-clean node: a parser fault ("Error") is the more urgent fact.
     if ($NodeData.ScanStatus -eq "Ok") {
-        $Truncation = Get-JunosCaptureTruncation -RawOutput $RawOutput -SectionsAttempted $NodeData.SectionsAttempted -TimedOut:$TimedOut -ExitCode $ExitCode -SkippedSections $PoeSkippedSections
+        $Truncation = Get-JunosCaptureTruncation -RawOutput $RawOutput -SectionsAttempted $NodeData.SectionsAttempted -TimedOut:$TimedOut -ExitCode $ExitCode -SkippedSections $SkippedSections
         if ($Truncation) {
             $NodeData.ScanStatus = "Partial"
             $NodeData.ScanError = $Truncation

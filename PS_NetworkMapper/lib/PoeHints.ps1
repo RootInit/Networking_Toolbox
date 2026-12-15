@@ -38,15 +38,21 @@ function Get-JunosPoeHintSnapshotFile {
 # The hint table from one snapshot file:
 #   Records - DeviceIP -> ConvertTo-JunosPoeHintRecord (models, HadPoeData, Evidence)
 #   Lldp    - management IP -> the LLDP System Descriptions other switches saw for it
+#   Devices - DeviceIP -> @{ ScanStatus; Commit; Configuration } for the crawl's warm start and
+#             configuration reuse (Configuration only with -IncludeConfig)
+#   DeviceOrder - the DeviceIPs in snapshot order
+#   CrawlInfo - the snapshot's crawl metadata (mode, last full crawl), or $null
 #   File / Error - what was read, or why nothing was
 function Get-JunosPoeHintTable {
     param(
         [string]$SnapshotDir,
         # Read the snapshot through this file rather than the newest in -SnapshotDir (tests).
-        [string]$Path
+        [string]$Path,
+        # Keep each device's configuration text in Devices (for reuse when its commit is unchanged).
+        [switch]$IncludeConfig
     )
 
-    $Table = @{ Records = @{}; Lldp = @{}; File = $null; Error = $null }
+    $Table = @{ Records = @{}; Lldp = @{}; Devices = @{}; DeviceOrder = [System.Collections.Generic.List[string]]::new(); CrawlInfo = $null; File = $null; Error = $null }
     try {
         if (-not $Path) {
             $File = Get-JunosPoeHintSnapshotFile -SnapshotDir $SnapshotDir
@@ -57,11 +63,16 @@ function Get-JunosPoeHintTable {
         $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
         $Parsed = ConvertFrom-JunosPoeHintJson -Text $Text
         $Text = $null
+        $Table.CrawlInfo = Get-JunosPoeHintField $Parsed 'CrawlInfo'
         $Topology = Get-JunosPoeHintField $Parsed 'Topology'
         foreach ($Node in @($Topology)) {
             if ($null -eq $Node) { continue }
             $Ip = [string](Get-JunosPoeHintField $Node 'DeviceIP')
             if ($Ip) {
+                if (-not $Table.Devices.ContainsKey($Ip)) { $Table.DeviceOrder.Add($Ip) }
+                $Config = $null
+                if ($IncludeConfig -and [string](Get-JunosPoeHintField $Node 'ConfigSource')) { $Config = [string](Get-JunosPoeHintField $Node 'Configuration') }
+                $Table.Devices[$Ip] = @{ ScanStatus = [string](Get-JunosPoeHintField $Node 'ScanStatus'); Commit = (Get-JunosPoeHintField $Node 'CommitInfo'); Configuration = $Config }
                 $Record = ConvertTo-JunosPoeHintRecord -Node $Node
                 # A placeholder (the device never answered) says nothing; keep any earlier real record.
                 if (@($Record.Models).Count -gt 0 -or $Record.HadPoeData -or $Record.Evidence) { $Table.Records[$Ip] = $Record }
@@ -75,7 +86,7 @@ function Get-JunosPoeHintTable {
         }
     } catch {
         # Never fatal: the crawl simply runs without hints.
-        $Table.Records = @{}; $Table.Lldp = @{}
+        $Table.Records = @{}; $Table.Lldp = @{}; $Table.Devices = @{}; $Table.DeviceOrder.Clear(); $Table.CrawlInfo = $null
         $Table.Error = "could not read the previous snapshot: $($_.Exception.Message)"
     }
     return $Table

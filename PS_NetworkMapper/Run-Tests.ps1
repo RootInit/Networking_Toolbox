@@ -619,9 +619,9 @@ Test-Case "stdout and stderr are owned by the worker (redirected), so Kill() tar
 }
 Test-Case "both redirected streams are read asynchronously, before any command is written (deadlock guard)" {
     $StartIdx = $JunosNodeDataSrc.IndexOf('Process]::Start($ProcInfo)')
-    $WriteIdx = $JunosNodeDataSrc.IndexOf('WriteLine("set cli screen-length 0")')
+    $WriteIdx = $JunosNodeDataSrc.IndexOf('foreach ($Cmd in $Plan.Phase1) { $Process.StandardInput.WriteLine($Cmd) }')
     $Between = $JunosNodeDataSrc.Substring($StartIdx, $WriteIdx - $StartIdx)
-    ($Between -match 'StandardOutput\.ReadToEndAsync\(\)') -and ($Between -match 'StandardError\.ReadToEndAsync\(\)')
+    ($Between -match 'StandardOutput\.ReadAsync\(') -and ($Between -match 'StandardError\.ReadToEndAsync\(\)')
 }
 Test-Case "no Kill(entireProcessTree) overload is used (it does not exist on .NET Framework 4.x / PS 5.1)" {
     $JunosNodeDataSrc -notmatch 'Kill\(\s*\$(true|false)\s*\)'
@@ -2556,13 +2556,12 @@ Test-Case "the worker's own ARP regex is the one just proven, and keeps the TTE"
 Test-Case "the batch runs the upgraded commands, in place, and adds only the bridge view" {
     # Section 4.3's resolution to the prefix collision: replace, never add alongside - the section keys
     # and the batch length are what must not change.
-    $JunosNodeDataSrc -match 'WriteLine\("show vlans extensive"\)' -and
-        $JunosNodeDataSrc -notmatch 'WriteLine\("show vlans"\)' -and
-        $JunosNodeDataSrc -match 'WriteLine\("show dot1x interface detail"\)' -and
-        $JunosNodeDataSrc -notmatch 'WriteLine\("show dot1x interface"\)' -and
-        $JunosNodeDataSrc -match 'WriteLine\("show arp no-resolve expiration-time"\)' -and
-        $JunosNodeDataSrc -notmatch 'WriteLine\("show arp no-resolve"\)' -and
-        $JunosNodeDataSrc -match 'WriteLine\("show spanning-tree bridge"\)'
+    $BatchPlan = Get-JunosBatchPlan
+    $Sent = @($BatchPlan.Phase1) + @($BatchPlan.Phase2)
+    $Sent -contains 'show vlans extensive' -and $Sent -notcontains 'show vlans' -and
+        $Sent -contains 'show dot1x interface detail' -and $Sent -notcontains 'show dot1x interface' -and
+        $Sent -contains 'show arp no-resolve expiration-time' -and $Sent -notcontains 'show arp no-resolve' -and
+        $Sent -contains 'show spanning-tree bridge'
 }
 
 Write-Host "`n--- 20. Per-FPC uptime in seconds (port-last-used P1) ---" -ForegroundColor Cyan
@@ -3907,7 +3906,8 @@ return @{ Node = $Node; Logs = @() }
 
     $TruncCrawlA = Invoke-FleetCrawl -StartIP '10.8.0.1' -AllowedScopes @('10.8.0.') -MaxConcurrent 2 `
         -WorkerPath $TruncWorker -Username 'u' -Password 'p' -SnapshotDir $TruncCrawlDir -ProgressTable @{} 3>$null 6>$null
-    $TruncCrawlB = Invoke-FleetCrawl -StartIP '10.8.0.2' -AllowedScopes @('10.8.0.') -MaxConcurrent 2 `
+    # -ColdStart: crawl A's snapshot is in the same folder, and its devices must not be re-scanned here.
+    $TruncCrawlB = Invoke-FleetCrawl -StartIP '10.8.0.2' -AllowedScopes @('10.8.0.') -MaxConcurrent 2 -ColdStart `
         -WorkerPath $TruncWorker -Username 'u' -Password 'p' -SnapshotDir $TruncCrawlDir -ProgressTable @{} 3>$null 6>$null
     function Get-TruncAttemptCount { param([string]$IP)
         @(Get-ChildItem -LiteralPath (Join-Path $TruncCrawlDir 'attempts') -Filter "$IP`_*" -ErrorAction SilentlyContinue).Count
@@ -5552,7 +5552,7 @@ try {
     Test-Case "the sections after the refused PoE command are still parsed" {
         $N = $PoeRun1.Node
         $N.Configuration -eq 'set system host-name SW9' -and $N.Uptime -ne 'Unknown' -and $N.MasterMemoryUtilization -eq '40%' -and
-            @($N.SectionsAttempted).Count -eq @(Get-JunosBatchSectionKeys).Count -and @($N.Interfaces).Count -eq 2
+            @($N.SectionsAttempted | Where-Object { $_ -ne 'COMMIT' }).Count -eq @(Get-JunosBatchSectionKeys).Count -and @($N.Interfaces).Count -eq 2
     }
     Test-Case "the refusal is logged as one plain line, not as an error" {
         $PoeLines = @($PoeRun1.Logs | Where-Object { $_ -match 'PoE' })
@@ -7189,6 +7189,334 @@ Test-Case "VC members: ConvertFrom-JunosMemberVersions reads 'Junos:' and older 
     $T = ConvertFrom-JunosMemberVersions -Text $Old
     $E = ConvertFrom-JunosMemberVersions -Text $null
     $T.Count -eq 2 -and $T['0'] -eq '12.3R12.4' -and $T['1'] -eq '12.3R11.2' -and $E.Count -eq 0 -and (ConvertFrom-JunosMemberVersions -Text "Junos: 1").Count -eq 0
+}
+
+Write-Host "`n--- 31. Faster recrawls: warm start, early LLDP, configuration reuse, crawl modes and timings ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'FleetCrawl.ps1')
+
+# --- The batch plan and the parsers behind it.
+Test-Case "batch plan: LLDP right after 'show version', then 'show system commit'; config and extensive in phase 2, extensive last" {
+    $P = Get-JunosBatchPlan
+    $P.Phase1[0] -eq 'set cli screen-length 0' -and $P.Phase1[1] -eq 'set cli screen-width 0' -and $P.Phase1[2] -eq 'show version' -and
+        $P.Phase1[3] -eq 'show lldp neighbors detail' -and $P.Phase1[4] -eq 'show system commit' -and
+        (@($P.Phase2) -join '|') -eq 'show configuration | display set|show interfaces extensive|quit' -and
+        (@((Get-JunosBatchPlan -SkipConfig).Phase2) -join '|') -eq 'show interfaces extensive|quit' -and
+        @((Get-JunosBatchPlan -SkipPoe).Phase1) -notcontains 'show poe interface' -and @($P.Phase1) -contains 'show poe interface'
+}
+Test-Case "every command of the plan maps to a section key, and together they are the batch keys plus COMMIT" {
+    $P = Get-JunosBatchPlan
+    $Keys = @(@($P.Phase1) + @($P.Phase2) | ForEach-Object { Get-JunosSectionKeyForCommand -Command $_ } | Where-Object { $_ })
+    $Want = @(@(Get-JunosBatchSectionKeys) + 'COMMIT' | Sort-Object)
+    ((@($Keys | Sort-Object) -join ',') -eq ($Want -join ',')) -and $null -eq (Get-JunosSectionKeyForCommand -Command 'quit')
+}
+$CommitText = "{master:0}`n0   2026-12-10 10:00:00 UTC by admin via cli`n1   2026-12-09 09:00:00 UTC by netops via netconf`n    nightly`n"
+Test-Case "ConvertFrom-JunosSystemCommit reads the newest entry: time, user, client" {
+    $C = ConvertFrom-JunosSystemCommit -Text $CommitText
+    $C.Time -eq '2026-12-10 10:00:00 UTC' -and $C.User -eq 'admin' -and $C.Via -eq 'cli' -and
+        $null -eq (ConvertFrom-JunosSystemCommit -Text "error: syntax error") -and $null -eq (ConvertFrom-JunosSystemCommit -Text $null)
+}
+Test-Case "Test-JunosCommitUnchanged: same record true; another time, user or a missing record false" {
+    $A = @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' }
+    (Test-JunosCommitUnchanged -Previous $A -Current @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' }) -and
+        -not (Test-JunosCommitUnchanged -Previous $A -Current @{ Time = '2026-12-10 10:05:00 UTC'; User = 'admin'; Via = 'cli' }) -and
+        -not (Test-JunosCommitUnchanged -Previous $A -Current @{ Time = '2026-12-10 10:00:00 UTC'; User = 'bob'; Via = 'cli' }) -and
+        -not (Test-JunosCommitUnchanged -Previous $null -Current $A) -and -not (Test-JunosCommitUnchanged -Previous $A -Current $null)
+}
+$WsLldp = "Local Interface    : xe-0/1/0`nChassis ID         : 28:8a:1c:11:22:33`nSystem name        : dist01`nSystem Description : Juniper Networks, Inc. ex4300-48p Ethernet Switch`nSystem capabilities`n        Supported: Bridge Router`n        Enabled  : Bridge Router`nManagement Address : 10.31.0.2`n`n" +
+    "Local Interface    : ge-0/0/5`nChassis ID         : 00:11:22:33:44:55`nSystem name        : phone`nSystem Description : Bridge Telephone`nManagement Address : 10.31.9.9`n`n" +
+    "Local Interface    : ge-0/0/7`nChassis ID         : 00:11:22:33:44:66`nSystem name        : self`nManagement Address : 10.31.0.1`n"
+Test-Case "early LLDP read gives the same followable addresses as the full parse (phones and the switch itself left out)" {
+    $Early = @(Get-JunosLldpEarlyNeighbors -Text $WsLldp -TargetIP '10.31.0.1')
+    $Full = ConvertFrom-JunosCapture -RawOutput "admin@sw> show lldp neighbors detail`n$WsLldp`nadmin@sw> quit`n" -TargetIP '10.31.0.1'
+    $FullIps = @($Full.Neighbors | Where-Object { $_.Reachable } | ForEach-Object { $_.ManagementIP })
+    $Early.Count -eq 1 -and $Early[0].ManagementIP -eq '10.31.0.2' -and $Early[0].Description -match 'ex4300-48p' -and ($FullIps -join ',') -eq '10.31.0.2'
+}
+
+# A complete capture of the new batch, with or without the configuration.
+function New-WsBodies {
+    param([switch]$NoConfig, [string]$CommitBody = $CommitText)
+    $B = [ordered]@{}
+    foreach ($Cmd in @((Get-JunosBatchPlan -SkipConfig:$NoConfig).Phase1 | Select-Object -Skip 2) + @((Get-JunosBatchPlan -SkipConfig:$NoConfig).Phase2 | Where-Object { $_ -ne 'quit' })) { $B[$Cmd] = '' }
+    $B['show version'] = "Hostname: WS1`nModel: ex4300-48p`nJunos: 21.4R3-S5.4"
+    $B['show lldp neighbors detail'] = $WsLldp
+    $B['show system commit'] = $CommitBody
+    $B['show interfaces terse'] = "Interface               Admin Link Proto    Local                 Remote`nge-0/0/0                up    up`nge-0/0/1                up    down"
+    $B['show system uptime'] = "Current time: 2026-12-14 10:00:00 UTC`nSystem booted: 2026-12-01 10:00:00 UTC (1w6d 00:00 ago)`nLast configured: 2026-12-10 10:00:00 UTC (4d 00:00 ago) by admin"
+    if (-not $NoConfig) { $B['show configuration | display set'] = "set system host-name WS1`nset vlans v10 vlan-id 10`nset vlans v10 l3-interface irb.10" }
+    $B['show interfaces extensive'] = "Physical interface: ge-0/0/0, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 1514, Speed: 1000mbps, Link-mode: Full-duplex, BPDU Error: None`n  Input errors:`n    Errors: 3, Drops: 0, Framing errors: 1`n"
+    return $B
+}
+Test-Case "a capture that left 'show configuration' out on purpose is Ok, not 'ended early'; the reused text is the configuration" {
+    $Log = [System.Collections.Generic.List[string]]::new()
+    $N = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-WsBodies -NoConfig)) -TargetIP '10.31.0.1' -ExitCode 0 `
+        -ReusedConfiguration "set system host-name WS1`nset vlans v10 vlan-id 10" -LogMessages $Log
+    $N.ScanStatus -eq 'Ok' -and $null -eq $N.ScanError -and $N.ConfigSource -eq 'previous' -and $N.Configuration -match 'vlan-id 10' -and
+        @($N.SectionsCaptured) -contains 'CONFIG' -and @($N.SectionsAttempted) -notcontains 'CONFIG' -and $N.CommitInfo.User -eq 'admin' -and
+        ($Log -match 'CONFIG: unchanged')
+}
+Test-Case "the same capture without a reused configuration IS flagged as ended early (CONFIG missing)" {
+    $N = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-WsBodies -NoConfig)) -TargetIP '10.31.0.1' -ExitCode 0
+    $N.ScanStatus -eq 'Partial' -and $N.ScanError -match 'CONFIG' -and $null -eq $N.ConfigSource
+}
+Test-Case "Get-JunosCaptureTruncation treats a deliberately skipped CONFIG as expected" {
+    $AllButConfig = @(Get-JunosBatchSectionKeys | Where-Object { $_ -ne 'CONFIG' })
+    $null -ne (Get-JunosCaptureTruncation -RawOutput "x@y> quit" -SectionsAttempted $AllButConfig -ExitCode 0) -and
+        $null -eq (Get-JunosCaptureTruncation -RawOutput "x@y> quit" -SectionsAttempted $AllButConfig -ExitCode 0 -SkippedSections @('CONFIG'))
+}
+Test-Case "a fetched configuration is ConfigSource 'device'; a reused one still feeds the VLAN L3 units" {
+    $Fetched = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-WsBodies)) -TargetIP '10.31.0.1' -ExitCode 0
+    $Fetched.ScanStatus -eq 'Ok' -and $Fetched.ConfigSource -eq 'device' -and $Fetched.Configuration -match 'l3-interface irb.10'
+}
+Test-Case "warm and full batches send the same 'show interfaces extensive', so every interface field parses the same" {
+    # No lighter Junos command carries the error stanzas, MAC/PCS/FEC tables and autonegotiation detail
+    # the rules read, so warm recrawls keep extensive (see the README).
+    $Warm = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-WsBodies -NoConfig)) -TargetIP '10.31.0.1' -ExitCode 0 -ReusedConfiguration 'set system host-name WS1'
+    $Full = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-WsBodies)) -TargetIP '10.31.0.1' -ExitCode 0
+    $W = @($Warm.Interfaces | Where-Object { $_.Port -eq 'ge-0/0/0' })[0]; $F = @($Full.Interfaces | Where-Object { $_.Port -eq 'ge-0/0/0' })[0]
+    @((Get-JunosBatchPlan -SkipConfig).Phase2) -contains 'show interfaces extensive' -and $W.Mtu -eq 1514 -and $W.Duplex -eq 'Full-duplex' -and
+        $W.InputErrors['Framing errors'] -eq 1 -and $W.BpduError -eq 'None' -and
+        ((($W | ConvertTo-Json -Depth 6 -Compress)) -eq (($F | ConvertTo-Json -Depth 6 -Compress)))
+}
+
+# --- The worker, end to end, behind a fake ssh that answers line by line as it reads (like a CLI), so
+# the worker's mid-session decisions are exercised. A delay can be put on one command.
+$WsTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("warmtest_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $WsTmp -Force | Out-Null
+$WsFakeSsh = Join-Path $WsTmp 'FakeStreamingSsh.ps1'
+Set-Content -LiteralPath $WsFakeSsh -Encoding utf8 -Value @'
+$ScenarioPath = $null
+for ($I = 0; $I -lt $args.Count; $I++) { if ($args[$I] -eq '-Scenario') { $ScenarioPath = $args[$I + 1]; $I++ } }
+$Sc = [System.IO.File]::ReadAllText($ScenarioPath) | ConvertFrom-Json
+[System.IO.File]::WriteAllText($Sc.transcript, '')
+while ($null -ne ($L = [Console]::In.ReadLine())) {
+    $L = $L.TrimEnd("`r")
+    [System.IO.File]::AppendAllText($Sc.transcript, "$L`n")
+    [Console]::Out.Write("admin@WS1> $L`n"); [Console]::Out.Flush()
+    if ($L -eq 'quit') { break }
+    if ($Sc.delayCommand -and $L -eq $Sc.delayCommand) { Start-Sleep -Milliseconds ([int]$Sc.delayMs) }
+    $B = $Sc.bodies.PSObject.Properties[$L]
+    if ($B) { [Console]::Out.Write(([string]$B.Value).Replace("`r", '') + "`n") }
+    [Console]::Out.Write("`n"); [Console]::Out.Flush()
+}
+exit 0
+'@
+$WsEngine = (Get-Process -Id $PID).Path
+function Invoke-WsWorker {
+    param([string]$Name, [System.Collections.Specialized.OrderedDictionary]$Bodies, $PreviousConfig, $Sink, [string]$DelayCommand, [int]$DelayMs = 0)
+    $Transcript = Join-Path $WsTmp "$Name.transcript"
+    $Scenario = Join-Path $WsTmp "$Name.json"
+    [System.IO.File]::WriteAllText($Scenario, (@{ transcript = $Transcript; bodies = $Bodies; delayCommand = $DelayCommand; delayMs = $DelayMs } | ConvertTo-Json -Depth 5))
+    $WorkerArgs = @{
+        TargetIP = '10.31.0.1'; Username = 'admin'; Password = 'WarmTestPw-1'
+        SshExe = $WsEngine; SshPrefixArgs = @('-NoProfile', '-NonInteractive', '-File', $WsFakeSsh, '-Scenario', $Scenario)
+    }
+    if ($null -ne $PreviousConfig) { $WorkerArgs.PreviousConfig = $PreviousConfig }
+    if ($null -ne $Sink) { $WorkerArgs.EarlyNeighborSink = $Sink }
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $R = & (Join-Path $LibDir 'Get-JunosNodeData.ps1') @WorkerArgs 3>$null
+    $Sent = if (Test-Path -LiteralPath $Transcript) { @(Get-Content -LiteralPath $Transcript) } else { @() }
+    return @{ Node = $R.Node; Logs = @($R.Logs); Sent = $Sent; Seconds = $Clock.Elapsed.TotalSeconds }
+}
+try {
+    $WsPrevText = "set system host-name WS1-PREVIOUS`nset vlans v10 vlan-id 10"
+    $WsSame = Invoke-WsWorker -Name 'same' -Bodies (New-WsBodies) -PreviousConfig @{ Commit = @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' }; Configuration = $WsPrevText }
+    Test-Case "worker: commit unchanged -> 'show configuration' is not sent and the previous text is reused (ConfigSource 'previous')" {
+        $N = $WsSame.Node
+        $WsSame.Sent -notcontains 'show configuration | display set' -and $WsSame.Sent -contains 'show interfaces extensive' -and $WsSame.Sent[-1] -eq 'quit' -and
+            $N.ScanStatus -eq 'Ok' -and $N.ConfigSource -eq 'previous' -and $N.Configuration -eq $WsPrevText -and $N.CommitInfo.Time -eq '2026-12-10 10:00:00 UTC' -and
+            $N.Hostname -eq 'WS1' -and @($N.Interfaces).Count -eq 2
+    }
+    $WsChanged = Invoke-WsWorker -Name 'changed' -Bodies (New-WsBodies) -PreviousConfig @{ Commit = @{ Time = '2026-12-01 08:00:00 UTC'; User = 'admin'; Via = 'cli' }; Configuration = $WsPrevText }
+    Test-Case "worker: commit changed -> the configuration is fetched (ConfigSource 'device') and the reason is logged" {
+        $N = $WsChanged.Node
+        $WsChanged.Sent -contains 'show configuration | display set' -and $N.ScanStatus -eq 'Ok' -and $N.ConfigSource -eq 'device' -and
+            $N.Configuration -match '(?m)host-name WS1$' -and ($WsChanged.Logs -match 'CONFIG: fetching \(newest commit 2026-12-10 10:00:00 UTC by admin')
+    }
+    $WsNoRecord = Invoke-WsWorker -Name 'norecord' -Bodies (New-WsBodies -CommitBody "                 ^`nsyntax error, expecting <command>.") -PreviousConfig @{ Commit = @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' }; Configuration = $WsPrevText }
+    Test-Case "worker: a release that refuses 'show system commit' fetches the configuration and is not Partial" {
+        $WsNoRecord.Sent -contains 'show configuration | display set' -and $WsNoRecord.Node.ScanStatus -eq 'Ok' -and $WsNoRecord.Node.ConfigSource -eq 'device' -and $null -eq $WsNoRecord.Node.CommitInfo
+    }
+    $WsSink = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $WsEarly = Invoke-WsWorker -Name 'early' -Bodies (New-WsBodies) -Sink $WsSink -DelayCommand 'show vlans extensive' -DelayMs 3000
+    $WsEarlyItem = $null; $null = $WsSink.TryDequeue([ref]$WsEarlyItem)
+    Test-Case "worker without a previous record writes the whole batch at once, configuration included" {
+        $WsEarly.Sent -contains 'show configuration | display set' -and $WsEarly.Node.ConfigSource -eq 'device' -and $WsEarly.Node.ScanStatus -eq 'Ok'
+    }
+    Test-Case "worker: the LLDP neighbours reach the sink while the batch is still running (before the slow command finishes)" {
+        $null -ne $WsEarlyItem -and $WsEarlyItem.SourceIP -eq '10.31.0.1' -and @($WsEarlyItem.Neighbors).Count -eq 1 -and
+            $WsEarlyItem.Neighbors[0].ManagementIP -eq '10.31.0.2' -and $WsEarlyItem.AtSeconds -lt ($WsEarly.Node.ScanSeconds - 2.5) -and $WsSink.Count -eq 0
+    }
+    Test-Case "worker: per-section seconds are recorded, and the slow section is the one that took the time" {
+        $S = $WsEarly.Node.SectionSeconds
+        $S -is [hashtable] -and $S.ContainsKey('LLDP') -and $S['VLANS'] -ge 2.5 -and $S['LLDP'] -lt 2 -and $WsEarly.Node.ScanSeconds -ge 3 -and
+            ($WsEarly.Logs -match 'TIMING: session .*VLANS')
+    }
+} finally {
+    Remove-Item -LiteralPath $WsTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- The crawl: warm start, unreachable previous devices, early discovery, modes and metadata.
+$WarmDir = Join-Path ([System.IO.Path]::GetTempPath()) ("warmcrawl_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $WarmDir -Force | Out-Null
+try {
+    $WarmWorker = Join-Path $WarmDir 'WarmWorker.ps1'
+    # Each dispatch writes "<ip>_<n>.start" / ".end" tick files: runspaces share no state.
+    Set-Content -LiteralPath $WarmWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath,
+      [System.Collections.Concurrent.ConcurrentQueue[object]]$EarlyNeighborSink, [hashtable]$PreviousConfig)
+$Dir = Join-Path $PSScriptRoot 'ticks'
+if (-not (Test-Path $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+$N = @(Get-ChildItem -LiteralPath $Dir -Filter "$TargetIP`_*.start" -ErrorAction SilentlyContinue).Count + 1
+[System.IO.File]::WriteAllText((Join-Path $Dir "$TargetIP`_$N.start"), [string][DateTime]::UtcNow.Ticks)
+$Node = @{ DeviceIP = $TargetIP; Hostname = "h$TargetIP"; StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @()
+    ScanStatus = 'Ok'; ScanError = $null; Configuration = "set system host-name h$TargetIP"; ConfigSource = 'device'
+    CommitInfo = @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' }; SectionSeconds = @{ LLDP = 0.1; INTERFACES_EXT = 1.5 }
+    ReceivedPrevious = $(if ($PreviousConfig) { [string]$PreviousConfig.Configuration } else { $null }) }
+switch -Regex ($TargetIP) {
+    # The seed: hands one NEW neighbour over early, then keeps "running".
+    '\.1$' { if ($EarlyNeighborSink) { $EarlyNeighborSink.Enqueue(@{ SourceIP = $TargetIP; Neighbors = @(@{ ManagementIP = '10.32.0.5'; Reachable = $true; Description = 'x' }); AtSeconds = 0.5 }) }
+             Start-Sleep -Seconds 5 }
+    '\.2$' { $Node.Neighbors = @(@{ ManagementIP = '10.32.0.4'; Reachable = $true }) }
+    # In the previous snapshot, gone now: answers like any unreachable switch.
+    '\.3$' { $Node = @{ DeviceIP = $TargetIP; Hostname = 'Unknown'; StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @()
+                        ScanStatus = 'Timeout'; ScanError = 'Connection timed out: no answer to SSH on port 22.' } }
+}
+[System.IO.File]::WriteAllText((Join-Path $Dir "$TargetIP`_$N.end"), [string][DateTime]::UtcNow.Ticks)
+return @{ Node = $Node; Logs = @() }
+'@
+    function Get-WarmTick { param([string]$IP, [string]$Kind, [int]$N = 1)
+        $F = Join-Path (Join-Path $WarmDir 'ticks') "$IP`_$N.$Kind"
+        if (Test-Path -LiteralPath $F) { return [long](Get-Content -LiteralPath $F -Raw) } else { return [long]0 }
+    }
+    function Get-WarmStarts { param([string]$IP) @(Get-ChildItem -LiteralPath (Join-Path $WarmDir 'ticks') -Filter "$IP`_*.start" -ErrorAction SilentlyContinue).Count }
+    function Reset-WarmTicks { Remove-Item -LiteralPath (Join-Path $WarmDir 'ticks') -Recurse -Force -ErrorAction SilentlyContinue }
+    function Get-WarmNode { param($Crawl, [string]$IP) @($Crawl.Topology | Where-Object { $_.DeviceIP -eq $IP }) }
+
+    # The previous snapshot: the seed, two known switches (.3 no longer answers), and one outside the scopes.
+    $WarmPrevFile = Join-Path $WarmDir 'NetworkMap_2026-12-14_090000.json'
+    $WarmPrev = @{ ScanTimestamp = '2026-12-14T09:00:00Z'
+        CrawlInfo = @{ Mode = 'full'; LastFullAt = (Get-Date).ToUniversalTime().AddHours(-2).ToString('o') }
+        Topology = @(
+            @{ DeviceIP = '10.32.0.1'; ScanStatus = 'Ok'; Neighbors = @(); StackMembers = @(); Interfaces = @() }
+            @{ DeviceIP = '10.32.0.2'; ScanStatus = 'Ok'; Neighbors = @(); StackMembers = @(); Interfaces = @(); ConfigSource = 'device'
+               Configuration = 'set system host-name OLD2'; CommitInfo = @{ Time = '2026-12-10 10:00:00 UTC'; User = 'admin'; Via = 'cli' } }
+            @{ DeviceIP = '10.32.0.3'; ScanStatus = 'Ok'; Neighbors = @(); StackMembers = @(); Interfaces = @() }
+            @{ DeviceIP = '10.99.0.9'; ScanStatus = 'Ok'; Neighbors = @(); StackMembers = @(); Interfaces = @() }) }
+    [System.IO.File]::WriteAllText($WarmPrevFile, ($WarmPrev | ConvertTo-Json -Depth 10 -Compress))
+
+    $WarmCrawl = Invoke-FleetCrawl -StartIP '10.32.0.1' -AllowedScopes @('10.32.0.') -MaxConcurrent 8 -WorkerPath $WarmWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $WarmDir -ProgressTable @{} 3>$null 6>$null
+    $SeedEnd = Get-WarmTick '10.32.0.1' 'end'
+    Test-Case "warm start: previous devices are dispatched right away, before the seed's own scan has finished" {
+        $WarmCrawl.CrawlInfo.Mode -eq 'warm' -and $WarmCrawl.CrawlInfo.SeededFromPrevious -eq 2 -and $SeedEnd -gt 0 -and
+            (Get-WarmTick '10.32.0.2' 'start') -gt 0 -and (Get-WarmTick '10.32.0.2' 'start') -lt $SeedEnd -and
+            (Get-WarmTick '10.32.0.3' 'start') -gt 0 -and (Get-WarmTick '10.32.0.3' 'start') -lt $SeedEnd
+    }
+    Test-Case "warm start: a previous device outside the Allowed Scopes is not contacted; LLDP still adds a new device" {
+        (Get-WarmStarts '10.99.0.9') -eq 0 -and @(Get-WarmNode $WarmCrawl '10.32.0.4').Count -eq 1 -and (Get-WarmStarts '10.32.0.4') -eq 1
+    }
+    Test-Case "warm start: a previous device that no longer answers is retried and reported like any unreachable device" {
+        $N = @(Get-WarmNode $WarmCrawl '10.32.0.3')
+        $N.Count -eq 1 -and $N[0].ScanStatus -eq 'Timeout' -and (Get-WarmStarts '10.32.0.3') -eq 2 -and
+            $WarmCrawl.Topology.Count -eq $WarmCrawl.VisitedCount -and $WarmCrawl.Topology.Count -eq 5
+    }
+    Test-Case "early LLDP: a neighbour handed over mid-scan is dispatched before the seed's scan finishes" {
+        $S5 = Get-WarmTick '10.32.0.5' 'start'
+        $S5 -gt 0 -and $S5 -lt $SeedEnd -and (Get-WarmStarts '10.32.0.5') -eq 1 -and @(Get-WarmNode $WarmCrawl '10.32.0.5').Count -eq 1
+    }
+    Test-Case "warm crawl: a device with a previous commit record and configuration is handed them; others are not" {
+        @(Get-WarmNode $WarmCrawl '10.32.0.2')[0].ReceivedPrevious -eq 'set system host-name OLD2' -and
+            $null -eq @(Get-WarmNode $WarmCrawl '10.32.0.1')[0].ReceivedPrevious -and $null -eq @(Get-WarmNode $WarmCrawl '10.32.0.4')[0].ReceivedPrevious
+    }
+    $WarmSnap = Get-Content -LiteralPath $WarmCrawl.OutputFile -Raw | ConvertFrom-Json
+    Test-Case "the snapshot records the crawl mode, total time and slowest devices; a warm crawl carries LastFullAt forward" {
+        $WarmSnap.CrawlInfo.Mode -eq 'warm' -and $WarmSnap.CrawlInfo.TotalSeconds -gt 0 -and @($WarmSnap.CrawlInfo.SlowestDevices).Count -eq 5 -and
+            $WarmSnap.CrawlInfo.SlowestDevices[0].DeviceIP -eq '10.32.0.1' -and $WarmSnap.CrawlInfo.SlowestDevices[0].SlowestSection -eq 'INTERFACES_EXT' -and
+            ([datetime]$WarmSnap.CrawlInfo.LastFullAt).ToUniversalTime() -lt (Get-Date).ToUniversalTime().AddHours(-1)
+    }
+    $WarmSummary = @(Get-FleetCrawlSummary -Topology $WarmCrawl.Topology -OutputFile 'x.json' -Aborted $false -Elapsed ([TimeSpan]::FromSeconds(7)) -CrawlInfo $WarmCrawl.CrawlInfo | ForEach-Object { $_.Text })
+    Test-Case "the end-of-crawl summary names the mode and lists the five slowest devices with their slowest section" {
+        $Idx = [array]::IndexOf($WarmSummary, 'Slowest devices:')
+        ($WarmSummary -match '^Crawl mode: warm').Count -eq 1 -and $Idx -gt 0 -and $WarmSummary[$Idx + 1] -match '10\.32\.0\.1 h10\.32\.0\.1\s+\d+(\.\d)?s \(slowest section INTERFACES_EXT 1\.5s\)' -and
+            @($WarmSummary[($Idx + 1)..($Idx + 5)] | Where-Object { $_ -match '^\s+10\.32\.0\.' }).Count -eq 5
+    }
+
+    # -ColdStart: the seed and LLDP only - and the previous snapshot (now the warm crawl's) is ignored.
+    Reset-WarmTicks
+    $ColdCrawl = Invoke-FleetCrawl -StartIP '10.32.0.1' -AllowedScopes @('10.32.0.') -MaxConcurrent 8 -WorkerPath $WarmWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $WarmDir -ProgressTable @{} -ColdStart 3>$null 6>$null
+    Test-Case "-ColdStart: no device is queued from the previous snapshot and none is handed a previous configuration" {
+        $ColdCrawl.CrawlInfo.Mode -eq 'cold' -and $ColdCrawl.CrawlInfo.SeededFromPrevious -eq 0 -and (Get-WarmStarts '10.32.0.2') -eq 0 -and
+            (Get-WarmStarts '10.32.0.3') -eq 0 -and (Get-WarmStarts '10.32.0.5') -eq 1 -and $ColdCrawl.Topology.Count -eq 2 -and
+            -not ($ColdCrawl.Topology | Where-Object { $_.ReceivedPrevious })
+    }
+    Test-Case "a cold crawl that finished moves LastFullAt to itself" {
+        $ColdCrawl.CrawlInfo.LastFullAt -eq $ColdCrawl.ScanTimestampIso
+    }
+
+    # -FullCrawl: seeded, but everything fetched.
+    [System.IO.File]::WriteAllText($WarmPrevFile, ($WarmPrev | ConvertTo-Json -Depth 10 -Compress))
+    Get-ChildItem -LiteralPath $WarmDir -Filter 'NetworkMap_*.json' | Where-Object { $_.FullName -ne $WarmPrevFile } | Remove-Item -Force
+    Reset-WarmTicks
+    $FullCrawlRun = Invoke-FleetCrawl -StartIP '10.32.0.1' -AllowedScopes @('10.32.0.') -MaxConcurrent 8 -WorkerPath $WarmWorker -Username 'u' -Password 'p' `
+        -SnapshotDir $WarmDir -ProgressTable @{} -FullCrawl 3>$null 6>$null
+    Test-Case "-FullCrawl: still seeded from the previous snapshot, but no device is handed a previous configuration" {
+        $FullCrawlRun.CrawlInfo.Mode -eq 'full' -and $FullCrawlRun.CrawlInfo.SeededFromPrevious -eq 2 -and (Get-WarmStarts '10.32.0.2') -eq 1 -and
+            -not ($FullCrawlRun.Topology | Where-Object { $_.ReceivedPrevious }) -and $FullCrawlRun.CrawlInfo.LastFullAt -eq $FullCrawlRun.ScanTimestampIso
+    }
+} finally {
+    Remove-Item -LiteralPath $WarmDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- Mode decision, without a crawl.
+Test-Case "crawl mode: no previous snapshot is cold; a full crawl older than 24 h, or none recorded, makes the next one full" {
+    $Now = [datetime]'2026-12-15T12:00:00Z'
+    $Order = [System.Collections.Generic.List[string]]::new(); $Order.Add('10.0.0.1')
+    $Recent = @{ Error = $null; File = 'f'; DeviceOrder = $Order; CrawlInfo = @{ LastFullAt = $Now.AddHours(-3).ToString('o') } }
+    $Old = @{ Error = $null; File = 'f'; DeviceOrder = $Order; CrawlInfo = @{ LastFullAt = $Now.AddHours(-30).ToString('o') } }
+    $NoInfo = @{ Error = $null; File = 'f'; DeviceOrder = $Order; CrawlInfo = $null }
+    $None = @{ Error = 'no previous snapshot'; File = $null; DeviceOrder = [System.Collections.Generic.List[string]]::new(); CrawlInfo = $null }
+    (Get-FleetCrawlMode -PreviousTable $Recent -Now $Now).Mode -eq 'warm' -and (Get-FleetCrawlMode -PreviousTable $Old -Now $Now).Mode -eq 'full' -and
+        (Get-FleetCrawlMode -PreviousTable $NoInfo -Now $Now).Mode -eq 'full' -and (Get-FleetCrawlMode -PreviousTable $None -Now $Now).Mode -eq 'cold' -and
+        (Get-FleetCrawlMode -PreviousTable $Recent -Now $Now -FullCrawl).Mode -eq 'full' -and (Get-FleetCrawlMode -PreviousTable $Recent -Now $Now -ColdStart).Mode -eq 'cold'
+}
+Test-Case "crawl mode: a LastFullAt that the JSON reader already turned into a DateTime is read too" {
+    $Order = [System.Collections.Generic.List[string]]::new(); $Order.Add('10.0.0.1')
+    (Get-FleetCrawlMode -PreviousTable @{ Error = $null; File = 'f'; DeviceOrder = $Order; CrawlInfo = @{ LastFullAt = (Get-Date).AddHours(-1) } }).Mode -eq 'warm'
+}
+
+# --- Wiring: every crawl path gets warm start; the switches reach the crawl; the new default.
+Test-Case "CLI, -Unattended and web crawls all run Invoke-FleetCrawl warm by default; -ColdStart/-FullCrawl are passed down" {
+    $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+    $Un = Get-Content (Join-Path $LibDir 'Unattended.ps1') -Raw
+    $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
+    $Start -match '\[switch\]\$ColdStart' -and $Start -match '\[switch\]\$FullCrawl' -and
+        ([regex]::Matches($Start, '-ColdStart:\$ColdStart -FullCrawl:\$FullCrawl')).Count -eq 2 -and
+        $Un -match 'ColdStart = \[bool\]\$ColdStart; FullCrawl = \[bool\]\$FullCrawl' -and
+        $Web -match 'AddCommand\("Invoke-FleetCrawl"\)' -and $Web -notmatch 'ColdStart'
+}
+Test-Case "MaxConcurrent defaults to 50 everywhere it is declared" {
+    $Files = @('Start-NetworkMapper.ps1', 'Register-MapperSchedule.ps1', 'lib\Unattended.ps1', 'lib\MapperSchedule.ps1')
+    $Bad = @($Files | Where-Object { (Get-Content (Join-Path $ProjectRoot $_) -Raw) -match 'MaxConcurrent = 25|MaxConcurrent -ne 25' })
+    $Good = @($Files | Where-Object { (Get-Content (Join-Path $ProjectRoot $_) -Raw) -match 'MaxConcurrent = 50' })
+    $Bad.Count -eq 0 -and $Good.Count -eq 4
+}
+Test-Case "the previous-snapshot reader returns devices in order, their commit records, configuration only on request, and CrawlInfo" {
+    $D = Join-Path ([System.IO.Path]::GetTempPath()) ("prevtab_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $D -Force | Out-Null
+    try {
+        $J = @{ CrawlInfo = @{ Mode = 'warm'; LastFullAt = '2026-12-14T00:00:00.0000000Z' }; Topology = @(
+            @{ DeviceIP = '10.5.0.2'; ConfigSource = 'device'; Configuration = 'set a'; CommitInfo = @{ Time = 't'; User = 'u'; Via = 'cli' }; StackMembers = @() }
+            @{ DeviceIP = '10.5.0.1'; ScanStatus = 'Timeout'; Configuration = 'Unknown'; StackMembers = @() }) } | ConvertTo-Json -Depth 6 -Compress
+        [System.IO.File]::WriteAllText((Join-Path $D 'NetworkMap_2026-12-14_000000.json'), $J)
+        $With = Get-JunosPoeHintTable -SnapshotDir $D -IncludeConfig
+        $Without = Get-JunosPoeHintTable -SnapshotDir $D
+        (@($With.DeviceOrder) -join ',') -eq '10.5.0.2,10.5.0.1' -and $With.Devices['10.5.0.2'].Configuration -eq 'set a' -and
+            (Get-JunosPoeHintField $With.Devices['10.5.0.2'].Commit 'User') -eq 'u' -and $null -eq $With.Devices['10.5.0.1'].Configuration -and
+            $With.Devices['10.5.0.1'].ScanStatus -eq 'Timeout' -and $null -eq $Without.Devices['10.5.0.2'].Configuration -and
+            (Get-JunosPoeHintField $With.CrawlInfo 'Mode') -eq 'warm'
+    } finally { Remove-Item -LiteralPath $D -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan
