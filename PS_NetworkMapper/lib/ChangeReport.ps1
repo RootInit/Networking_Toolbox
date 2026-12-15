@@ -276,6 +276,7 @@ function New-MapperChangeReport {
     $LinksRemoved = [System.Collections.Generic.List[object]]::new()
     $LinksChanged = [System.Collections.Generic.List[object]]::new()
     $IfDown = [System.Collections.Generic.List[object]]::new()
+    $IfUp = [System.Collections.Generic.List[object]]::new()
     $ConfigChanges = [System.Collections.Generic.List[object]]::new()
     $VersionChanges = [System.Collections.Generic.List[object]]::new()
 
@@ -366,6 +367,11 @@ function New-MapperChangeReport {
                     } else {
                         $Problems.Add((New-MapperCrProblem 'info' 'port-down' $Name $Ip $P 'Port was up and is now down (an endpoint switched off or unplugged).'))
                     }
+                }
+                # Back up: the other half of a flap, so the change history can say when a port came back.
+                if ($null -ne $OI -and [string]$OI.Link -eq 'down' -and [string]$NI.Link -eq 'up') {
+                    $IfUp.Add([ordered]@{ device = $Name; ip = $Ip; port = $P; uplink = $IsUplink })
+                    $Problems.Add((New-MapperCrProblem 'info' 'port-up' $Name $Ip $P $(if ($IsUplink) { 'Uplink was down and is up again.' } else { 'Port was down and is up again.' })))
                 }
                 $NErr = Get-MapperCrErrDisabled $NI
                 if ($NErr -and -not (Get-MapperCrErrDisabled $OI)) {
@@ -486,18 +492,19 @@ function New-MapperChangeReport {
     # Worst first, then by device and port, so the top of an e-mail is what matters.
     $SortedProblems = @($Problems | Sort-Object -Property @{ Expression = { Get-MapperCrSeverityRank $_.severity }; Descending = $true }, @{ Expression = { [string]$_.device } }, @{ Expression = { [string]$_.port } }, @{ Expression = { [string]$_.code } })
     $SortedDown = @($IfDown | Sort-Object -Property @{ Expression = { [bool]$_.uplink }; Descending = $true }, @{ Expression = { [string]$_.device } }, @{ Expression = { [string]$_.port } })
+    $SortedUp = @($IfUp | Sort-Object -Property @{ Expression = { [bool]$_.uplink }; Descending = $true }, @{ Expression = { [string]$_.device } }, @{ Expression = { [string]$_.port } })
 
     $Counts = [ordered]@{
         devicesAdded = $Added.Count; devicesRemoved = $Removed.Count; unreachableNow = $Unreachable.Count
         scanStatusChanges = $StatusChanges.Count; linksAdded = $LinksAdded.Count; linksRemoved = $LinksRemoved.Count
-        linksChanged = $LinksChanged.Count; interfacesDown = $IfDown.Count; configChanged = $ConfigChanges.Count
+        linksChanged = $LinksChanged.Count; interfacesDown = $IfDown.Count; interfacesUp = $IfUp.Count; configChanged = $ConfigChanges.Count
         versionChanged = $VersionChanges.Count
         problemsError = @($Problems | Where-Object { $_.severity -eq 'error' }).Count
         problemsWarning = @($Problems | Where-Object { $_.severity -eq 'warning' }).Count
         problemsInfo = @($Problems | Where-Object { $_.severity -eq 'info' }).Count
     }
     $ChangeTotal = 0
-    foreach ($K in @('devicesAdded', 'devicesRemoved', 'scanStatusChanges', 'linksAdded', 'linksRemoved', 'linksChanged', 'interfacesDown', 'configChanged', 'versionChanged')) { $ChangeTotal += $Counts[$K] }
+    foreach ($K in @('devicesAdded', 'devicesRemoved', 'scanStatusChanges', 'linksAdded', 'linksRemoved', 'linksChanged', 'interfacesDown', 'interfacesUp', 'configChanged', 'versionChanged')) { $ChangeTotal += $Counts[$K] }
     $Highest = 'none'
     foreach ($P in $Problems) { if ((Get-MapperCrSeverityRank $P.severity) -gt (Get-MapperCrSeverityRank $Highest)) { $Highest = $P.severity } }
 
@@ -530,6 +537,7 @@ function New-MapperChangeReport {
         scanStatusChanges = $StatusChanges.ToArray()
         links = [ordered]@{ added = $LinksAdded.ToArray(); removed = $LinksRemoved.ToArray(); changed = $LinksChanged.ToArray() }
         interfacesDown = $SortedDown
+        interfacesUp = $SortedUp
         configChanges = $ConfigChanges.ToArray()
         versionChanges = $VersionChanges.ToArray()
     }
@@ -555,6 +563,7 @@ function Get-MapperChangeReportHeadline {
     if ($C.devicesRemoved -gt 0) { $Bits += "$($C.devicesRemoved) device(s) gone" }
     if ($C.linksAdded + $C.linksRemoved + $C.linksChanged -gt 0) { $Bits += "$($C.linksAdded + $C.linksRemoved + $C.linksChanged) link change(s)" }
     if ($C.interfacesDown -gt 0) { $Bits += "$($C.interfacesDown) port(s) newly down" }
+    if ($C.interfacesUp -gt 0) { $Bits += "$($C.interfacesUp) port(s) back up" }
     if ($C.configChanged -gt 0) { $Bits += "$($C.configChanged) config change(s)" }
     if ($C.versionChanged -gt 0) { $Bits += "$($C.versionChanged) Junos version change(s)" }
     if ($Bits.Count -eq 0) { $Bits += "$($C.problemsInfo) informational note(s)" }
@@ -603,6 +612,7 @@ function Format-MapperChangeReportMarkdown {
     & $List 'Links removed' $Report.links.removed { param($L) "$($L.a) $($L.aPort) <-> $($L.b) $($L.bPort)$(if ($L.portNow) { " (port now: $($L.portNow))" })" }
     & $List 'Links changed state' $Report.links.changed { param($L) "$($L.a) $($L.aPort) <-> $($L.b) $($L.bPort): $($L.before) -> $($L.now) (seen on $($L.seenBy) $($L.port))" }
     & $List 'Interfaces newly down' $Report.interfacesDown { param($I) "$(& $Who $I.device $I.ip) $($I.port)$(if ($I.uplink) { ' [uplink]' })$(if ($I.admin -eq 'down') { ' (admin down)' })" }
+    & $List 'Interfaces back up' $Report.interfacesUp { param($I) "$(& $Who $I.device $I.ip) $($I.port)$(if ($I.uplink) { ' [uplink]' })" }
     & $List 'Configuration changes (lines are never quoted)' $Report.configChanges {
         param($C)
         $Sec = @($C.sections | ForEach-Object { "$($_.section) +$($_.added)/-$($_.removed)" }) -join ', '
@@ -642,4 +652,68 @@ function Get-MapperSnapshotStamp {
     $M = [regex]::Match([string](Split-Path -Leaf $Path), '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
     if ($M.Success) { return $M.Groups[1].Value }
     return (Get-Date).ToString('yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# ------------------------------------------------------------------------------------------------
+# A crawl's change report, for -Unattended (lib\Unattended.ps1) and the web server's crawls (the Scan
+# Network button and the in-process schedule, lib\WebServer.ps1), so the viewer's Change history has
+# every crawl as well as every quick check.
+# ------------------------------------------------------------------------------------------------
+
+# The snapshot a crawl is compared with: the newest NetworkMap_* in -SnapshotDir older than the crawl's
+# own file (a quick check's snapshot counts, so a change it already reported is not reported again).
+function Get-MapperPreviousSnapshotFile {
+    param([Parameter(Mandatory = $true)][string]$SnapshotDir, [Parameter(Mandatory = $true)][string]$OutputFile)
+    $Own = Split-Path -Leaf $OutputFile
+    $OwnStamp = Get-MapperSnapshotStamp -Path $OutputFile
+    foreach ($F in @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)) {
+        if ($F.Name -eq $Own) { continue }
+        $M = [regex]::Match($F.Name, '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
+        if ($M.Success -and [string]::CompareOrdinal($M.Groups[1].Value, $OwnStamp) -ge 0) { continue }
+        return $F
+    }
+    return $null
+}
+
+# Builds and writes ChangeReport_<stamp>.md / .json for one Invoke-FleetCrawl result. -PreviousFile:
+# the snapshot to compare with (found with Get-MapperPreviousSnapshotFile when not given).
+# -OnlyNotable writes nothing when nothing changed. Returns @{ Report; ReportFiles } (ReportFiles
+# $null when nothing was written), or $null when the crawl found no device.
+function Write-MapperCrawlChangeReport {
+    param([Parameter(Mandatory = $true)]$Result, [Parameter(Mandatory = $true)][string]$SnapshotDir, $PreviousFile, [switch]$OnlyNotable)
+    $Topology = @($Result.Topology | Where-Object { $null -ne $_ })
+    if ($Topology.Count -eq 0) { return $null }
+    if ($null -eq $PreviousFile) { $PreviousFile = Get-MapperPreviousSnapshotFile -SnapshotDir $SnapshotDir -OutputFile ([string]$Result.OutputFile) }
+    $Prev = $null; $PrevErr = $null
+    if ($PreviousFile) {
+        try { $Prev = Read-AgentSnapshotFile -Path $PreviousFile.FullName }
+        catch { $PrevErr = "$(Split-Path -Leaf $PreviousFile.FullName): $($_.Exception.Message)" }
+    }
+    $Current = @{ Topology = $Topology; ScanTimestamp = [string]$Result.ScanTimestampIso; Path = [string]$Result.OutputFile }
+    $Report = New-MapperChangeReport -Previous $Prev -Current $Current -PreviousError $PrevErr -CrawlInfo @{ Aborted = [bool]$Result.Aborted; AbortReason = [string]$Result.AbortReason }
+    $Files = $null
+    if (-not $OnlyNotable -or $Report.notable -or $Report.firstRun) {
+        $Files = Write-MapperChangeReportFiles -Report $Report -Directory $SnapshotDir -Stamp (Get-MapperSnapshotStamp -Path ([string]$Result.OutputFile))
+    }
+    return @{ Report = $Report; ReportFiles = $Files }
+}
+
+# The web server's crawl pipeline: Invoke-FleetCrawl | Add-MapperCrawlChangeReport. Writes the
+# crawl's change report when something changed and passes the result on with .Report set. Never
+# throws: a report that cannot be written must not lose the crawl, so the reason goes to -DebugLogPath.
+function Add-MapperCrawlChangeReport {
+    param([Parameter(ValueFromPipeline = $true)]$InputObject, [Parameter(Mandatory = $true)][string]$SnapshotDir, [string]$DebugLogPath)
+    process {
+        if ($InputObject -is [System.Collections.IDictionary] -and $InputObject.Contains('OutputFile') -and $InputObject.OutputFile) {
+            try {
+                $Out = Write-MapperCrawlChangeReport -Result $InputObject -SnapshotDir $SnapshotDir -OnlyNotable
+                if ($Out) { $InputObject['Report'] = $Out.Report }
+            } catch {
+                if ($DebugLogPath) {
+                    try { [System.IO.File]::AppendAllText($DebugLogPath, "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))] CHANGE REPORT FAILED $($_.Exception.Message)`r`n") } catch {}
+                }
+            }
+        }
+        $InputObject
+    }
 }

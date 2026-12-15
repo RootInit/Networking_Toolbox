@@ -10,6 +10,8 @@
 . (Join-Path $PSScriptRoot "FleetCrawl.ps1")
 # Settings > Scheduled crawls: the in-process schedule and the Windows task routes.
 . (Join-Path $PSScriptRoot "WebSchedule.ps1")
+# The Analysis dashboard's Change history: the change report routes (/api/changes...).
+. (Join-Path $PSScriptRoot "WebChanges.ps1")
 
 $script:ContentTypes = @{
     ".html" = "text/html; charset=utf-8"
@@ -1006,6 +1008,9 @@ function Start-MapperScanNetwork {
     # Start-NetworkMapper.ps1 -AgentContext: FleetCrawl.ps1 (the runspace's startup script) loads
     # AgentExport.ps1 and rewrites the context after the final snapshot write.
     if ($AgentContextPath) { $PS.AddParameter("AgentContextPath", $AgentContextPath).AddParameter("AgentContextLocations", @($AgentContextLocations)) | Out-Null }
+    # Piped on to the change report (lib\ChangeReport.ps1), written when something changed, so the
+    # viewer's Change history has the crawls as well as the quick checks.
+    $PS.AddCommand("Add-MapperCrawlChangeReport").AddParameter("SnapshotDir", $SnapshotDir).AddParameter("DebugLogPath", $DebugLogPath) | Out-Null
 
     # A fresh runspace doesn't inherit Invoke-FleetCrawl's definition from this session.
     $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -1156,6 +1161,7 @@ function Complete-MapperScanNetworkJob {
                 $Job.Outcome.aborted = [bool]$Payload.Aborted
                 $Job.Outcome.abortReason = $Payload.AbortReason
             }
+            if ($Payload.Report) { $Job.Outcome.changes = [string]$Payload.Report.headline; $Job.Outcome.hasProblems = [bool]$Payload.Report.hasProblems }
             if ($Payload.CrawlInfo) {
                 $Job.CrawlInfo = $Payload.CrawlInfo
                 $Job.Outcome.mode = [string]$Payload.CrawlInfo.Mode
@@ -2202,6 +2208,8 @@ function Start-MapperWebServer {
                         $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxSaveConfigBodyBytes
                         Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath
                     }
+                } elseif (Invoke-MapperChangesRoute -Request $Request -Response $Response -Port $Port -SnapshotDir $SnapshotDir) {
+                    # Answered: /api/changes, /api/changes/latest-stamp, /api/changes/<name> (lib\WebChanges.ps1).
                 } elseif (Invoke-MapperScheduleRoute -Request $Request -Response $Response -Port $Port) {
                     # Answered: /api/schedule, /api/schedule/tasks, /api/schedule/tasks/action (lib\WebSchedule.ps1).
                 } elseif ($SingleFileVisualizerPath) {

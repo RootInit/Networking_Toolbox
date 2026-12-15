@@ -633,7 +633,7 @@ It lists, between the two snapshots:
   `admin-down`). A link is only called removed when every switch that reported it was scanned `Ok`
   again, so an unreachable switch does not produce a wall of "link removed";
 - **interfaces newly down** that were up (uplinks - ports with an LLDP neighbor, `ae` bundles and their
-  members - first);
+  members - first), and **interfaces back up** that were down, so a port that bounces shows both halves;
 - **new problems**, each `error`, `warning` or `info`:
 
   | Problem | Severity |
@@ -650,6 +650,7 @@ It lists, between the two snapshots:
   | An LLDP link disappeared (and its port is not already reported as down) | warning |
   | An uplink was disabled by configuration | warning |
   | An access port went down or was disabled (an endpoint switched off) | info |
+  | A port or uplink that was down is up again | info |
 
 - **Junos version changes** per device;
 - **configuration changes** per device: a 12-hex-digit hash of the old and new configuration text
@@ -735,6 +736,33 @@ capture of that same switch (matched by serial, so a renumbered device still lin
 other device in the fleet if you want to know why two boxes behave differently.
 
 ![Config diff against an earlier snapshot](docs/screenshots/config-diff.png)
+
+### Change history (Analysis → Change history)
+
+Every change report the crawls and the quick checks wrote, as a timeline grouped by day: the time, a
+*Crawl* or *Quick check* badge, the number of errors, warnings and notes, and the headline. Click an
+entry to read what changed in plain words, with what to check next; click a switch or a port to open
+it in the device panel, the same way the Diagnostics tab does. Filter by severity, by crawls or quick
+checks, or by a device name, IP or port. Entries with errors are highlighted.
+
+It stays current without reloading: the viewer asks the server every 15 s whether a newer report
+exists (`GET /api/changes/latest-stamp`, a directory listing), and fetches only the new ones. With
+30-minute crawls and a quick check every few minutes, a port that goes down shows up within minutes.
+A count on the *Analysis Dashboard* button and the *Change history* tab says how many reports arrived
+since you last looked; it turns red when one of them has an error.
+
+Above the timeline, **Ports going up and down** counts each port's down and up transitions across the
+loaded reports and lists the ports that bounced most, with a hint (check the cabling, or the device or
+switch at the other end). Each check sees a port at one moment, so a bounce between two checks is not
+counted.
+
+In the device panel, **Recent changes** lists the switch's last changes across the reports, a bounce
+on one line: *Port ge-0/0/12 went down 14:05, came back 14:20.*
+
+The viewer's crawls (Scan Network and the in-process schedule) write a change report when something
+changed, as unattended crawls and quick checks do; the tab is hidden on a viewer opened from disk.
+The routes are read-only, behind the session token and the same-origin check like every other route,
+and `/api/changes/<name>` accepts only a `ChangeReport_<date>_<time>[_quick].json` name.
 
 ### Alarms and reboots over time
 
@@ -892,7 +920,8 @@ default 50 at a time (each switch answers in 3-5 s); one switch is given up on a
   carried over together, so nothing is skipped by mistake).
 - **Changes:** links that went down, ports that became err-disabled, new alarms, missing VC members and
   newly blocking STP ports are written to `ChangeReport_<time>_quick.md` / `.json`, only when there is
-  something to report. Configuration, version and "device removed" are left to the crawls.
+  something to report, and ports that came back up. Configuration, version and "device removed" are
+  left to the crawls. The viewer's [Change history](#change-history-analysis--change-history) shows them live.
 - **Retention:** quick snapshots older than the newest crawl are deleted, and of the newer ones only
   the newest 3 stay, so the viewer's snapshot list is not flooded (it also keeps at most 3 loaded).
   The newest 100 quick change reports are kept, and the newest 48 `UnattendedLogs\QuickRun_<time>.log`
@@ -1103,6 +1132,8 @@ plan — is the entire reason this exists.
   commands (keys are read in `lib/WebServer.ps1`'s accept loop).
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
   commands (`-EnableChanges`) and the prompt-driven SSH session they use.
+- `lib/WebChanges.ps1` — the Change history routes (`/api/changes`, `/api/changes/latest-stamp`,
+  `/api/changes/<name>`); the viewer side is `web-src/changes.js`.
 - `lib/QuickCheck.ps1` — the [quick check](#quick-checks-between-crawls): merges a light status
   refresh into the newest snapshot (`Invoke-FleetQuickCheck`), and its retention.
 - `lib/PoeHints.ps1` — per-device PoE hints read from the previous snapshot, so `show poe interface`
@@ -1118,8 +1149,8 @@ plan — is the entire reason this exists.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
   `lib/Network_Visualizer.html` after changing anything here.
 - `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing, and
-  (after unattended runs) the `ChangeReport_<time>.md` / `.json` beside it, and the field check's
-  `FieldCheck_<host>_<time>.md` reports.
+  the `ChangeReport_<time>.md` / `.json` beside it (every unattended crawl, and a viewer crawl or quick
+  check that found a change), and the field check's `FieldCheck_<host>_<time>.md` reports.
 - `Configuration.json` — Juniper login, allowed scopes, device locations (building, room, notes,
   map pins) and dashboard thresholds. Editable from the viewer's Settings tab.
 

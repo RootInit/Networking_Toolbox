@@ -329,16 +329,10 @@ function Invoke-MapperUnattendedRun {
             # ---- change report (never fails the run beyond what the crawl already decided)
             if ($null -ne $Result -and $Topology.Count -gt 0) {
                 try {
-                    $Prev = $null; $PrevErr = $null
-                    if ($PrevFile) {
-                        try {
-                            $Prev = Read-AgentSnapshotFile -Path $PrevFile.FullName
-                        } catch { $PrevErr = "$(Split-Path -Leaf $PrevFile.FullName): $($_.Exception.Message)" }
-                    }
-                    $Current = @{ Topology = $Topology; ScanTimestamp = [string]$Result.ScanTimestampIso; Path = [string]$Result.OutputFile }
-                    $Report = New-MapperChangeReport -Previous $Prev -Current $Current -PreviousError $PrevErr -CrawlInfo @{ Aborted = [bool]$Result.Aborted; AbortReason = [string]$Result.AbortReason }
+                    $CrOut = Write-MapperCrawlChangeReport -Result $Result -SnapshotDir $SnapshotDir -PreviousFile $PrevFile
+                    $Report = $CrOut.Report
                     $Out.Report = $Report
-                    $Out.ReportFiles = Write-MapperChangeReportFiles -Report $Report -Directory $SnapshotDir -Stamp (Get-MapperSnapshotStamp -Path $Result.OutputFile)
+                    $Out.ReportFiles = $CrOut.ReportFiles
                     & $Note "Change report: $($Report.headline)" $(if ($Report.hasProblems) { 'Yellow' } else { 'White' })
                     & $Note "  $($Out.ReportFiles.Markdown)"
 

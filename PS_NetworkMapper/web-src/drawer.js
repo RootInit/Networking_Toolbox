@@ -440,6 +440,7 @@ window.openRightDrawer = function(ip) {
         var interfacesTbody = document.getElementById('interfaces-tbody');
         if (interfacesTbody) interfacesTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No interfaces were recorded for this device (it was not scanned, or "show interfaces" returned nothing).</td></tr>`;
         if (typeof window.renderChassisView === 'function') window.renderChassisView(null, null);
+        if (window.PsnmChanges) window.PsnmChanges.renderDrawerSection(String(ip));
         var configContent = document.getElementById('config-content');
         if (configContent) configContent.textContent = 'No configuration backup available for this device.';
         var compareContainer = document.getElementById('configCompareContainer');
@@ -497,6 +498,7 @@ window.renderSummary = function() {
         <div class="summary-item"><label>Chassis Alarms</label><div>${alarmsHtml}</div></div>
     `;
     document.getElementById('summary-content').innerHTML = html;
+    if (window.PsnmChanges) window.PsnmChanges.renderDrawerSection(String(d.DeviceIP));
 
     var alarmsTbody = document.getElementById('alarms-tbody');
     if (alarmsTbody) {

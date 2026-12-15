@@ -1,6 +1,6 @@
 // Analysis Dashboard (#analysisview): Fleet Health, New Devices, Trends, Local Accounts, Topology
-// Diff, IP Space and Reliability (Diagnostics and Compliance paint from diagnostics.js and
-// compliance-view.js), plus stat-card drill-down into a search.js results list.
+// Diff, IP Space and Reliability (Diagnostics, Compliance and Change history paint from diagnostics.js,
+// compliance-view.js and changes.js), plus stat-card drill-down into a search.js results list.
 
 // Re-renders every dashboard view; called on activation and after a load while showing.
 window.refreshAnalysisDashboard = function() {
@@ -20,6 +20,8 @@ window.refreshAnalysisDashboard = function() {
     // Same gate: the baseline parses every switch's configuration.
     var compliance = document.getElementById('analysis-tab-compliance');
     if (compliance && compliance.classList.contains('active') && typeof window.renderCompliance === 'function') window.renderCompliance();
+    var changes = document.getElementById('analysis-tab-changes');
+    if (changes && changes.classList.contains('active') && window.PsnmChanges) window.PsnmChanges.onShown();
 };
 
 window.switchAnalysisTab = function(tabId) {
@@ -36,6 +38,7 @@ window.switchAnalysisTab = function(tabId) {
     if (tabId === 'analysis-tab-reliability') window.renderReliabilityHeatmap();
     if (tabId === 'analysis-tab-diagnostics') window.renderDiagnostics();
     if (tabId === 'analysis-tab-compliance' && typeof window.renderCompliance === 'function') window.renderCompliance();
+    if (tabId === 'analysis-tab-changes' && window.PsnmChanges) window.PsnmChanges.onShown();
 };
 
 // A finding in the device drawer links back to the rule that fired it. Best-effort by design: the

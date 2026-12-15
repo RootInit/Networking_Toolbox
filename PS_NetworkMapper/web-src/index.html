@@ -282,6 +282,45 @@
         .diag-dim { color: var(--text-dim); }
         .diag-link { color: var(--accent); text-decoration: none; cursor: pointer; }
         .diag-link:hover { text-decoration: underline; }
+        /* Change history (changes.js): a timeline of change reports, the flap list and the drawer section. */
+        .chg-controls { flex-wrap: wrap; }
+        .chg-controls input[type=search] { width: 200px; margin: 0; }
+        .chg-live { color: var(--text-dim); font-size: 0.78rem; margin-left: auto; }
+        .chg-live-error { color: var(--danger-text); }
+        .chg-day { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+        .chg-entry { border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 4px; margin: 6px 0; background: var(--panel-bg); }
+        .chg-entry.chg-has-error { border-left-color: var(--danger-text); background: var(--danger-bg); }
+        .chg-entry.chg-fresh { box-shadow: 0 0 0 1px var(--accent); }
+        .chg-head { display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; cursor: pointer; font-size: 0.82rem; }
+        .chg-head:hover { background: var(--hover-neutral-bg); }
+        .chg-time { font-family: monospace; color: var(--text-muted); flex: 0 0 auto; }
+        .chg-mode { flex: 0 0 auto; font-size: 0.68rem; font-weight: bold; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--text-muted); }
+        .chg-mode-crawl { color: var(--info-text); border-color: var(--info-text); }
+        .chg-chips { display: inline-flex; gap: 4px; flex: 0 0 auto; }
+        .chg-chip { font-size: 0.68rem; font-weight: bold; padding: 1px 6px; border-radius: 3px; }
+        .chg-chip.chg-error { background: #e5534b; color: #fff; }
+        .chg-chip.chg-warning { background: var(--warn-bg); color: var(--warn-text); }
+        .chg-chip.chg-info { background: var(--subtle-bg); color: var(--text-muted); }
+        .chg-headline { flex: 1 1 auto; min-width: 0; }
+        .chg-new { font-size: 0.66rem; font-weight: bold; color: var(--accent); text-transform: uppercase; }
+        .chg-items { list-style: none; margin: 0; padding: 4px 10px 8px 10px; font-size: 0.8rem; }
+        .chg-item { display: flex; gap: 8px; padding: 3px 0; border-top: 1px solid var(--border); }
+        .chg-item:first-child { border-top: none; }
+        .chg-dot { flex: 0 0 64px; font-size: 0.68rem; font-weight: bold; color: var(--text-dim); text-transform: uppercase; padding-top: 2px; }
+        .chg-sev-error .chg-dot { color: var(--danger-text); }
+        .chg-sev-warning .chg-dot { color: var(--warn-text); }
+        .chg-sev-info .chg-dot { color: var(--info-text); }
+        .chg-hint, .chg-dim { color: var(--text-dim); }
+        .chg-flaps { list-style: none; margin: 0 0 8px; padding: 0; font-size: 0.8rem; }
+        .chg-flap { display: flex; gap: 10px; padding: 5px 0; border-top: 1px solid var(--border); }
+        .chg-flap-count { flex: 0 0 28px; text-align: center; font-weight: bold; color: var(--warn-text); background: var(--warn-bg); border-radius: 3px; height: 1.4em; }
+        .chg-unread { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 0.66rem; line-height: 16px; text-align: center; }
+        .chg-unread.has-error { background: #e5534b; }
+        .chg-drawer { padding: 0 20px 16px; }
+        .chg-drawer .chg-items { padding: 0; }
+        .chg-drawer .chg-item { gap: 6px; }
+        .chg-more { font-size: 0.78rem; }
+        .chg-port, .chg-port code { white-space: nowrap; }
         .diag-resolution { font-size: 0.82rem; margin-bottom: 6px; }
         .diag-status { font-weight: bold; }
         .diag-notes { font-size: 0.72rem; color: var(--text-dim); }
@@ -1130,6 +1169,8 @@
 
         <div id="tab-summary" class="tab-content active">
             <div class="summary-grid" id="summary-content"></div>
+            <!-- This switch's last changes across the change reports (changes.js) -->
+            <div id="drawer-recent-changes" class="chg-drawer" style="display:none;"></div>
         </div>
 
         <div id="tab-stack" class="tab-content">
@@ -1233,6 +1274,8 @@
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-diagnostics')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-diagnostics'))" id="btn-analysis-tab-diagnostics">Diagnostics</div>
                 <!-- Compliance tab (compliance-view.js) -->
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-compliance')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-compliance'))" id="btn-analysis-tab-compliance">Compliance</div>
+                <!-- Change history tab (changes.js); hidden until the server answers /api/changes -->
+                <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" style="display:none;" onclick="window.switchAnalysisTab('analysis-tab-changes')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-changes'))" id="btn-analysis-tab-changes">Change history</div>
             </div>
             <div id="analysis-tab-fleethealth" class="analysis-tab-content active">
                 <div id="fleet-health-content"></div>
@@ -1336,6 +1379,10 @@
                 <div id="compliance-content"></div>
             </div>
             <!-- ===== end Compliance tab ===== -->
+            <!-- Change history: the crawls' and quick checks' change reports, painted by changes.js -->
+            <div id="analysis-tab-changes" class="analysis-tab-content">
+                <div id="changes-content"></div>
+            </div>
         </div>
         <!-- Not theme-var'd: it floats over the map, which is dark in both themes (.map-overlay-panel). -->
         <div id="mapUnplacedPanel" class="map-overlay-panel" style="display:none; position:absolute; top:50px; left:10px; z-index:1001; max-width:320px; max-height:60vh; overflow-y:auto;">
@@ -1523,6 +1570,7 @@
     <script src="scan-network.js"></script>
     <script src="schedule.js"></script>
     <script src="logs.js"></script>
+    <script src="changes.js"></script>
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="map-racks.js"></script>
     <script src="map-cluster.js"></script>

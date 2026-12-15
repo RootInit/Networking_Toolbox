@@ -3337,6 +3337,8 @@ try {
     Copy-Item -LiteralPath $LibDir -Destination (Join-Path $AgLive 'lib') -Recurse
     '{"Topology":[{"DeviceIP":"10.9.0.1","Hostname":"live-sw","ScanStatus":"Ok"}],"ScanTimestamp":"2026-01-01T00:00:00Z"}' |
         Set-Content -LiteralPath (Join-Path $AgLive 'Network_Maps\NetworkMap_2026-01-01_000000.json') -Encoding utf8
+    '{"format":"PSNetworkMapper-ChangeReport","mode":"quick","counts":{"problemsError":1,"problemsWarning":0,"problemsInfo":2},"highestSeverity":"error","changeCount":3,"headline":"live report","problems":[]}' |
+        Set-Content -LiteralPath (Join-Path $AgLive 'Network_Maps\ChangeReport_2026-01-01_000500_quick.json') -Encoding ascii
     $Tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $Tcp.Start(); $AgPort = $Tcp.LocalEndpoint.Port; $Tcp.Stop()
     $AgStdin = Join-Path $AgLive 'stdin.txt'; Set-Content -LiteralPath $AgStdin -Value '' -Encoding ascii
     $AgStdout = Join-Path $AgLive 'stdout.txt'; $AgStderr = Join-Path $AgLive 'stderr.txt'
@@ -3452,6 +3454,20 @@ try {
             $L = $List.Body | ConvertFrom-Json
             $OnWin = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
             $Cross.Status -eq 403 -and $Get.Status -eq 405 -and $List.Status -eq 200 -and ($OnWin -or ($L.available -eq $false -and $L.reason -match 'only available when the mapper runs on Windows'))
+        }
+        Test-Case "live changes: /api/changes and /api/changes/<name> need the token and the same origin, then list and serve the report" {
+            $Good = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $NoTok = Invoke-AgLiveRequest -Path '/api/changes' -Headers @{ Origin = "http://localhost:$AgPort" }
+            $NoOrigin = Invoke-AgLiveRequest -Path '/api/changes/ChangeReport_2026-01-01_000500_quick.json' -Headers @{ 'X-PSNM-Token' = $AgToken }
+            $Evil = Invoke-AgLiveRequest -Path '/api/changes/latest-stamp' -Headers @{ Origin = 'http://evil.example'; 'X-PSNM-Token' = $AgToken }
+            $List = Invoke-AgLiveRequest -Path '/api/changes?limit=5' -Headers $Good
+            $One = Invoke-AgLiveRequest -Path '/api/changes/ChangeReport_2026-01-01_000500_quick.json' -Headers $Good
+            $Latest = Invoke-AgLiveRequest -Path '/api/changes/latest-stamp' -Headers $Good
+            $Trav = Invoke-AgLiveRequest -Path '/api/changes/..%2FConfiguration.json' -Headers $Good
+            $L = $List.Body | ConvertFrom-Json
+            $NoTok.Status -eq 403 -and $NoOrigin.Status -eq 403 -and $Evil.Status -eq 403 -and $List.Status -eq 200 -and @($L.reports).Count -eq 1 -and
+                $L.reports[0].mode -eq 'quick' -and $L.reports[0].counts.error -eq 1 -and $One.Status -eq 200 -and $One.Body -match 'live report' -and
+                $Latest.Status -eq 200 -and ($Latest.Body | ConvertFrom-Json).name -eq 'ChangeReport_2026-01-01_000500_quick.json' -and $Trav.Status -eq 400
         }
         Test-Case "live gate: the token is never written to Mapper_Debug.log" {
             $DebugText = Get-Content -LiteralPath (Join-Path $AgLive 'Mapper_Debug.log') -Raw -ErrorAction SilentlyContinue
@@ -8760,6 +8776,180 @@ try {
     }
 } finally {
     Remove-Item -LiteralPath $FcTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "`n--- 34. Change history: /api/changes routes, port back-up in the change report, web crawl reports ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'WebChanges.ps1')
+
+$ChDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_changes_" + [guid]::NewGuid().ToString('N'))
+$ChMaps = Join-Path $ChDir 'Network_Maps'
+New-Item -ItemType Directory -Path $ChMaps -Force | Out-Null
+function New-ChReport {
+    param([string]$Name, [string]$Mode = 'quick', [int]$Err = 0, [int]$Warn = 0, [int]$Info = 0, [string]$Headline = 'h')
+    $High = 'none'
+    if ($Info -gt 0) { $High = 'info' }; if ($Warn -gt 0) { $High = 'warning' }; if ($Err -gt 0) { $High = 'error' }
+    $J = @{ format = 'PSNetworkMapper-ChangeReport'; version = 1; mode = $Mode; counts = @{ problemsError = $Err; problemsWarning = $Warn; problemsInfo = $Info }
+        highestSeverity = $High; changeCount = ($Err + $Warn + $Info); headline = $Headline; problems = @() } | ConvertTo-Json -Depth 5 -Compress
+    [System.IO.File]::WriteAllText((Join-Path $ChMaps $Name), $J)
+}
+function Invoke-ChRoute {
+    param([string]$Path = '/api/changes', [string]$Method = 'GET', [hashtable]$Headers = @{ Origin = 'http://localhost:8787' })
+    $Resp = New-SchedResponse
+    $Handled = Invoke-MapperChangesRoute -Request (New-SchedRequest -Path $Path -Method $Method -Headers $Headers) -Response $Resp -Port 8787 -SnapshotDir $ChMaps
+    $Text = [System.Text.Encoding]::UTF8.GetString($Resp.OutputStream.ToArray())
+    $Json = $null
+    if ($Text) { try { $Json = $Text | ConvertFrom-Json } catch {} }
+    return [PSCustomObject]@{ Handled = $Handled; Status = $Resp.StatusCode; Text = $Text; Json = $Json; Response = $Resp }
+}
+try {
+    New-ChReport 'ChangeReport_2026-12-14_101500.json' -Mode 'crawl' -Warn 2 -Info 1 -Headline 'crawl one'
+    New-ChReport 'ChangeReport_2026-12-15_090500_quick.json' -Err 1 -Info 3 -Headline 'quick one'
+    New-ChReport 'ChangeReport_2026-12-15_092000_quick.json' -Info 1 -Headline 'quick two'
+    [System.IO.File]::WriteAllText((Join-Path $ChMaps 'ChangeReport_2026-12-15_092000_quick.md'), '# md')
+    [System.IO.File]::WriteAllText((Join-Path $ChMaps 'ChangeReport_2026-12-15_093000.json'), '{"counts":')
+    [System.IO.File]::WriteAllText((Join-Path $ChMaps 'ChangeReport_latest.json'), '{}')
+    [System.IO.File]::WriteAllText((Join-Path $ChMaps 'NetworkMap_2026-12-15_092000.json'), '{"Topology":[]}')
+    [System.IO.File]::WriteAllText((Join-Path $ChDir 'Configuration.json'), '{"secret":"ChSecretValue"}')
+
+    Test-Case "changes: the list is newest first, with time, mode, severity counts and headline; other files are not listed" {
+        $R = Invoke-ChRoute
+        $Names = @($R.Json.reports | ForEach-Object { $_.name })
+        $Q1 = @($R.Json.reports | Where-Object { $_.name -eq 'ChangeReport_2026-12-15_090500_quick.json' })[0]
+        $R.Status -eq 200 -and $R.Handled -and ($Names -join ',') -eq 'ChangeReport_2026-12-15_093000.json,ChangeReport_2026-12-15_092000_quick.json,ChangeReport_2026-12-15_090500_quick.json,ChangeReport_2026-12-14_101500.json' -and
+            $Q1.mode -eq 'quick' -and $Q1.counts.error -eq 1 -and $Q1.counts.info -eq 3 -and $Q1.headline -eq 'quick one' -and $Q1.highestSeverity -eq 'error' -and
+            $R.Json.reports[3].mode -eq 'crawl' -and $R.Json.reports[3].counts.warning -eq 2 -and $Q1.time -eq (ConvertTo-MapperChangeIsoTime (Get-MapperChangeReportTime $Q1.name)) -and
+            $R.Json.total -eq 4 -and $R.Json.latest.name -eq 'ChangeReport_2026-12-15_093000.json' -and $R.Response.Headers['Cache-Control'] -eq 'no-store'
+    }
+    Test-Case "changes: a damaged report is listed as unreadable rather than dropped" {
+        $R = Invoke-ChRoute
+        $R.Json.reports[0].readable -eq $false -and $R.Json.reports[0].headline -match 'could not be read' -and $R.Json.reports[1].readable -eq $true
+    }
+    Test-Case "changes: since lists only the reports after that time; limit caps the rows but not the total" {
+        $Since = ConvertTo-MapperChangeIsoTime (Get-MapperChangeReportTime 'ChangeReport_2026-12-15_090500_quick.json')
+        $R = Invoke-ChRoute -Path "/api/changes?since=$([uri]::EscapeDataString($Since))"
+        $L = Invoke-ChRoute -Path '/api/changes?limit=1'
+        $After = Invoke-ChRoute -Path '/api/changes?since=2099-01-01T00:00:00Z'
+        (@($R.Json.reports | ForEach-Object { $_.name }) -join ',') -eq 'ChangeReport_2026-12-15_093000.json,ChangeReport_2026-12-15_092000_quick.json' -and $R.Json.total -eq 2 -and
+            @($L.Json.reports).Count -eq 1 -and $L.Json.total -eq 4 -and @($After.Json.reports).Count -eq 0 -and $After.Json.total -eq 0 -and $After.Json.latest.name -eq 'ChangeReport_2026-12-15_093000.json'
+    }
+    Test-Case "changes: a bad since or limit is 400 with what to send" {
+        $A = Invoke-ChRoute -Path '/api/changes?since=yesterday'
+        $B = Invoke-ChRoute -Path '/api/changes?limit=0'
+        $C = Invoke-ChRoute -Path '/api/changes?limit=-5'
+        $D = Invoke-ChRoute -Path '/api/changes?limit=ten'
+        $E = Invoke-ChRoute -Path '/api/changes?limit=99999'
+        $A.Status -eq 400 -and $A.Json.error -match 'since' -and $B.Status -eq 400 -and $C.Status -eq 400 -and $D.Status -eq 400 -and $E.Status -eq 200 -and $B.Json.error -match '1 to 500'
+    }
+    Test-Case "changes: latest-stamp names the newest report from the directory alone" {
+        $R = Invoke-ChRoute -Path '/api/changes/latest-stamp'
+        $R.Status -eq 200 -and $R.Json.name -eq 'ChangeReport_2026-12-15_093000.json' -and $R.Json.count -eq 4 -and $R.Text -match '"time":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"'
+    }
+    Test-Case "changes: one report is served verbatim" {
+        $R = Invoke-ChRoute -Path '/api/changes/ChangeReport_2026-12-15_090500_quick.json'
+        $R.Status -eq 200 -and $R.Text -eq [System.IO.File]::ReadAllText((Join-Path $ChMaps 'ChangeReport_2026-12-15_090500_quick.json')) -and $R.Json.headline -eq 'quick one'
+    }
+    Test-Case "changes: names are validated strictly - only ChangeReport_<date>_<time>[_quick].json, no path characters" {
+        $Good = @('ChangeReport_2026-12-15_090500.json', 'ChangeReport_2026-12-15_090500_quick.json') | Where-Object { Test-MapperChangeReportName $_ }
+        $Bad = @('../ChangeReport_2026-12-15_090500.json', '..\ChangeReport_2026-12-15_090500.json', 'ChangeReport_2026-12-15_090500.json/../x',
+            'sub/ChangeReport_2026-12-15_090500.json', 'ChangeReport_2026-12-15_090500.md', "ChangeReport_2026-12-15_090500.json`n", 'ChangeReport_2026-12-15_090500.json:x',
+            'C:ChangeReport_2026-12-15_090500.json', 'changereport_2026-12-15_090500.json', 'ChangeReport_2026-12-15_090500_QUICK.json', 'ChangeReport_latest.json',
+            'NetworkMap_2026-12-15_092000.json', '', $null) | Where-Object { Test-MapperChangeReportName $_ }
+        @($Good).Count -eq 2 -and @($Bad).Count -eq 0
+    }
+    Test-Case "changes: traversal and other names are refused (400, or not this route) and nothing outside the folder is served" {
+        $Paths = @('/api/changes/..%2FConfiguration.json', '/api/changes/..%5CConfiguration.json', '/api/changes/%2E%2E%2FConfiguration.json',
+            '/api/changes/ChangeReport_2026-12-15_092000_quick.md', '/api/changes/NetworkMap_2026-12-15_092000.json', '/api/changes/ChangeReport_latest.json',
+            '/api/changes/../Configuration.json', '/api/changes/sub/ChangeReport_2026-12-15_090500_quick.json')
+        $Res = foreach ($P in $Paths) { Invoke-ChRoute -Path $P }
+        @($Res | Where-Object { $_.Handled -and $_.Status -ne 400 }).Count -eq 0 -and @($Res | Where-Object { $_.Text -match 'ChSecretValue' -or $_.Text -match 'Topology' }).Count -eq 0 -and
+            @($Res | Where-Object { $_.Handled }).Count -ge 4
+    }
+    Test-Case "changes: a valid name that is not on disk is 404" {
+        $R = Invoke-ChRoute -Path '/api/changes/ChangeReport_2020-01-01_000000.json'
+        $R.Status -eq 404 -and $R.Json.error -match 'Reload the Change history'
+    }
+    Test-Case "changes: same-origin only - no Origin/Referer, a foreign Origin or a look-alike Referer is 403, on every route" {
+        $Res = foreach ($P in '/api/changes', '/api/changes/latest-stamp', '/api/changes/ChangeReport_2026-12-15_090500_quick.json') {
+            (Invoke-ChRoute -Path $P -Headers @{}).Status
+            (Invoke-ChRoute -Path $P -Headers @{ Origin = 'http://evil.example' }).Status
+            (Invoke-ChRoute -Path $P -Headers @{ Referer = 'http://localhost:8787.evil.example/' }).Status
+        }
+        $Ok = Invoke-ChRoute -Path '/api/changes' -Headers @{ Referer = 'http://localhost:8787/' }
+        @($Res | Where-Object { $_ -ne 403 }).Count -eq 0 -and $Ok.Status -eq 200
+    }
+    Test-Case "changes: GET only (405 with Allow); another path is not handled" {
+        $P = Invoke-ChRoute -Path '/api/changes' -Method POST
+        $Other = Invoke-ChRoute -Path '/api/changesx'
+        $P.Status -eq 405 -and $P.Response.Headers['Allow'] -eq 'GET' -and $Other.Handled -eq $false
+    }
+    Test-Case "changes: every route is behind the session token (the gate runs before the route)" {
+        $NoTok = foreach ($P in '/api/changes', '/api/changes/latest-stamp', '/api/changes/ChangeReport_2026-12-15_090500_quick.json') { (Get-MapperRequestRejection -Request (New-GateRequest -Path $P) -Port 8787 -ApiToken $GateToken).Reason -eq 'no-token' }
+        $WithTok = Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/changes' -Headers @{ 'X-PSNM-Token' = $GateToken }) -Port 8787 -ApiToken $GateToken
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Gate = $Web.IndexOf('$Rejection = Get-MapperRequestRejection'); $Route = $Web.IndexOf('elseif (Invoke-MapperChangesRoute -Request $Request -Response $Response -Port $Port -SnapshotDir $SnapshotDir)')
+        @($NoTok | Where-Object { -not $_ }).Count -eq 0 -and $null -eq $WithTok -and $Gate -gt 0 -and $Route -gt $Gate
+    }
+    Test-Case "changes: an empty or missing folder lists nothing" {
+        $Saved = $ChMaps
+        try {
+            $ChMaps = Join-Path $ChDir 'nope'
+            $R = Invoke-ChRoute; $L = Invoke-ChRoute -Path '/api/changes/latest-stamp'
+            $R.Status -eq 200 -and @($R.Json.reports).Count -eq 0 -and $null -eq $R.Json.latest -and $L.Json.count -eq 0 -and $null -eq $L.Json.name
+        } finally { $ChMaps = $Saved }
+    }
+
+    # ---- the change report: a port that comes back up is the other half of a flap
+    Test-Case "change report: a port that was down and is up again is listed, as an info note, and named in the headline" {
+        $O = New-CrSnap '2026-12-15_140500' @((New-CrNode '10.52.0.1' 'acc-9' -Interfaces @((New-CrIf 'ge-0/0/12' -Link 'down'), (New-CrIf 'xe-0/1/0' -Link 'down')) -Neighbors @((New-CrNb 'xe-0/1/0' 'xe-0/1/0' 'core' '10.52.0.2'))))
+        $N = New-CrSnap '2026-12-15_142000' @((New-CrNode '10.52.0.1' 'acc-9' -Interfaces @((New-CrIf 'ge-0/0/12'), (New-CrIf 'xe-0/1/0')) -Neighbors @((New-CrNb 'xe-0/1/0' 'xe-0/1/0' 'core' '10.52.0.2'))))
+        $R = New-MapperChangeReport -Previous $O -Current $N -Mode quick
+        $Up = @($R.problems | Where-Object { $_.code -eq 'port-up' })
+        $Md = Format-MapperChangeReportMarkdown -Report $R
+        $R.counts.interfacesUp -eq 2 -and @($R.interfacesUp)[0].port -eq 'xe-0/1/0' -and @($R.interfacesUp)[0].uplink -and $Up.Count -eq 2 -and
+            @($Up | Where-Object { $_.severity -ne 'info' }).Count -eq 0 -and $R.notable -and -not $R.hasProblems -and $R.headline -match '2 port\(s\) back up' -and
+            $Md -match '## Interfaces back up \(2\)' -and $Md -match 'acc-9 \(10\.52\.0\.1\) xe-0/1/0 \[uplink\]'
+    }
+
+    # ---- crawl reports: -Unattended and the web server's crawls share Write-MapperCrawlChangeReport
+    $CwDir = Join-Path $ChDir 'crawl'
+    New-Item -ItemType Directory -Path $CwDir -Force | Out-Null
+    $CwPrev = @{ ScanTimestamp = '2026-12-15T10:00:00Z'; Topology = @(@{ DeviceIP = '10.53.0.1'; Hostname = 'cw-1'; ScanStatus = 'Ok'; Interfaces = @(@{ Port = 'ge-0/0/1'; Admin = 'up'; Link = 'up' }) }) }
+    [System.IO.File]::WriteAllText((Join-Path $CwDir 'NetworkMap_2026-12-15_100000.json'), ($CwPrev | ConvertTo-Json -Depth 6 -Compress))
+    # Newer than the crawl: never its "previous".
+    [System.IO.File]::WriteAllText((Join-Path $CwDir 'NetworkMap_2026-12-15_110000.json'), (@{ Topology = @(@{ DeviceIP = '10.53.0.1'; Hostname = 'cw-1'; ScanStatus = 'Timeout' }) } | ConvertTo-Json -Depth 6 -Compress))
+    $CwOut = Join-Path $CwDir 'NetworkMap_2026-12-15_103000.json'
+    [System.IO.File]::WriteAllText($CwOut, '{"Topology":[]}')
+    Test-Case "crawl report: the previous snapshot is the newest one older than the crawl's own file" {
+        (Get-MapperPreviousSnapshotFile -SnapshotDir $CwDir -OutputFile $CwOut).Name -eq 'NetworkMap_2026-12-15_100000.json' -and
+            $null -eq (Get-MapperPreviousSnapshotFile -SnapshotDir $CwDir -OutputFile (Join-Path $CwDir 'NetworkMap_2026-12-15_090000.json'))
+    }
+    Test-Case "crawl report: the web pipeline writes ChangeReport_<stamp>.json when a port went down and passes the result on with .Report" {
+        $Res = @{ OutputFile = $CwOut; ScanTimestampIso = '2026-12-15T10:30:00Z'; Aborted = $false; AbortReason = $null
+            Topology = @(@{ DeviceIP = '10.53.0.1'; Hostname = 'cw-1'; ScanStatus = 'Ok'; Interfaces = @(@{ Port = 'ge-0/0/1'; Admin = 'up'; Link = 'down' }) }) }
+        $Piped = @($Res | Add-MapperCrawlChangeReport -SnapshotDir $CwDir)
+        $File = Join-Path $CwDir 'ChangeReport_2026-12-15_103000.json'
+        $J = [System.IO.File]::ReadAllText($File) | ConvertFrom-Json
+        $Piped.Count -eq 1 -and $Piped[0].Report.counts.interfacesDown -eq 1 -and (Test-Path -LiteralPath $File) -and $J.mode -eq 'crawl' -and $J.previous.file -eq 'NetworkMap_2026-12-15_100000.json'
+    }
+    Test-Case "crawl report: the web pipeline writes nothing when nothing changed, and a failure only goes to the log" {
+        Remove-Item -Path (Join-Path $CwDir 'ChangeReport_2026-12-15_103000.*') -Force
+        $Res = @{ OutputFile = $CwOut; ScanTimestampIso = '2026-12-15T10:30:00Z'; Aborted = $false; Topology = @($CwPrev.Topology) }
+        $Piped = @($Res | Add-MapperCrawlChangeReport -SnapshotDir $CwDir)
+        $Log = Join-Path $CwDir 'dbg.log'
+        $Bad = @(@{ OutputFile = (Join-Path $CwDir 'NetworkMap_2026-12-15_120000.json'); Topology = @(@{ DeviceIP = '10.53.0.1'; ScanStatus = 'Ok' }) } | Add-MapperCrawlChangeReport -SnapshotDir (Join-Path $CwDir 'missing\dir') -DebugLogPath $Log)
+        $Piped.Count -eq 1 -and $null -ne $Piped[0].Report -and -not $Piped[0].Report.notable -and -not (Test-Path -LiteralPath (Join-Path $CwDir 'ChangeReport_2026-12-15_103000.json')) -and
+            $Bad.Count -eq 1 -and $Bad[0].OutputFile -and [System.IO.File]::ReadAllText($Log) -match 'CHANGE REPORT FAILED'
+    }
+    Test-Case "crawl report: the web crawl pipes into Add-MapperCrawlChangeReport, the outcome carries its headline, -Unattended uses the shared writer" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Un = Get-Content -LiteralPath (Join-Path $LibDir 'Unattended.ps1') -Raw
+        $Web -match 'AddCommand\("Add-MapperCrawlChangeReport"\)\.AddParameter\("SnapshotDir", \$SnapshotDir\)' -and
+            $Web -match 'if \(\$Payload\.Report\) \{ \$Job\.Outcome\.changes = \[string\]\$Payload\.Report\.headline' -and
+            $Un -match 'Write-MapperCrawlChangeReport -Result \$Result -SnapshotDir \$SnapshotDir -PreviousFile \$PrevFile'
+    }
+} finally {
+    Remove-Item -LiteralPath $ChDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan
