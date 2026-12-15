@@ -2035,6 +2035,28 @@ function Get-JunosCaptureTruncation {
 # The device's whole node, from the raw captured text. Fills -NodeData in place (the worker passes its
 # own, so a parser exception part-way through still leaves every field read before it) and returns it.
 # Messages the worker would have logged are appended to -LogMessages, which the worker flushes.
+# Per-member Junos versions from 'show version': a virtual chassis answers with one "fpcN:" block per
+# member. Returns a hashtable FPC id (string) -> version string; empty when the output has no fpc blocks
+# (a standalone switch on some releases) or a block names no version. "Junos: x" is the modern line;
+# older releases print "JUNOS ... [x]" package lines instead, whose first bracketed version is taken.
+function ConvertFrom-JunosMemberVersions {
+    param([AllowNull()][string]$Text)
+    $Out = @{}
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $Out }
+    foreach ($M in [regex]::Matches($Text, '(?ms)^fpc(?<fpc>\d+):[^\r\n]*\r?\n(?<body>.*?)(?=^fpc\d+:|\z)')) {
+        $Body = $M.Groups['body'].Value
+        $Ver = $null
+        $V = [regex]::Match($Body, '(?im)^\s*Junos:\s*(?<ver>\S+)')
+        if ($V.Success) { $Ver = $V.Groups['ver'].Value }
+        else {
+            $V = [regex]::Match($Body, '(?im)^\s*JUNOS\b[^\r\n\[]*\[(?<ver>[^\]\s]+)\]')
+            if ($V.Success) { $Ver = $V.Groups['ver'].Value }
+        }
+        if ($Ver -and -not $Out.ContainsKey($M.Groups['fpc'].Value)) { $Out[$M.Groups['fpc'].Value] = $Ver }
+    }
+    return $Out
+}
+
 function ConvertFrom-JunosCapture {
     param(
         [AllowNull()][string]$RawOutput,
@@ -2086,13 +2108,21 @@ function ConvertFrom-JunosCapture {
     # "^<digits>" after trimming, which a continuation row also satisfies - it was saved only by the
     # serial check rejecting them, so a second VCP link was silently unrepresentable.
     $ParsedStack = $false
+    # Each member's own Junos version (the viewer's vc-mixed-firmware rule compares them); $null when its
+    # fpc block is missing or names no version - never borrowed from the master.
+    $MemberVersions = ConvertFrom-JunosMemberVersions -Text $DataDict["VERSION"]
     $VcMembers = @(ConvertFrom-JunosVirtualChassis -Text $DataDict["VIRTUAL_CHASSIS"])
     if ($VcMembers.Count -gt 0) {
         $NodeData.StackMembers = $VcMembers | ForEach-Object {
+            $MemberVersion = $null
+            if ($null -ne $_.FPC -and $MemberVersions.ContainsKey([string]$_.FPC)) { $MemberVersion = $MemberVersions[[string]$_.FPC] }
+            # A one-member virtual chassis whose 'show version' has no fpc blocks is a single switch:
+            # the version read from the whole output is that member's.
+            elseif ($VcMembers.Count -eq 1 -and $MemberVersions.Count -eq 0 -and $NodeData.JunosVersion -and $NodeData.JunosVersion -ne 'Unknown') { $MemberVersion = [string]$NodeData.JunosVersion }
             [PSCustomObject]@{
                 FPC = $_.FPC; Model = $_.Model; Serial = $_.Serial; Role = $_.Role
                 Status = $_.Status; MasterPriority = $_.MasterPriority; IsMaster = $_.IsMaster
-                NeighborList = @($_.NeighborList)
+                NeighborList = @($_.NeighborList); JunosVersion = $MemberVersion
             }
         }
         $ParsedStack = $true
@@ -2104,11 +2134,16 @@ function ConvertFrom-JunosCapture {
             $ChassisSerial = $Matches.serial
             $ChassisModel = $Matches.model.Trim()
             if ($ChassisModel -match "(?i)^virtual\s+chassis$") { $ChassisModel = "Unknown" }
+            # A standalone box's version is the switch's own: its fpc0 block, or with no fpc blocks at
+            # all, the version read from the whole output above.
+            $StandaloneVersion = $null
+            if ($MemberVersions.ContainsKey('0')) { $StandaloneVersion = $MemberVersions['0'] }
+            elseif ($MemberVersions.Count -eq 0 -and $NodeData.JunosVersion -and $NodeData.JunosVersion -ne 'Unknown') { $StandaloneVersion = [string]$NodeData.JunosVersion }
             $NodeData.StackMembers += [PSCustomObject]@{
                 FPC = "0"; Model = $ChassisModel; Serial = $ChassisSerial; Role = "Standalone"
                 # Same shape as the VC path: a standalone box is present by definition, is its own
                 # master, and has no VC neighbours.
-                Status = "Prsnt"; MasterPriority = $null; IsMaster = $true; NeighborList = @()
+                Status = "Prsnt"; MasterPriority = $null; IsMaster = $true; NeighborList = @(); JunosVersion = $StandaloneVersion
             }
         }
     }

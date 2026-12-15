@@ -3,7 +3,8 @@
     Builds the runtime-only release zip (PS_NetworkMapper-<version>.zip) and checks it.
 
 .DESCRIPTION
-    A release ships what an operator runs, nothing else: Start-NetworkMapper.ps1, the standalone
+    A release ships what an operator runs, nothing else: Start-NetworkMapper.ps1,
+    Register-MapperSchedule.ps1 (the scheduled-task helper for unattended crawls), the standalone
     Anonymize-Log.ps1, README.md, and lib\ (every *.ps1 plus the built Network_Visualizer.html).
     web-src\, tools\, docs\ and the test suites stay in the repository.
 
@@ -42,7 +43,7 @@ $OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 
 # ---- the file list: relative paths inside PS_NetworkMapper\
 $Files = [System.Collections.Generic.List[string]]::new()
-foreach ($Top in @('README.md', 'Start-NetworkMapper.ps1', 'Anonymize-Log.ps1')) { $Files.Add($Top) }
+foreach ($Top in @('README.md', 'Start-NetworkMapper.ps1', 'Register-MapperSchedule.ps1', 'Anonymize-Log.ps1')) { $Files.Add($Top) }
 $Files.Add('lib/Network_Visualizer.html')
 foreach ($Lib in (Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Filter '*.ps1' -File | Sort-Object Name)) {
     $Files.Add('lib/' + $Lib.Name)
@@ -69,7 +70,7 @@ foreach ($Rel in ($Files | Where-Object { $_ -like '*.ps1' })) {
     $Text = [System.Text.Encoding]::ASCII.GetString($Bytes)
     foreach ($M in [regex]::Matches($Text, '(?m)^\s*\.\s+[^\r\n]*?([A-Za-z][A-Za-z0-9-]*\.ps1)')) {
         $Name = $M.Groups[1].Value
-        if ($LibNames -notcontains $Name -and @('Start-NetworkMapper.ps1', 'Anonymize-Log.ps1') -notcontains $Name) {
+        if ($LibNames -notcontains $Name -and @('Start-NetworkMapper.ps1', 'Register-MapperSchedule.ps1', 'Anonymize-Log.ps1') -notcontains $Name) {
             $Problems.Add("$Rel dot-sources $Name, which is not in the package")
         }
     }

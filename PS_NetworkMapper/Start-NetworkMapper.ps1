@@ -33,7 +33,20 @@ param (
     # printed launch link. A SecureString: (Read-Host -AsSecureString) or a vault, never plain text on
     # the command line. Default: the encryption password typed at startup; under -NoEncryption the
     # console asks for one (blank = sign-in off, the launch link only).
-    [securestring]$WebPassword
+    [securestring]$WebPassword,
+
+    # Scheduled use: crawl from -SwitchIP without any prompt and without the web server, write the
+    # snapshot, a change report against the previous snapshot (Network_Maps\ChangeReport_<time>.md /
+    # .json) and a run summary (UnattendedLogs\Run_<time>.log), send alerts per Unattended.json, then
+    # exit: 0 ok, 1 crawl problems or an alert failed, 2 configuration/credential error. The passwords
+    # come from UnattendedSecrets.json (Windows DPAPI) - run -SaveUnattendedSecret once first, as the
+    # same Windows account the scheduled task runs as. Register-MapperSchedule.ps1 creates the task.
+    [switch]$Unattended,
+
+    # Prompts once for the encryption password (checked against Configuration.json.enc), the switch login
+    # and the optional SMTP password / webhook URL, stores them DPAPI-protected (current Windows account
+    # only) in UnattendedSecrets.json, and exits. Windows only: it refuses rather than store plaintext.
+    [switch]$SaveUnattendedSecret
 )
 
 # A fleet crawl holds the whole topology as live objects - roughly 1.5 GB of object graph at 350
@@ -63,6 +76,28 @@ $ConfigPath = Join-Path $ScriptDir $(if ($NoEncryption) { "Configuration.json" }
 $DebugLog = Join-Path $ScriptDir "Mapper_Debug.log"
 $SnapshotDir = Join-Path $ScriptDir "Network_Maps"
 if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
+
+# Both before any prompt: -Unattended must never wait for a keyboard, and -SaveUnattendedSecret asks
+# its own questions. Each exits with its own code; nothing below runs.
+if ($SaveUnattendedSecret -or $Unattended) {
+    . (Join-Path $ScriptDir "lib\Unattended.ps1")
+    $UnattendedSecretPath = Join-Path $ScriptDir "UnattendedSecrets.json"
+    if ($SaveUnattendedSecret) {
+        try {
+            $null = Set-MapperUnattendedSecret -ConfigPath $ConfigPath -SecretPath $UnattendedSecretPath -NoEncryption:$NoEncryption
+            exit 0
+        } catch {
+            Write-Host "Nothing was saved: $($_.Exception.Message)" -ForegroundColor Red
+            exit 2
+        }
+    }
+    $UnattendedContext = $null
+    if ($AgentContextPath) { $UnattendedContext = $AgentContextPath } elseif ($AgentContext) { $UnattendedContext = Join-Path $ScriptDir "AgentContext.md" }
+    $UnattendedRun = Invoke-MapperUnattendedRun -SwitchIP $SwitchIP -ScriptDir $ScriptDir -NoEncryption:$NoEncryption -MaxConcurrent $MaxConcurrent -Log:$Log `
+        -ConfigPath $ConfigPath -SnapshotDir $SnapshotDir -DebugLogPath $DebugLog -WorkerPath $WorkerPath -SecretPath $UnattendedSecretPath `
+        -AgentContextFile $UnattendedContext
+    exit $UnattendedRun.ExitCode
+}
 
 # Works on 5.1 and pwsh 7+, unlike manually marshaling the BSTR.
 function ConvertFrom-SecurePassword {

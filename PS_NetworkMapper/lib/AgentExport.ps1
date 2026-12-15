@@ -19,6 +19,8 @@
 # The console's switch-change verbs (change / plan / discard / apply / changes) and the SSH session
 # layer they use. Off unless the server runs with -EnableChanges; see that file's header.
 . (Join-Path $PSScriptRoot "JunosChange.ps1")
+# The console's `compare` command (what changed between two snapshots); also used by unattended runs.
+. (Join-Path $PSScriptRoot "ChangeReport.ps1")
 
 $script:AgentExportLibDir = $PSScriptRoot
 # The console's `anonymize` command (log anonymization for sharing). After AgentExportLibDir is set:
@@ -2994,6 +2996,9 @@ function Get-AgentConsoleCommandSpecs {
         diag      = $Diag
         context   = [ordered]@{ ContextPath = @{ Type = 'string' }; Snapshot = @{ Type = 'string' }; SnapshotDir = @{ Type = 'string' } }
         snapshots = [ordered]@{ Count = @{ Type = 'int'; Min = 1; Max = 500 }; SnapshotDir = @{ Type = 'string' } }
+        # What changed between two snapshots (lib\ChangeReport.ps1). 'changes-since' is accepted as a
+        # synonym; 'changes' (no suffix) is the switch-change log below.
+        compare   = [ordered]@{ Snapshot = @{ Type = 'string' }; To = @{ Type = 'string' }; Json = @{ Type = 'switch' }; SnapshotDir = @{ Type = 'string' } }
         # Switch changes (lib\JunosChange.ps1). Always parseable; they refuse with the -EnableChanges
         # hint when the server was started without it.
         change    = [ordered]@{
@@ -3094,6 +3099,7 @@ function ConvertFrom-AgentConsoleLineCore {
     }
     $Name = $NameAst.Value.ToLowerInvariant()
     if ($Name -eq '?') { $Name = 'help' }
+    if ($Name -eq 'changes-since') { $Name = 'compare' }
     if (-not $Specs.Contains($Name)) { $Out.Error = "'$($NameAst.Value)' is not a console command. Commands: $Valid."; return $Out }
     $Out.Command = $Name
     $Spec = $Specs[$Name]
@@ -3105,6 +3111,14 @@ function ConvertFrom-AgentConsoleLineCore {
         if ($Name -eq 'help') {
             # 'help diag': the first bare word names the topic; anything else after it is ignored.
             if (-not $Out.Parameters.ContainsKey('Topic') -and $E -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $Out.Parameters['Topic'] = [string]$E.Value }
+            $I++; continue
+        }
+        if ($Name -eq 'compare' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
+            # 'compare NetworkMap_....json.enc': a bare value names the older snapshot, like -Snapshot.
+            $R = ConvertFrom-AgentConsoleValueAst $E
+            if ($R.Error) { $Out.Error = $R.Error; return $Out }
+            if ($R.IsList -or $Out.Parameters.ContainsKey('Snapshot')) { $Out.Error = "compare takes one snapshot to compare against (got '$($E.Extent.Text)'); use -To for the newer one."; return $Out }
+            $Out.Parameters['Snapshot'] = [string]$R.Value
             $I++; continue
         }
         if ($Name -eq 'anonymize' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
@@ -3199,6 +3213,8 @@ Look into the network (output is a file for an AI assistant):
       diag -Find printer -Device sw-lib-2       search descriptions, VLANs, LLDP names and vendors
   context [-ContextPath <path>]   Rewrite AgentContext.md (fleet summary and command guide for the AI).
   snapshots [-Count <N>]          List the newest snapshots (default 10).
+  compare [<snapshot>]            What changed since the previous snapshot (or since <snapshot>):
+                                  devices, links, ports newly down, problems, config and version changes.
 
 Change switches (only when started with -EnableChanges; nothing is sent until you type the code shown):
   change -Device <name|IP> -Purpose "<why>" -Command '<junos line>'    Stage Junos lines.
@@ -3209,7 +3225,7 @@ Share logs safely:
   anonymize [options]             Zip anonymized copies of the logs (it also writes a map file - never upload the map).
   anonymize <log name>            Convert one existing log, e.g. anonymize ScanNetwork_Debug.log
 
-More detail: help diag | help change | help anonymize | help all
+More detail: help diag | help compare | help change | help anonymize | help all
 Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).
 Nothing typed here runs as PowerShell; the session's encryption password is used, so you are not asked again.
 '@
@@ -3225,6 +3241,22 @@ snapshots [-Count <N>] [-SnapshotDir <folder>]
   Lists the newest snapshots in Network_Maps (default 10, newest first). Use a name with diag -Snapshot
   or context -Snapshot to look at an older scan.
   Example:  snapshots -Count 20
+'@
+    $Compare = @'
+compare [<snapshot>] [-To <snapshot>] [-Json] [-SnapshotDir <folder>]
+  (also: changes-since [<snapshot>]; not to be confused with 'changes', the switch-change log)
+  Compares two snapshots and prints the change report: devices added / removed / no longer scanned, scan
+  status changes, LLDP links added / removed / changed state, ports newly down, new problems (uplink down,
+  err-disabled, STP blocking or root change, virtual-chassis member missing, new chassis alarms), Junos
+  version changes and configuration changes. A configuration change is shown as a short hash, line counts
+  and the hierarchies that changed (system, interfaces, ...) - configuration lines are never printed.
+  Default: the newest snapshot against the one before it. <snapshot> (or -Snapshot) is the older one,
+  -To the newer one: a file name in Network_Maps (type 'snapshots') or a path. -Json prints the JSON form.
+  Unattended runs (Start-NetworkMapper.ps1 -Unattended) write the same report as
+  Network_Maps\ChangeReport_<time>.md / .json after each crawl.
+  Examples: compare
+            compare NetworkMap_2026-09-01_020000.json.enc
+            changes-since NetworkMap_2026-09-01_020000.json.enc -To NetworkMap_2026-09-07_020000.json.enc
 '@
     $DiagExamples = @'
 
@@ -3268,13 +3300,14 @@ Examples: anonymize -Since 24h
         '^diag$' { return ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples }
         '^context$' { return $Context }
         '^snapshots?$' { return $Snapshots }
+        '^(compare|changes-since|diff)$' { return $Compare }
         '^(change|changes|plan|discard|apply)$' { return (Get-JunosChangeHelp) + $ChangeExamples }
         '^anonymi[sz]e$' { return $Anonymize }
         '^all$' {
-            return ($Overview, '', ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples, $Context, $Snapshots,
+            return ($Overview, '', ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples, $Context, $Snapshots, $Compare,
                 ((Get-JunosChangeHelp) + $ChangeExamples), $Anonymize) -join "`n"
         }
-        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, change, anonymize, all.`n`n$Overview" }
+        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, compare, change, anonymize, all.`n`n$Overview" }
     }
 }
 
@@ -3307,6 +3340,40 @@ function Test-AgentConsoleOutputPath {
     return $null
 }
 
+# The console's `compare`: resolves the two snapshots (default: newest vs the one before), reads them
+# with the session password, prints the Markdown report (or JSON) and returns the report.
+function Resolve-AgentSnapshotChoice {
+    param([string]$Name, [string]$SnapshotDir, [object[]]$Files)
+    $Candidate = Resolve-AgentUserPath $Name
+    if (Test-Path -LiteralPath $Candidate -PathType Leaf) { return (Get-Item -LiteralPath $Candidate) }
+    foreach ($F in $Files) { if ($F.Name -eq $Name) { return $F } }
+    throw "No snapshot named '$Name' in $SnapshotDir. Type 'snapshots' to list them."
+}
+
+function Invoke-AgentCompareCommand {
+    param([hashtable]$Parameters, [string]$SnapshotDir, [hashtable]$Session = @{})
+    $Files = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)
+    if ($Files.Count -eq 0) { throw "No snapshots in $SnapshotDir yet - run a scan first." }
+    if ($Parameters.ContainsKey('To')) { $NewFile = Resolve-AgentSnapshotChoice -Name $Parameters.To -SnapshotDir $SnapshotDir -Files $Files } else { $NewFile = $Files[0] }
+    if ($Parameters.ContainsKey('Snapshot')) { $OldFile = Resolve-AgentSnapshotChoice -Name $Parameters.Snapshot -SnapshotDir $SnapshotDir -Files $Files }
+    else {
+        $OldFile = $null
+        $Seen = $false
+        foreach ($F in $Files) { if ($Seen) { $OldFile = $F; break }; if ($F.FullName -eq $NewFile.FullName) { $Seen = $true } }
+        if ($null -eq $OldFile) { throw "There is no snapshot older than $($NewFile.Name) to compare with." }
+    }
+    if ($OldFile.FullName -eq $NewFile.FullName) { throw 'Both sides of the comparison are the same snapshot.' }
+    $Pw = [string]$Session.Password
+    $GetPw = { if (-not $Pw) { throw 'No snapshot password is known in this session.' }; $Pw }.GetNewClosure()
+    Write-Host "Comparing $($OldFile.Name) -> $($NewFile.Name) ..." -ForegroundColor DarkGray
+    $Old = Read-AgentSnapshotFile -Path $OldFile.FullName -GetPassword $GetPw
+    $New = Read-AgentSnapshotFile -Path $NewFile.FullName -GetPassword $GetPw
+    $Report = New-MapperChangeReport -Previous $Old -Current $New
+    if ($Parameters.Json) { Write-Host (ConvertTo-MapperChangeReportJson -Report $Report) }
+    else { Write-Host (Format-MapperChangeReportMarkdown -Report $Report) }
+    return $Report
+}
+
 # Runs one typed line. -Session: @{ SnapshotDir; DumpDir; ContextPath; Locations; Password;
 # ConfigPassword; ConfigFile } plus, for the change verbs, @{ ChangesEnabled; ChangeStore;
 # ChangeLogDir; JunosUsername; JunosPassword; AllowedScopes; CrawlBusy }. Never throws: errors are
@@ -3315,7 +3382,7 @@ function Test-AgentConsoleOutputPath {
 # and the caller must now ask for a typed yes (lib\WebServer.ps1 does).
 function Invoke-AgentConsoleCommand {
     param([AllowNull()][AllowEmptyString()][string]$Line, [hashtable]$Session = @{})
-    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null; Anonymize = $null }
+    $Res = @{ Command = $null; Ok = $false; Error = $null; DumpPath = $null; ContextPath = $null; Findings = $null; Snapshots = $null; ApprovalRequest = $null; Change = $null; Anonymize = $null; ChangeReport = $null }
     try {
         $Parsed = ConvertFrom-AgentConsoleLine -Line $Line
         $Res.Command = $Parsed.Command
@@ -3352,6 +3419,10 @@ function Invoke-AgentConsoleCommand {
         switch ($Parsed.Command) {
             'help' {
                 Write-Host (Get-AgentConsoleHelp -Topic ([string]$P['Topic']))
+            }
+            'compare' {
+                $Cmp = Invoke-AgentCompareCommand -Parameters $P -SnapshotDir (Resolve-AgentUserPath $SnapDir) -Session $Session
+                $Res.ChangeReport = $Cmp
             }
             'snapshots' {
                 $Count = if ($P.ContainsKey('Count')) { [int]$P['Count'] } else { 10 }

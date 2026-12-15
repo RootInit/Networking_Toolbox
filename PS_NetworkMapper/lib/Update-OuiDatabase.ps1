@@ -19,7 +19,9 @@ Write-Host "Fetching IEEE OUI registry (standards-oui.ieee.org/oui/oui.txt)..." 
 $TempFile = New-TemporaryFile
 try {
     try {
-        Invoke-WebRequest -Uri "https://standards-oui.ieee.org/oui/oui.txt" -WebSession $Session -Headers $Headers -OutFile $TempFile.FullName
+        # -UseBasicParsing: without it Windows PowerShell 5.1 parses the response with the Internet Explorer
+        # engine and fails where IE was never set up (Server Core, fresh installs); pwsh 7 ignores it.
+        Invoke-WebRequest -Uri "https://standards-oui.ieee.org/oui/oui.txt" -WebSession $Session -Headers $Headers -OutFile $TempFile.FullName -UseBasicParsing
     } catch {
         throw "Failed to fetch the IEEE OUI registry: $_"
     }

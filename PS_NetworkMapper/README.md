@@ -32,9 +32,10 @@ service left running — and puts a queryable snapshot of the fleet in front of 
 Session** button on every device is the point: the dashboard is where you decide *which* box to open,
 and then it gets out of the way.
 
-**It does not** monitor, alert, poll continuously, page anyone, store anything centrally, or replace
+**It does not** monitor, poll continuously, page anyone, store anything centrally, or replace
 your terminal, your config-backup system, or your NMS. A crawl is a point-in-time snapshot you
-deliberately took.
+deliberately took. The one step towards automation is opt-in: a [scheduled crawl](#unattended-and-scheduled-crawls)
+can e-mail or post a change report when something notable changed since the last one.
 
 ---
 
@@ -124,9 +125,11 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
 | `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Overrides the default (the encryption password; under `-NoEncryption`, the one the console asks for). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
+| `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, send alerts, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
+| `-SaveUnattendedSecret` | off | Prompt once and store the secrets `-Unattended` needs, protected with Windows DPAPI for the current account, then exit. Windows only. |
 
 While the server runs, its console also accepts the diagnostics commands below (`diag`, `context`,
-`snapshots`, `help`) and `anonymize` ([Sharing logs safely](#sharing-logs-safely)) — no extra parameter
+`snapshots`, `help`), `compare` ([the change report](#the-change-report)) and `anonymize` ([Sharing logs safely](#sharing-logs-safely)) — no extra parameter
 is needed. The switch-change commands (`change`, `plan`,
 `discard`, `apply`, `changes`) need `-EnableChanges`.
 
@@ -475,6 +478,181 @@ Independently of the export, the session's passwords, the switch login in its `u
 askpass/credential temp-file paths are scrubbed from `Mapper_Debug.log` and the crawl log as they are
 written, and a browser error report is logged without the page URL's query string and fragment.
 
+### Unattended and scheduled crawls
+
+A crawl can also run on a schedule, with nobody at the keyboard: it writes the snapshot, compares it
+with the previous one, writes a change report and, if you set it up, sends an e-mail and/or a Microsoft
+Teams (or generic JSON) message when something notable changed. No prompt, no web server, no browser.
+
+**Setup, once, on the Windows computer that will run it, as the Windows account that will run it:**
+
+```powershell
+# 1. As usual: save your switch login and Allowed Scopes in the viewer's Settings tab.
+.\Start-NetworkMapper.ps1
+
+# 2. Store the secrets the scheduled run needs (prompts once, see "Secrets" below).
+.\Start-NetworkMapper.ps1 -SaveUnattendedSecret
+
+# 3. Try a run by hand; the exit code is in $LASTEXITCODE.
+.\Start-NetworkMapper.ps1 -SwitchIP 192.0.2.1 -Unattended
+
+# 4. Register the scheduled task (daily at 02:30 here; -EveryHours 4 for every four hours).
+.\Register-MapperSchedule.ps1 -SwitchIP 192.0.2.1 -DailyAt 02:30
+.\Register-MapperSchedule.ps1 -SwitchIP 192.0.2.1 -EveryHours 4 -WhatIf   # show, change nothing
+.\Register-MapperSchedule.ps1 -Unregister                                 # remove it
+```
+
+Add `-NoEncryption` to steps 2-4 if you run without encryption (it must match in all three).
+
+**What a run writes:**
+
+| File | What |
+|---|---|
+| `Network_Maps\NetworkMap_<time>.json(.enc)` | The snapshot, exactly as an interactive crawl writes it. |
+| `Network_Maps\ChangeReport_<time>.md` / `.json` | The change report against the previous snapshot (same `<time>` as the snapshot). |
+| `UnattendedLogs\Run_<time>.log` | The run summary: what was read, the crawl summary, the report headline, every alert's result, the exit code. The newest 90 are kept. |
+| `Mapper_Debug.log` | The crawl's debug log as usual, plus the run summary as `UNATTENDED:` lines. |
+
+**Exit codes** (the scheduled task's *Last Run Result*):
+
+| Code | Meaning |
+|---|---|
+| `0` | Crawl complete, every device scanned `Ok`, every alert that was due was sent. |
+| `1` | The crawl had problems (it stopped early, a device was not scanned `Ok`, the snapshot was not written), or an alert could not be sent. The snapshot and report are still written; the run summary says which. |
+| `2` | Configuration or credential error: no `-SwitchIP`, no or unreadable secrets file, wrong stored encryption password, no Allowed Scopes, seed outside them, invalid `Unattended.json`. Nothing was crawled. |
+
+#### The change report
+
+The same report is printed by the server console's `compare` command (`changes-since` is a synonym; the
+existing `changes` command is the switch-change log): `compare` alone compares the newest snapshot with
+the one before it, `compare <snapshot>` the newest with an older one, `-To <snapshot>` picks the newer
+side, `-Json` prints the JSON form.
+
+It lists, between the two snapshots:
+
+- devices **added**, **removed**, and **no longer scanned** (`Ok` before, `Timeout`/`AuthFailed`/... now),
+  plus every other scan-status change;
+- LLDP **links added, removed, and changed state** (`up`, `down`, `err-disabled`, `stp-blocking`,
+  `admin-down`). A link is only called removed when every switch that reported it was scanned `Ok`
+  again, so an unreachable switch does not produce a wall of "link removed";
+- **interfaces newly down** that were up (uplinks - ports with an LLDP neighbor, `ae` bundles and their
+  members - first);
+- **new problems**, each `error`, `warning` or `info`:
+
+  | Problem | Severity |
+  |---|---|
+  | A device scanned `Ok` before is not now | error |
+  | An uplink went down | error |
+  | A port became error-disabled (BPDU / loop-detect / ethernet-switching error) | error |
+  | A virtual-chassis member that was present is missing or not present | error |
+  | A new chassis alarm | error (Major) / warning (other) |
+  | The crawl stopped early | error |
+  | STP now blocks a port that was not blocked | warning |
+  | The STP root of an instance changed (reported once for the whole tree) | warning |
+  | A device in the previous snapshot was not found at all; a new device could not be scanned | warning |
+  | An LLDP link disappeared (and its port is not already reported as down) | warning |
+  | An uplink was disabled by configuration | warning |
+  | An access port went down or was disabled (an endpoint switched off) | info |
+
+- **Junos version changes** per device;
+- **configuration changes** per device: a 12-hex-digit hash of the old and new configuration text
+  (lines starting with `#` ignored), the number of lines added and removed, and the top-level
+  hierarchies that changed (`interfaces +2/-1, snmp +1/-1`). **Configuration lines are never quoted**,
+  so no secret, hash or community string can reach the report, an e-mail or a chat message.
+
+Devices are compared only when they were scanned `Ok` both times; a first run (no previous snapshot)
+is reported as the baseline, with nothing to compare.
+
+#### Alerts
+
+Alerts are off until you create `Unattended.json` next to `Start-NetworkMapper.ps1` (a separate file,
+not `Configuration.json`, because the viewer rewrites the configuration when you save Settings). It
+holds no secrets:
+
+```json
+{
+  "alerts": {
+    "threshold": "problems",
+    "maxMessageChars": 12000,
+    "smtp": {
+      "server": "smtp.example.com", "port": 587, "useTls": true,
+      "from": "network-mapper@example.com", "to": ["noc@example.com"],
+      "username": "network-mapper@example.com",
+      "subjectPrefix": "[NetworkMapper]"
+    },
+    "webhook": { "kind": "teams" }
+  }
+}
+```
+
+- `threshold`: `problems` (default - send when the report has a new `warning` or `error`), `any` (any
+  change at all, including a config or version change or an access port going down), or `never`. A
+  first run sends nothing unless the crawl itself failed.
+- `maxMessageChars` (1000-100000, default 12000) bounds every message: lists are cut to 25 items per
+  section, then the text is truncated, then (generic JSON) the problem list is halved until it fits;
+  the full report is always in the `ChangeReport_*` files.
+- `smtp`: `server`, `from` and `to` are required; `username` only if the server needs a login (the
+  password goes in the secrets file). `useTls` is STARTTLS (`EnableSsl`); implicit TLS on port 465 is
+  not supported. Leave a section out, or set `"enabled": false`, to turn that channel off.
+- `webhook.kind`: `teams` posts an Adaptive Card (`{"type":"message","attachments":[{"contentType":
+  "application/vnd.microsoft.card.adaptive", ...}]}`), which both a Teams **Workflows** "When a Teams
+  webhook request is received" flow and a classic Incoming Webhook accept; `json` posts
+  `{source, kind, severity, title, headline, current, previous, counts, problems, problemsOmitted, text}`
+  to any receiver. The URL itself goes in the secrets file: anyone who has it can post to the channel.
+
+E-mail uses .NET's `System.Net.Mail.SmtpClient`. Microsoft marks it obsolete (it has no modern
+authentication such as OAuth), but it works on Windows PowerShell 5.1 and PowerShell 7 with servers
+that accept a username and password or anonymous relay; for Exchange Online that usually means an SMTP
+relay connector or a dedicated SMTP-AUTH mailbox. The webhook is an HTTPS POST (`Invoke-RestMethod`,
+UTF-8 body); `http://` URLs are refused.
+
+Every outgoing text has the run's secret values (switch, encryption and SMTP passwords, the webhook
+URL) and anything that looks like Junos secret syntax or a crypt hash replaced with `<redacted>`, on
+top of the report never containing configuration lines. A failed send is logged in the run summary and
+the debug log (with the URL scrubbed from the error), never stops the run, and makes the exit code `1`.
+
+#### Secrets
+
+A scheduled run cannot type the encryption password, so `-SaveUnattendedSecret` stores what it needs in
+`UnattendedSecrets.json` next to the configuration:
+
+- the **encryption password** (checked against `Configuration.json.enc` before it is stored; not with
+  `-NoEncryption`);
+- the **switch login** (by default the one saved in the configuration; you can type another);
+- optionally the **SMTP password** and the **webhook URL** (Enter keeps a stored one, `-` removes it).
+
+Each value is protected with **Windows DPAPI in CurrentUser scope** (`ConvertFrom-SecureString` without
+`-Key`). Only the **same Windows account on the same computer** can decrypt it, so the scheduled task
+must run as the account that ran `-SaveUnattendedSecret` - which is what `Register-MapperSchedule.ps1`
+registers. A run as anyone else fails with exit code 2 and a message naming the account that saved the
+file. Changing the encryption password or the switch password means running `-SaveUnattendedSecret`
+again. Under `-NoEncryption` the switch login is still stored with DPAPI rather than read from the
+plaintext `Configuration.json` (the configuration's login is used only if the secrets file has none).
+
+There is **no plaintext fallback**: on Linux or macOS, `ConvertFrom-SecureString` without `-Key` merely
+hex-encodes the text, so `-SaveUnattendedSecret` and `-Unattended` refuse to run there. Plaintext
+passwords or a webhook URL in `Unattended.json` are refused too.
+
+The trade-off, stated plainly: DPAPI protects the file against **other accounts**, a copied disk and a
+backup of the file. It does **not** protect against code running **as that account**: malware or
+another script in that account's session can decrypt the store, exactly as it could capture a password
+you type. Use an account that does nothing else (a dedicated, non-admin service user that you log on
+as once to run `-SaveUnattendedSecret`), keep the folder's permissions tight (the file is written
+readable by the current user only), and remember that this account can now crawl your switches without
+you.
+
+**Run whether user is logged on or not.** `Register-MapperSchedule.ps1` asks for that account's Windows
+password once (`Get-Credential`) and hands it to Task Scheduler, which stores it in the Windows LSA
+secret store (PS_NetworkMapper does not keep it). Task Scheduler's "Do not store password" (S4U) mode is
+not used on purpose: an S4U task cannot use the account's DPAPI keys or network credentials, so it could
+not read the secrets file. With `-OnlyWhenLoggedOn` no password is asked for, and the task runs only
+while the account is logged on. A changed Windows password means registering the task again.
+
+The change reports, the run summaries and alert messages are **plaintext** even when snapshots are
+encrypted: they name devices, IPs, ports and Junos versions (never configuration lines or secrets).
+They are written readable by the current user only, and git-ignored with the rest of the run output;
+treat them, and the mailbox or channel the alerts go to, like internal network documentation.
+
 ---
 
 ## The tour
@@ -531,6 +709,22 @@ re-addressing a switch doesn't lose its location. Devices with no location set a
 work through.
 
 ![Geographic view with LLDP links drawn between pinned devices](docs/screenshots/geographic-map.png)
+
+### Compliance (Analysis → Compliance)
+
+Checks the fleet against your own policy, set in Settings:
+
+- **Firmware targets** – rows of model pattern (`ex2300-*`, `ex4300-48p`; `*` and `?` wildcards, most specific match wins), target Junos release (`23.4R2-S3`) and an optional minimum. Each switch shows On target / Newer / Older (above minimum) / Below minimum / No target set / Version unknown / Different release train. A build left out of the target matches any build. Virtual chassis whose members report different versions are flagged.
+- **Config baseline** – best-practice checks run on each switch's captured configuration: root authentication, no clear-text management (telnet/ftp/http…), no default SNMP community, NTP servers, remote syslog, LLDP, BPDU protection and storm control on access ports (ELS and non-ELS syntax), DHCP snooping/ARP inspection on user VLANs, and (off by default) unused ports disabled. Each check can be switched off, and NTP/syslog/community/service/VLAN lists can be set.
+
+The tab has a sortable firmware table and a switch × check matrix; click a cell to see the configuration lines behind it (secrets are always redacted). Both export to CSV. Findings also appear in Diagnostics as "Firmware" and "Config baseline" items. Settings are stored in Configuration.json as `settings.firmwareTargets` and `settings.configBaseline`.
+
+### Exporting the diagram and the map
+
+Both views have an **Export** button in the bottom-right corner. Files are made in the browser (nothing is uploaded) and named `NetworkMap_<capture time>_<what>.<ext>`.
+
+- **Diagram:** PNG of the current view or the whole diagram (2x, with a title strip); SVG of the whole diagram; an editable draw.io file (open at app.diagrams.net or the draw.io desktop app; Visio users can export VSDX from there); CSV of every link.
+- **Map:** PNG of the current view including the OpenStreetMap tiles (saved without tiles, and saying so, if the tiles can't be copied); GeoJSON of placed devices and links for QGIS, ArcGIS and other GIS tools.
 
 ---
 
@@ -789,6 +983,8 @@ without a config-management system.
   not a claim of resistance to a timing oracle.
 - **ACL hardening is Windows-specific and best-effort.** It warns rather than throws, so treat it as
   defense in depth, not a guarantee.
+- **Unattended secrets are only as safe as the Windows account that owns them.** DPAPI stops other
+  accounts and a copied disk, not code running as that account; see [Secrets](#secrets).
 - **There is no RBAC in the viewer.** Anyone who can open the snapshot and knows the password sees
   everything in it.
 
@@ -821,6 +1017,14 @@ plan — is the entire reason this exists.
 ## Layout
 
 - `Start-NetworkMapper.ps1` — entry point.
+- `Register-MapperSchedule.ps1` — creates, updates or removes the Windows Scheduled Task for
+  [unattended crawls](#unattended-and-scheduled-crawls) (the task definition itself is built by
+  `lib/MapperSchedule.ps1`).
+- `lib/Unattended.ps1`, `lib/ChangeReport.ps1`, `lib/MapperAlerts.ps1` — `-Unattended` /
+  `-SaveUnattendedSecret` (the DPAPI secrets store), the change report (also the console's `compare`),
+  and the SMTP / webhook alerts.
+- `UnattendedSecrets.json`, `Unattended.json`, `UnattendedLogs/` — the DPAPI-protected secrets, the alert
+  settings and the per-run summaries of unattended crawls (all git-ignored).
 - `Anonymize-Log.ps1` — anonymizes any log file for sharing; a single self-contained file, generated
   from `lib/LogAnonymizer.ps1` by `tools/Build-AnonymizeLog.ps1` (never edit it by hand).
 - `lib/AgentExport.ps1` — AI-assistant context/dump export and the server console's `diag`/`context`
@@ -837,7 +1041,8 @@ plan — is the entire reason this exists.
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
   `lib/Network_Visualizer.html` after changing anything here.
-- `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing.
+- `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing, and
+  (after unattended runs) the `ChangeReport_<time>.md` / `.json` beside it.
 - `Configuration.json.enc` — Juniper login, allowed scopes, device locations (building, room, notes,
   map pins) and dashboard thresholds. Editable from the viewer's Settings tab.
 

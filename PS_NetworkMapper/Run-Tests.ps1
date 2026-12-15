@@ -6879,6 +6879,610 @@ try {
     Remove-Item -LiteralPath (Join-Path ([System.IO.Path]::GetTempPath()) 'pnm_outside.log') -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "`n--- 29. Unattended crawls: change report, alerts, DPAPI secrets, schedule helper ---" -ForegroundColor Cyan
+
+. (Join-Path $LibDir 'Unattended.ps1')
+. (Join-Path $LibDir 'MapperSchedule.ps1')
+$UnIsWindows = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+
+# ---- change report over in-memory snapshots
+function New-CrNode {
+    param([string]$Ip, [string]$Name, [string]$Status = 'Ok', [object[]]$Interfaces = @(), [object[]]$Neighbors = @(), [string]$Version = '22.4R3',
+          [string]$Config = 'set system host-name x', [object[]]$Alarms = @(), [object[]]$Members = @(), [object[]]$Stp = @())
+    return @{ DeviceIP = $Ip; Hostname = $Name; ScanStatus = $Status; Interfaces = $Interfaces; Neighbors = $Neighbors; JunosVersion = $Version
+              Configuration = $Config; Alarms = $Alarms; StackMembers = $Members; StpBridge = $Stp }
+}
+function New-CrIf { param([string]$Port, [string]$Link = 'up', [string]$Admin = 'up', [string]$Stp = 'FWD', [string]$Bpdu) return @{ Port = $Port; Link = $Link; Admin = $Admin; STP = $Stp; BpduError = $Bpdu } }
+function New-CrNb { param([string]$Local, [string]$Remote, [string]$NbName, [string]$Ip) return @{ LocalPort = $Local; RemotePort = $Remote; Hostname = $NbName; ManagementIP = $Ip } }
+function New-CrSnap { param([string]$Stamp, [object[]]$Nodes) return @{ Path = "NetworkMap_$Stamp.json"; ScanTimestamp = $Stamp; Topology = $Nodes } }
+
+$CrSecretCfgOld = "set system host-name core-1`nset snmp community CrOldCommunity42 authorization read-only`nset system login user ops authentication encrypted-password `"`$6`$abc`$CrHashOld`"`nset interfaces ge-0/0/1 description uplink"
+$CrSecretCfgNew = "## Last commit: 2026-12-01 by ops`nset system host-name core-1`nset snmp community CrNewCommunity43 authorization read-only`nset system login user ops authentication encrypted-password `"`$6`$abc`$CrHashNew`"`nset interfaces ge-0/0/1 description uplink`nset vlans printers vlan-id 40"
+$CrOld = New-CrSnap '2026-12-01_020000' @(
+    (New-CrNode '10.50.0.1' 'core-1' -Interfaces @((New-CrIf 'xe-0/1/0'), (New-CrIf 'xe-0/1/1'), (New-CrIf 'ge-0/0/5'), (New-CrIf 'ge-0/0/6'), (New-CrIf 'ge-0/0/7')) `
+        -Neighbors @((New-CrNb 'xe-0/1/0' 'xe-0/1/0' 'acc-1' '10.50.0.2'), (New-CrNb 'xe-0/1/1' 'xe-0/1/1' 'acc-2.example.net' '10.50.0.3')) -Version '21.4R3' -Config $CrSecretCfgOld `
+        -Alarms @(@{ Class = 'Minor'; Description = 'Rescue configuration is not set' }) -Members @(@{ FPC = '0'; Status = 'Prsnt' }, @{ FPC = '1'; Status = 'Prsnt' }) -Stp @(@{ Scope = 'instance 0'; RootId = '32768.aa:aa' })),
+    (New-CrNode '10.50.0.2' 'acc-1' -Interfaces @((New-CrIf 'xe-0/1/0')) -Neighbors @((New-CrNb 'xe-0/1/0' 'xe-0/1/0' 'core-1' '10.50.0.1')) -Stp @(@{ Scope = 'instance 0'; RootId = '32768.aa:aa' })),
+    (New-CrNode '10.50.0.3' 'acc-2' -Interfaces @((New-CrIf 'xe-0/1/1')) -Neighbors @((New-CrNb 'xe-0/1/1' 'xe-0/1/1' 'core-1' '10.50.0.1'))),
+    (New-CrNode '10.50.0.9' 'old-sw')
+)
+$CrNew = New-CrSnap '2026-12-02_020000' @(
+    (New-CrNode '10.50.0.1' 'core-1' -Interfaces @((New-CrIf 'xe-0/1/0' -Stp 'BLK'), (New-CrIf 'xe-0/1/1' -Link 'down'), (New-CrIf 'ge-0/0/5' -Link 'down'), (New-CrIf 'ge-0/0/6' -Bpdu 'Detected'), (New-CrIf 'ge-0/0/7'), (New-CrIf 'xe-0/2/0')) `
+        -Neighbors @((New-CrNb 'xe-0/1/0' 'xe-0/1/0' 'acc-1' '10.50.0.2'), (New-CrNb 'xe-0/2/0' 'xe-0/2/0' 'acc-3' '10.50.0.4')) -Version '22.4R3' -Config $CrSecretCfgNew `
+        -Alarms @(@{ Class = 'Minor'; Description = 'Rescue configuration is not set' }, @{ Class = 'Major'; Description = 'FPC 1 PEM 0 Not Powered' }) -Members @(@{ FPC = '0'; Status = 'Prsnt' }, @{ FPC = '1'; Status = 'NotPrsnt' }) -Stp @(@{ Scope = 'instance 0'; RootId = '32768.bb:bb' })),
+    (New-CrNode '10.50.0.2' 'acc-1' -Interfaces @((New-CrIf 'xe-0/1/0')) -Neighbors @((New-CrNb 'xe-0/1/0' 'xe-0/1/0' 'core-1' '10.50.0.1')) -Stp @(@{ Scope = 'instance 0'; RootId = '32768.bb:bb' })),
+    (New-CrNode '10.50.0.3' 'acc-2' -Status 'Timeout'),
+    (New-CrNode '10.50.0.4' 'acc-3' -Interfaces @((New-CrIf 'xe-0/2/0')) -Neighbors @((New-CrNb 'xe-0/2/0' 'xe-0/2/0' 'core-1' '10.50.0.1')))
+)
+$CrReport = New-MapperChangeReport -Previous $CrOld -Current $CrNew
+$CrMd = Format-MapperChangeReportMarkdown -Report $CrReport
+$CrJson = ConvertTo-MapperChangeReportJson -Report $CrReport
+function Get-CrProblem { param([string]$Code) @($CrReport.problems | Where-Object { $_.code -eq $Code }) }
+
+Test-Case "change report: devices added, removed and no longer scanned are listed, with an error for the unreachable one" {
+    @($CrReport.devicesAdded | ForEach-Object { $_.ip }) -join ',' -eq '10.50.0.4' -and @($CrReport.devicesRemoved | ForEach-Object { $_.ip }) -join ',' -eq '10.50.0.9' -and
+        @($CrReport.unreachableNow).Count -eq 1 -and $CrReport.unreachableNow[0].now -eq 'Timeout' -and
+        @(Get-CrProblem 'device-not-scanned').Count -eq 1 -and @(Get-CrProblem 'device-not-scanned')[0].severity -eq 'error' -and
+        @(Get-CrProblem 'device-missing').Count -eq 1 -and @($CrReport.scanStatusChanges).Count -eq 1 -and $CrReport.counts.devicesAdded -eq 1
+}
+Test-Case "change report: a link added, a link changed to STP blocking; the unreachable device's link is not called removed" {
+    $Added = @($CrReport.links.added)
+    $Changed = @($CrReport.links.changed)
+    $Added.Count -eq 1 -and ("$($Added[0].a) $($Added[0].aPort) $($Added[0].b) $($Added[0].bPort)") -eq 'core-1 xe-0/2/0 acc-3 xe-0/2/0' -and
+        $Changed.Count -eq 1 -and $Changed[0].now -eq 'stp-blocking' -and $Changed[0].before -eq 'up' -and
+        @($CrReport.links.removed).Count -eq 0 -and @(Get-CrProblem 'stp-blocking').Count -eq 1
+}
+Test-Case "change report: a removed link is reported when both ends were scanned Ok again (and its port is named)" {
+    $O = New-CrSnap '2026-12-01_000000' @((New-CrNode '10.51.0.1' 'a' -Interfaces @((New-CrIf 'ge-0/0/1')) -Neighbors @((New-CrNb 'ge-0/0/1' 'ge-0/0/2' 'b' '10.51.0.2'))), (New-CrNode '10.51.0.2' 'b' -Interfaces @((New-CrIf 'ge-0/0/2')) -Neighbors @((New-CrNb 'ge-0/0/2' 'ge-0/0/1' 'a' '10.51.0.1'))))
+    $N = New-CrSnap '2026-12-02_000000' @((New-CrNode '10.51.0.1' 'a' -Interfaces @((New-CrIf 'ge-0/0/1'))), (New-CrNode '10.51.0.2' 'b' -Interfaces @((New-CrIf 'ge-0/0/2'))))
+    $R = New-MapperChangeReport -Previous $O -Current $N
+    @($R.links.removed).Count -eq 1 -and @($R.problems | Where-Object { $_.code -eq 'link-removed' }).Count -eq 1 -and $R.counts.linksRemoved -eq 1
+}
+Test-Case "change report: an uplink newly down is an error, an access port newly down only info, an err-disabled port an error" {
+    $Down = @($CrReport.interfacesDown)
+    $Up = @(Get-CrProblem 'uplink-down'); $Access = @(Get-CrProblem 'port-down'); $Err = @(Get-CrProblem 'err-disabled')
+    $Down.Count -eq 2 -and $Down[0].port -eq 'xe-0/1/1' -and $Down[0].uplink -eq $true -and $Down[1].port -eq 'ge-0/0/5' -and $Down[1].uplink -eq $false -and
+        $Up.Count -eq 1 -and $Up[0].severity -eq 'error' -and $Access.Count -eq 1 -and $Access[0].severity -eq 'info' -and
+        $Err.Count -eq 1 -and $Err[0].port -eq 'ge-0/0/6' -and $Err[0].severity -eq 'error'
+}
+Test-Case "change report: a config change is a hash, line counts and section names - no configuration line or secret in the Markdown or JSON" {
+    $C = @($CrReport.configChanges)
+    $Sections = @($C[0].sections | ForEach-Object { "$($_.section)+$($_.added)-$($_.removed)" }) -join ','
+    $C.Count -eq 1 -and $C[0].before -match '^[0-9a-f]{12}$' -and $C[0].after -match '^[0-9a-f]{12}$' -and $C[0].before -ne $C[0].after -and
+        $C[0].linesAdded -eq 3 -and $C[0].linesRemoved -eq 2 -and $Sections -eq 'snmp+1-1,system+1-1,vlans+1-0' -and
+        $CrMd -match 'snmp \+1/-1' -and
+        $CrMd -notmatch 'CrOldCommunity42|CrNewCommunity43|CrHashOld|CrHashNew|authorization read-only|vlan-id 40|Last commit' -and
+        $CrJson -notmatch 'CrOldCommunity42|CrNewCommunity43|CrHashOld|CrHashNew|authorization read-only|vlan-id 40|Last commit'
+}
+Test-Case "change report: a comment-only difference (## Last commit) is not a config change" {
+    $A = New-CrSnap '1' @((New-CrNode '10.52.0.1' 'x' -Config "## Last commit: 2026-01-01`nset system host-name x"))
+    $B = New-CrSnap '2' @((New-CrNode '10.52.0.1' 'x' -Config "## Last commit: 2026-02-02`nset system host-name x"))
+    @((New-MapperChangeReport -Previous $A -Current $B).configChanges).Count -eq 0
+}
+Test-Case "change report: a Junos version change is listed (and is a change, not a problem)" {
+    @($CrReport.versionChanges).Count -eq 1 -and $CrReport.versionChanges[0].before -eq '21.4R3' -and $CrReport.versionChanges[0].now -eq '22.4R3' -and
+        @($CrReport.problems | Where-Object { $_.message -match '21\.4R3' }).Count -eq 0 -and $CrMd -match '21\.4R3 -> 22\.4R3'
+}
+Test-Case "change report: only NEW alarms are reported (Major = error), a standing alarm is not repeated" {
+    $A = @(Get-CrProblem 'alarm-new')
+    $A.Count -eq 1 -and $A[0].severity -eq 'error' -and $A[0].message -match 'PEM 0 Not Powered' -and $CrMd -notmatch 'Rescue configuration'
+}
+Test-Case "change report: a virtual-chassis member gone, and one STP root change reported once for the whole tree" {
+    $Vc = @(Get-CrProblem 'vc-member-missing'); $Root = @(Get-CrProblem 'stp-root-change')
+    $Vc.Count -eq 1 -and $Vc[0].message -match 'FPC 1' -and $Root.Count -eq 1 -and $Root[0].message -match '32768\.aa:aa to 32768\.bb:bb' -and $Root[0].message -match '2 device'
+}
+Test-Case "change report: problems are sorted worst first and the headline counts them" {
+    $Ranks = @($CrReport.problems | ForEach-Object { Get-MapperCrSeverityRank $_.severity })
+    $Sorted = $true
+    for ($i = 1; $i -lt $Ranks.Count; $i++) { if ($Ranks[$i] -gt $Ranks[$i - 1]) { $Sorted = $false } }
+    $Sorted -and $CrReport.highestSeverity -eq 'error' -and $CrReport.hasProblems -and $CrReport.notable -and $CrReport.headline -match 'problem\(s\)'
+}
+Test-Case "change report: the same snapshot twice is an empty diff - nothing notable, 'No changes' headline" {
+    $R = New-MapperChangeReport -Previous $CrOld -Current $CrOld
+    -not $R.notable -and -not $R.hasProblems -and $R.changeCount -eq 0 -and @($R.problems).Count -eq 0 -and $R.headline -match '^No changes' -and
+        (Format-MapperChangeReportMarkdown -Report $R) -match 'No changes since the previous scan'
+}
+Test-Case "change report: a first run (no previous snapshot) is the baseline - no diff, no problems, says so" {
+    $R = New-MapperChangeReport -Previous $null -Current $CrNew
+    $R.firstRun -and $null -eq $R.previous -and @($R.problems).Count -eq 0 -and -not $R.notable -and $R.headline -match 'baseline' -and
+        -not (Test-MapperAlertWanted -Report $R -Threshold 'any')
+}
+Test-Case "change report: an unreadable previous snapshot is named; a crawl that stopped early is an error" {
+    $R = New-MapperChangeReport -Previous $null -Current $CrNew -PreviousError 'NetworkMap_x.json.enc: wrong password' -CrawlInfo @{ Aborted = $true; AbortReason = 'disk full' }
+    $R.firstRun -and $R.previousError -match 'wrong password' -and $R.headline -match 'could not be read' -and @($R.problems | Where-Object { $_.code -eq 'crawl-aborted' -and $_.message -match 'disk full' }).Count -eq 1 -and $R.hasProblems
+}
+Test-Case "change report: works on snapshots parsed from JSON (the runtime's own reader), same result as in memory" {
+    $OldText = ConvertTo-AgentJson -InputObject @{ Topology = $CrOld.Topology; ScanTimestamp = 'a' }
+    $NewText = ConvertTo-AgentJson -InputObject @{ Topology = $CrNew.Topology; ScanTimestamp = 'b' }
+    $O = ConvertFrom-AgentJsonText -Text $OldText; $N = ConvertFrom-AgentJsonText -Text $NewText
+    $R = New-MapperChangeReport -Previous @{ Topology = @(ConvertTo-AgentList $O.Topology); Path = 'o' } -Current @{ Topology = @(ConvertTo-AgentList $N.Topology); Path = 'n' }
+    $R.counts.problemsError -eq $CrReport.counts.problemsError -and $R.counts.interfacesDown -eq 2 -and $R.counts.configChanged -eq 1 -and $R.counts.linksAdded -eq 1
+}
+$CrDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_cr_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $CrDir -Force | Out-Null
+try {
+    Test-Case "change report: written as ChangeReport_<stamp>.md / .json next to the snapshot; the JSON parses back" {
+        $F = Write-MapperChangeReportFiles -Report $CrReport -Directory $CrDir -Stamp (Get-MapperSnapshotStamp -Path 'X\NetworkMap_2026-12-02_020000.json.enc')
+        $Back = [System.IO.File]::ReadAllText($F.Json) | ConvertFrom-Json
+        (Split-Path -Leaf $F.Markdown) -eq 'ChangeReport_2026-12-02_020000.md' -and (Test-Path -LiteralPath $F.Json) -and
+            $Back.format -eq 'PSNetworkMapper-ChangeReport' -and $Back.counts.devicesAdded -eq 1 -and @($Back.problems).Count -eq @($CrReport.problems).Count
+    }
+    # ---- console: compare / changes-since
+    $CmpOld = ConvertTo-AgentJson -InputObject @{ Topology = $CrOld.Topology; ScanTimestamp = '2026-12-01T02:00:00' }
+    $CmpNew = ConvertTo-AgentJson -InputObject @{ Topology = $CrNew.Topology; ScanTimestamp = '2026-12-02T02:00:00' }
+    [System.IO.File]::WriteAllText((Join-Path $CrDir 'NetworkMap_2026-12-01_020000.json'), $CmpOld)
+    [System.IO.File]::WriteAllText((Join-Path $CrDir 'NetworkMap_2026-12-02_020000.json'), $CmpNew)
+    Test-Case "console: 'compare' parses a bare snapshot name, 'changes-since' is the same command, 'changes' stays the switch-change log" {
+        $A = ConvertFrom-AgentConsoleLine -Line 'compare NetworkMap_2026-12-01_020000.json'
+        $B = ConvertFrom-AgentConsoleLine -Line 'changes-since NetworkMap_2026-12-01_020000.json -To NetworkMap_2026-12-02_020000.json'
+        $C = ConvertFrom-AgentConsoleLine -Line 'changes -Count 5'
+        $D = ConvertFrom-AgentConsoleLine -Line 'compare a.json b.json'
+        -not $A.Error -and $A.Command -eq 'compare' -and $A.Parameters.Snapshot -eq 'NetworkMap_2026-12-01_020000.json' -and
+            -not $B.Error -and $B.Command -eq 'compare' -and $B.Parameters.To -eq 'NetworkMap_2026-12-02_020000.json' -and
+            -not $C.Error -and $C.Command -eq 'changes' -and $D.Error -match 'one snapshot'
+    }
+    Test-Case "console: 'help' lists compare, 'help compare' / 'help changes-since' explain it" {
+        (Get-AgentConsoleHelp) -match 'compare \[<snapshot>\]' -and (Get-AgentConsoleHelp -Topic 'compare') -match 'never printed' -and
+            (Get-AgentConsoleHelp -Topic 'changes-since') -match 'changes-since' -and (Get-AgentConsoleHelp -Topic 'all') -match 'compare \[<snapshot>\] \[-To'
+    }
+    Test-Case "console: 'compare' with no argument compares the newest snapshot with the one before it" {
+        $R = Invoke-AgentConsoleCommand -Line 'compare' -Session @{ SnapshotDir = $CrDir } 6>$null
+        $R.Ok -and $null -ne $R.ChangeReport -and $R.ChangeReport.previous.file -eq 'NetworkMap_2026-12-01_020000.json' -and
+            $R.ChangeReport.current.file -eq 'NetworkMap_2026-12-02_020000.json' -and $R.ChangeReport.counts.devicesAdded -eq 1
+    }
+    Test-Case "console: 'changes-since <older> -Json' runs; an unknown snapshot name is a clear error" {
+        $R = Invoke-AgentConsoleCommand -Line 'changes-since NetworkMap_2026-12-01_020000.json -Json' -Session @{ SnapshotDir = $CrDir } 6>$null
+        $Bad = Invoke-AgentConsoleCommand -Line 'compare NetworkMap_1999-01-01_000000.json' -Session @{ SnapshotDir = $CrDir } 6>$null
+        $R.Ok -and $R.ChangeReport.counts.versionChanged -eq 1 -and -not $Bad.Ok -and $Bad.Error -match "No snapshot named"
+    }
+} finally {
+    Remove-Item -LiteralPath $CrDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---- alerts
+$AlSecrets = @('CrNewCommunity43', 'https://hooks.example.invalid/workflows/sig=AlTokenValue99', 'AlSmtpPass#7')
+$AlLeaky = New-MapperChangeReport -Previous $CrOld -Current (New-CrSnap '2026-12-03_000000' @(
+    (New-CrNode '10.50.0.1' 'core-1' -Alarms @(@{ Class = 'Major'; Description = 'snmp community CrNewCommunity43 rejected; secret "AlQuoted1" in log' })),
+    $CrNew.Topology[1], $CrNew.Topology[2], $CrNew.Topology[3]))
+Test-Case "alerts: the Teams payload is an Adaptive Card in a message envelope" {
+    $T = New-MapperTeamsPayload -Report $CrReport -MaxChars 12000
+    $Back = (ConvertTo-MapperAlertJson -Payload $T -MaxChars 14000) | ConvertFrom-Json
+    $Back.type -eq 'message' -and @($Back.attachments).Count -eq 1 -and $Back.attachments[0].contentType -eq 'application/vnd.microsoft.card.adaptive' -and
+        $Back.attachments[0].content.type -eq 'AdaptiveCard' -and $Back.attachments[0].content.'$schema' -match 'adaptivecards' -and
+        @($Back.attachments[0].content.body).Count -eq 2 -and $Back.attachments[0].content.body[0].text -match '^Network change report: ERROR' -and
+        $Back.attachments[0].content.body[1].text -match 'uplink' -and $Back.attachments[0].content.body[0].color -eq 'Attention'
+}
+Test-Case "alerts: the generic JSON payload carries headline, counts, problems and text" {
+    $Back = (ConvertTo-MapperAlertJson -Payload (New-MapperWebhookJsonPayload -Report $CrReport) -MaxChars 14000) | ConvertFrom-Json
+    $Back.source -eq 'PS_NetworkMapper' -and $Back.severity -eq 'error' -and $Back.counts.devicesAdded -eq 1 -and @($Back.problems).Count -eq @($CrReport.problems).Count -and $Back.text -match 'Network change report'
+}
+Test-Case "alerts: known secret values and Junos secret syntax are scrubbed from every outgoing text" {
+    $T = ConvertTo-MapperAlertJson -Payload (Protect-MapperAlertPayload -Value (New-MapperTeamsPayload -Report $AlLeaky -Secrets $AlSecrets) -Secrets $AlSecrets)
+    $J = ConvertTo-MapperAlertJson -Payload (New-MapperWebhookJsonPayload -Report $AlLeaky -Secrets $AlSecrets)
+    $B = New-MapperAlertBody -Report $AlLeaky -Secrets $AlSecrets
+    $All = "$T`n$J`n$B"
+    $All -notmatch 'CrNewCommunity43' -and $All -notmatch 'AlQuoted1' -and $All -match '<redacted>' -and $All -match 'rejected' -and
+        (Protect-MapperAlertText -Text 'x set system root-authentication encrypted-password "$6$salt$hashhash" y' -Secrets @()) -notmatch 'hashhash'
+}
+$AlBig = New-MapperChangeReport -Previous $CrOld -Current (New-CrSnap 'big' @(
+    (New-CrNode '10.50.0.1' 'core-1' -Interfaces @((New-CrIf 'xe-0/1/0'), (New-CrIf 'xe-0/1/1')) -Alarms @(1..600 | ForEach-Object { @{ Class = 'Major'; Description = "Synthetic alarm number $_ with a long description to fill the message" } })),
+    $CrNew.Topology[1], $CrNew.Topology[2]))
+Test-Case "alerts: a huge report is bounded - Teams and generic JSON stay under the limit and still parse" {
+    $T = ConvertTo-MapperAlertJson -Payload (New-MapperTeamsPayload -Report $AlBig -MaxChars 1500) -MaxChars 3000
+    $J = ConvertTo-MapperAlertJson -Payload (New-MapperWebhookJsonPayload -Report $AlBig -MaxChars 5000) -MaxChars 3000
+    $TB = $T | ConvertFrom-Json; $JB = $J | ConvertFrom-Json
+    $T.Length -le 3000 -and $J.Length -le 3000 -and $JB.text.Length -lt 5000 -and $TB.attachments[0].content.body[1].text -match 'truncated' -and
+        $JB.problemsOmitted -gt 0 -and (New-MapperAlertBody -Report $AlBig -MaxChars 3000).Length -le 3000
+}
+$AlInfoOnly = New-MapperChangeReport -Previous (New-CrSnap '1' @((New-CrNode '10.53.0.1' 'x' -Config 'set system host-name x'))) -Current (New-CrSnap '2' @((New-CrNode '10.53.0.1' 'x' -Config 'set system host-name y')))
+Test-Case "alerts: threshold - 'problems' ignores a config-only change, 'any' sends it, 'never' sends nothing" {
+    $AlInfoOnly.notable -and -not $AlInfoOnly.hasProblems -and
+        -not (Test-MapperAlertWanted -Report $AlInfoOnly -Threshold 'problems') -and (Test-MapperAlertWanted -Report $AlInfoOnly -Threshold 'any') -and
+        -not (Test-MapperAlertWanted -Report $AlInfoOnly -Threshold 'never') -and (Test-MapperAlertWanted -Report $CrReport -Threshold 'problems') -and
+        -not (Test-MapperAlertWanted -Report $CrReport -Threshold 'never')
+}
+$AlSettingsText = '{"alerts":{"threshold":"problems","maxMessageChars":8000,"smtp":{"server":"smtp.example.invalid","port":587,"useTls":true,"from":"mapper@example.invalid","to":["noc@example.invalid"],"username":"mapper"},"webhook":{"kind":"teams"}}}'
+$AlSettings = (Get-MapperAlertSettings -Text $AlSettingsText).Settings
+Test-Case "alerts: Unattended.json is read (defaults filled in); plaintext passwords / webhook URLs and bad values are refused" {
+    $Bad1 = Get-MapperAlertSettings -Text '{"alerts":{"smtp":{"server":"s","from":"a@b","to":["c@d"],"password":"x"}}}'
+    $Bad2 = Get-MapperAlertSettings -Text '{"alerts":{"webhook":{"url":"https://x"}}}'
+    $Bad3 = Get-MapperAlertSettings -Text '{"alerts":{"threshold":"sometimes","smtp":{"port":99999}}}'
+    $Bad4 = Get-MapperAlertSettings -Text '{"alerts":{"smtp":{"server":"s"}}}'
+    $None = Get-MapperAlertSettings -Path (Join-Path ([System.IO.Path]::GetTempPath()) 'pnm-no-such-Unattended.json')
+    $AlSettings.Threshold -eq 'problems' -and $AlSettings.Smtp.Enabled -and $AlSettings.Smtp.Port -eq 587 -and $AlSettings.Webhook.Enabled -and $AlSettings.MaxMessageChars -eq 8000 -and
+        ($Bad1.Errors -join ' ') -match 'password must not be' -and ($Bad2.Errors -join ' ') -match 'webhook URL is a secret' -and
+        ($Bad3.Errors -join ' ') -match 'threshold' -and ($Bad3.Errors -join ' ') -match 'port' -and ($Bad4.Errors -join ' ') -match 'from is required' -and
+        @($None.Errors).Count -eq 0 -and -not $None.Settings.Smtp.Enabled -and -not $None.Settings.Webhook.Enabled
+}
+Test-Case "alerts: senders are injectable; both channels get the scrubbed, bounded message; nothing is sent below the threshold" {
+    $Log = [System.Collections.Generic.List[object]]::new()
+    $Smtp = { param($S, $Subject, $Body, $Password) $Log.Add(@{ K = 'smtp'; Subject = $Subject; Body = $Body; Password = $Password; To = @($S.To) -join ',' }) }.GetNewClosure()
+    $Hook = { param($Url, $Json) $Log.Add(@{ K = 'hook'; Url = $Url; Json = $Json }) }.GetNewClosure()
+    $Sec = @{ SmtpPassword = 'AlSmtpPass#7'; WebhookUrl = $AlSecrets[1] }
+    $R = Send-MapperAlerts -Report $AlLeaky -Settings $AlSettings -Secrets $Sec -KnownSecrets @('CrNewCommunity43') -SmtpSender $Smtp -WebhookSender $Hook
+    $Skip = Send-MapperAlerts -Report $AlInfoOnly -Settings $AlSettings -Secrets $Sec -SmtpSender $Smtp -WebhookSender $Hook
+    $M = @($Log | Where-Object { $_.K -eq 'smtp' }); $H = @($Log | Where-Object { $_.K -eq 'hook' })
+    @($R).Count -eq 2 -and @($R | Where-Object { $_.Sent }).Count -eq 2 -and $M.Count -eq 1 -and $H.Count -eq 1 -and
+        $M[0].Password -eq 'AlSmtpPass#7' -and $M[0].To -eq 'noc@example.invalid' -and $M[0].Subject -match '^\[NetworkMapper\] Network change report: ERROR' -and
+        $M[0].Body -notmatch 'CrNewCommunity43' -and $M[0].Body.Length -le 8000 -and $H[0].Url -eq $AlSecrets[1] -and
+        $H[0].Json -notmatch 'AlTokenValue99|CrNewCommunity43|AlSmtpPass' -and ($H[0].Json | ConvertFrom-Json).type -eq 'message' -and
+        @($Skip | Where-Object { $_.Skipped }).Count -eq 2 -and $Log.Count -eq 2
+}
+Test-Case "alerts: a failing sender is reported (URL scrubbed from the error), never thrown; a missing URL or password is an error, not a send" {
+    $Throw = { param($Url, $Json) throw "POST to $Url failed: 404" }
+    $R = Send-MapperAlerts -Report $CrReport -Settings $AlSettings -Secrets @{ SmtpPassword = 'AlSmtpPass#7'; WebhookUrl = $AlSecrets[1] } -SmtpSender { param($a, $b, $c, $d) } -WebhookSender $Throw
+    $NoUrl = Send-MapperAlerts -Report $CrReport -Settings $AlSettings -Secrets @{} -SmtpSender { param($a, $b, $c, $d) throw 'must not be called' } -WebhookSender { param($a, $b) throw 'must not be called' }
+    $Http = Send-MapperAlerts -Report $CrReport -Settings $AlSettings -Secrets @{ SmtpPassword = 'p4ss'; WebhookUrl = 'http://plain.example.invalid/x' } -SmtpSender { param($a, $b, $c, $d) } -WebhookSender { param($a, $b) throw 'must not be called' }
+    $Hook = @($R | Where-Object { $_.Channel -eq 'webhook-teams' })[0]
+    -not $Hook.Sent -and $Hook.Error -match '404' -and $Hook.Error -notmatch 'AlTokenValue99' -and
+        @($NoUrl | Where-Object { $_.Error -match 'no SMTP password is stored' }).Count -eq 1 -and @($NoUrl | Where-Object { $_.Error -match 'no webhook URL is stored' }).Count -eq 1 -and
+        @($Http | Where-Object { $_.Error -match 'https://' }).Count -eq 1
+}
+Test-Case "alerts: SmtpClient and Invoke-RestMethod (UTF-8 bytes, -UseBasicParsing) are the default senders" {
+    $Src = Get-Content -LiteralPath (Join-Path $LibDir 'MapperAlerts.ps1') -Raw
+    $Src -match 'System\.Net\.Mail\.SmtpClient' -and $Src -match 'Invoke-RestMethod -Method Post[^\r\n]*-Body \$Bytes[^\r\n]*-UseBasicParsing' -and $Src -match 'obsolete'
+}
+
+# ---- the DPAPI secrets store
+$UnCodec = @{
+    Name = 'TEST-REVERSED-BASE64'
+    Protect = { param($Plain) $C = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Plain)).ToCharArray(); [array]::Reverse($C); -join $C }
+    Unprotect = { param($Blob) $C = ([string]$Blob).ToCharArray(); [array]::Reverse($C); [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(-join $C)) }
+}
+$UnRoot = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_unattended_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $UnRoot -Force | Out-Null
+try {
+    if ($UnIsWindows) {
+        Test-Case "DPAPI store: real round-trip (CurrentUser) - the file holds no plaintext and reads back exactly" {
+            $P = Join-Path $UnRoot 'dpapi-UnattendedSecrets.json'
+            Save-MapperUnattendedSecret -Path $P -Values @{ EncryptionPassword = 'Dp-Enc-Pass-1!'; JunosUsername = 'dpuser'; JunosPassword = 'Dp-Switch-2"x'; WebhookUrl = 'https://hooks.example.invalid/dp?sig=Dp3' }
+            $Raw = [System.IO.File]::ReadAllText($P)
+            $Back = Read-MapperUnattendedSecret -Path $P
+            $Doc = $Raw | ConvertFrom-Json
+            $Doc.protection -eq 'DPAPI-CurrentUser' -and $Raw -notmatch 'Dp-Enc-Pass-1|Dp-Switch-2|dpuser|sig=Dp3' -and
+                $Back.Values.EncryptionPassword -eq 'Dp-Enc-Pass-1!' -and $Back.Values.JunosPassword -eq 'Dp-Switch-2"x' -and $Back.Values.JunosUsername -eq 'dpuser' -and
+                $Back.Values.WebhookUrl -eq 'https://hooks.example.invalid/dp?sig=Dp3' -and -not $Back.Values.ContainsKey('SmtpPassword') -and $Back.Account -ne ''
+        }
+        Test-Case "DPAPI store: a damaged entry fails with a message naming the account that saved it" -ExpectThrowMatch 'saved by' {
+            $P = Join-Path $UnRoot 'dpapi-UnattendedSecrets.json'
+            $Doc = [System.IO.File]::ReadAllText($P) | ConvertFrom-Json
+            $Doc.entries.JunosPassword = '01000000d08c9ddf0115d1118c7a00c04fc297eb0100000000'
+            [System.IO.File]::WriteAllText($P, ($Doc | ConvertTo-Json -Depth 5))
+            $null = Read-MapperUnattendedSecret -Path $P
+            $false
+        }
+    } else {
+        Test-Case "DPAPI store: real round-trip - Windows only (DPAPI does not exist here; runs in Windows CI)" { $true }
+        Test-Case "DPAPI store: off Windows saving is refused with a clear message, and no file is written" {
+            $P = Join-Path $UnRoot 'refused.json'
+            $Msg = ''
+            try { Save-MapperUnattendedSecret -Path $P -Values @{ JunosPassword = 'x1234' } } catch { $Msg = $_.Exception.Message }
+            $Msg -match 'need Windows DPAPI' -and $Msg -match 'plaintext' -and -not (Test-Path -LiteralPath $P)
+        }
+    }
+    Test-Case "secrets store: format, unknown keys ignored, empty values left out (with a stand-in codec, any platform)" {
+        $P = Join-Path $UnRoot 'codec.json'
+        Save-MapperUnattendedSecret -Path $P -Values @{ JunosUsername = 'u1'; JunosPassword = 'Pw-123456'; SmtpPassword = ''; Evil = 'x' } -Codec $UnCodec
+        $Doc = [System.IO.File]::ReadAllText($P) | ConvertFrom-Json
+        $Back = (Read-MapperUnattendedSecret -Path $P -Codec $UnCodec).Values
+        $Doc.format -eq 'PSNetworkMapper-UnattendedSecrets' -and $Doc.protection -eq 'TEST-REVERSED-BASE64' -and $null -eq $Doc.entries.Evil -and $null -eq $Doc.entries.SmtpPassword -and
+            $Back.JunosPassword -eq 'Pw-123456' -and $Back.Count -eq 2 -and [System.IO.File]::ReadAllText($P) -notmatch 'Pw-123456'
+    }
+    Test-Case "secrets store: a file written with another protection is refused rather than misread" -ExpectThrowMatch 'protected with' {
+        $null = Read-MapperUnattendedSecret -Path (Join-Path $UnRoot 'codec.json') -Codec @{ Name = 'OTHER'; Protect = {}; Unprotect = {} }
+        $false
+    }
+
+    # ---- the interactive save, with scripted answers
+    $UnEncDir = Join-Path $UnRoot 'enc'
+    New-Item -ItemType Directory -Path (Join-Path $UnEncDir 'Network_Maps') -Force | Out-Null
+    $UnEncPassword = 'Un-Enc-Pass-123'
+    $UnSalt = [byte[]](1..16)
+    $UnKm = Get-TopologyKeyMaterial -Password $UnEncPassword -Salt $UnSalt -Iterations (Get-TopologyPbkdf2Iterations)
+    $UnCfgJson = '{"credentials":{"username":"cfguser","password":"Cfg-Switch-Pass-9"},"settings":{"allowedScopes":["10.8.0."]},"devices":[]}'
+    $UnEnv = Protect-TopologyPayload -PlainJson $UnCfgJson -EncKey $UnKm.EncKey -MacKey $UnKm.MacKey -Salt $UnSalt -Iterations (Get-TopologyPbkdf2Iterations) -Format 'PSNetworkMapper-EncryptedConfig'
+    [System.IO.File]::WriteAllText((Join-Path $UnEncDir 'Configuration.json.enc'), ($UnEnv | ConvertTo-Json -Depth 10))
+    Test-Case "-SaveUnattendedSecret: checks the encryption password against Configuration.json.enc, keeps the config's switch login, stores alert secrets" {
+        $Answers = [System.Collections.Generic.Queue[string]]::new()
+        foreach ($A in @('wrong-password', $UnEncPassword, '', 'https://hooks.example.invalid/x?sig=Save1')) { $Answers.Enqueue($A) }
+        $Lines = [System.Collections.Generic.Queue[string]]::new(); $Lines.Enqueue('y')
+        $Res = Set-MapperUnattendedSecret -ConfigPath (Join-Path $UnEncDir 'Configuration.json.enc') -SecretPath (Join-Path $UnEncDir 'UnattendedSecrets.json') -Codec $UnCodec `
+            -ReadSecret { param($Prompt) $Answers.Dequeue() }.GetNewClosure() -ReadLine { param($Prompt) $Lines.Dequeue() }.GetNewClosure() 6>$null
+        $V = (Read-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Codec $UnCodec).Values
+        $V.EncryptionPassword -eq $UnEncPassword -and $V.JunosUsername -eq 'cfguser' -and $V.JunosPassword -eq 'Cfg-Switch-Pass-9' -and
+            $V.WebhookUrl -eq 'https://hooks.example.invalid/x?sig=Save1' -and -not $V.ContainsKey('SmtpPassword') -and @($Res.Keys).Count -eq 4
+    }
+    Test-Case "-SaveUnattendedSecret: three wrong passwords save nothing" -ExpectThrowMatch 'nothing was saved' {
+        $null = Set-MapperUnattendedSecret -ConfigPath (Join-Path $UnEncDir 'Configuration.json.enc') -SecretPath (Join-Path $UnRoot 'never.json') -Codec $UnCodec `
+            -ReadSecret { param($Prompt) 'bad-bad-bad' } -ReadLine { param($Prompt) 'y' } 6>$null
+        $false
+    }
+
+    # ---- unattended runs, in process, against a fake worker
+    $UnFlag = Join-Path $UnRoot 'worker-mode.txt'
+    $UnPlainDir = Join-Path $UnRoot 'plain'
+    New-Item -ItemType Directory -Path (Join-Path $UnPlainDir 'Network_Maps') -Force | Out-Null
+    $UnWorker = Join-Path $UnRoot 'FakeWorker.ps1'
+    Set-Content -LiteralPath $UnWorker -Encoding utf8 -Value (@'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
+$Flag = 'FLAGPATH'
+$Mode = 'base'
+if (Test-Path -LiteralPath $Flag) { $Mode = ([System.IO.File]::ReadAllText($Flag)).Trim() }
+$Last = $TargetIP.Split('.')[3]
+$Node = @{
+    DeviceIP = $TargetIP; Hostname = "un-$Last"; JunosVersion = "22.4R3"; Gateway = "x";
+    StackMembers = @(); Neighbors = @(); Clients = @(); ArpEntries = @();
+    Interfaces = @(@{ Port = 'xe-0/1/0'; Admin = 'up'; Link = 'up'; STP = 'FWD' }, @{ Port = 'ge-0/0/5'; Admin = 'up'; Link = 'up'; STP = 'FWD' });
+    Uptime = "x"; LastConfigured = "x"; LastConfiguredBy = "x"; Alarms = @();
+    MasterCpuUtilization = "x"; MasterMemoryUtilization = "x"; MedNeighbors = @();
+    Configuration = "set system host-name un-$Last`nset snmp community UnSecretCommunity99"; ScanStatus = "Ok"; ScanError = $null
+}
+if ($Username -ne 'unuser' -or $Password -ne 'Un-Switch-Pass#1') { $Node.ScanStatus = 'AuthFailed'; $Node.Hostname = 'Unknown' }
+if ($TargetIP -eq '10.8.0.1') { $Node.Neighbors = @(@{ LocalPort = 'xe-0/1/0'; RemotePort = 'xe-0/1/0'; Hostname = 'un-2'; ManagementIP = '10.8.0.2' }) }
+if ($TargetIP -eq '10.8.0.2') { $Node.Neighbors = @(@{ LocalPort = 'xe-0/1/0'; RemotePort = 'xe-0/1/0'; Hostname = 'un-1'; ManagementIP = '10.8.0.1' }) }
+if ($Mode -eq 'config' -and $TargetIP -eq '10.8.0.1') { $Node.Configuration = $Node.Configuration + "`nset vlans v40 vlan-id 40" }
+if ($Mode -eq 'down' -and $TargetIP -eq '10.8.0.2') { $Node.ScanStatus = 'Timeout'; $Node.Hostname = 'Unknown'; $Node.Neighbors = @(); $Node.Interfaces = @() }
+return @{ Node = $Node; Logs = @() }
+'@).Replace('FLAGPATH', $UnFlag.Replace("'", "''"))
+    [System.IO.File]::WriteAllText((Join-Path $UnPlainDir 'Configuration.json'), '{"credentials":{"username":"cfguser","password":"Cfg-Plain-Pass-5"},"settings":{"allowedScopes":["10.8.0."]},"devices":[]}')
+    [System.IO.File]::WriteAllText((Join-Path $UnPlainDir 'Unattended.json'), $AlSettingsText)
+    $UnStoreValues = @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1'; SmtpPassword = 'Un-Smtp-Pass#2'; WebhookUrl = 'https://hooks.example.invalid/wf?sig=UnHookToken3' }
+    Save-MapperUnattendedSecret -Path (Join-Path $UnPlainDir 'UnattendedSecrets.json') -Values $UnStoreValues -Codec $UnCodec
+    $UnSent = [System.Collections.Generic.List[object]]::new()
+    $UnSmtp = { param($S, $Subject, $Body, $Password) $UnSent.Add(@{ K = 'smtp'; Subject = $Subject; Body = $Body }) }.GetNewClosure()
+    $UnHook = { param($Url, $Json) $UnSent.Add(@{ K = 'hook'; Url = $Url; Json = $Json }) }.GetNewClosure()
+    function Invoke-UnRun {
+        param([string]$Dir = $UnPlainDir, [string]$Seed = '10.8.0.1', [switch]$Encrypted, [scriptblock]$Hook = $UnHook, [hashtable]$Codec = $UnCodec)
+        Start-Sleep -Milliseconds 1100  # snapshot and run-log names are per second
+        $A = @{ SwitchIP = $Seed; ScriptDir = $Dir; NoEncryption = (-not $Encrypted); MaxConcurrent = 2; WorkerPath = $UnWorker; SmtpSender = $UnSmtp; WebhookSender = $Hook }
+        if ($Codec) { $A.Codec = $Codec }
+        return (Invoke-MapperUnattendedRun @A 3>$null 6>$null)
+    }
+    function Get-UnFileText { param([string]$Path) if ($Path -and (Test-Path -LiteralPath $Path)) { return [System.IO.File]::ReadAllText($Path) } return '' }
+    $UnNoSecret = 'Un-Switch-Pass#1|Un-Smtp-Pass#2|UnHookToken3|UnSecretCommunity99|Cfg-Plain-Pass-5'
+
+    $Run1 = Invoke-UnRun
+    Test-Case "unattended: first run - exit 0, snapshot, baseline change report (md + json), run summary; no alert (nothing to compare)" {
+        $Sum = Get-UnFileText $Run1.SummaryPath
+        $Run1.ExitCode -eq 0 -and (Test-Path -LiteralPath $Run1.SnapshotFile) -and $Run1.Report.firstRun -and
+            (Test-Path -LiteralPath $Run1.ReportFiles.Markdown) -and (Test-Path -LiteralPath $Run1.ReportFiles.Json) -and
+            (Split-Path -Leaf $Run1.ReportFiles.Json) -eq ((Split-Path -Leaf $Run1.SnapshotFile) -replace '^NetworkMap_', 'ChangeReport_') -and
+            $Sum -match 'exit code 0' -and $Sum -match 'CRAWL|Crawl finished: 2 device' -and @($Run1.Alerts | Where-Object { $_.Skipped }).Count -eq 2 -and $UnSent.Count -eq 0
+    }
+    [System.IO.File]::WriteAllText($UnFlag, 'down')
+    $Run2 = Invoke-UnRun
+    Test-Case "unattended: a device that stops answering - exit 1, an error in the report, e-mail and Teams alert sent once each" {
+        $Mail = @($UnSent | Where-Object { $_.K -eq 'smtp' }); $Hook = @($UnSent | Where-Object { $_.K -eq 'hook' })
+        $Run2.ExitCode -eq 1 -and -not $Run2.Report.firstRun -and @($Run2.Report.problems | Where-Object { $_.code -eq 'device-not-scanned' -and $_.ip -eq '10.8.0.2' }).Count -eq 1 -and
+            $Mail.Count -eq 1 -and $Hook.Count -eq 1 -and $Mail[0].Subject -match 'ERROR' -and $Hook[0].Url -match 'UnHookToken3' -and
+            ($Hook[0].Json | ConvertFrom-Json).attachments[0].content.type -eq 'AdaptiveCard' -and
+            "$($Mail[0].Body)$($Hook[0].Json)" -notmatch $UnNoSecret
+    }
+    [System.IO.File]::WriteAllText($UnFlag, 'config')
+    $UnSent.Clear()
+    $Run3 = Invoke-UnRun
+    Test-Case "unattended: recovery plus a config change - exit 0, config change reported, no alert under threshold 'problems'" {
+        $Run3.ExitCode -eq 0 -and @($Run3.Report.configChanges).Count -eq 1 -and -not $Run3.Report.hasProblems -and $UnSent.Count -eq 0 -and
+            (Get-UnFileText $Run3.ReportFiles.Markdown) -match 'vlans \+1/-0' -and (Get-UnFileText $Run3.ReportFiles.Markdown) -notmatch 'vlan-id 40'
+    }
+    [System.IO.File]::WriteAllText($UnFlag, 'down')
+    $Run4 = Invoke-UnRun -Hook { param($Url, $Json) throw "POST $Url failed: (503) Server Unavailable" }
+    Test-Case "unattended: an alert that cannot be sent fails the run (exit 1) and is in the summary, with the webhook URL scrubbed" {
+        $Sum = Get-UnFileText $Run4.SummaryPath
+        $Run4.ExitCode -eq 1 -and $Sum -match 'ALERT FAILED: webhook-teams' -and $Sum -match '503' -and $Sum -notmatch 'UnHookToken3' -and @($Run4.Alerts | Where-Object { $_.Sent }).Count -eq 1
+    }
+    Test-Case "unattended: no secret reaches the summary files, the debug log or the change reports" {
+        $All = (@(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'UnattendedLogs') -File) + @(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'Network_Maps') -File -Filter 'ChangeReport_*') |
+            ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+        $Dbg = Get-UnFileText (Join-Path $UnPlainDir 'Mapper_Debug.log')
+        $All.Length -gt 0 -and $Dbg -match 'UNATTENDED: ' -and $All -notmatch $UnNoSecret -and $Dbg -notmatch $UnNoSecret
+    }
+    Remove-Item -LiteralPath $UnFlag -Force -ErrorAction SilentlyContinue
+
+    # exit 2: configuration and credential errors, nothing crawled
+    $SnapsBefore = @(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'Network_Maps') -File -Filter 'NetworkMap_*').Count
+    $E1 = Invoke-UnRun -Seed ''
+    $E2 = Invoke-UnRun -Seed '10.9.9.9'
+    $E3 = Invoke-UnRun -Seed '10.8.0.1; Remove-Item x'
+    $UnBareDir = Join-Path $UnRoot 'bare'; New-Item -ItemType Directory -Path $UnBareDir -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $UnPlainDir 'Configuration.json') -Destination $UnBareDir
+    $E4 = Invoke-UnRun -Dir $UnBareDir
+    Test-Case "unattended: exit 2 without -SwitchIP, outside the Allowed Scopes, for a malformed seed, and without a secrets file - and nothing is crawled" {
+        $E1.ExitCode -eq 2 -and (Get-UnFileText $E1.SummaryPath) -match 'needs -SwitchIP' -and
+            $E2.ExitCode -eq 2 -and (Get-UnFileText $E2.SummaryPath) -match 'outside the Allowed Scopes' -and
+            $E3.ExitCode -eq 2 -and (Get-UnFileText $E3.SummaryPath) -match 'not an IP address or host name' -and
+            $E4.ExitCode -eq 2 -and (Get-UnFileText $E4.SummaryPath) -match 'SaveUnattendedSecret' -and
+            @(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'Network_Maps') -File -Filter 'NetworkMap_*').Count -eq $SnapsBefore -and
+            -not (Test-Path -LiteralPath (Join-Path $UnBareDir 'Network_Maps'))
+    }
+    [System.IO.File]::WriteAllText((Join-Path $UnBareDir 'Unattended.json'), '{"alerts":{"webhook":{"url":"https://hooks.example.invalid/plaintext"}}}')
+    Save-MapperUnattendedSecret -Path (Join-Path $UnBareDir 'UnattendedSecrets.json') -Values $UnStoreValues -Codec $UnCodec
+    $E5 = Invoke-UnRun -Dir $UnBareDir
+    $E6 = Invoke-UnRun -Dir $UnPlainDir -Codec $null
+    Test-Case "unattended: exit 2 for a webhook URL left in Unattended.json; the real run never reads the store without DPAPI" {
+        # Off Windows: refused for lack of DPAPI. On Windows: DPAPI is used, and this store (written with
+        # the test codec) is refused as not DPAPI-protected rather than misread.
+        $Six = $(if ($UnIsWindows) { 'protected with' } else { 'DPAPI' })
+        $E5.ExitCode -eq 2 -and (Get-UnFileText $E5.SummaryPath) -match 'webhook URL is a secret' -and
+            $E6.ExitCode -eq 2 -and (Get-UnFileText $E6.SummaryPath) -match $Six
+    }
+
+    # encrypted snapshots: the stored encryption password opens the config, keys the snapshot and reads the previous one
+    Save-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Values @{ EncryptionPassword = 'not-the-password'; JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' } -Codec $UnCodec
+    $Enc0 = Invoke-UnRun -Dir $UnEncDir -Encrypted
+    Save-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Values @{ EncryptionPassword = $UnEncPassword; JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' } -Codec $UnCodec
+    $Enc1 = Invoke-UnRun -Dir $UnEncDir -Encrypted
+    $Enc2 = Invoke-UnRun -Dir $UnEncDir -Encrypted
+    Test-Case "unattended, encrypted: a wrong stored password is exit 2; the right one writes .json.enc and the next run compares with it" {
+        $Enc0.ExitCode -eq 2 -and (Get-UnFileText $Enc0.SummaryPath) -match 'Could not open' -and
+            $Enc1.ExitCode -eq 0 -and $Enc1.SnapshotFile -match '\.json\.enc$' -and $Enc1.Report.firstRun -and
+            $Enc2.ExitCode -eq 0 -and -not $Enc2.Report.firstRun -and $null -eq $Enc2.Report.previousError -and -not $Enc2.Report.notable -and
+            (Get-UnFileText $Enc2.SnapshotFile) -notmatch 'UnSecretCommunity99' -and (Get-UnFileText $Enc2.SummaryPath) -notmatch $UnEncPassword
+    }
+
+    # ---- Start-NetworkMapper.ps1 itself, in a child engine (argument validation and exit codes)
+    $UnLive = Join-Path $UnRoot 'live'
+    New-Item -ItemType Directory -Path $UnLive -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Destination $UnLive
+    Copy-Item -LiteralPath $LibDir -Destination (Join-Path $UnLive 'lib') -Recurse
+    Copy-Item -LiteralPath $UnWorker -Destination (Join-Path $UnLive 'lib\Get-JunosNodeData.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $UnPlainDir 'Configuration.json') -Destination $UnLive
+    $UnEngine = (Get-Process -Id $PID).Path
+    function Invoke-UnChild {
+        param([string[]]$ScriptArgs)
+        $In = Join-Path $UnLive 'stdin.txt'; [System.IO.File]::WriteAllText($In, '')
+        $OutF = Join-Path $UnLive 'stdout.txt'; $ErrF = Join-Path $UnLive 'stderr.txt'
+        $ArgList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $UnLive 'Start-NetworkMapper.ps1') + '"')) + $ScriptArgs
+        $Proc = Start-Process -FilePath $UnEngine -ArgumentList $ArgList -PassThru -NoNewWindow -RedirectStandardInput $In -RedirectStandardOutput $OutF -RedirectStandardError $ErrF
+        # Touching Handle before the exit keeps ExitCode readable afterwards (Windows PowerShell 5.1 loses it otherwise).
+        $null = $Proc.Handle
+        if (-not $Proc.WaitForExit(180000)) { try { $Proc.Kill() } catch {}; return @{ Code = -1; Out = 'timed out' } }
+        $Proc.WaitForExit()
+        return @{ Code = $Proc.ExitCode; Out = ((Get-UnFileText $OutF) + (Get-UnFileText $ErrF)) }
+    }
+    $C1 = Invoke-UnChild @('-Unattended', '-NoEncryption')
+    Test-Case "Start-NetworkMapper.ps1 -Unattended without -SwitchIP exits 2 without prompting or starting the server" {
+        $C1.Code -eq 2 -and $C1.Out -match 'needs -SwitchIP' -and $C1.Out -notmatch 'psnm_launch='
+    }
+    if ($UnIsWindows) {
+        Save-MapperUnattendedSecret -Path (Join-Path $UnLive 'UnattendedSecrets.json') -Values @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' }
+        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption', '-MaxConcurrent', '2')
+        Test-Case "Start-NetworkMapper.ps1 -Unattended (Windows): reads the real DPAPI store, crawls, writes the change report and exits 0" {
+            $C2.Code -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md').Count -eq 1 -and
+                @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log').Count -eq 1 -and $C2.Out -notmatch 'Un-Switch-Pass'
+        }
+    } else {
+        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption')
+        $C3 = Invoke-UnChild @('-SaveUnattendedSecret', '-NoEncryption')
+        Test-Case "Start-NetworkMapper.ps1 -Unattended / -SaveUnattendedSecret off Windows: exit 2 with the DPAPI explanation, nothing stored" {
+            $C2.Code -eq 2 -and $C2.Out -match 'DPAPI' -and $C3.Code -eq 2 -and $C3.Out -match 'DPAPI' -and -not (Test-Path -LiteralPath (Join-Path $UnLive 'UnattendedSecrets.json'))
+        }
+        Test-Case "Start-NetworkMapper.ps1 -Unattended with the real DPAPI store - Windows only (runs in Windows CI)" { $true }
+    }
+    Test-Case "Start-NetworkMapper.ps1: -Unattended and -SaveUnattendedSecret are handled before the first prompt" {
+        $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        $Branch = $Start.IndexOf('if ($SaveUnattendedSecret -or $Unattended)')
+        $Branch -gt 0 -and $Branch -lt $Start.IndexOf('(Read-Host -Prompt') -and $Start -match '\[switch\]\$Unattended' -and $Start -match '\[switch\]\$SaveUnattendedSecret' -and
+            $Start -match 'exit \$UnattendedRun\.ExitCode'
+    }
+} finally {
+    Remove-Item -LiteralPath $UnRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---- the scheduling helper
+Test-Case "schedule: the task runs powershell.exe -File Start-NetworkMapper.ps1 -SwitchIP x -Unattended, daily at the given time" {
+    $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\Tools\PS_NetworkMapper' -SwitchIP '10.20.0.1' -DailyAt '03:15' -PowerShellPath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    $S.Execute -eq 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -and
+        $S.Argument -eq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Tools\PS_NetworkMapper\Start-NetworkMapper.ps1 -SwitchIP 10.20.0.1 -Unattended' -and
+        $S.WorkingDirectory -eq 'C:\Tools\PS_NetworkMapper' -and $S.Trigger.Kind -eq 'Daily' -and $S.Trigger.At.Hour -eq 3 -and $S.Trigger.At.Minute -eq 15 -and
+        $S.TaskName -eq 'PS_NetworkMapper unattended crawl' -and $S.Description -match 'exit code'
+}
+Test-Case "schedule: a folder with spaces is quoted; -NoEncryption, -MaxConcurrent, -Log and -EveryHours carry through" {
+    $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\My Tools\Mapper\' -SwitchIP 'core-1.example.net' -EveryHours 4 -NoEncryption -MaxConcurrent 10 -Log -PowerShellPath 'p.exe'
+    $S.Argument -eq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\My Tools\Mapper\Start-NetworkMapper.ps1" -SwitchIP core-1.example.net -Unattended -NoEncryption -MaxConcurrent 10 -Log' -and
+        $S.Trigger.Kind -eq 'Hourly' -and $S.Trigger.EveryHours -eq 4 -and @($S.ArgumentList)[5] -eq '"C:\My Tools\Mapper\Start-NetworkMapper.ps1"'
+}
+Test-Case "schedule: a seed that is not an address or host name is refused (nothing can ride on the task's command line)" -ExpectThrowMatch 'not an IPv4 address or a host name' {
+    $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1 -NoEncryption; calc'
+    $false
+}
+Test-Case "schedule: a bad -DailyAt is refused" -ExpectThrowMatch '24-hour time' {
+    $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -DailyAt '25:00'
+    $false
+}
+Test-Case "schedule: Register-MapperSchedule.ps1 -WhatIf (and -Unregister -WhatIf) only shows the task, on any platform" {
+    $Reg = Join-Path $ProjectRoot 'Register-MapperSchedule.ps1'
+    $Out = & $Reg -SwitchIP '10.20.0.1' -EveryHours 6 -WhatIf 6>&1 | Out-String
+    $Out2 = & $Reg -Unregister -WhatIf 6>&1 | Out-String
+    $Out -match 'Start-NetworkMapper\.ps1 -SwitchIP 10\.20\.0\.1 -Unattended' -and $Out -match 'every 6 hour' -and $Out2 -notmatch 'Removed'
+}
+Test-Case "schedule: the ScheduledTasks cmdlets are guarded, after ShouldProcess; the release packages the helper" {
+    $Src = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Register-MapperSchedule.ps1') -Raw
+    $Rel = Get-Content -LiteralPath (Join-Path $ProjectRoot 'tools\Build-Release.ps1') -Raw
+    $Guard = $Src.IndexOf("if (-not `$PSCmdlet.ShouldProcess(`$Spec.TaskName"); $Assert = $Src.LastIndexOf('Assert-MapperScheduledTasksAvailable'); $Reg = $Src.IndexOf('Register-ScheduledTask @Register')
+    $Src -match 'SupportsShouldProcess' -and $Guard -gt 0 -and $Assert -gt $Guard -and $Reg -gt $Assert -and $Src -match 'Unregister-ScheduledTask' -and
+        $Rel -match "'Register-MapperSchedule\.ps1'"
+}
+
+# ---- Invoke-WebRequest on Windows PowerShell 5.1 needs -UseBasicParsing where IE was never set up
+Test-Case "every Invoke-WebRequest in the project's scripts passes -UseBasicParsing (lib\Update-OuiDatabase.ps1 included)" {
+    $Missing = foreach ($F in Get-ChildItem -LiteralPath $ProjectRoot -Filter '*.ps1' -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' -and $_.Name -ne 'Run-Tests.ps1' }) {
+        $Tokens = $null; $Errs = $null
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile($F.FullName, [ref]$Tokens, [ref]$Errs)
+        foreach ($Cmd in $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] -and $N.GetCommandName() -eq 'Invoke-WebRequest' }, $true)) {
+            if ($Cmd.Extent.Text -notmatch '-UseBasicParsing') { "$($F.Name):$($Cmd.Extent.StartLineNumber)" }
+        }
+    }
+    $Oui = Get-Content -LiteralPath (Join-Path $LibDir 'Update-OuiDatabase.ps1') -Raw
+    @($Missing).Count -eq 0 -and $Oui -match 'Invoke-WebRequest[^\r\n]*-UseBasicParsing'
+}
+
+
+Write-Host "`n--- 30. Per-member Junos version on virtual-chassis members (StackMembers[].JunosVersion) ---" -ForegroundColor Cyan
+
+$MvVcHeader = @'
+Virtual Chassis ID: 1234.5678.9abc
+Virtual Chassis Mode: Enabled
+                                                Mstr           Mixed Route Neighbor List
+Member ID  Status   Serial No    Model          prio  Role      Mode  Mode ID  Interface
+'@
+$MvMixed = [ordered]@{
+    'show version' = @'
+fpc0:
+--------------------------------------------------------------------------
+Hostname: MV-SW1
+Model: ex4300-48p
+Junos: 21.4R3-S5.4
+
+fpc1:
+--------------------------------------------------------------------------
+Hostname: MV-SW1
+Model: ex4300-48p
+Junos: 22.4R3-S2.11
+'@
+    'show virtual-chassis' = $MvVcHeader + "`n" + @'
+0 (FPC 0)  Prsnt    PE3714100301 ex4300-48p     128   Master*      N  VC   1  vcp-255/1/0
+1 (FPC 1)  Prsnt    PE3714100302 ex4300-48p     128   Backup       N  VC   0  vcp-255/1/0
+2 (FPC 2)  NotPrsnt PE3714100303 ex4300-48p       0   Linecard     N  VC
+'@
+}
+$MvMixedNode = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $MvMixed -Marker '{master:0}') -TargetIP '192.0.2.61'
+$MvMembers = @($MvMixedNode.StackMembers)
+Test-Case "VC members: a 2-member mixed stack gets each member's own version; a member with no fpc block stays null" {
+    $MvMembers.Count -eq 3 -and $MvMembers[0].JunosVersion -eq '21.4R3-S5.4' -and $MvMembers[1].JunosVersion -eq '22.4R3-S2.11' -and
+        $null -eq $MvMembers[2].JunosVersion -and $MvMixedNode.JunosVersion -eq '21.4R3-S5.4'
+}
+$MvSingle = [ordered]@{
+    'show version' = "fpc0:`n--------------------------------------------------------------------------`nHostname: MV-SINGLE`nModel: ex2300-c-12p`nJunos: 23.4R2-S3.9`n"
+    'show chassis hardware' = "Hardware inventory:`nItem             Version  Part number  Serial number     Description`nChassis                                HV3620330001      EX2300-C-12P`n"
+}
+$MvSingleNode = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $MvSingle) -TargetIP '192.0.2.62'
+Test-Case "VC members: a single switch (fpc0 block, no virtual chassis) gets its version on its one Standalone member" {
+    $M = @($MvSingleNode.StackMembers)
+    $M.Count -eq 1 -and $M[0].Role -eq 'Standalone' -and $M[0].JunosVersion -eq '23.4R2-S3.9'
+}
+$MvNoFpc = [ordered]@{
+    'show version' = "Hostname: MV-PLAIN`nModel: ex2300-24p`nJunos: 20.4R3-S4.8`n"
+    'show chassis hardware' = "Hardware inventory:`nItem             Version  Part number  Serial number     Description`nChassis                                HV3620330002      EX2300-24P`n"
+}
+$MvNoFpcNode = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $MvNoFpc) -TargetIP '192.0.2.63'
+$MvNoFpcVc = [ordered]@{
+    'show version' = "Hostname: MV-VC`nModel: ex4300-48p`nJunos: 21.4R3-S5.4`n"
+    'show virtual-chassis' = $MvVcHeader + "`n" + "0 (FPC 0)  Prsnt    PE3714100401 ex4300-48p     128   Master*      N  VC   1  vcp-255/1/0`n1 (FPC 1)  Prsnt    PE3714100402 ex4300-48p     128   Backup       N  VC   0  vcp-255/1/0"
+}
+$MvNoFpcVcNode = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies $MvNoFpcVc) -TargetIP '192.0.2.64'
+Test-Case "VC members: a switch with no fpc blocks keeps its version on a standalone member, but a stack never borrows the master's" {
+    $S = @($MvNoFpcNode.StackMembers); $V = @($MvNoFpcVcNode.StackMembers)
+    $S.Count -eq 1 -and $S[0].JunosVersion -eq '20.4R3-S4.8' -and
+        $V.Count -eq 2 -and $null -eq $V[0].JunosVersion -and $null -eq $V[1].JunosVersion -and $MvNoFpcVcNode.JunosVersion -eq '21.4R3-S5.4'
+}
+Test-Case "VC members: ConvertFrom-JunosMemberVersions reads 'Junos:' and older 'JUNOS ... [x]' blocks; empty text gives an empty table" {
+    $Old = "fpc0:`n-----`nHostname: a`nModel: ex4200-48t`nJUNOS Base OS boot [12.3R12.4]`nJUNOS EX  Software Suite [12.3R12.4]`n`nfpc1:`n-----`nHostname: a`nModel: ex4200-48t`nJUNOS Base OS boot [12.3R11.2]`n"
+    $T = ConvertFrom-JunosMemberVersions -Text $Old
+    $E = ConvertFrom-JunosMemberVersions -Text $null
+    $T.Count -eq 2 -and $T['0'] -eq '12.3R12.4' -and $T['1'] -eq '12.3R11.2' -and $E.Count -eq 0 -and (ConvertFrom-JunosMemberVersions -Text "Junos: 1").Count -eq 0
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

@@ -62,3 +62,12 @@ PS_NetworkMapper/**/AnonymizedLogs/
 
 # Release zips built by tools/Build-Release.ps1
 PS_NetworkMapper/dist/
+
+# Unattended (scheduled) crawls: the DPAPI-protected secrets (useless off this account/computer, but
+# still credentials), the alert settings (mail addresses, server names), the per-run summaries and the
+# change reports (device names, IPs, versions) - same sensitivity as Network_Maps/.
+PS_NetworkMapper/**/UnattendedSecrets.json
+PS_NetworkMapper/**/Unattended.json
+PS_NetworkMapper/**/UnattendedLogs/
+PS_NetworkMapper/Network_Maps/ChangeReport_*.md
+PS_NetworkMapper/Network_Maps/ChangeReport_*.json
