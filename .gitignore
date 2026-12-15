@@ -1,11 +1,9 @@
-# Real device-location data and credentials (.json is the -NoEncryption plaintext equivalent).
-PS_NetworkMapper/Configuration.json.enc
+# Real device-location data and credentials.
 PS_NetworkMapper/Configuration.json
 
 # Crawl output - real internal topology/IP data. A demo fleet comes from
 # web-src/tools/generate-fixture.mjs, never from checked-in snapshots.
 PS_NetworkMapper/Network_Maps/NetworkMap_*.json
-PS_NetworkMapper/Network_Maps/NetworkMap_*.json.enc
 PS_NetworkMapper/**/Configuration.fixture.json
 PS_NetworkMapper/Network_Maps/FaultManifest_*.json
 
@@ -29,8 +27,8 @@ PS_NetworkMapper/Raw_*.7z
 *DO_NOT_UPLOAD*
 *_scan_raw.txt
 
-# Atomic-write temps from lib/FileHelpers.ps1. Under -NoEncryption the Configuration.json temp is
-# plaintext SSH credentials, and the exact-name rule above does not match it.
+# Atomic-write temps from lib/FileHelpers.ps1. The Configuration.json temp holds the SSH credentials,
+# and the exact-name rule above does not match it.
 PS_NetworkMapper/**/*.tmp
 
 # Runtime debug logs; WebServer.ps1 also writes Network_Maps/ScanNetwork_Debug.log.
@@ -40,7 +38,11 @@ PS_NetworkMapper/**/*.log
 # at PS_NetworkMapper/RawDumps/.
 PS_NetworkMapper/**/RawDumps/
 
-# Protect-MapperFile.ps1's derived decrypt output - plaintext credentials.
+# Files a v0.1 install leaves behind (encrypted config/snapshots, Protect-MapperFile.ps1 -Decrypt
+# output with plaintext credentials). Nothing reads them any more; kept ignored so an upgraded folder
+# cannot commit them.
+PS_NetworkMapper/Configuration.json.enc
+PS_NetworkMapper/Network_Maps/NetworkMap_*.json.enc
 PS_NetworkMapper/**/*.decrypted.json
 
 # AI-agent export (the server console's diag/context commands, -AgentContext): plaintext topology, MACs, IPs,
@@ -56,7 +58,7 @@ PS_NetworkMapper/test-results/
 PS_NetworkMapper/**/ChangeLog/
 
 # Anonymized log exports (the server console's anonymize command, lib/Export-AnonymizedLogs.ps1). The
-# zips are meant to be shared but are still internal-ish; map_*.json(.enc) maps every pseudonym back to
+# zips are meant to be shared but are still internal-ish; map_*.json maps every pseudonym back to
 # the real hostname/IP/MAC/user - same sensitivity as Network_Maps/.
 PS_NetworkMapper/**/AnonymizedLogs/
 

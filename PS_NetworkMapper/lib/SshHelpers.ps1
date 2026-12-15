@@ -222,7 +222,7 @@ function Wait-JunosProcessWithAskPassCleanup {
 }
 
 # Last line of defence for Mapper_Debug.log, the crawl log and crash text: removes the given secret
-# values (switch password, encryption password), the switch login name in its user@host form, and
+# values (switch password, web viewer password), the switch login name in its user@host form, and
 # askpass/credential temp-file paths before a line is written. A secret shorter than 4 characters is
 # not searched for - replacing it everywhere would shred ordinary text.
 function Protect-JunosLogLine {

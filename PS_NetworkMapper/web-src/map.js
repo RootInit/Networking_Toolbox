@@ -2,13 +2,13 @@
 
 var leafletMap = null;
 var mapMarkersByIp = new Map();
-var mapConfigEntries = [];      // decrypted Configuration.json's devices[], or [] if none loaded yet
-var loadedCredentials = null;   // decrypted Configuration.json's credentials ({username, password}), or null
-var loadedSettings = {};        // decrypted Configuration.json's settings (partial or empty) - merge over defaults at read time
+var mapConfigEntries = [];      // Configuration.json's devices[], or [] if none loaded yet
+var loadedCredentials = null;   // Configuration.json's credentials ({username, password}), or null
+var loadedSettings = {};        // Configuration.json's settings (partial or empty) - merge over defaults at read time
 var mapConfigLoaded = false;    // true once a GET /api/config attempt (success OR "no file yet") has completed
-// In-flight promise, so simultaneous callers share one fetch and one password prompt.
+// In-flight promise, so simultaneous callers share one fetch.
 var configLoadPromise = null;
-var silentLoadInFlight = false; // true while the in-flight load is the non-prompting startup preload
+var silentLoadInFlight = false; // true while the in-flight load is the silent startup preload
 // Only the first marker appearance auto-frames; otherwise every rescan resets the user's pan/zoom.
 var hasFitBoundsOnce = false;
 
@@ -55,7 +55,7 @@ window.switchCenterView = function(view) {
             window.showMapStatus('Failed to load map: ' + err.message);
         });
     } else if (!mapConfigLoaded) {
-        // Via ensureConfigLoaded so it shares the in-flight guard instead of re-prompting.
+        // Via ensureConfigLoaded so it shares the in-flight guard instead of fetching again.
         window.ensureConfigLoaded().then(function () {
             window.renderMapMarkers();
         }).catch(function (err) {
@@ -91,12 +91,12 @@ window.initMapView = async function() {
 };
 
 // A 404 is a normal empty state; any other failure leaves mapConfigLoaded false. Must never throw.
-// `opts.noPrompt` is the startup preload: it must not raise a password dialog, and its failures are
-// not the user's doing, so they stay off the status note - a standalone file:// open has no server
-// and would otherwise boot showing "Click Map again to retry".
+// `opts.silent` is the startup preload: its failures are not the user's doing, so they stay off the
+// status note - a standalone file:// open has no server and would otherwise boot showing "Click Map
+// again to retry".
 window.loadMapConfiguration = async function(opts) {
-    var noPrompt = !!(opts && opts.noPrompt);
-    var note = noPrompt ? function () {} : window.showMapStatus;
+    var silent = !!(opts && opts.silent);
+    var note = silent ? function () {} : window.showMapStatus;
     var resp;
     try {
         resp = await fetch('/api/config');
@@ -115,19 +115,7 @@ window.loadMapConfiguration = async function(opts) {
         return;
     }
     if (!resp.ok) {
-        note('Failed to load Configuration.json.enc: ' + await window.readApiError(resp) + '. Click Map again to retry.');
-        mapConfigEntries = [];
-        loadedCredentials = null;
-        loadedSettings = {};
-        mapConfigLoaded = false;
-        return;
-    }
-
-    var envelope;
-    try {
-        envelope = await resp.json();
-    } catch (parseErr) {
-        note('Configuration.json.enc is not valid JSON (' + parseErr.message + '). Click Map again to retry.');
+        note('Failed to load Configuration.json: ' + await window.readApiError(resp) + '. Click Map again to retry.');
         mapConfigEntries = [];
         loadedCredentials = null;
         loadedSettings = {};
@@ -136,57 +124,17 @@ window.loadMapConfiguration = async function(opts) {
     }
 
     var parsedConfig;
-    // A -NoEncryption server run serves plain JSON with no envelope and no password.
-    if (envelope && envelope.format === 'PSNetworkMapper-EncryptedConfig') {
-        var decryptedText = null;
-        var errorMsg = null;
-        // Session password first, silently; the prompt is only reached if it is missing or wrong.
-        var sessionPassword = await window.getSessionEncryptionPassword();
-        var triedSessionPassword = false;
-        while (decryptedText === null) {
-            var password;
-            if (sessionPassword && !triedSessionPassword) {
-                password = sessionPassword;
-                triedSessionPassword = true;
-            } else if (noPrompt) {
-                // Give up rather than prompt; mapConfigLoaded stays false, so the next interactive
-                // caller retries with the dialog available.
-                mapConfigEntries = [];
-                loadedCredentials = null;
-                loadedSettings = {};
-                mapConfigLoaded = false;
-                return;
-            } else {
-                try {
-                    password = await window.promptForPassword(errorMsg);
-                } catch (cancelErr) {
-                    note('Location config decryption cancelled - devices will show without saved locations. Click Map again to retry.');
-                    mapConfigEntries = [];
-                    loadedCredentials = null;
-                    loadedSettings = {};
-                    mapConfigLoaded = false;
-                    return;
-                }
-            }
-            try {
-                decryptedText = await window.TopologyCrypto.decryptEnvelope(envelope, password, ['PSNetworkMapper-EncryptedConfig']);
-            } catch (decErr) {
-                // Only a wrong password is retryable; a bad envelope fails for every password.
-                if (!decErr.wrongPassword) {
-                    note('Could not decrypt Configuration.json.enc: ' + decErr.message + ' Devices will show without saved locations.');
-                    mapConfigEntries = [];
-                    loadedCredentials = null;
-                    loadedSettings = {};
-                    mapConfigLoaded = false;
-                    return;
-                }
-                errorMsg = decErr.message;
-            }
-        }
-        parsedConfig = JSON.parse(decryptedText);
-    } else {
-        parsedConfig = envelope;
+    try {
+        parsedConfig = await resp.json();
+    } catch (parseErr) {
+        note('Configuration.json is not valid JSON (' + parseErr.message + '). Click Map again to retry.');
+        mapConfigEntries = [];
+        loadedCredentials = null;
+        loadedSettings = {};
+        mapConfigLoaded = false;
+        return;
     }
+
     mapConfigEntries = parsedConfig.devices || [];
     loadedCredentials = parsedConfig.credentials || null;
     loadedSettings = parsedConfig.settings || {};
@@ -211,17 +159,17 @@ window.setLoadedSettings = function(settings) {
 };
 
 // Session-wide gate: one fetch per session, whoever asks first. A caller about to WRITE must check
-// the result: on failure the state is empty. `opts.noPrompt` is the startup preload - see
-// loadMapConfiguration - and leaves the gate closed rather than prompting.
+// the result: on failure the state is empty. `opts.silent` is the startup preload - see
+// loadMapConfiguration - and leaves the gate closed on failure.
 window.ensureConfigLoaded = async function(opts) {
-    var noPrompt = !!(opts && opts.noPrompt);
-    // A prompting caller must not inherit a silent load's give-up, so it waits that one out and
-    // then starts its own; the retry is not silent, so this cannot loop.
-    if (configLoadPromise && silentLoadInFlight && !noPrompt) await configLoadPromise;
+    var silent = !!(opts && opts.silent);
+    // An interactive caller must not inherit a silent load's failure (it would never say why), so it
+    // waits that one out and then starts its own; the retry is not silent, so this cannot loop.
+    if (configLoadPromise && silentLoadInFlight && !silent) await configLoadPromise;
     if (mapConfigLoaded) return true;
     if (!configLoadPromise) {
-        silentLoadInFlight = noPrompt;
-        configLoadPromise = window.loadMapConfiguration({ noPrompt: noPrompt }).finally(function () { configLoadPromise = null; });
+        silentLoadInFlight = silent;
+        configLoadPromise = window.loadMapConfiguration({ silent: silent }).finally(function () { configLoadPromise = null; });
     }
     await configLoadPromise;
     if (mapConfigLoaded) {
@@ -1300,7 +1248,7 @@ window.saveConfiguration = async function() {
     // On a failed load the in-memory state is EMPTY, so saving would overwrite everything stored.
     var loaded = await window.ensureConfigLoaded();
     if (!loaded) {
-        window.showMapStatus('Cannot save - the existing configuration has not loaded (password prompt was cancelled or the server could not be reached). Click Save Configuration again once it loads.');
+        window.showMapStatus('Cannot save - the existing configuration has not loaded (the server could not be reached). Click Save Configuration again once it loads.');
         return false;
     }
 

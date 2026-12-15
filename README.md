@@ -7,9 +7,6 @@ Misc networking tools and scripts.
 - [`Windows Server/`](#windows-server) — standalone WinForms GUIs for Active Directory and NPS/RADIUS admin.
 
 All are PowerShell; run them under Windows PowerShell 5.1 or PowerShell 7+ (`pwsh`).
-PS_NetworkMapper's encryption additionally needs **.NET Framework 4.7.2 or newer** under 5.1 —
-earlier versions cannot derive keys with SHA-256, and the mapper refuses to start rather than write
-a file it could not read back. Pass `-NoEncryption` to run without it.
 
 ---
 
@@ -26,7 +23,7 @@ cd PS_NetworkMapper
 ```
 
 Your switch login and the IP prefixes a crawl may follow are set in the viewer's Settings tab and
-stored encrypted — neither has a default, and the crawl refuses to start until the scopes are set.
+stored in `Configuration.json` (readable by your Windows account only) — neither has a default, and the crawl refuses to start until the scopes are set.
 
 **→ [`PS_NetworkMapper/README.md`](PS_NetworkMapper/README.md)** for screenshots, how the crawl works,
 the security model, and every parameter.

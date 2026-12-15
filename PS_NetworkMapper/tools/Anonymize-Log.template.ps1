@@ -49,15 +49,15 @@
 
 .PARAMETER MapFile
     Where to write the map. Default: <first-input-name>.anon-map.json next to the first input (or,
-    with -Map, the -Map file itself, updated). ".enc" is appended when it is encrypted.
+    with -Map, the -Map file itself, updated).
 
 .PARAMETER Map
-    An earlier run's map (.json or .json.enc): known values keep their pseudonyms and new ones are
-    numbered after them, so separate runs stay consistent. The updated map is written back to it
-    (encrypted again if it was) unless -MapFile says otherwise.
+    An earlier run's map: known values keep their pseudonyms and new ones are numbered after them,
+    so separate runs stay consistent. The updated map is written back to it unless -MapFile says
+    otherwise.
 
 .PARAMETER Snapshot
-    A PS_NetworkMapper snapshot (NetworkMap_*.json or .json.enc), or a folder holding them (the
+    A PS_NetworkMapper snapshot (NetworkMap_*.json), or a folder holding them (the
     newest is used). Every host name, IP, MAC, serial, user and description it knows is registered
     first, so a bare switch name in an error message is caught too. Without it, only the pattern
     rules (and -Seed, -Map) apply.
@@ -65,14 +65,6 @@
 .PARAMETER Seed
     Extra literal strings to replace wherever they appear as a word, e.g. a company name or the
     names of people: -Seed 'Acme Corp','Jane Doe'. Each becomes SEED-NNNN.
-
-.PARAMETER Password
-    The password for an encrypted -Snapshot / -Map, and for -EncryptMap, as a SecureString. When it
-    is needed and not given, you are prompted (Read-Host -AsSecureString).
-
-.PARAMETER EncryptMap
-    Write the map encrypted (AES-256 + HMAC, PBKDF2; the PS_NetworkMapper envelope, which
-    lib\Protect-MapperFile.ps1 -Decrypt opens). Prompts for a password unless -Password is given.
 
 .PARAMETER DropOui
     Replace the MAC vendor prefix (OUI) too. By default it is kept, the rest of the MAC is a counter.
@@ -98,8 +90,7 @@
 .EXAMPLE
     Get-ChildItem .\logs -Filter *.log | .\Anonymize-Log.ps1 -Snapshot .\Network_Maps -Seed 'Acme Corp'
 
-    Seeds from the newest snapshot (asks for its password if it is encrypted) and always replaces
-    "Acme Corp".
+    Seeds from the newest snapshot and always replaces "Acme Corp".
 
 .EXAMPLE
     .\Anonymize-Log.ps1 today.log -Map .\Mapper_Debug.anon-map.json
@@ -107,7 +98,7 @@
     Continues the numbering of an earlier run: the same switch is sw-0003 in both outputs.
 
 .EXAMPLE
-    .\Anonymize-Log.ps1 Mapper_Debug.log -EncryptMap -DropOui -AnonymizeVlanNames
+    .\Anonymize-Log.ps1 Mapper_Debug.log -DropOui -AnonymizeVlanNames
 #>
 [CmdletBinding()]
 param(
@@ -123,8 +114,6 @@ param(
     [string]$Map,
     [string]$Snapshot,
     [string[]]$Seed,
-    [System.Security.SecureString]$Password,
-    [switch]$EncryptMap,
     [switch]$DropOui,
     [switch]$AnonymizeVlanNames,
     [switch]$Force
@@ -160,7 +149,7 @@ function Resolve-AnonLogInputs {
         else { $Items = @(Get-ChildItem -Path $P -File -Force -ErrorAction SilentlyContinue) }
         if ($Items.Count -eq 0) { $Notes.Add("Not found: $P"); continue }
         foreach ($I in $Items) {
-            if ($I.Name -match '\.anon-map\.json(\.enc)?$' -or $I.Name -match '\.anon(\.[^.]*)?$') { $Notes.Add("Skipped (an output of this script): $($I.Name)"); continue }
+            if ($I.Name -match '\.anon-map\.json$' -or $I.Name -match '\.anon(\.[^.]*)?$') { $Notes.Add("Skipped (an output of this script): $($I.Name)"); continue }
             if ($Seen.Add($I.FullName)) { $Out.Add($I) }
         }
     }
@@ -175,12 +164,6 @@ function Test-AnonLogInside {
     $D = $Dir.TrimEnd('\', '/')
     $Cmp = [System.StringComparison]::OrdinalIgnoreCase
     return ($P.Equals($D, $Cmp) -or $P.StartsWith($D + $Sep, $Cmp) -or $P.StartsWith($D + '/', $Cmp))
-}
-
-function ConvertTo-AnonLogPlain {
-    param([System.Security.SecureString]$Secure)
-    if ($null -eq $Secure) { return $null }
-    return [System.Net.NetworkCredential]::new('', $Secure).Password
 }
 
 function Format-AnonLogCounts {
@@ -212,39 +195,14 @@ try {
     if ($Notes.Count -gt 0 -and @($Notes | Where-Object { $_ -like 'Not found:*' }).Count -gt 0) { $ExitCode = 1 }
     if ($OutFile -and $Inputs.Count -ne 1) { throw "-OutFile needs exactly one input file ($($Inputs.Count) given); use -OutDir for several." }
 
-    # One password for every encrypted input; asked for at most once (again only after a wrong one).
-    $PwState = @{ Value = (ConvertTo-AnonLogPlain $Password); Given = ($null -ne $Password) }
-    $GetPassword = {
-        if ([string]::IsNullOrEmpty($PwState.Value)) {
-            $Secure = Read-Host -Prompt 'Encryption password (Enter to cancel)' -AsSecureString
-            $Plain = ConvertTo-AnonLogPlain $Secure
-            if ([string]::IsNullOrEmpty($Plain)) { throw 'No password given, so the encrypted file(s) could not be read. Nothing was written.' }
-            $PwState.Value = $Plain
-        }
-        return $PwState.Value
-    }
-    $WithPassword = {
-        param([scriptblock]$Action)
-        for ($Try = 1; ; $Try++) {
-            try { return (& $Action) } catch {
-                if ($PwState.Given -or $Try -ge 3 -or "$_" -notmatch 'Incorrect password') { throw }
-                Write-Host "  $_ Try again." -ForegroundColor Yellow
-                $PwState.Value = $null
-            }
-        }
-    }
-
     $Opt = @{ KeepOui = (-not $DropOui); AnonymizeVlanNames = [bool]$AnonymizeVlanNames; SecretValues = @() }
     $PseudoMap = New-LogPseudonymMap
-    $MapEncrypted = [bool]$EncryptMap
-    $MapPassword = $null
     $MapInPath = $null
     if ($Map) {
         $MapInPath = Get-AnonLogFullPath $Map
         if (-not (Test-Path -LiteralPath $MapInPath -PathType Leaf)) { throw "-Map not found: $Map (give the path of an existing *.anon-map.json, or leave -Map out to start a new map)" }
-        $Old = & $WithPassword { Read-LogPseudonymMapFile -Path $MapInPath -GetPassword $GetPassword }
+        $Old = Read-LogPseudonymMapFile -Path $MapInPath
         Import-LogPseudonymMap -Map $PseudoMap -Entries $Old.Entries
-        if ($Old.Encrypted) { $MapEncrypted = $true; $MapPassword = $Old.Password }
         Write-Host "Continuing map $([System.IO.Path]::GetFileName($MapInPath)) ($($PseudoMap.Entries.Count) known value(s))." -ForegroundColor Cyan
     }
 
@@ -254,11 +212,11 @@ try {
         $SnapPath = Get-AnonLogFullPath $Snapshot
         if (Test-Path -LiteralPath $SnapPath -PathType Container) {
             $Newest = @(Get-AgentSnapshotFiles -SnapshotDir $SnapPath)
-            if ($Newest.Count -eq 0) { throw "No NetworkMap_*.json(.enc) snapshot in $Snapshot" }
+            if ($Newest.Count -eq 0) { throw "No NetworkMap_*.json snapshot in $Snapshot" }
             $SnapPath = $Newest[0].FullName
         } elseif (-not (Test-Path -LiteralPath $SnapPath -PathType Leaf)) { throw "-Snapshot not found: $Snapshot" }
         Write-Host "Reading snapshot $([System.IO.Path]::GetFileName($SnapPath)) to seed known names ..." -ForegroundColor Cyan
-        $Snap = & $WithPassword { Read-LogAnonSnapshotFileSeed -Path $SnapPath -GetPassword $GetPassword }
+        $Snap = Read-LogAnonSnapshotFileSeed -Path $SnapPath
         $SnapName = $Snap.Name
     }
     $Users = @([Environment]::UserName)
@@ -269,9 +227,6 @@ try {
     } else {
         Register-LogAnonymizerSeed -Map $PseudoMap -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt
     }
-    # An encryption password that ended up in a log is removed, like any secret.
-    $Secrets = @($PwState.Value, $MapPassword) | Where-Object { $_ } | Select-Object -Unique
-    $Opt.SecretValues = @($Secrets)
 
     # Pass 1 registers what every file reveals (a user named after "user:" in one file is then caught
     # bare in another); pass 2 writes. Without it the result would depend on the file order.
@@ -308,7 +263,7 @@ try {
         }
         if ($Target -eq $F.Item.FullName) { throw "The output would overwrite the input: $Target" }
         $F.Target = $Target
-        $F.Leaks = Test-AnonymizedOutput -Map $PseudoMap -Texts @{ $F.Item.Name = $F.Safe; "$($F.Item.Name) (output file name)" = [System.IO.Path]::GetFileName($Target) } -SecretValues @($Secrets)
+        $F.Leaks = Test-AnonymizedOutput -Map $PseudoMap -Texts @{ $F.Item.Name = $F.Safe; "$($F.Item.Name) (output file name)" = [System.IO.Path]::GetFileName($Target) }
         $F.Written = $false
     }
 
@@ -322,7 +277,6 @@ try {
         if (-not $MapDir) { throw 'There is no folder outside -OutDir to put the map in; pass -MapFile <path> to choose where it goes.' }
         $MapOut = Join-Path $MapDir ([System.IO.Path]::GetFileNameWithoutExtension($Files[0].Item.Name) + '.anon-map.json')
     }
-    if ($MapEncrypted -and -not $MapOut.EndsWith('.enc', [System.StringComparison]::OrdinalIgnoreCase)) { $MapOut += '.enc' }
     if ($OutDirFull -and (Test-AnonLogInside -Path $MapOut -Dir $OutDirFull)) { throw "The map must not be written into -OutDir (it would be shared with the copies): $MapOut" }
     foreach ($F in $Files) { if ($F.Target -eq $MapOut) { throw "-MapFile is also an output file: $MapOut" } }
 
@@ -340,21 +294,11 @@ try {
 
     $MapWritten = $null
     if (@($Files | Where-Object { $_.Written }).Count -gt 0) {
-        if ($MapEncrypted -and -not $MapPassword) {
-            if ($PwState.Given) { $MapPassword = $PwState.Value }
-            else {
-                $A = ConvertTo-AnonLogPlain (Read-Host -Prompt 'Password to encrypt the map' -AsSecureString)
-                $B = ConvertTo-AnonLogPlain (Read-Host -Prompt 'Repeat the password' -AsSecureString)
-                if ([string]::IsNullOrEmpty($A) -or $A -cne $B) { throw 'The map passwords were empty or did not match; the copies were written, the map was not.' }
-                $MapPassword = $A
-            }
-        }
-        if ($MapEncrypted) { Assert-TopologyCryptoRuntime }
         $Info = [ordered]@{
             tool = 'Anonymize-Log.ps1'; files = @($Files | Where-Object { $_.Written } | ForEach-Object { [System.IO.Path]::GetFileName($_.Target) })
             snapshot = $SnapName; keepOui = (-not $DropOui); anonymizeVlanNames = [bool]$AnonymizeVlanNames
         }
-        $MapWritten = Save-LogPseudonymMap -Map $PseudoMap -Path $MapOut -Password $MapPassword -Info $Info
+        $MapWritten = Save-LogPseudonymMap -Map $PseudoMap -Path $MapOut -Info $Info
     }
 
     Write-Host ''
@@ -373,14 +317,10 @@ try {
         }
     }
     if ($MapWritten) {
-        $Kind = 'plaintext'
-        if ($MapEncrypted) { $Kind = 'encrypted' }
-        Write-Host "  Pseudonym map ($Kind): $MapWritten" -ForegroundColor Yellow
+        Write-Host "  Pseudonym map: $MapWritten" -ForegroundColor Yellow
         Write-Warning 'DO NOT UPLOAD OR SHARE THE MAP FILE. It turns every pseudonym back into the real value; keep it to translate answers.'
-        if (-not $MapEncrypted) {
-            Write-Host '  !!! The map is PLAINTEXT and sits next to the inputs: it holds every real name, IP, MAC and user.' -ForegroundColor Red
-            Write-Host '  !!! Share only the *.anon.* copies, never *.anon-map.json; use -EncryptMap to encrypt it.' -ForegroundColor Red
-        }
+        Write-Host '  !!! The map sits next to the inputs and holds every real name, IP, MAC and user.' -ForegroundColor Red
+        Write-Host '  !!! Share only the *.anon.* copies, never *.anon-map.json.' -ForegroundColor Red
     } else {
         Write-Host '  No file was written, so no map was written.' -ForegroundColor Yellow
     }

@@ -93,13 +93,12 @@ cd PS_NetworkMapper
 .\Start-NetworkMapper.ps1 -SwitchIP 192.0.2.1
 ```
 
-The first run prompts for an encryption password (twice, since a typo cannot be recovered), then opens the
+At startup the console offers to set a password for the web viewer (blank skips it), then opens the
 viewer through a one-time launch link (`http://localhost:8787/?psnm_launch=...`, also printed in the
 console; it changes every start, so reopen it from there after a restart). A browser that did not
 open the link - a second browser, a bookmark, a tab left from an earlier run - gets a **sign-in page**
-instead: type the password you entered at startup (the encryption password that unlocks
-`Configuration.json.enc`, or the web viewer password, see [Signing in to the viewer](#signing-in-to-the-viewer)). Two things go
-in the **Settings** tab before your first crawl, and both are then saved — encrypted — for next time:
+instead: type the web viewer password you set at startup (see [Signing in to the viewer](#signing-in-to-the-viewer)). Two things go
+in the **Settings** tab before your first crawl, and both are then saved to `Configuration.json` for next time:
 
 1. **Your Juniper login.** Yours, not a shared one; see [accountability](#you-supply-your-own-credentials--there-is-no-shared-account).
 2. **Allowed scopes** — the IPv4 prefixes the crawl may follow, one per line (`10.4.`, `192.0.2.`).
@@ -108,7 +107,7 @@ in the **Settings** tab before your first crawl, and both are then saved — enc
    connected to, and the crawl refuses to start rather than run unbounded. No network prefix is baked
    into this repository.
 
-Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 7+, and OpenSSH's
+Requirements: Windows PowerShell 5.1 or PowerShell 7+, and OpenSSH's
 `ssh.exe` on `PATH`. Nothing else.
 
 ### Parameters
@@ -118,12 +117,11 @@ Requirements: Windows PowerShell 5.1 (with .NET Framework 4.7.2+) or PowerShell 
 | `-SwitchIP` | *(none)* | Seed IP to start crawling from. Omit to launch the viewer only, against existing snapshots. |
 | `-MaxConcurrent` | `25` | Max concurrent SSH sessions during a crawl (1–64). |
 | `-Log` | off | Save raw device payloads to `.\RawDumps\` for debugging (configs are redacted from these). |
-| `-NoEncryption` | off | No password prompt; snapshots/config written as plain `.json` (uses `Configuration.json`). |
 | `-WebPort` | `8787` | Local port for the viewer/API server (bound to localhost only). |
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
 | `-AgentContext` | off | After each successful crawl (CLI or web-triggered), also write `AgentContext.md` for an AI assistant (see below). |
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
-| `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Overrides the default (the encryption password; under `-NoEncryption`, the one the console asks for). At least 8 characters. |
+| `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Without it the console asks for one at startup (blank = launch link only). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 | `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
 | `-SaveUnattendedSecret` | off | Prompt once and store the secrets `-Unattended` needs, protected with Windows DPAPI for the current account, then exit. Windows only. |
@@ -172,9 +170,7 @@ executed, so variables, `$(...)`, `{...}`, `;`, `|` and redirections are refused
 An unknown parameter lists the valid ones. A failing command prints an error; the server keeps
 running.
 
-The commands use what the server already holds: the session's encryption password (so encrypted
-snapshots are read without asking again — it is never printed or logged), its `Network_Maps` folder,
-and the device locations from the loaded configuration. A dump takes a few seconds on a large fleet
+The commands use what the server already holds: its `Network_Maps` folder and the device locations from the loaded configuration. A dump takes a few seconds on a large fleet
 and runs in the console thread, so viewer requests wait until it finishes. If the console has no
 keyboard to poll (input redirected, PowerShell ISE, run as a service), the server warns once and runs
 without the prompt.
@@ -354,10 +350,9 @@ session ends (the mapper restarted), the banner in the viewer has a **Sign in ag
 
 Which password:
 
-- with encryption on (the default): the **encryption password** you typed at startup;
-- with `-NoEncryption`: the console asks *"Set a password for the web viewer (blank = launch link
-  only)"* at startup (only when there is a keyboard; a redirected or `-NonInteractive` start skips it);
-- `-WebPassword <SecureString>` sets it explicitly in either mode, for scripted starts.
+- the console asks *"Set a password for the web viewer (blank = launch link only)"* at startup (only
+  when there is a keyboard; a redirected or `-NonInteractive` start skips it);
+- `-WebPassword <SecureString>` sets it instead, for scripted starts.
 
 With no password set, the sign-in page says password sign-in is off and points at the printed link.
 The sign-in is guarded like the rest of the server: loopback peers and a `localhost` Host header only,
@@ -384,10 +379,9 @@ It is **one self-contained file**: copy it alone to any machine (Windows PowerSh
 and run it; it needs nothing from `lib\`. Each input gets `<name>.anon<ext>` next to it (or in `-OutDir`;
 `-OutFile` for a single input), and a real value in a file name is anonymized too
 (`Raw_10.40.1.10.txt` -> `Raw_198.18.0.10.anon.txt`). Pseudonyms are consistent across all files of one
-run, and with `-Map <earlier map>` across runs (an encrypted map asks for its password). The map is written
-as `<first-name>.anon-map.json` next to the first input (or `-MapFile`), never into `-OutDir`; `-EncryptMap`
-encrypts it. Options: `-Snapshot <NetworkMap_*.json|.json.enc|folder>` seeds every name the snapshot knows
-(asks for its password if encrypted; without it only the patterns apply), `-Seed <text>,...` always replaces
+run, and with `-Map <earlier map>` across runs. The map is written as `<first-name>.anon-map.json` next to
+the first input (or `-MapFile`), never into `-OutDir`. Options: `-Snapshot <NetworkMap_*.json|folder>`
+seeds every name the snapshot knows (without it only the patterns apply), `-Seed <text>,...` always replaces
 extra literal strings such as a company or person names (`SEED-0001`), `-DropOui`, `-AnonymizeVlanNames`,
 `-Force`. At the end it prints, per file, the replacement counts by category, the output path and the
 leak-check result; a file with leak-check findings is not written (exit code 1) unless `-Force`.
@@ -425,7 +419,7 @@ anonymize -DropOui -AnonymizeVlanNames      # also hide MAC vendors and VLAN nam
 
 ```powershell
 cd PS_NetworkMapper\lib
-.\Export-AnonymizedLogs.ps1 -Since 24h      # same parameters; asks for the encryption password to seed
+.\Export-AnonymizedLogs.ps1 -Since 24h      # same parameters
 ```
 
 Parameters: `-Path <file|folder>[,...]` (default: `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`,
@@ -446,7 +440,7 @@ so the logs still line up for debugging:
 | Serial number | `SERIAL-0001` (Juniper serial patterns, anything after "Serial", JSON serial fields) |
 | Description | `DESC-0001`: port/interface descriptions (config, `show interfaces descriptions`, JSON `Desc`), LLDP system/port descriptions. Hardware and model descriptions (`EX4100-48P`, `Juniper Networks, Inc. ex4650-48y`) are kept. |
 | Location | `LOC-0001`: SNMP location/contact, building, room, notes; lat/lng become 0 |
-| Secret | `<REDACTED>`, never mapped: `$9$`/`$1$`/`$5$`/`$6$`/`$8$` hashes, secret/community/key/password values, the session's passwords wherever they appear, encrypted-envelope fields, `Authorization` headers, askpass and credential temp files |
+| Secret | `<REDACTED>`, never mapped: `$9$`/`$1$`/`$5$`/`$6$`/`$8$` hashes, secret/community/key/password values, the session's passwords wherever they appear, cipher/salt/IV/HMAC JSON fields, `Authorization` headers, askpass and credential temp files |
 
 Interface names (`ge-0/0/1`, `ae0`, `irb.100`), VLAN IDs, VLAN names (unless `-AnonymizeVlanNames`),
 Junos keywords and versions (`21.4R3-S5.4`), models, timestamps, error messages and stack traces stay
@@ -455,10 +449,8 @@ and every hostname, IP, MAC, serial, user and description it knows is registered
 in an error message is caught even where no pattern would recognize it.
 
 **The map file.** The pseudonym-to-real mapping is written to `AnonymizedLogs\map_<time>.json`, never into
-the zip, and encrypted with the session password when encryption is on (`map_<time>.json.enc`; open it
-with `lib\Protect-MapperFile.ps1 -InputFile ... -Decrypt`). Keep it to translate the answer you get back
-(`sw-0003 ge-0/0/12`) into the real switch. **Never upload the map.** An unencrypted map is announced
-with a red `!!!` banner; an explicit `-MapFile` inside a folder `-OutFile` is refused; earlier maps
+the zip. Keep it to translate the answer you get back (`sw-0003 ge-0/0/12`) into the real switch.
+**Never upload the map.** Its path is announced with a red `!!!` banner; an explicit `-MapFile` inside a folder `-OutFile` is refused; earlier maps
 (`map_*.json`, `*.anon-map.json`) in an input folder are skipped. A large export prints its progress
 per file (`pass 1/2`, `pass 2/2`).
 
@@ -502,13 +494,11 @@ Scheduler shows as the task's *Last Run Result*. No prompt, no web server, no br
 .\Register-MapperSchedule.ps1 -Unregister                                 # remove it
 ```
 
-Add `-NoEncryption` to steps 2-4 if you run without encryption (it must match in all three).
-
 **What a run writes:**
 
 | File | What |
 |---|---|
-| `Network_Maps\NetworkMap_<time>.json(.enc)` | The snapshot, exactly as an interactive crawl writes it. |
+| `Network_Maps\NetworkMap_<time>.json` | The snapshot, exactly as an interactive crawl writes it. |
 | `Network_Maps\ChangeReport_<time>.md` / `.json` | The change report against the previous snapshot (same `<time>` as the snapshot). |
 | `UnattendedLogs\Run_<time>.log` | The run summary: what was read, the crawl summary, the report headline, the exit code. The newest 90 are kept. |
 | `Mapper_Debug.log` | The crawl's debug log as usual, plus the run summary as `UNATTENDED:` lines. |
@@ -519,7 +509,7 @@ Add `-NoEncryption` to steps 2-4 if you run without encryption (it must match in
 |---|---|
 | `0` | Crawl complete, every device scanned `Ok`, the snapshot and the change report written. |
 | `1` | The crawl had problems (it stopped early, a device was not scanned `Ok`, the snapshot was not written). Whatever could be written still is; the run summary says what went wrong. |
-| `2` | Configuration or credential error: no `-SwitchIP`, no or unreadable secrets file, wrong stored encryption password, no Allowed Scopes, seed outside them. Nothing was crawled. |
+| `2` | Configuration or credential error: no `-SwitchIP`, no or unreadable secrets file, no switch login, no Allowed Scopes, seed outside them. Nothing was crawled. |
 
 #### The change report
 
@@ -565,20 +555,15 @@ is reported as the baseline, with nothing to compare.
 
 #### Secrets
 
-A scheduled run cannot type the encryption password, so `-SaveUnattendedSecret` stores what it needs in
-`UnattendedSecrets.json` next to the configuration:
-
-- the **encryption password** (checked against `Configuration.json.enc` before it is stored; not with
-  `-NoEncryption`);
-- the **switch login** (by default the one saved in the configuration; you can type another).
+`-SaveUnattendedSecret` stores the **switch login** a scheduled run uses (by default the one saved in the
+configuration; you can type another) in `UnattendedSecrets.json` next to the configuration.
 
 Each value is protected with **Windows DPAPI in CurrentUser scope** (`ConvertFrom-SecureString` without
 `-Key`). Only the **same Windows account on the same computer** can decrypt it, so the scheduled task
 must run as the account that ran `-SaveUnattendedSecret` - which is what `Register-MapperSchedule.ps1`
 registers. A run as anyone else fails with exit code 2 and a message naming the account that saved the
-file. Changing the encryption password or the switch password means running `-SaveUnattendedSecret`
-again. Under `-NoEncryption` the switch login is still stored with DPAPI rather than read from the
-plaintext `Configuration.json` (the configuration's login is used only if the secrets file has none).
+file. Changing the switch password means running `-SaveUnattendedSecret` again. The configuration's
+login is used only if the secrets file holds none.
 
 There is **no plaintext fallback**: on Linux or macOS, `ConvertFrom-SecureString` without `-Key` merely
 hex-encodes the text, so `-SaveUnattendedSecret` and `-Unattended` refuse to run there.
@@ -598,8 +583,7 @@ not used on purpose: an S4U task cannot use the account's DPAPI keys or network 
 not read the secrets file. With `-OnlyWhenLoggedOn` no password is asked for, and the task runs only
 while the account is logged on. A changed Windows password means registering the task again.
 
-The change reports and the run summaries are **plaintext** even when snapshots are
-encrypted: they name devices, IPs, ports and Junos versions (never configuration lines or secrets).
+The change reports and the run summaries name devices, IPs, ports and Junos versions (never configuration lines or secrets).
 They are written readable by the current user only, and git-ignored with the rest of the run output;
 treat them like internal network documentation.
 
@@ -712,13 +696,13 @@ flowchart TD
     I --> J[For each LLDP neighbor:<br/>enqueue its management IP<br/>if in scope and unvisited]
     J --> C
     I --> K[Snapshot due?]
-    B2[/"Allowed scopes<br/>from Configuration.json.enc"/] -.-> B
+    B2[/"Allowed scopes<br/>from Configuration.json"/] -.-> B
     B2 -.-> J
-    K -- "yes, >= 5 s since last" --> L[Correlate client MACs to<br/>fleet-wide ARP, serialize,<br/>encrypt, atomic rename]
+    K -- "yes, >= 5 s since last" --> L[Correlate client MACs to<br/>fleet-wide ARP, serialize,<br/>ACL-harden, atomic rename]
     L --> C
     K -- no --> C
 
-    C -- "queue empty and<br/>no jobs in flight" --> M[Final write] --> N[("NetworkMap_TIMESTAMP.json.enc")]
+    C -- "queue empty and<br/>no jobs in flight" --> M[Final write] --> N[("NetworkMap_TIMESTAMP.json")]
     ABORT --> M
 ```
 
@@ -769,8 +753,8 @@ flowchart LR
         BR["Browser<br/>localhost:8787"]
         WS["Start-NetworkMapper.ps1<br/>HttpListener, localhost only"]
         RP["Runspace pool<br/>N x ssh.exe"]
-        FS[("Network_Maps/<br/>*.json.enc")]
-        CFG[("Configuration.json.enc")]
+        FS[("Network_Maps/<br/>*.json")]
+        CFG[("Configuration.json")]
     end
     SW["Junos switches"]
     OSM["tile.openstreetmap.org<br/>(Map tab only)"]
@@ -780,7 +764,7 @@ flowchart LR
     RP <-->|"SSH, read-only<br/>show commands"| SW
     RP --> FS
     WS <--> CFG
-    FS -->|"decrypted in-browser<br/>via Web Crypto"| BR
+    FS -->|"served via<br/>/api/snapshot"| BR
     BR -.->|"map tiles"| OSM
     BR -.->|"Launch SSH Session"| TERM["Interactive ssh.exe<br/>in its own console"]
     TERM <--> SW
@@ -795,15 +779,16 @@ isn't SSH to a switch you named is the Map tab's tile fetch from `tile.openstree
 ## Security and accountability
 
 **Threat model.** One operator, their own workstation, a fleet they are already authorized on. The
-tool's job is to make sure that *their* credential is the one used, that it is not left lying around
-in plaintext, and that the crawl cannot wander outside the network they intended.
+tool's job is to make sure that *their* credential is the one used, that the files holding it are
+readable by their Windows account only, and that the crawl cannot wander outside the network they
+intended.
 
 ### You supply your own credentials — there is no shared account
 
 There is no default, bundled, or embedded credential anywhere in this repository — and no default
 network prefix either. On first run the Juniper login and the allowed scopes are both blank; you type
-yours into the **Settings** tab, and they are written to `Configuration.json.enc` under an encryption
-password only you know.
+yours into the **Settings** tab, and they are written to `Configuration.json`, readable by your Windows
+account only.
 
 <img src="docs/screenshots/settings-credentials.png" width="560" alt="Settings tab — the operator enters their own switch login and crawl scopes">
 
@@ -827,51 +812,25 @@ console after a review and a typed one-time `yes-xxxx` code. See
 Those sessions are just as legible. They use your login, every commit carries a `psnm <id>` comment,
 and every change is recorded in the local `ChangeLog\changes.jsonl`.
 
-### How the credentials are protected
+### How the credentials and snapshots are stored
 
-```mermaid
-flowchart TD
-    P["Your password<br/>(never written to disk)"] --> K["PBKDF2-SHA256<br/>600,000 iterations<br/>16-byte random salt"]
-    K --> EK["Enc key<br/>32 bytes"]
-    K --> MK["MAC key<br/>32 bytes"]
-    EK --> C["AES-256-CBC<br/>fresh random IV"]
-    C --> CT["Ciphertext"]
-    MK --> H["HMAC-SHA256 over IV || ciphertext<br/>(encrypt-then-MAC)"]
-    CT --> H
-    H --> ENV["Envelope JSON:<br/>salt, iv, mac, ciphertext,<br/>algorithm names, iteration count"]
-    ENV --> F1[("Configuration.json.enc<br/>login + allowed scopes<br/>+ device locations")]
-    ENV --> F2[("Network_Maps/*.json.enc<br/>topology + full configs")]
-    F2 --> WC["Browser decrypts with<br/>Web Crypto — same envelope,<br/>MAC verified first"]
-```
+`Configuration.json` (your Juniper login, the allowed scopes, device locations) and every snapshot in
+`Network_Maps/` are plain JSON files. A snapshot holds every device's complete
+`show configuration | display set` output - unredacted, `$9$` secrets included, for the whole fleet in
+one file - so both are treated like a password file:
 
-- **AES-256-CBC with HMAC-SHA256 over the IV and ciphertext, encrypt-then-MAC.** The MAC is verified
-  *before* any decryption, so a wrong password produces one clear error rather than a padding
-  exception, and a tampered file is rejected outright.
-- **PBKDF2-SHA256, 600,000 iterations**, salt and iteration count stored per envelope so the cost can
-  be raised later without breaking old files.
-- **The same envelope format is implemented twice** — in PowerShell and in the browser's Web Crypto
-  API — so an encrypted snapshot opens in the viewer without ever being written to disk in the clear.
-- **Snapshot encryption is on by default, and for good reason:** a snapshot contains every device's
-  complete `show configuration | display set` output — unredacted, `$9$` secrets included, for the
-  whole fleet in one file. Turning it off takes an explicit `-NoEncryption`, and when it is off the
-  file is created empty, ACL-hardened to your user alone, *and only then* written.
-- **It fails closed.** If encryption was requested but no key material could be derived, the crawl
-  refuses to run rather than silently writing plaintext. If `Configuration.json.enc` could not be
-  decrypted at startup, saving settings is disabled rather than rewriting the file under an unverified
-  password — and new snapshots still get encrypted, under a separate password you're prompted for.
-- **The password does cross loopback, deliberately, and you should know where.** Two endpoints are the
-  exceptions to "the password stays in the PowerShell process":
-  - `GET /api/session-password` hands the browser the startup encryption password so opening a
-    snapshot doesn't re-prompt. It is `Cache-Control: no-store` and same-origin gated despite being a
-    GET, because a leak decrypts every archived snapshot offline. Start the server with a password it
-    can't verify and this returns nothing — the viewer prompts you instead.
-  - `GET /api/config` returns `Configuration.json[.enc]` verbatim so the Settings tab can populate. Under
-    encryption that's the envelope, decrypted in the browser; under `-NoEncryption` it is the Juniper
-    password in the clear. Either way the browser ends up holding it, which is what lets the Settings
-    field show as populated.
-
-  Saving settings goes the other way: the browser posts plaintext config *to the local server*, which
-  encrypts it there. Neither password is ever written to a log.
+- **Readable by your account only.** Each file is created empty, its ACL replaced with a single
+  full-control entry for the current user (inherited access dropped), and only then written. A
+  snapshot's atomic rename creates a fresh file, so the hardening runs again after every rename.
+- **Hardening is Windows-specific and best-effort.** It warns rather than throws. It keeps other local
+  accounts out; it does not protect against code running as your account, a backup of the folder, or a
+  copied disk. Keep the folder on an encrypted volume (BitLocker) if that matters to you, and treat
+  `Network_Maps/` and `Configuration.json` like internal network documentation that contains secrets.
+- **The switch password does cross loopback, deliberately.** `GET /api/config` returns
+  `Configuration.json` verbatim so the Settings tab can show the saved login; it is
+  `Cache-Control: no-store` and same-origin gated like every API call. Saving settings goes the other
+  way: the browser posts the configuration *to the local server*, which writes it. Neither the switch
+  password nor the web viewer password is ever written to a log.
 
 ### Credential handling in flight
 
@@ -923,16 +882,14 @@ without a config-management system.
   console or the browser, and the server holds switch credentials in memory. It is safe only while the
   person at the keyboard and the process owner are the same person. Stop it when you're done.
 - **No TLS on localhost.** Traffic between your browser and the server is plaintext loopback.
-- **The encryption password lives in browser memory** for the life of the tab, and in the PowerShell
-  process for the life of the session.
+- **The switch password lives in browser memory** once the Settings tab has loaded the configuration,
+  and in the PowerShell process for the life of the session.
 - **`StrictHostKeyChecking=no`, and host keys are not stored.** This suits frequently-reimaged internal
   switches; it does not defend against an on-path attacker inside your management network.
 - **Password authentication only** (`PubkeyAuthentication=no`), because the askpass path requires it.
   If your fleet is key-only, this tool does not currently fit.
-- **The HMAC comparison is not constant-time.** Acceptable for a localhost-only, single-operator tool;
-  not a claim of resistance to a timing oracle.
 - **ACL hardening is Windows-specific and best-effort.** It warns rather than throws, so treat it as
-  defense in depth, not a guarantee.
+  defense in depth, not a guarantee. The snapshots and `Configuration.json` are not encrypted.
 - **Unattended secrets are only as safe as the Windows account that owns them.** DPAPI stops other
   accounts and a copied disk, not code running as that account; see [Secrets](#secrets).
 - **There is no RBAC in the viewer.** Anyone who can open the snapshot and knows the password sees
@@ -986,13 +943,13 @@ plan — is the entire reason this exists.
 - `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
 - `lib/LogAnonymizer.ps1`, `lib/Export-AnonymizedLogs.ps1` — the console's `anonymize` command and its
   standalone twin: anonymized log exports for sharing, written to `AnonymizedLogs/`.
-- `lib/` — crawl engine, SSH/Junos helpers, encryption, web server, and the built single-file
+- `lib/` — crawl engine, SSH/Junos helpers, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
   `lib/Network_Visualizer.html` after changing anything here.
 - `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing, and
   (after unattended runs) the `ChangeReport_<time>.md` / `.json` beside it.
-- `Configuration.json.enc` — Juniper login, allowed scopes, device locations (building, room, notes,
+- `Configuration.json` — Juniper login, allowed scopes, device locations (building, room, notes,
   map pins) and dashboard thresholds. Editable from the viewer's Settings tab.
 
 ### Working on the visualizer
@@ -1005,34 +962,7 @@ node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Networ
 node --test test/*.test.mjs                                   # the JS test suite (215 tests)
 ```
 
-Then `.\Start-NetworkMapper.ps1 -NoEncryption` to view it. Every screenshot in this README is that
+Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
 `.\Run-Tests.ps1` covers the PowerShell side.
-
-### Encrypting or decrypting a file offline
-
-`lib/Protect-MapperFile.ps1` converts a snapshot or `Configuration.json[.enc]` between plaintext and
-the encrypted envelope, outside a live session — to inspect an encrypted file, re-encrypt a
-`-NoEncryption` snapshot, rotate onto a new password, or hand a decrypted copy to another tool.
-Nothing calls it automatically.
-
-```powershell
-cd PS_NetworkMapper\lib
-
-.\Protect-MapperFile.ps1 -InputFile ..\Network_Maps\NetworkMap_2026-08-28_120000.json          # encrypt
-.\Protect-MapperFile.ps1 -InputFile ..\Network_Maps\NetworkMap_2026-08-28_120000.json.enc -Decrypt
-.\Protect-MapperFile.ps1 -InputFile ..\Configuration.json.enc -Decrypt -OutputFile plain.json
-```
-
-| Parameter | Default | Description |
-|---|---|---|
-| `-InputFile` | *(required)* | File to encrypt or decrypt. |
-| `-OutputFile` | *(derived)* | Encrypting: input + `.enc`. Decrypting: `.enc` stripped, or `<input>.decrypted.json`. |
-| `-Decrypt` | off | Reverses the default action. |
-| `-Type` | `Auto` | Envelope format to stamp when encrypting. `Auto` detects `Configuration.json(.enc)` as `Config`, anything else as `Topology`; a config stamped with the wrong format is rejected at load. |
-| `-Password` | *(prompted)* | A `[securestring]`, for non-interactive use. |
-| `-Force` | off | Skip the overwrite confirmation. |
-
-It refuses to double-wrap an already-encrypted file, verifies the HMAC before decrypting, and supports
-`-WhatIf`/`-Confirm`.

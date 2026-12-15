@@ -1,7 +1,6 @@
 # The fleet crawl loop, shared by Start-NetworkMapper.ps1's CLI path and WebServer.ps1's
 # /api/scan-network endpoint. Dot-source it, then call Invoke-FleetCrawl.
 
-. (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
 # Per-device PoE hints from the previous snapshot (and JunosParsers.ps1's model classifier).
@@ -164,20 +163,12 @@ function Invoke-FleetCrawl {
         [Parameter(Mandatory=$true)][string]$SnapshotDir,
         # Shared with the polling HTTP handler: single writer here, single reader there, so no lock.
         [Parameter(Mandatory=$true)][hashtable]$ProgressTable,
-        # All four present = encrypted output; all four absent = plain .json.
-        [byte[]]$EncKey,
-        [byte[]]$MacKey,
-        [byte[]]$Salt,
-        [int]$Iterations,
         [string]$DebugLogPath,
         [switch]$Log,
         # When set, the AI agent context markdown is (re)written here after the final snapshot write.
         [string]$AgentContextPath,
         # Configuration.json `devices` (location entries only) for the context's location column.
         [object[]]$AgentContextLocations,
-        # The password snapshots are encrypted with, used only to read the PREVIOUS snapshot for PoE
-        # hints. Without it (or with -NoEncryption snapshots) a plain .json is still read.
-        [AllowNull()][AllowEmptyString()][string]$SnapshotPassword,
         # One line for the end-of-crawl summary saying how to open the viewer (Start-NetworkMapper.ps1
         # passes it; the web server's own scans leave it out - the viewer is already open).
         [string]$ViewerHint
@@ -186,7 +177,6 @@ function Invoke-FleetCrawl {
     # Sweep up plaintext credential/askpass files a prior crashed run left in %TEMP%.
     Clear-StaleJunosTempFiles
 
-    $Encrypted = $null -ne $EncKey
     $CrawlClock = [System.Diagnostics.Stopwatch]::StartNew()
     # Swallow logging failures (e.g. read-only log dir) - losing a debug line shouldn't kill the crawl.
     function Write-DebugLogLocal {
@@ -200,7 +190,7 @@ function Invoke-FleetCrawl {
     }
     if ($DebugLogPath) { Add-JunosLogText -Path $DebugLogPath -Overwrite -Lines @("=== Fleet Crawl Debug Log - $(Get-JunosLogTimestamp) ===") }
 
-    # Single write path for init/periodic/final writes so encryption is wired in once.
+    # Single write path for init/periodic/final writes, so the ACL hardening is wired in once.
     function Write-TopologyOutputLocal {
         param($Topology, [string]$Path, [string]$ScanTimestampIso)
         # -Compress, not the default pretty-printer. Measured on Windows PowerShell 5.1 with a
@@ -210,26 +200,19 @@ function Invoke-FleetCrawl {
         # a snapshot by lines - the web server sends the file verbatim as bytes - and Configuration
         # is a JSON string with escaped newlines either way, so indentation never aided review.
         $PlainJson = @{ Topology = $Topology; ScanTimestamp = $ScanTimestampIso } | ConvertTo-Json -Depth 100 -Compress
-        if ($Encrypted) {
-            $Envelope = Protect-TopologyPayload -PlainJson $PlainJson -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations $Iterations
-            $Envelope | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $Path -Encoding utf8
-        } else {
-            # An unencrypted snapshot holds every device's unredacted config, so touch the file empty
-            # and harden its ACL BEFORE the plaintext lands.
-            [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Path), "")
-            Protect-JunosSensitiveFileAcl -Path $Path
-            $PlainJson | Out-File -LiteralPath $Path -Encoding utf8
-        }
+        # A snapshot holds every device's unredacted config, so touch the file empty and harden its
+        # ACL BEFORE the content lands.
+        [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Path), "")
+        Protect-JunosSensitiveFileAcl -Path $Path
+        $PlainJson | Out-File -LiteralPath $Path -Encoding utf8
     }
 
     # Move-FileAtomic creates a fresh file with the default ACL on EVERY call, so the hardening runs
-    # each time. Skipped when $Encrypted: an envelope is already opaque.
+    # each time.
     function Move-TopologyOutputAtomicLocal {
         param([string]$SourcePath, [string]$DestinationPath)
         Move-FileAtomic -SourcePath $SourcePath -DestinationPath $DestinationPath
-        if (-not $Encrypted) {
-            Protect-JunosSensitiveFileAcl -Path $DestinationPath
-        }
+        Protect-JunosSensitiveFileAcl -Path $DestinationPath
     }
 
     # Without a synthetic node a device that never produced one vanishes: its IP is in $Visited and
@@ -282,7 +265,7 @@ function Invoke-FleetCrawl {
     # parses these names back with the invariant calendar.
     $ScanTimestamp = $ScanDateTime.ToString("yyyy-MM-dd_HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
     $ScanTimestampIso = $ScanDateTime.ToString("o")
-    $OutputExtension = if ($Encrypted) { ".json.enc" } else { ".json" }
+    $OutputExtension = ".json"
     $OutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp$OutputExtension"
     $TempOutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp.$PID.$([guid]::NewGuid().ToString('N')).tmp$OutputExtension"
 
@@ -295,7 +278,7 @@ function Invoke-FleetCrawl {
     $LivePoeLldp = @{}
     if ($WorkerTakesPoeHint) {
         $PoeHintClock = [System.Diagnostics.Stopwatch]::StartNew()
-        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir -Password $SnapshotPassword
+        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir
         if ($PoeHintTable.Error) {
             Write-DebugLogLocal "POE HINTS: none from the previous snapshot ($($PoeHintTable.Error)); LLDP-only hints."
         } else {

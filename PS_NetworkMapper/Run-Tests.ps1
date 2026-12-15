@@ -373,99 +373,6 @@ if (-not $UptimeMatch.Success) {
     }
 }
 
-# The most security-critical PowerShell in the repo. It must stay byte-compatible with
-# web-src/topology-crypto.js - hence the fixed vector below, which that suite decrypts from its own
-# copy. If either side drifts, exactly one of the two suites goes red.
-Write-Host "`n--- 6. TopologyCrypto envelope ---" -ForegroundColor Cyan
-
-. (Join-Path $LibDir 'TopologyCrypto.ps1')
-
-$CryptoPassword = "Correct Horse Battery Staple"
-$CryptoPlain = '{"Topology":[{"DeviceIP":"10.55.1.1"}],"ScanTimestamp":"2026-01-01T00:00:00Z"}'
-$CryptoSalt = [byte[]](1..16)
-# 1000 is the documented floor; the shipped 600k would make this suite take minutes.
-$CryptoIter = 1000
-$CryptoKeys = Get-TopologyKeyMaterial -Password $CryptoPassword -Salt $CryptoSalt -Iterations $CryptoIter
-$CryptoEnvelope = Protect-TopologyPayload -PlainJson $CryptoPlain -EncKey $CryptoKeys.EncKey -MacKey $CryptoKeys.MacKey -Salt $CryptoSalt -Iterations $CryptoIter
-
-Test-Case "round-trips a payload through Protect/Unprotect unchanged" {
-    (Unprotect-TopologyPayload -Envelope $CryptoEnvelope -Password $CryptoPassword) -eq $CryptoPlain
-}
-Test-Case "a fresh IV is generated per call (two encryptions of the same input differ)" {
-    $Second = Protect-TopologyPayload -PlainJson $CryptoPlain -EncKey $CryptoKeys.EncKey -MacKey $CryptoKeys.MacKey -Salt $CryptoSalt -Iterations $CryptoIter
-    $Second.iv -ne $CryptoEnvelope.iv -and $Second.ciphertext -ne $CryptoEnvelope.ciphertext
-}
-Test-Case "the wrong password is rejected" {
-    Unprotect-TopologyPayload -Envelope $CryptoEnvelope -Password "wrong password"
-} -ExpectThrowMatch 'Incorrect password, or the file is corrupted'
-
-# A fleet-sized snapshot is tens of MB. Hashing over ($IvBytes + $CipherBytes) boxed every byte
-# into an Object[] - about 32 bytes of allocation per ciphertext byte - and a real 350-device crawl
-# died with "Array dimensions exceeded supported range" before it could write anything. The two
-# assertions below cover the two halves: the block form still produces a verifiable MAC at size,
-# and the concatenation cannot come back.
-Test-Case "a multi-megabyte payload round-trips (exercises the blockwise HMAC at size)" {
-    $BigPlain = New-Object string ([char]'x'), (8 * 1mb)
-    $BigEnvelope = Protect-TopologyPayload -PlainJson $BigPlain -EncKey $CryptoKeys.EncKey -MacKey $CryptoKeys.MacKey -Salt $CryptoSalt -Iterations $CryptoIter
-    (Unprotect-TopologyPayload -Envelope $BigEnvelope -Password $CryptoPassword) -eq $BigPlain
-}
-$TopologyCryptoSrc = Get-Content -LiteralPath (Join-Path $LibDir 'TopologyCrypto.ps1') -Raw
-Test-Case "neither MAC is computed over a PowerShell byte-array concatenation" {
-    # Guards the shape, not the timing: + on byte[] yields an Object[], which is the whole defect.
-    ([byte[]](1, 2) + [byte[]](3, 4)) -is [object[]] -and
-        $TopologyCryptoSrc -notmatch '(?m)ComputeHash\([^)]*\+'
-}
-
-# The HMAC is checked BEFORE decrypting, so all three must fail with the same clean error.
-function New-TamperedEnvelope {
-    param($Source, [string]$Field)
-    $Copy = [ordered]@{}
-    foreach ($Key in $Source.Keys) { $Copy[$Key] = $Source[$Key] }
-    $Bytes = [Convert]::FromBase64String($Source[$Field])
-    $Bytes[0] = $Bytes[0] -bxor 0xFF
-    $Copy[$Field] = [Convert]::ToBase64String($Bytes)
-    return $Copy
-}
-foreach ($TamperField in @('ciphertext', 'iv', 'mac')) {
-    $Tampered = New-TamperedEnvelope -Source $CryptoEnvelope -Field $TamperField
-    Test-Case "a tampered $TamperField is rejected before decryption" {
-        Unprotect-TopologyPayload -Envelope $Tampered -Password $CryptoPassword
-    } -ExpectThrowMatch 'Incorrect password, or the file is corrupted'
-}
-
-# PowerShell's -ne coerces the right operand, so "1" compares equal to 1 - JS's !== rejects it.
-Test-Case "a JSON-string version is rejected (PS coercion must not accept what JS rejects)" {
-    $Bad = [ordered]@{}; foreach ($Key in $CryptoEnvelope.Keys) { $Bad[$Key] = $CryptoEnvelope[$Key] }
-    $Bad['version'] = "1"
-    Unprotect-TopologyPayload -Envelope $Bad -Password $CryptoPassword
-} -ExpectThrowMatch 'Unsupported envelope version'
-Test-Case "a JSON-string iteration count is rejected" {
-    $Bad = [ordered]@{}; foreach ($Key in $CryptoEnvelope.Keys) { $Bad[$Key] = $CryptoEnvelope[$Key] }
-    $Bad['iterations'] = "1000"
-    Unprotect-TopologyPayload -Envelope $Bad -Password $CryptoPassword
-} -ExpectThrowMatch 'Iteration count out of range'
-Test-Case "an absurd iteration count is rejected without overflowing (1e300 CPU-burn guard)" {
-    $Bad = [ordered]@{}; foreach ($Key in $CryptoEnvelope.Keys) { $Bad[$Key] = $CryptoEnvelope[$Key] }
-    $Bad['iterations'] = 1e300
-    Unprotect-TopologyPayload -Envelope $Bad -Password $CryptoPassword
-} -ExpectThrowMatch 'Iteration count out of range'
-Test-Case "an envelope of the wrong format is rejected" {
-    $Bad = [ordered]@{}; foreach ($Key in $CryptoEnvelope.Keys) { $Bad[$Key] = $CryptoEnvelope[$Key] }
-    $Bad['format'] = "SomethingElse"
-    Unprotect-TopologyPayload -Envelope $Bad -Password $CryptoPassword
-} -ExpectThrowMatch 'Not a recognized encrypted file'
-
-# Fixed cross-runtime vector, decrypted here AND by web-src/test/topology-crypto.test.mjs.
-# Built from code points, not written literally: 5.1 decodes a BOM-less .ps1 as ANSI, so a
-# non-ASCII literal would arrive mojibake there and decrypt fine only under pwsh 7.
-# U+00E4 U+00F6 U+00FC, then U+1F600 as its surrogate pair.
-$InteropPassword ="Correct Horse Battery Staple" +
-    [char]0x00E4 + [char]0x00F6 + [char]0x00FC + [char]0xD83D + [char]0xDE00
-$InteropEnvelope ='{"format":"PSNetworkMapper-EncryptedTopology","version":1,"kdf":"PBKDF2-SHA256","iterations":1000,"cipher":"AES-256-CBC","macAlgorithm":"HMAC-SHA256","salt":"AQIDBAUGBwgJCgsMDQ4PEA==","iv":"b+iBnE7OTNxUHdbMJLgqNA==","mac":"ZPIp4GkNDGJeBU0QZ1VLLci2HQGC482oBvInAG1G5tw=","ciphertext":"k1v8NbYk+p0Qm04nui5MVixuNLLTPAxZyxnlc0vwyvgCnckpR+qhdOu9xhXCE2L2sDIZVf75RyOZ3oE2RdLWeJtbJjgk7Ub+lA/5hzA+HJPzSFNulBOHlKPCTVbyGEknwmUyA+7tu8l4JHNBkwk6cw=="}' | ConvertFrom-Json
-Test-Case "decrypts the fixed interop vector shared with the JS implementation" {
-    (Unprotect-TopologyPayload -Envelope $InteropEnvelope -Password $InteropPassword) -eq '{"Topology":[{"DeviceIP":"10.55.1.1","Hostname":"swutch-e"}],"ScanTimestamp":"2026-01-01T00:00:00Z"}'
-}
-
 # Both regexes below shipped matching nothing (PoE) or the wrong field (LLDP), and neither failed
 # loudly. Patterns are extracted from the shipped source; fixtures use the real column layout.
 Write-Host "`n--- 7. Junos CLI parsing regexes ---" -ForegroundColor Cyan
@@ -890,8 +797,8 @@ try {
 
     $script:AllowedScopes = @()
     $SaveScopeResponse = New-MockResponse
-    Invoke-SaveConfigAction -Response $SaveScopeResponse -ConfigPath $ScopeCfgPath -NoEncryption `
-        -EncryptionPassword '' -Body '{"devices":[],"settings":{"allowedScopes":["192.0.2.","198.51.100."]}}'
+    Invoke-SaveConfigAction -Response $SaveScopeResponse -ConfigPath $ScopeCfgPath `
+        -Body '{"devices":[],"settings":{"allowedScopes":["192.0.2.","198.51.100."]}}'
     Test-Case "/api/save-config accepts a valid allowedScopes list" {
         $SaveScopeResponse.StatusCode -eq 200
     }
@@ -907,14 +814,14 @@ try {
     }
 
     $BadOctetResponse = New-MockResponse
-    Invoke-SaveConfigAction -Response $BadOctetResponse -ConfigPath $ScopeCfgPath -NoEncryption `
-        -EncryptionPassword '' -Body '{"devices":[],"settings":{"allowedScopes":["10.1.2.999"]}}'
+    Invoke-SaveConfigAction -Response $BadOctetResponse -ConfigPath $ScopeCfgPath `
+        -Body '{"devices":[],"settings":{"allowedScopes":["10.1.2.999"]}}'
     Test-Case "/api/save-config rejects a scope with an out-of-range octet" {
         $BadOctetResponse.StatusCode -eq 400
     }
     $BadShapeResponse = New-MockResponse
-    Invoke-SaveConfigAction -Response $BadShapeResponse -ConfigPath $ScopeCfgPath -NoEncryption `
-        -EncryptionPassword '' -Body '{"devices":[],"settings":{"allowedScopes":["10.1.2.3; rm -rf /"]}}'
+    Invoke-SaveConfigAction -Response $BadShapeResponse -ConfigPath $ScopeCfgPath `
+        -Body '{"devices":[],"settings":{"allowedScopes":["10.1.2.3; rm -rf /"]}}'
     Test-Case "/api/save-config rejects a scope that isn't a dotted IPv4 prefix" {
         $BadShapeResponse.StatusCode -eq 400
     }
@@ -928,8 +835,8 @@ try {
 
     # `settings` present but with no allowedScopes key must not silently clear the fence.
     $NoKeyResponse = New-MockResponse
-    Invoke-SaveConfigAction -Response $NoKeyResponse -ConfigPath $ScopeCfgPath -NoEncryption `
-        -EncryptionPassword '' -Body '{"devices":[],"settings":{"cpuWarnPct":70}}'
+    Invoke-SaveConfigAction -Response $NoKeyResponse -ConfigPath $ScopeCfgPath `
+        -Body '{"devices":[],"settings":{"cpuWarnPct":70}}'
     Test-Case "a save omitting allowedScopes leaves the live fence alone rather than clearing it" {
         $NoKeyResponse.StatusCode -eq 200 -and ($script:AllowedScopes -join ',') -eq '192.0.2.,198.51.100.'
     }
@@ -1312,39 +1219,6 @@ try {
     [Environment]::CurrentDirectory = $SavedNetCwd
     Remove-Item -LiteralPath $IoDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $IoDecoy -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-Write-Host "`n--- 11. Crypto runtime floor and -WhatIf preview ---" -ForegroundColor Cyan
-
-# Rfc2898DeriveBytes' SHA-256 overload needs .NET Framework 4.7.2+; Server 2016 ships 4.6.2.
-Test-Case "Assert-TopologyCryptoRuntime accepts the runtime running these tests" {
-    Assert-TopologyCryptoRuntime
-    $true
-}
-
-$WhatIfDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_whatif_$([guid]::NewGuid().ToString('N'))"
-try {
-    New-Item -ItemType Directory -Path $WhatIfDir -Force | Out-Null
-    $WhatIfInput = Join-Path $WhatIfDir 'sample.json'
-    Set-Content -LiteralPath $WhatIfInput -Value '{"a":1}' -Encoding utf8 -NoNewline
-    $ProtectScript = Join-Path $LibDir 'Protect-MapperFile.ps1'
-    $WhatIfPassword = ConvertTo-SecureString 'test-password' -AsPlainText -Force
-
-    # Set-FileContentAtomic isn't ShouldProcess-aware: -WhatIf reaching it breaks Move-FileAtomic.
-    Test-Case "Protect-MapperFile -WhatIf previews instead of throwing" {
-        & $ProtectScript -InputFile $WhatIfInput -Password $WhatIfPassword -WhatIf | Out-Null
-        $true
-    }
-    Test-Case "Protect-MapperFile -WhatIf writes no output file" {
-        -not (Test-Path -LiteralPath "$WhatIfInput.enc")
-    }
-    Test-Case "Protect-MapperFile without -WhatIf still writes the envelope (round-trip intact)" {
-        & $ProtectScript -InputFile $WhatIfInput -Password $WhatIfPassword -Force | Out-Null
-        $Envelope = Get-Content -LiteralPath "$WhatIfInput.enc" -Raw -Encoding UTF8 | ConvertFrom-Json
-        (Unprotect-TopologyPayload -Envelope $Envelope -Password 'test-password') -eq '{"a":1}'
-    }
-} finally {
-    Remove-Item -LiteralPath $WhatIfDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n--- 12. JunosParsers.ps1 (vlans / spanning-tree / extensive / LACP) ---" -ForegroundColor Cyan
@@ -3149,7 +3023,7 @@ Test-Case "context file: never carries config text or secrets" {
     $AgContext -notmatch 'QwErTy|hunter2|set system' -and $AgContext -cnotmatch 'REDACTED'
 }
 
-# --- end to end: the CLI on a plaintext snapshot pair, then on an encrypted copy
+# --- end to end: the CLI on a snapshot pair
 $AgTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("agtest_" + [guid]::NewGuid().ToString('N'))
 $AgMaps = Join-Path $AgTmp 'Network_Maps'
 New-Item -ItemType Directory -Path $AgMaps -Force | Out-Null
@@ -3161,7 +3035,7 @@ $AgCfg = Join-Path $AgTmp 'Configuration.json'
 '{"devices":[{"key":"10.0.0.1","keyType":"ip","building":"Bldg A","room":"101"}],"credentials":{"username":"admin","password":"CredSecretXyz"}}' | Set-Content -LiteralPath $AgCfg -Encoding utf8
 $AgDumpPath = Join-Path $AgTmp 'dump.json'
 $AgCtxPath = Join-Path $AgTmp 'AgentContext.md'
-$AgSession = @{ SnapshotDir = $AgMaps; DumpDir = (Join-Path $AgTmp 'AgentDumps'); ContextPath = $AgCtxPath; NoPrompt = $true }
+$AgSession = @{ SnapshotDir = $AgMaps; DumpDir = (Join-Path $AgTmp 'AgentDumps'); ContextPath = $AgCtxPath }
 $AgDumpText = $null
 $AgRun = $null
 try {
@@ -3275,45 +3149,20 @@ Test-Case "console output paths: the wrong file type is refused, a path outside 
     $E -match 'must name a \.md file' -and $E2 -match '\.zip file or a folder' -and $W -match 'OUTSIDE the project folder' -and $null -eq $Q
 }
 Test-Case "console: diag -OutFile with a non-.json name is refused before anything is written" {
-    $R = Invoke-AgentConsoleCommand -Line "diag -Device swa -OutFile '$(Join-Path $AgTmp 'bad.txt')'" -Session @{ SnapshotDir = $AgTmp; NoPrompt = $true } 6>$null
+    $R = Invoke-AgentConsoleCommand -Line "diag -Device swa -OutFile '$(Join-Path $AgTmp 'bad.txt')'" -Session @{ SnapshotDir = $AgTmp } 6>$null
     -not $R.Ok -and $R.Error -match 'must name a \.json file' -and -not (Test-Path -LiteralPath (Join-Path $AgTmp 'bad.txt'))
 }
 Test-Case "an empty line is a no-op" { $R = Invoke-AgentConsoleCommand -Line '   ' -Session $AgSession 6>$null; $R.Ok -and $null -eq $R.Command }
 
-# Encrypted snapshot, password taken from the session (what the server holds) - no prompt.
-$AgEncPassword = 'agent test password'
-$AgSalt = [byte[]](1..16)
-$AgKeys = Get-TopologyKeyMaterial -Password $AgEncPassword -Salt $AgSalt -Iterations 1000
-$AgEncMaps = Join-Path $AgTmp 'EncMaps'
-New-Item -ItemType Directory -Path $AgEncMaps -Force | Out-Null
-$AgPlain = [System.IO.File]::ReadAllText((Join-Path $AgMaps 'NetworkMap_2026-01-02_000000.json'))
-$AgEnv = Protect-TopologyPayload -PlainJson $AgPlain -EncKey $AgKeys.EncKey -MacKey $AgKeys.MacKey -Salt $AgSalt -Iterations 1000
-$AgEnv | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $AgEncMaps 'NetworkMap_2026-01-02_000000.json.enc') -Encoding utf8
-$AgEncDump = Join-Path $AgTmp 'dump_enc.json'
-$AgEncOk = $false
-$AgEncSession = @{ SnapshotDir = $AgEncMaps; DumpDir = (Join-Path $AgTmp 'AgentDumps'); Password = $AgEncPassword; NoPrompt = $true }
-$AgEncOut = ''
+# -Mac with -Gateway on the plaintext pair: the MAC is located on its edge port.
+$AgMacDump = Join-Path $AgTmp 'dump_mac.json'
+$AgMacOk = $false
 try {
-    $AgEncOut = & { $script:AgEncRun = Invoke-AgentConsoleCommand -Line "diag -ConfigFile '$AgCfg' -Mac F80D.AC11.2233 -Gateway -OutFile '$AgEncDump'" -Session $AgEncSession } 6>&1 | Out-String
-    $AgEncJson = [System.IO.File]::ReadAllText($AgEncDump) | ConvertFrom-Json
-    $AgEncOk = $script:AgEncRun.Ok -and $AgEncJson.snapshot.encrypted -eq $true -and $AgEncJson.matches.mac[0].edgeSightings[0].port -eq 'ge-0/0/1' -and $AgEncJson.matches.mac[0].vendor -eq 'HP Inc.'
-} catch { Write-Host "       encrypted diag run failed: $_" -ForegroundColor Yellow }
-Test-Case "diag: an encrypted snapshot is read with the session's password and the MAC is located" { $AgEncOk }
-Test-Case "diag: the session password never appears in the console output or the dump" {
-    $AgEncOut -notmatch [regex]::Escape($AgEncPassword) -and (Test-Path -LiteralPath $AgEncDump) -and [System.IO.File]::ReadAllText($AgEncDump) -notmatch [regex]::Escape($AgEncPassword)
-}
-Test-Case "diag: the wrong session password fails cleanly (Ok=false, no throw)" {
-    $R = Invoke-AgentConsoleCommand -Line 'diag -Mac F80D.AC11.2233' -Session ($AgEncSession + @{}) 6>$null
-    $R2 = $null
-    $S2 = $AgEncSession.Clone(); $S2.Password = 'nope'
-    $R2 = Invoke-AgentConsoleCommand -Line 'diag -Mac F80D.AC11.2233' -Session $S2 6>$null
-    $R.Ok -and -not $R2.Ok -and $R2.Error -match 'Incorrect password'
-}
-Test-Case "diag: an encrypted snapshot with no session password and prompting off says so" {
-    $S3 = $AgEncSession.Clone(); $S3.Remove('Password')
-    $R = Invoke-AgentConsoleCommand -Line 'diag' -Session $S3 6>$null
-    -not $R.Ok -and $R.Error -match 'no encryption password is available'
-}
+    $null = & { $script:AgMacRun = Invoke-AgentConsoleCommand -Line "diag -ConfigFile '$AgCfg' -Mac F80D.AC11.2233 -Gateway -OutFile '$AgMacDump'" -Session $AgSession } 6>&1 | Out-String
+    $AgMacJson = [System.IO.File]::ReadAllText($AgMacDump) | ConvertFrom-Json
+    $AgMacOk = $script:AgMacRun.Ok -and $AgMacJson.matches.mac[0].edgeSightings[0].port -eq 'ge-0/0/1' -and $AgMacJson.matches.mac[0].vendor -eq 'HP Inc.'
+} catch { Write-Host "       -Mac diag run failed: $_" -ForegroundColor Yellow }
+Test-Case "diag: -Mac locates the MAC on its edge port and names the vendor" { $AgMacOk }
 Remove-Item -LiteralPath $AgTmp -Recurse -Force -ErrorAction SilentlyContinue
 
 # --- the console line parser: literal values only, nothing is ever executed
@@ -3459,14 +3308,14 @@ Test-Case "console: Invoke-MapperConsoleLine runs the command, logs only its nam
         Remove-Item -LiteralPath $Log -ErrorAction SilentlyContinue
     }
 }
-Test-Case "console: the session hands the export the server's snapshot password, dirs and live locations" {
-    $script:MapperConsoleSnapshotPassword = 'pw-for-session-test'; $script:MapperConsoleDumpDir = 'D'; $script:MapperConsoleContextPath = 'C'
+Test-Case "console: the session hands the export the server's dirs and live locations" {
+    $script:MapperConsoleDumpDir = 'D'; $script:MapperConsoleContextPath = 'C'
     $SavedCtx = $script:AgentContextPath; $SavedLoc = $script:AgentContextLocations
     try {
         $script:AgentContextPath = $null; $script:AgentContextLocations = @(@{ key = 'k' })
         $S = Get-MapperConsoleSession
-        $S.Password -eq 'pw-for-session-test' -and $S.DumpDir -eq 'D' -and $S.ContextPath -eq 'C' -and @($S.Locations).Count -eq 1
-    } finally { $script:AgentContextPath = $SavedCtx; $script:AgentContextLocations = $SavedLoc; $script:MapperConsoleSnapshotPassword = $null }
+        $S.DumpDir -eq 'D' -and $S.ContextPath -eq 'C' -and @($S.Locations).Count -eq 1
+    } finally { $script:AgentContextPath = $SavedCtx; $script:AgentContextLocations = $SavedLoc }
 }
 Test-Case "WebServer: the accept loop polls the console between WaitOne slices and the start hint is printed" {
     $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
@@ -3474,9 +3323,9 @@ Test-Case "WebServer: the accept loop polls the console between WaitOne slices a
         $Web -match "Type 'help' for the list" -and $Web -notmatch 'TreatControlCAsInput\s*=' -and
         $Web -notmatch 'Invoke-Expression'
 }
-Test-Case "Start-NetworkMapper passes the snapshot password and dump/context paths to the server" {
+Test-Case "Start-NetworkMapper passes the dump/context paths to the server" {
     $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
-    $Start -match 'SnapshotPassword\s+= \$SnapshotEncryptionPassword' -and ([regex]::Matches($Start, '@WebServerExtraArgs')).Count -eq 2
+    $Start -match 'AgentDumpDir\s+= \(Join-Path \$ScriptDir "AgentDumps"\)' -and $Start -match 'AgentConsoleContextPath\s+= ' -and ([regex]::Matches($Start, '@WebServerExtraArgs')).Count -eq 2
 }
 
 # The real loop, end to end: a copy of the app in a temp folder, served by a child engine with stdin
@@ -3495,7 +3344,7 @@ try {
     $Engine = (Get-Process -Id $PID).Path
     # -WebPassword is a SecureString, so it cannot ride on -File's string arguments: -Command builds it.
     $AgWebPassword = 'Live-Login-Pass-1'
-    $AgCommand = "& '$((Join-Path $AgLive 'Start-NetworkMapper.ps1').Replace("'", "''"))' -NoEncryption -NoBrowser -WebPort $AgPort -WebPassword (ConvertTo-SecureString '$AgWebPassword' -AsPlainText -Force)"
+    $AgCommand = "& '$((Join-Path $AgLive 'Start-NetworkMapper.ps1').Replace("'", "''"))' -NoBrowser -WebPort $AgPort -WebPassword (ConvertTo-SecureString '$AgWebPassword' -AsPlainText -Force)"
     $AgLiveProc = Start-Process -FilePath $Engine -PassThru -NoNewWindow -RedirectStandardInput $AgStdin -RedirectStandardOutput $AgStdout -RedirectStandardError $AgStderr `
         -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $AgCommand)
     $AgBody = $null
@@ -3541,9 +3390,9 @@ try {
         return $Out
     }
     if ($AgToken) {
-        Test-Case "live gate: /api/session-password without the session token is 403, even with a same-origin Referer" {
-            $R = Invoke-AgLiveRequest -Path '/api/session-password' -Headers @{ Referer = "http://localhost:$AgPort/" }
-            $R.Status -eq 403 -and $R.Body -match 'Session token missing or stale' -and $R.Body -notmatch '"password"'
+        Test-Case "live gate: /api/config without the session token is 403, even with a same-origin Referer" {
+            $R = Invoke-AgLiveRequest -Path '/api/config' -Headers @{ Referer = "http://localhost:$AgPort/" }
+            $R.Status -eq 403 -and $R.Body -match 'Session token missing or stale' -and $R.Body -notmatch '"credentials"'
         }
         Test-Case "live gate: a wrong token is refused" {
             (Invoke-AgLiveRequest -Path '/api/snapshots' -Headers @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = ('0' * 64) }).Status -eq 403
@@ -4210,7 +4059,7 @@ function Set-ChScenario { param([hashtable]$Devices)
 }
 function Get-ChTranscript { param([string]$Ip) $F = Join-Path $ChState "$Ip.transcript"; if (Test-Path -LiteralPath $F) { @(Get-Content -LiteralPath $F) } else { @() } }
 function New-ChSession { param([switch]$Disabled, [string[]]$Scopes = @('10.0.0.'), $CrawlBusy = $null)
-    @{ SnapshotDir = $ChMaps; DumpDir = (Join-Path $ChTmp 'AgentDumps'); ChangeLogDir = (Join-Path $ChTmp 'ChangeLog'); NoPrompt = $true
+    @{ SnapshotDir = $ChMaps; DumpDir = (Join-Path $ChTmp 'AgentDumps'); ChangeLogDir = (Join-Path $ChTmp 'ChangeLog')
         ChangesEnabled = (-not $Disabled); ChangeStore = (New-JunosChangeStore); JunosUsername = 'admin'; JunosPassword = $ChPassword
         AllowedScopes = $Scopes; CrawlBusy = $CrawlBusy; ChangeSshExe = $ChEngine; ChangeSshPrefixArgs = @('-NoProfile', '-NonInteractive', '-File', $ChFake, '-Scenario', $ChScenario); ChangeStepTimeoutSec = 30 }
 }
@@ -5169,7 +5018,7 @@ $LaMapPath = Join-Path $LaRoot 'maps/map_test.json'
 $LaReal = 'uw-mor-acc01|uw-lan-acc02|uw-mor-dist01|acme-campus|10\.40\.|f8:0d:ac:11|28:8a:1c:11|PE3714100218|jsmith|bwayne|netops-svc|mkowalski|Dean office|Morrison|B12 closet|Pub1icRO'
 $LaZipEntries = @{}
 try {
-    $LaExportOut = & { $script:LaExport = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -OutFile $LaZip -MapFile $LaMapPath -Password 'MapPassw0rd!' -Usernames @('netops-svc') -NoPrompt } 6>&1 | Out-String
+    $LaExportOut = & { $script:LaExport = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -OutFile $LaZip -MapFile $LaMapPath -Usernames @('netops-svc') } 6>&1 | Out-String
     if ($LaExport.Ok) {
         Add-Type -AssemblyName System.IO.Compression
         $Fs = [System.IO.File]::OpenRead($LaZip)
@@ -5203,36 +5052,34 @@ Test-Case "export: README.txt says what was replaced, the leak-check result, and
     $R = $LaZipEntries['README.txt']
     $R -match 'What was replaced' -and $R -match '198\.18' -and $R -match 'Leak check .*no findings' -and $R -match 'mapping is NOT in this archive' -and $R -match 'not mean public' -and $R -notmatch $LaReal
 }
-Test-Case "map file: written separately, never in the zip, encrypted with the session password and decryptable" {
-    $Env = Get-Content -LiteralPath $LaExport.MapPath -Raw | ConvertFrom-Json
-    $Plain = Unprotect-TopologyPayload -Envelope $Env -Password 'MapPassw0rd!' -ExpectedFormats @('PSNetworkMapper-EncryptedAnonMap')
-    $Doc = $Plain | ConvertFrom-Json
-    $LaExport.MapPath -like '*maps*map_test.json.enc' -and @($LaZipEntries.Keys | Where-Object { $_ -match '(^|/)map_' }).Count -eq 0 -and
-        $Env.format -eq 'PSNetworkMapper-EncryptedAnonMap' -and $Doc.warning -match 'DO NOT UPLOAD' -and
+Test-Case "map file: written separately to -MapFile, never in the zip, and readable" {
+    $Doc = Get-Content -LiteralPath $LaExport.MapPath -Raw | ConvertFrom-Json
+    $LaExport.MapPath -like '*maps*map_test.json' -and @($LaZipEntries.Keys | Where-Object { $_ -match '(^|/)map_' }).Count -eq 0 -and
+        $Doc.format -eq 'PSNetworkMapper-AnonymizationMap' -and $Doc.warning -match 'DO NOT UPLOAD' -and
         @($Doc.entries | Where-Object { $_.real -eq 'uw-mor-acc01' -and $_.pseudonym -eq 'sw-0001' }).Count -eq 1 -and
         ($LaExport.Leaks.Total -eq 0) -and $LaExportOut -match 'DO NOT UPLOAD'
 }
-Test-Case "map file: without a password it is plaintext JSON next to (not inside) a folder export" {
+Test-Case "map file: by default it is JSON next to (not inside) a folder export" {
     $OutDir = Join-Path $LaRoot 'AnonymizedLogs'
-    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir -NoPrompt } 6>$null
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir } 6>$null
     $R.Ok -and (Test-Path (Join-Path $OutDir 'Mapper_Debug.log')) -and (Test-Path (Join-Path $OutDir 'README.txt')) -and
         (Split-Path -Parent $R.MapPath) -eq $LaRoot -and $R.MapPath -like '*map_*.json' -and @(Get-ChildItem $OutDir -Recurse -Filter 'map_*').Count -eq 0
 }
-Test-Case "export: per-file progress for both passes, and a loud PLAINTEXT warning when the map is not encrypted" {
-    $Out = & { $script:LaProgRes = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile (Join-Path $LaRoot 'progout') -NoPrompt } 6>&1 | Out-String
+Test-Case "export: per-file progress for both passes, and a loud warning about the map" {
+    $Out = & { $script:LaProgRes = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile (Join-Path $LaRoot 'progout') } 6>&1 | Out-String
     $script:LaProgRes.Ok -and $Out -match 'pass 1/2 \(collecting names\) 1/1  Mapper_Debug\.log' -and $Out -match 'pass 2/2 \(anonymizing\) 1/1' -and
-        $Out -match '!!! The pseudonym map was written in PLAINTEXT' -and $Out -match 'DO NOT UPLOAD OR SHARE IT'
+        $Out -match '!!! The pseudonym map holds every real host name' -and $Out -match 'DO NOT UPLOAD OR'
 }
 Test-Case "export: an explicit -MapFile inside the output folder is refused and nothing is written" {
     $OutDir = Join-Path $LaRoot 'mapinside'
-    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir -MapFile (Join-Path $OutDir 'm.json') -NoPrompt } 6>$null
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $OutDir -MapFile (Join-Path $OutDir 'm.json') } 6>$null
     -not $R.Ok -and $R.Error -match 'is inside the output folder' -and -not (Test-Path -LiteralPath $OutDir)
 }
 Test-Case "export: earlier pseudonym maps (*.anon-map.json, map_*.json) in an input folder are skipped, never exported" {
     $D = Join-Path $LaRoot 'withmaps'; New-Item -ItemType Directory -Path $D -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $D 'run.log') -Value 'host uw-mor-acc01' -Encoding utf8
     Set-Content -LiteralPath (Join-Path $D 'run.anon-map.json') -Value '{"entries":[{"real":"uw-mor-acc01"}]}' -Encoding utf8
-    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D -OutFile (Join-Path $LaRoot 'withmapsout') -NoPrompt } 6>$null
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D -OutFile (Join-Path $LaRoot 'withmapsout') } 6>$null
     $R.Ok -and (Test-Path (Join-Path $LaRoot 'withmapsout/withmaps/run.log')) -and -not (Test-Path (Join-Path $LaRoot 'withmapsout/withmaps/run.anon-map.json')) -and
         @($R.Notes | Where-Object { $_ -match 'Skipped \(an anonymization output\).*anon-map' }).Count -eq 1
 }
@@ -5244,7 +5091,7 @@ Test-Case "FastRegister (export pass 1) registers names and real subnets without
 }
 Test-Case "export: -Since keeps only newer log lines; -Last keeps the newest N files of a folder" {
     $Z = Join-Path $LaRoot 'out/since.zip'
-    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log'), (Join-Path $LaRoot 'AgentDumps') -Last 1 -Since '2026-12-11' -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m2.json') -NoPrompt } 6>$null
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path (Join-Path $LaRoot 'Mapper_Debug.log'), (Join-Path $LaRoot 'AgentDumps') -Last 1 -Since '2026-12-11' -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m2.json') } 6>$null
     $Fs = [System.IO.File]::OpenRead($Z); $Za = [System.IO.Compression.ZipArchive]::new($Fs, [System.IO.Compression.ZipArchiveMode]::Read)
     $Names = @($Za.Entries | ForEach-Object { $_.FullName })
     $Log = [System.IO.StreamReader]::new(($Za.Entries | Where-Object { $_.FullName -eq 'Mapper_Debug.log' }).Open()).ReadToEnd()
@@ -5256,7 +5103,7 @@ Test-Case "consistency across files: a user named only in one file ('Supplicant:
     $D1 = Join-Path $LaRoot 'two'; New-Item -ItemType Directory -Path $D1 -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $D1 'a.log') -Value 'note: ask pparker about it' -Encoding utf8
     Set-Content -LiteralPath (Join-Path $D1 'b.log') -Value 'Supplicant: pparker, f8:0d:ac:11:22:33' -Encoding utf8
-    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D1 -OutFile (Join-Path $LaRoot 'twoout') -NoSeed -NoPrompt } 6>$null
+    $R = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D1 -OutFile (Join-Path $LaRoot 'twoout') -NoSeed } 6>$null
     $A = Get-Content (Join-Path $LaRoot 'twoout/two/a.log') -Raw
     $B = Get-Content (Join-Path $LaRoot 'twoout/two/b.log') -Raw
     $T = [regex]::Match($B, 'Supplicant: (USER-\d{4})').Groups[1].Value
@@ -5268,17 +5115,17 @@ Test-Case "leak gate: a leak the anonymizer cannot fix stops the export - nothin
     # the leak check's looser one does not.
     Set-Content -LiteralPath (Join-Path $D2 'x.log') -Value 'renamed from uw-lan-acc02-old yesterday' -Encoding utf8
     $Z = Join-Path $LaRoot 'out/leaky.zip'
-    $Out1 = & { $script:LaLeak1 = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D2 -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m3.json') -NoPrompt } 6>&1 | Out-String
+    $Out1 = & { $script:LaLeak1 = Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D2 -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m3.json') } 6>&1 | Out-String
     $Written1 = Test-Path $Z
     $MapWritten1 = Test-Path (Join-Path $LaRoot 'maps/m3.json')
-    $R2 = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D2 -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m3.json') -NoPrompt -Force } 6>$null
+    $R2 = & { Invoke-LogAnonymizerExport -ProjectRoot $LaRoot -Path $D2 -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m3.json') -Force } 6>$null
     -not $LaLeak1.Ok -and $LaLeak1.Error -match 'nothing was written' -and -not $Written1 -and -not $MapWritten1 -and
         $Out1 -match 'LEAK CHECK: 1 possible' -and $Out1 -match 'x\.log line 1: known-value' -and $Out1 -notmatch 'uw-lan-acc02' -and
         $R2.Ok -and (Test-Path $Z) -and $R2.Leaks.Total -eq 1
 }
 Test-Case "standalone Export-AnonymizedLogs.ps1 runs with explicit paths (no server)" {
     $Z = Join-Path $LaRoot 'out/standalone.zip'
-    $null = & (Join-Path $LibDir 'Export-AnonymizedLogs.ps1') -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m4.json') -SnapshotDir (Join-Path $LaRoot 'Network_Maps') -NoPrompt -DropOui 6>$null
+    $null = & (Join-Path $LibDir 'Export-AnonymizedLogs.ps1') -Path (Join-Path $LaRoot 'Mapper_Debug.log') -OutFile $Z -MapFile (Join-Path $LaRoot 'maps/m4.json') -SnapshotDir (Join-Path $LaRoot 'Network_Maps') -DropOui 6>$null
     (Test-Path $Z) -and (Test-Path (Join-Path $LaRoot 'maps/m4.json'))
 }
 
@@ -5289,18 +5136,18 @@ Test-Case "console: 'anonymize' parses with its parameters (-KeepOui:false, comm
     $P1.Command -eq 'anonymize' -and -not $P1.Error -and $P1.Parameters.Path.Count -eq 2 -and $P1.Parameters.KeepOui -eq $false -and $P1.Parameters.Last -eq 3 -and
         $P1.Parameters.AnonymizeVlanNames -and $P2.Error -match 'between 1 and'
 }
-Test-Case "console: 'anonymize' dispatches with the session (snapshot seeding, session password encrypts the map, Junos password removed)" {
-    $Session = @{ SnapshotDir = (Join-Path $LaRoot 'Network_Maps'); DebugLogPath = (Join-Path $LaRoot 'Mapper_Debug.log'); Password = 'SessPw-1234'; JunosUsername = 'netops-svc'; JunosPassword = 'JunosPw-5678'; NoPrompt = $true; Locations = $LaLocations }
+Test-Case "console: 'anonymize' dispatches with the session (snapshot seeding, map beside the export, Junos password removed)" {
+    $Session = @{ SnapshotDir = (Join-Path $LaRoot 'Network_Maps'); DebugLogPath = (Join-Path $LaRoot 'Mapper_Debug.log'); JunosUsername = 'netops-svc'; JunosPassword = 'JunosPw-5678'; Locations = $LaLocations }
     Add-Content -LiteralPath (Join-Path $LaRoot 'Mapper_Debug.log') -Value '[2026-12-12 09:30:00] oops JunosPw-5678 in a trace' -Encoding utf8
     $R = Invoke-AgentConsoleCommand -Line "anonymize -Path Mapper_Debug.log -OutFile '$(Join-Path $LaRoot 'out/console.zip')'" -Session $Session 6>$null
     $Fs = [System.IO.File]::OpenRead($R.Anonymize.OutPath); $Za = [System.IO.Compression.ZipArchive]::new($Fs, [System.IO.Compression.ZipArchiveMode]::Read)
     $Log = [System.IO.StreamReader]::new(($Za.Entries | Where-Object { $_.FullName -eq 'Mapper_Debug.log' }).Open()).ReadToEnd()
     $Za.Dispose(); $Fs.Dispose()
-    $R.Command -eq 'anonymize' -and $R.Ok -and $R.Anonymize.Seeded -and $R.Anonymize.MapPath -like '*AnonymizedLogs*map_*.json.enc' -and
+    $R.Command -eq 'anonymize' -and $R.Ok -and $R.Anonymize.Seeded -and $R.Anonymize.MapPath -like '*AnonymizedLogs*map_*.json' -and
         $Log -match 'oops <REDACTED> in a trace' -and $Log -notmatch $LaReal
 }
 Test-Case "console: a refused export reports the error and keeps the result" {
-    $R = Invoke-AgentConsoleCommand -Line "anonymize -Path '$(Join-Path $LaRoot 'leaky')' -OutFile '$(Join-Path $LaRoot 'out/c2.zip')'" -Session @{ SnapshotDir = (Join-Path $LaRoot 'Network_Maps'); NoPrompt = $true } 6>$null
+    $R = Invoke-AgentConsoleCommand -Line "anonymize -Path '$(Join-Path $LaRoot 'leaky')' -OutFile '$(Join-Path $LaRoot 'out/c2.zip')'" -Session @{ SnapshotDir = (Join-Path $LaRoot 'Network_Maps') } 6>$null
     -not $R.Ok -and $R.Error -match 'Leak check found' -and $R.Anonymize.Leaks.Total -eq 1
 }
 Test-Case "console help lists anonymize and warns about the map" {
@@ -5321,8 +5168,8 @@ Remove-Item -LiteralPath $LaRoot -Recurse -Force -ErrorAction SilentlyContinue
 
 # --- logging-time hygiene
 Test-Case "Protect-JunosLogLine: removes the passwords, the login in user@host form and askpass/credential temp paths" {
-    $L = Protect-JunosLogLine -Text 'err pw=Sw1tchPass! enc EncPass99 jdoe@10.1.1.1: denied, askpass C:\Users\x\AppData\Local\Temp\ssh_askpass_1_ab.bat, cred C:\T\junos_cred_2_cd.json' -Secrets @('Sw1tchPass!', 'EncPass99', 'abc') -Username 'jdoe'
-    $L -notmatch 'Sw1tchPass|EncPass99|jdoe@|ssh_askpass_1|junos_cred_2' -and $L -match '<junos-user>@10\.1\.1\.1' -and $L -match 'askpass <temp-credential-file>,'
+    $L = Protect-JunosLogLine -Text 'err pw=Sw1tchPass! web WebPass99 jdoe@10.1.1.1: denied, askpass C:\Users\x\AppData\Local\Temp\ssh_askpass_1_ab.bat, cred C:\T\junos_cred_2_cd.json' -Secrets @('Sw1tchPass!', 'WebPass99', 'abc') -Username 'jdoe'
+    $L -notmatch 'Sw1tchPass|WebPass99|jdoe@|ssh_askpass_1|junos_cred_2' -and $L -match '<junos-user>@10\.1\.1\.1' -and $L -match 'askpass <temp-credential-file>,'
 }
 Test-Case "Protect-JunosLogLine: a secret shorter than 4 characters is not searched for (it would shred the text)" {
     (Protect-JunosLogLine -Text 'abc abc' -Secrets @('abc')) -eq 'abc abc'
@@ -5332,13 +5179,13 @@ $SavedJunosPw = $script:JunosPassword; $SavedJunosUser = $script:JunosUsername; 
 $HygLog = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_hyg_" + [guid]::NewGuid().Guid.Substring(0, 8) + ".log")
 try {
     $script:DebugLogPath = $HygLog
-    $script:JunosPassword = 'LiveJunosPw1'; $script:JunosUsername = 'svc-net'; $script:MapperLogSecrets = @('EncryptPw22')
-    Write-MapperDebugLog "SAVE-CONFIG ERROR failed with LiveJunosPw1 / EncryptPw22 for svc-net@10.2.2.2"
+    $script:JunosPassword = 'LiveJunosPw1'; $script:JunosUsername = 'svc-net'; $script:MapperLogSecrets = @('WebLoginPw22')
+    Write-MapperDebugLog "SAVE-CONFIG ERROR failed with LiveJunosPw1 / WebLoginPw22 for svc-net@10.2.2.2"
     $script:ClientErrorRateLimitCount = 0
     Invoke-ClientErrorAction -Response (New-MockResponse) -Body (@{ message = 'boom'; source = 'x'; url = 'http://localhost:8787/view?token=abc123#device=sw1' } | ConvertTo-Json -Compress)
     $HygText = Get-Content -LiteralPath $HygLog -Raw
     Test-Case "Mapper_Debug.log: the session's passwords and the switch login never reach the file" {
-        $HygText -match 'failed with <REDACTED> / <REDACTED> for <junos-user>@10\.2\.2\.2' -and $HygText -notmatch 'LiveJunosPw1|EncryptPw22|svc-net'
+        $HygText -match 'failed with <REDACTED> / <REDACTED> for <junos-user>@10\.2\.2\.2' -and $HygText -notmatch 'LiveJunosPw1|WebLoginPw22|svc-net'
     }
     Test-Case "client-error endpoint: the page URL is logged without its query string and fragment" {
         $HygText -match 'CLIENT ERROR \[x\] boom \(at http://localhost:8787/view\)' -and $HygText -notmatch 'token=abc123|device=sw1'
@@ -5353,9 +5200,6 @@ Test-Case "worker and crawl logs scrub through Protect-JunosLogLine (Get-JunosNo
     $F = Get-Content (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
     $W -match 'Protect-JunosLogLine -Text "\[\$TargetIP\] \$msg" -Secrets @\(\$Password\) -Username \$Username' -and
         $F -match 'function Write-DebugLogLocal \{[^}]*Protect-JunosLogLine -Text \$Message -Secrets @\(\$Password\) -Username \$Username'
-}
-Test-Case "Protect-MapperFile.ps1 -Decrypt accepts the encrypted map format" {
-    (Get-Content (Join-Path $LibDir 'Protect-MapperFile.ps1') -Raw) -match "'PSNetworkMapper-EncryptedAnonMap'"
 }
 Test-Case ".gitignore keeps AnonymizedLogs/ (exports and the map) out of git" {
     (Get-Content (Join-Path (Split-Path -Parent $ProjectRoot) '.gitignore') -Raw) -match '(?m)^PS_NetworkMapper/\*\*/AnonymizedLogs/'
@@ -5429,7 +5273,7 @@ Test-Case "standalone: <name>.anon<ext> next to the input, real values in a file
 }
 Test-Case "standalone: the summary lists per-file counts by category, output path and leak result, and warns not to upload the map" {
     $AlProcOut -match 'Mapper_Debug\.log\s+replaced:\s+[^\r\n]*ip=\d+[^\r\n]*secret=1' -and $AlProcOut -match 'leak check: no findings' -and
-        $AlProcOut -match 'output:\s+\S*Mapper_Debug\.anon\.log' -and $AlProcOut -match 'DO NOT UPLOAD OR SHARE THE MAP' -and $AlProcOut -match 'Pseudonym map \(plaintext\)'
+        $AlProcOut -match 'output:\s+\S*Mapper_Debug\.anon\.log' -and $AlProcOut -match 'DO NOT UPLOAD OR SHARE THE MAP' -and $AlProcOut -match 'Pseudonym map:'
 }
 Test-Case "standalone: pseudonyms are consistent across the files of one run (same IP, MAC and user in both)" {
     $A = Get-Content -LiteralPath (Join-Path $AlData 'Mapper_Debug.anon.log') -Raw
@@ -5471,11 +5315,6 @@ Test-Case "standalone: -Map continues an earlier run (known values keep their to
 $AlSnapDir = New-AlDir 'snap'
 $AlSnapPlain = Join-Path $AlSnapDir 'NetworkMap_2026-12-01_000000.json'
 Set-Content -LiteralPath $AlSnapPlain -Value $LaSnapJson -Encoding utf8
-$AlSalt = [byte[]](1..16)
-$AlKeys = Get-TopologyKeyMaterial -Password 'SnapPw-4321' -Salt $AlSalt -Iterations 1000
-$AlEnv = Protect-TopologyPayload -PlainJson $LaSnapJson -EncKey $AlKeys.EncKey -MacKey $AlKeys.MacKey -Salt $AlSalt -Iterations 1000
-$AlSnapEnc = Join-Path (New-AlDir 'snapenc') 'NetworkMap_2026-12-02_000000.json.enc'
-Set-Content -LiteralPath $AlSnapEnc -Value ($AlEnv | ConvertTo-Json) -Encoding utf8
 $AlBare = 'error: lost LLDP between uw-lan-acc02 and uw-mor-acc01 (serial WS3718350048) desc Reception desk phone'
 Test-Case "standalone: -Snapshot (plaintext) seeds known names, so a bare switch name in free text is replaced" {
     $D = New-AlDir 'seedplain'
@@ -5484,15 +5323,15 @@ Test-Case "standalone: -Snapshot (plaintext) seeds known names, so a bare switch
     $T = Get-Content -LiteralPath (Join-Path $D 'x.anon.log') -Raw
     $R.Exit -eq 0 -and $T -match 'between sw-\d{4} and sw-\d{4} \(serial SERIAL-\d{4}\) desc DESC-\d{4}' -and $T -notmatch 'uw-|WS37|Reception'
 }
-Test-Case "standalone: -Snapshot (encrypted, a folder: newest file) is read with -Password as a SecureString; a wrong password fails with exit 1" {
-    $D = New-AlDir 'seedenc'
+Test-Case "standalone: -Snapshot as a folder seeds from its newest NetworkMap file; a missing -Snapshot fails with exit 1" {
+    $D = New-AlDir 'seedfolder'
     Set-Content -LiteralPath (Join-Path $D 'x.log') -Value $AlBare -Encoding utf8
-    $Ok = Invoke-AlScript @{ Path = (Join-Path $D 'x.log'); Snapshot = (Split-Path -Parent $AlSnapEnc); Password = (ConvertTo-SecureString 'SnapPw-4321' -AsPlainText -Force) }
+    $Ok = Invoke-AlScript @{ Path = (Join-Path $D 'x.log'); Snapshot = $AlSnapDir }
     $T = Get-Content -LiteralPath (Join-Path $D 'x.anon.log') -Raw
     Remove-Item -LiteralPath (Join-Path $D 'x.anon.log'), (Join-Path $D 'x.anon-map.json')
-    $Bad = Invoke-AlScript @{ Path = (Join-Path $D 'x.log'); Snapshot = $AlSnapEnc; Password = (ConvertTo-SecureString 'wrong-pass' -AsPlainText -Force) }
+    $Bad = Invoke-AlScript @{ Path = (Join-Path $D 'x.log'); Snapshot = (Join-Path $D 'no_such_snapshot.json') }
     $Ok.Exit -eq 0 -and $T -match 'between sw-\d{4} and sw-\d{4}' -and $T -notmatch 'uw-' -and
-        $Bad.Exit -eq 1 -and $Bad.Text -match 'Incorrect password' -and -not (Test-Path -LiteralPath (Join-Path $D 'x.anon.log'))
+        $Bad.Exit -eq 1 -and $Bad.Text -match '-Snapshot not found' -and -not (Test-Path -LiteralPath (Join-Path $D 'x.anon.log'))
 }
 Test-Case "standalone: -Seed literals are replaced wherever they appear as a word (SEED-NNNN), case-insensitively" {
     $D = New-AlDir 'seedlit'
@@ -5534,23 +5373,6 @@ Test-Case "standalone: pipeline input (Get-ChildItem | Anonymize-Log.ps1) and wi
     $P2 = Get-Content -LiteralPath (Join-Path $D 'p2.anon.log') -Raw
     $R1.Exit -eq 0 -and $P1 -match 'a 198\.18\.(\d+)\.1' -and $P2 -match "b 198\.18\.$([regex]::Match($P1, '198\.18\.(\d+)').Groups[1].Value)\.2" -and
         $R2.Exit -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $D 'w')).Count -eq 2 -and $R2.Text -match 'Skipped \(an output of this script\)'
-}
-Test-Case "standalone: -EncryptMap writes the PSNetworkMapper-EncryptedAnonMap envelope; -Map reads it back with -Password and keeps it encrypted" {
-    $D = New-AlDir 'encmap'
-    Set-Content -LiteralPath (Join-Path $D 'e.log') -Value 'user: bwayne 10.90.0.9' -Encoding utf8
-    Set-Content -LiteralPath (Join-Path $D 'f.log') -Value 'user: bwayne again' -Encoding utf8
-    $Pw = ConvertTo-SecureString 'MapPw-8765' -AsPlainText -Force
-    $R1 = Invoke-AlScript @{ Path = (Join-Path $D 'e.log'); EncryptMap = $true; Password = $Pw }
-    $MapEnc = Join-Path $D 'e.anon-map.json.enc'
-    $Env = Get-Content -LiteralPath $MapEnc -Raw | ConvertFrom-Json
-    $Doc = (Unprotect-TopologyPayload -Envelope $Env -Password 'MapPw-8765' -ExpectedFormats @('PSNetworkMapper-EncryptedAnonMap')) | ConvertFrom-Json
-    $R2 = Invoke-AlScript @{ Path = (Join-Path $D 'f.log'); Map = $MapEnc; Password = $Pw }
-    $E = Get-Content -LiteralPath (Join-Path $D 'e.anon.log') -Raw
-    $F = Get-Content -LiteralPath (Join-Path $D 'f.anon.log') -Raw
-    $Env2 = Get-Content -LiteralPath $MapEnc -Raw | ConvertFrom-Json
-    $R1.Exit -eq 0 -and $Env.format -eq 'PSNetworkMapper-EncryptedAnonMap' -and @($Doc.entries | Where-Object { $_.real -eq 'bwayne' }).Count -eq 1 -and
-        -not (Test-Path -LiteralPath (Join-Path $D 'e.anon-map.json')) -and $R1.Text -match 'Pseudonym map \(encrypted\)' -and
-        $R2.Exit -eq 0 -and $Env2.format -eq 'PSNetworkMapper-EncryptedAnonMap' -and $E -match 'user: (USER-\d{4})' -and $F.Contains("user: $($Matches[1]) again")
 }
 Test-Case "standalone: -OutFile with several inputs and a missing input are errors (exit 1)" {
     $D = New-AlDir 'errs'
@@ -5857,7 +5679,7 @@ Test-Case "the snapshot read through 5.1's parser (JavaScriptSerializer dictiona
     $null -ne $Rec -and $Rec.Evidence -eq 'Refused' -and @($Rec.Models) -contains 'ex4300-48t' -and $Lldp -match 'ex2300-c-12t'
 }
 
-# --- The previous snapshot on disk: plain and encrypted.
+# --- The previous snapshot on disk.
 $PoeSnapDir = Join-Path ([System.IO.Path]::GetTempPath()) ("poesnap_" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $PoeSnapDir -Force | Out-Null
 try {
@@ -5887,22 +5709,9 @@ try {
         $H1.Skip -and $H1.Evidence -eq 'Refused' -and -not $H2.Skip -and $H2.Capability -eq 'Yes' -and
             $H3.Skip -and $H3.Evidence -eq 'Model' -and $H3.Source -eq 'LLDP' -and -not $H4.Skip -and $H4.Capability -eq 'Unknown'
     }
-    $PoeSalt = [byte[]](1..16)
-    $PoeKeys = Get-TopologyKeyMaterial -Password 'snap-pw' -Salt $PoeSalt -Iterations 1000
-    $PoeEnv = Protect-TopologyPayload -PlainJson $PoePlainJson -EncKey $PoeKeys.EncKey -MacKey $PoeKeys.MacKey -Salt $PoeSalt -Iterations 1000
-    $PoeEncPath = Join-Path $PoeSnapDir 'NetworkMap_2026-12-03_000000.json.enc'
-    [System.IO.File]::WriteAllText($PoeEncPath, ($PoeEnv | ConvertTo-Json -Depth 5))
-    Test-Case "an encrypted previous snapshot is read with the snapshot password" {
-        $T = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir -Password 'snap-pw'
-        -not $T.Error -and $T.File -eq 'NetworkMap_2026-12-03_000000.json.enc' -and $T.Records.Count -eq 2
+    Test-Case "no previous snapshot means no hints, never a throw" {
+        (Get-JunosPoeHintTable -SnapshotDir (Join-Path $PoeSnapDir 'absent')).Error -eq 'no previous snapshot'
     }
-    Test-Case "a wrong or missing snapshot password means no hints, never a throw" {
-        $Wrong = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir -Password 'nope'
-        $Missing = Get-JunosPoeHintTable -SnapshotDir $PoeSnapDir
-        $Wrong.Error -and $Wrong.Records.Count -eq 0 -and $Missing.Error -match 'encrypted' -and
-            (Get-JunosPoeHintTable -SnapshotDir (Join-Path $PoeSnapDir 'absent')).Error -eq 'no previous snapshot'
-    }
-    Remove-Item -LiteralPath $PoeEncPath -Force
 
     # --- The CLI / web crawl: Invoke-FleetCrawl hands each worker its hint.
     $PoeHintWorker = Join-Path $PoeSnapDir 'HintWorker.ps1'
@@ -5922,7 +5731,7 @@ return @{ Node = $Node; Logs = @() }
     Test-Case "web rescan: the rescan job reads the snapshot hint and passes it to the worker" {
         $Ps = [powershell]::Create().AddScript($script:RescanWithPoeHintScript).
             AddArgument($PoeHintWorker).AddArgument('10.9.0.1').AddArgument('u').AddArgument('p').AddArgument('').
-            AddArgument($PoeSnapDir).AddArgument('').AddArgument((Join-Path $LibDir 'PoeHints.ps1'))
+            AddArgument($PoeSnapDir).AddArgument((Join-Path $LibDir 'PoeHints.ps1'))
         try { $Out = @($Ps.Invoke()) } finally { $Ps.Dispose() }
         $Out.Count -eq 1 -and $Out[0].Node.DeviceIP -eq '10.9.0.1' -and $Out[0].Node.ReceivedPoeHint.Skip -and
             $Out[0].Node.ReceivedPoeHint.Evidence -eq 'Refused'
@@ -5939,13 +5748,6 @@ return @{ Node = $Node; Logs = @() }
     }
     Test-Case "a worker without -PoeHint (an older or fake worker) is dispatched without it" {
         -not (Test-JunosWorkerTakesPoeHint -WorkerPath (Join-Path $LibDir 'Connect-Switch.ps1')) -and (Test-JunosWorkerTakesPoeHint -WorkerPath $PoeWorker)
-    }
-
-    Test-Case "web scan passes the snapshot password into the crawl runspace; the CLI crawl passes it too" {
-        $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
-        $Start = Get-Content (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
-        $Web -match 'AddParameter\("SnapshotPassword", \[string\]\$script:MapperConsoleSnapshotPassword\)' -and
-            $Start -match '-SnapshotPassword \$SnapshotEncryptionPassword'
     }
 } finally {
     Remove-Item -LiteralPath $PoeSnapDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -6043,7 +5845,7 @@ Test-Case "dispatcher: the gate runs before every route, every /api route keeps 
     $Routes = [regex]::Matches($Web, '\$Request\.Url\.AbsolutePath -eq "/api/[^"]+"\) \{\s*if \(-not \(Test-SameOriginRequest').Count
     $AllRoutes = [regex]::Matches($Web, '\$Request\.Url\.AbsolutePath -eq "/api/[^"]+"\) \{').Count
     $GateIdx -gt 0 -and $GateIdx -lt $FirstRoute -and $Routes -eq $AllRoutes -and $AllRoutes -ge 12 -and
-        $Web -match 'MapperLogSecrets = @\(\$JunosPassword, \$EncryptionPassword, \$SnapshotPassword, \$script:MapperApiToken, \$WebLoginPassword\)' -and
+        $Web -match 'MapperLogSecrets = @\(\$JunosPassword, \$script:MapperApiToken, \$WebLoginPassword\)' -and
         $Web -match 'Start-Process \$LaunchUrl'
 }
 
@@ -6137,12 +5939,13 @@ New-Item -ItemType Directory -Path $BrRoot -Force | Out-Null
 $SavedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
 $SavedDebugLogPath3 = $script:DebugLogPath
 try {
-    $BrConfig = Join-Path $BrRoot 'Configuration.json.enc'
-    [System.IO.File]::WriteAllText($BrConfig, '{"format":"PSNetworkMapper-EncryptedConfig","x":1}')
+    $BrConfig = Join-Path $BrRoot 'Configuration.json'
+    [System.IO.File]::WriteAllText($BrConfig, '{"devices":[],"marker":"BrConfigMarker"}')
     Test-Case "[v2] folder: /api/config finds and serves the existing config (was 404, inviting an overwrite)" {
         $R = New-MockResponse
+        $R | Add-Member -NotePropertyName Headers -NotePropertyValue ([System.Net.WebHeaderCollection]::new())
         Invoke-GetConfigAction -Response $R -ConfigPath $BrConfig
-        $R.StatusCode -eq 200 -and (Get-MockResponseText -Response $R) -match 'EncryptedConfig'
+        $R.StatusCode -eq 200 -and (Get-MockResponseText -Response $R) -match 'BrConfigMarker' -and $R.Headers['Cache-Control'] -eq 'no-store'
     }
     $BrSnap = Join-Path $BrRoot 'Network_Maps'
     New-Item -ItemType Directory -Path $BrSnap -Force | Out-Null
@@ -6352,24 +6155,6 @@ Test-Case "Connect-Switch: the credential file is removed right after it is read
     $AskPass = $Cs.IndexOf('New-JunosAskPass -Password')
     $Read -gt 0 -and $Remove -gt $Read -and $Remove -lt $AskPass -and $Cs -match 'Wait-JunosProcessWithAskPassCleanup -Process \$Process' -and
         $Cs -notmatch '\$Process\.WaitForExit\(\)'
-}
-
-# ---- 9. first-run password typed twice ----
-function New-AnswerQueue { param([string[]]$Answers) $Q = [System.Collections.Generic.Queue[string]]::new(); foreach ($A in $Answers) { $Q.Enqueue($A) }; return , $Q }
-Test-Case "first-run password: a mismatch and an empty entry are asked again; the confirmed value is returned" {
-    $Q = New-AnswerQueue @('first', 'frist', '', 'Secret-1', 'Secret-1')
-    $R = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) $Q.Dequeue() } 6>$null
-    $R -eq 'Secret-1' -and $Q.Count -eq 0
-}
-Test-Case "first-run password: the comparison is case-sensitive and gives up after -MaxAttempts" {
-    $Q = New-AnswerQueue @('Pw', 'pw', 'Pw', 'pW')
-    $Threw = $null
-    try { $null = Read-ConfirmedNewPassword -ReadSecret { param($Prompt) $Q.Dequeue() } -MaxAttempts 2 6>$null } catch { $Threw = $_.Exception.Message }
-    $Threw -match 'no encryption password was confirmed'
-}
-Test-Case "Start-NetworkMapper: the confirm prompt runs only when no Configuration.json.enc exists" {
-    $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
-    $Start -match '(?s)\$ConfigExists = Test-Path -LiteralPath \$ConfigPath\s+if \(\$ConfigExists\) \{.*?Encryption password for Configuration\.json\.enc.*?\} else \{.*?Read-ConfirmedNewPassword'
 }
 
 # ---- 10. Measure-WritePath measures what ships ----
@@ -6761,7 +6546,7 @@ try {
             $Resp.Headers['X-Frame-Options'] -eq 'DENY' -and $Resp.Headers['Content-Security-Policy'] -match "frame-ancestors 'none'" -and
             $Resp.Headers['Content-Security-Policy'] -match "default-src 'none'" -and $Html -notmatch '<script' -and
             $Html -match '<form method="post" action="/api/login">' -and $Html -match 'type="password"' -and
-            $Html -match 'encryption password' -and $Html -match 'web viewer password' -and $Html -match '&lt;b&gt;x&lt;/b&gt;'
+            $Html -match 'web viewer password set when the mapper started' -and $Html -match '&lt;b&gt;x&lt;/b&gt;'
     }
     Test-Case "dispatcher: /login and /api/login are routed after the gate, the entry page without a session gets the sign-in page" {
         $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
@@ -6987,8 +6772,8 @@ Test-Case "change report: a first run (no previous snapshot) is the baseline - n
     $R.firstRun -and $null -eq $R.previous -and @($R.problems).Count -eq 0 -and -not $R.notable -and $R.headline -match 'baseline'
 }
 Test-Case "change report: an unreadable previous snapshot is named; a crawl that stopped early is an error" {
-    $R = New-MapperChangeReport -Previous $null -Current $CrNew -PreviousError 'NetworkMap_x.json.enc: wrong password' -CrawlInfo @{ Aborted = $true; AbortReason = 'disk full' }
-    $R.firstRun -and $R.previousError -match 'wrong password' -and $R.headline -match 'could not be read' -and @($R.problems | Where-Object { $_.code -eq 'crawl-aborted' -and $_.message -match 'disk full' }).Count -eq 1 -and $R.hasProblems
+    $R = New-MapperChangeReport -Previous $null -Current $CrNew -PreviousError 'NetworkMap_x.json: not valid JSON' -CrawlInfo @{ Aborted = $true; AbortReason = 'disk full' }
+    $R.firstRun -and $R.previousError -match 'not valid JSON' -and $R.headline -match 'could not be read' -and @($R.problems | Where-Object { $_.code -eq 'crawl-aborted' -and $_.message -match 'disk full' }).Count -eq 1 -and $R.hasProblems
 }
 Test-Case "change report: works on snapshots parsed from JSON (the runtime's own reader), same result as in memory" {
     $OldText = ConvertTo-AgentJson -InputObject @{ Topology = $CrOld.Topology; ScanTimestamp = 'a' }
@@ -7001,7 +6786,7 @@ $CrDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_cr_$([guid]::NewGuid()
 New-Item -ItemType Directory -Path $CrDir -Force | Out-Null
 try {
     Test-Case "change report: written as ChangeReport_<stamp>.md / .json next to the snapshot; the JSON parses back" {
-        $F = Write-MapperChangeReportFiles -Report $CrReport -Directory $CrDir -Stamp (Get-MapperSnapshotStamp -Path 'X\NetworkMap_2026-12-02_020000.json.enc')
+        $F = Write-MapperChangeReportFiles -Report $CrReport -Directory $CrDir -Stamp (Get-MapperSnapshotStamp -Path 'X\NetworkMap_2026-12-02_020000.json')
         $Back = [System.IO.File]::ReadAllText($F.Json) | ConvertFrom-Json
         (Split-Path -Leaf $F.Markdown) -eq 'ChangeReport_2026-12-02_020000.md' -and (Test-Path -LiteralPath $F.Json) -and
             $Back.format -eq 'PSNetworkMapper-ChangeReport' -and $Back.counts.devicesAdded -eq 1 -and @($Back.problems).Count -eq @($CrReport.problems).Count
@@ -7050,13 +6835,13 @@ try {
     if ($UnIsWindows) {
         Test-Case "DPAPI store: real round-trip (CurrentUser) - the file holds no plaintext and reads back exactly" {
             $P = Join-Path $UnRoot 'dpapi-UnattendedSecrets.json'
-            Save-MapperUnattendedSecret -Path $P -Values @{ EncryptionPassword = 'Dp-Enc-Pass-1!'; JunosUsername = 'dpuser'; JunosPassword = 'Dp-Switch-2"x' }
+            Save-MapperUnattendedSecret -Path $P -Values @{ JunosUsername = 'dpuser'; JunosPassword = 'Dp-Switch-2"x' }
             $Raw = [System.IO.File]::ReadAllText($P)
             $Back = Read-MapperUnattendedSecret -Path $P
             $Doc = $Raw | ConvertFrom-Json
-            $Doc.protection -eq 'DPAPI-CurrentUser' -and $Raw -notmatch 'Dp-Enc-Pass-1|Dp-Switch-2|dpuser' -and
-                $Back.Values.EncryptionPassword -eq 'Dp-Enc-Pass-1!' -and $Back.Values.JunosPassword -eq 'Dp-Switch-2"x' -and $Back.Values.JunosUsername -eq 'dpuser' -and
-                $Back.Values.Count -eq 3 -and $Back.Account -ne ''
+            $Doc.protection -eq 'DPAPI-CurrentUser' -and $Raw -notmatch 'Dp-Switch-2|dpuser' -and
+                $Back.Values.JunosPassword -eq 'Dp-Switch-2"x' -and $Back.Values.JunosUsername -eq 'dpuser' -and
+                $Back.Values.Count -eq 2 -and $Back.Account -ne ''
         }
         Test-Case "DPAPI store: a damaged entry fails with a message naming the account that saved it" -ExpectThrowMatch 'saved by' {
             $P = Join-Path $UnRoot 'dpapi-UnattendedSecrets.json'
@@ -7077,26 +6862,11 @@ try {
     }
     Test-Case "secrets store: format, unknown keys ignored, empty values left out (with a stand-in codec, any platform)" {
         $P = Join-Path $UnRoot 'codec.json'
-        Save-MapperUnattendedSecret -Path $P -Values @{ JunosUsername = 'u1'; JunosPassword = 'Pw-123456'; EncryptionPassword = ''; Evil = 'x' } -Codec $UnCodec
+        Save-MapperUnattendedSecret -Path $P -Values @{ JunosUsername = ''; JunosPassword = 'Pw-123456'; Evil = 'x' } -Codec $UnCodec
         $Doc = [System.IO.File]::ReadAllText($P) | ConvertFrom-Json
         $Back = (Read-MapperUnattendedSecret -Path $P -Codec $UnCodec).Values
-        $Doc.format -eq 'PSNetworkMapper-UnattendedSecrets' -and $Doc.protection -eq 'TEST-REVERSED-BASE64' -and $null -eq $Doc.entries.Evil -and $null -eq $Doc.entries.EncryptionPassword -and
-            $Back.JunosPassword -eq 'Pw-123456' -and $Back.Count -eq 2 -and [System.IO.File]::ReadAllText($P) -notmatch 'Pw-123456'
-    }
-    # Stores saved by earlier versions can hold SmtpPassword / WebhookUrl entries (alerts were removed).
-    function Add-UnLegacyEntries {
-        param([string]$Path)
-        $Doc = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
-        $Doc.entries | Add-Member -NotePropertyName 'SmtpPassword' -NotePropertyValue (& $UnCodec.Protect 'Legacy-Smtp-Pass#8')
-        $Doc.entries | Add-Member -NotePropertyName 'WebhookUrl' -NotePropertyValue 'not-a-valid-blob!'
-        [System.IO.File]::WriteAllText($Path, ($Doc | ConvertTo-Json -Depth 5))
-    }
-    Test-Case "secrets store: an older store with SmtpPassword / WebhookUrl entries loads; those entries are ignored, not decrypted" {
-        $P = Join-Path $UnRoot 'legacy.json'
-        Save-MapperUnattendedSecret -Path $P -Values @{ JunosUsername = 'u2'; JunosPassword = 'Pw-654321' } -Codec $UnCodec
-        Add-UnLegacyEntries -Path $P
-        $Back = (Read-MapperUnattendedSecret -Path $P -Codec $UnCodec).Values
-        $Back.Count -eq 2 -and $Back.JunosPassword -eq 'Pw-654321' -and -not $Back.ContainsKey('SmtpPassword') -and -not $Back.ContainsKey('WebhookUrl')
+        $Doc.format -eq 'PSNetworkMapper-UnattendedSecrets' -and $Doc.protection -eq 'TEST-REVERSED-BASE64' -and $null -eq $Doc.entries.Evil -and $null -eq $Doc.entries.JunosUsername -and
+            $Back.JunosPassword -eq 'Pw-123456' -and $Back.Count -eq 1 -and [System.IO.File]::ReadAllText($P) -notmatch 'Pw-123456'
     }
     Test-Case "secrets store: a file written with another protection is refused rather than misread" -ExpectThrowMatch 'protected with' {
         $null = Read-MapperUnattendedSecret -Path (Join-Path $UnRoot 'codec.json') -Codec @{ Name = 'OTHER'; Protect = {}; Unprotect = {} }
@@ -7104,31 +6874,31 @@ try {
     }
 
     # ---- the interactive save, with scripted answers
-    $UnEncDir = Join-Path $UnRoot 'enc'
-    New-Item -ItemType Directory -Path (Join-Path $UnEncDir 'Network_Maps') -Force | Out-Null
-    $UnEncPassword = 'Un-Enc-Pass-123'
-    $UnSalt = [byte[]](1..16)
-    $UnKm = Get-TopologyKeyMaterial -Password $UnEncPassword -Salt $UnSalt -Iterations (Get-TopologyPbkdf2Iterations)
-    $UnCfgJson = '{"credentials":{"username":"cfguser","password":"Cfg-Switch-Pass-9"},"settings":{"allowedScopes":["10.8.0."]},"devices":[]}'
-    $UnEnv = Protect-TopologyPayload -PlainJson $UnCfgJson -EncKey $UnKm.EncKey -MacKey $UnKm.MacKey -Salt $UnSalt -Iterations (Get-TopologyPbkdf2Iterations) -Format 'PSNetworkMapper-EncryptedConfig'
-    [System.IO.File]::WriteAllText((Join-Path $UnEncDir 'Configuration.json.enc'), ($UnEnv | ConvertTo-Json -Depth 10))
-    Test-Case "-SaveUnattendedSecret: checks the encryption password against Configuration.json.enc, keeps the config's switch login, asks nothing else" {
-        $Answers = [System.Collections.Generic.Queue[string]]::new()
-        foreach ($A in @('wrong-password', $UnEncPassword)) { $Answers.Enqueue($A) }
-        $Lines = [System.Collections.Generic.Queue[string]]::new(); $Lines.Enqueue('y')
-        # An older store with alert entries is in place: it is read without complaint and replaced.
-        Save-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Values @{ JunosUsername = 'old'; JunosPassword = 'Old-Pass-1' } -Codec $UnCodec
-        Add-UnLegacyEntries -Path (Join-Path $UnEncDir 'UnattendedSecrets.json')
-        $Res = Set-MapperUnattendedSecret -ConfigPath (Join-Path $UnEncDir 'Configuration.json.enc') -SecretPath (Join-Path $UnEncDir 'UnattendedSecrets.json') -Codec $UnCodec `
-            -ReadSecret { param($Prompt) $Answers.Dequeue() }.GetNewClosure() -ReadLine { param($Prompt) $Lines.Dequeue() }.GetNewClosure() 6>$null
-        $V = (Read-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Codec $UnCodec).Values
-        $V.EncryptionPassword -eq $UnEncPassword -and $V.JunosUsername -eq 'cfguser' -and $V.JunosPassword -eq 'Cfg-Switch-Pass-9' -and
-            $V.Count -eq 3 -and @($Res.Keys).Count -eq 3 -and $Answers.Count -eq 0 -and
-            [System.IO.File]::ReadAllText((Join-Path $UnEncDir 'UnattendedSecrets.json')) -notmatch 'SmtpPassword|WebhookUrl'
+    $UnSaveDir = Join-Path $UnRoot 'save'
+    New-Item -ItemType Directory -Path $UnSaveDir -Force | Out-Null
+    $UnSaveCfg = Join-Path $UnSaveDir 'Configuration.json'
+    [System.IO.File]::WriteAllText($UnSaveCfg, '{"credentials":{"username":"cfguser","password":"Cfg-Switch-Pass-9"},"settings":{"allowedScopes":["10.8.0."]},"devices":[]}')
+    function Invoke-UnSave {
+        param([string[]]$LineAnswers, [string[]]$SecretAnswers = @(), [string]$SecretPath = (Join-Path $UnSaveDir 'UnattendedSecrets.json'))
+        $Lines = [System.Collections.Generic.Queue[string]]::new(); foreach ($A in $LineAnswers) { $Lines.Enqueue($A) }
+        $Secrets = [System.Collections.Generic.Queue[string]]::new(); foreach ($A in $SecretAnswers) { $Secrets.Enqueue($A) }
+        $Res = Set-MapperUnattendedSecret -ConfigPath $UnSaveCfg -SecretPath $SecretPath -Codec $UnCodec `
+            -ReadSecret { param($Prompt) $Secrets.Dequeue() }.GetNewClosure() -ReadLine { param($Prompt) $Lines.Dequeue() }.GetNewClosure() 6>$null
+        return @{ Res = $Res; LinesLeft = $Lines.Count; SecretsLeft = $Secrets.Count }
     }
-    Test-Case "-SaveUnattendedSecret: three wrong passwords save nothing" -ExpectThrowMatch 'nothing was saved' {
-        $null = Set-MapperUnattendedSecret -ConfigPath (Join-Path $UnEncDir 'Configuration.json.enc') -SecretPath (Join-Path $UnRoot 'never.json') -Codec $UnCodec `
-            -ReadSecret { param($Prompt) 'bad-bad-bad' } -ReadLine { param($Prompt) 'y' } 6>$null
+    Test-Case "-SaveUnattendedSecret: offers the configuration's switch login and stores it, asking nothing else" {
+        $R = Invoke-UnSave -LineAnswers @('y')
+        $V = (Read-MapperUnattendedSecret -Path (Join-Path $UnSaveDir 'UnattendedSecrets.json') -Codec $UnCodec).Values
+        $V.JunosUsername -eq 'cfguser' -and $V.JunosPassword -eq 'Cfg-Switch-Pass-9' -and $V.Count -eq 2 -and
+            @($R.Res.Keys).Count -eq 2 -and $R.LinesLeft -eq 0 -and $R.SecretsLeft -eq 0
+    }
+    Test-Case "-SaveUnattendedSecret: declining the configuration's login asks for another one and stores that" {
+        $R = Invoke-UnSave -LineAnswers @('n', 'svc-crawl') -SecretAnswers @('Typed-Pass-77')
+        $V = (Read-MapperUnattendedSecret -Path (Join-Path $UnSaveDir 'UnattendedSecrets.json') -Codec $UnCodec).Values
+        $V.JunosUsername -eq 'svc-crawl' -and $V.JunosPassword -eq 'Typed-Pass-77' -and $R.LinesLeft -eq 0 -and $R.SecretsLeft -eq 0
+    }
+    Test-Case "-SaveUnattendedSecret: an invalid username saves nothing" -ExpectThrowMatch 'Nothing was saved' {
+        $null = Invoke-UnSave -LineAnswers @('n', 'bad user;') -SecretPath (Join-Path $UnRoot 'never.json')
         $false
     }
 
@@ -7161,17 +6931,15 @@ return @{ Node = $Node; Logs = @() }
     [System.IO.File]::WriteAllText((Join-Path $UnPlainDir 'Configuration.json'), '{"credentials":{"username":"cfguser","password":"Cfg-Plain-Pass-5"},"settings":{"allowedScopes":["10.8.0."]},"devices":[]}')
     $UnStoreValues = @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' }
     Save-MapperUnattendedSecret -Path (Join-Path $UnPlainDir 'UnattendedSecrets.json') -Values $UnStoreValues -Codec $UnCodec
-    # The runs read a store saved by an older version (with alert entries), as an upgraded install would.
-    Add-UnLegacyEntries -Path (Join-Path $UnPlainDir 'UnattendedSecrets.json')
     function Invoke-UnRun {
-        param([string]$Dir = $UnPlainDir, [string]$Seed = '10.8.0.1', [switch]$Encrypted, [hashtable]$Codec = $UnCodec)
+        param([string]$Dir = $UnPlainDir, [string]$Seed = '10.8.0.1', [hashtable]$Codec = $UnCodec)
         Start-Sleep -Milliseconds 1100  # snapshot and run-log names are per second
-        $A = @{ SwitchIP = $Seed; ScriptDir = $Dir; NoEncryption = (-not $Encrypted); MaxConcurrent = 2; WorkerPath = $UnWorker }
+        $A = @{ SwitchIP = $Seed; ScriptDir = $Dir; MaxConcurrent = 2; WorkerPath = $UnWorker }
         if ($Codec) { $A.Codec = $Codec }
         return (Invoke-MapperUnattendedRun @A 3>$null 6>$null)
     }
     function Get-UnFileText { param([string]$Path) if ($Path -and (Test-Path -LiteralPath $Path)) { return [System.IO.File]::ReadAllText($Path) } return '' }
-    $UnNoSecret = 'Un-Switch-Pass#1|Legacy-Smtp-Pass#8|UnSecretCommunity99|Cfg-Plain-Pass-5'
+    $UnNoSecret = 'Un-Switch-Pass#1|UnSecretCommunity99|Cfg-Plain-Pass-5'
 
     $Run1 = Invoke-UnRun
     Test-Case "unattended: first run - exit 0, snapshot, baseline change report (md + json), run summary" {
@@ -7235,17 +7003,15 @@ return @{ Node = $Node; Logs = @() }
         $E6.ExitCode -eq 2 -and (Get-UnFileText $E6.SummaryPath) -match $Six
     }
 
-    # encrypted snapshots: the stored encryption password opens the config, keys the snapshot and reads the previous one
-    Save-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Values @{ EncryptionPassword = 'not-the-password'; JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' } -Codec $UnCodec
-    $Enc0 = Invoke-UnRun -Dir $UnEncDir -Encrypted
-    Save-MapperUnattendedSecret -Path (Join-Path $UnEncDir 'UnattendedSecrets.json') -Values @{ EncryptionPassword = $UnEncPassword; JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' } -Codec $UnCodec
-    $Enc1 = Invoke-UnRun -Dir $UnEncDir -Encrypted
-    $Enc2 = Invoke-UnRun -Dir $UnEncDir -Encrypted
-    Test-Case "unattended, encrypted: a wrong stored password is exit 2; the right one writes .json.enc and the next run compares with it" {
-        $Enc0.ExitCode -eq 2 -and (Get-UnFileText $Enc0.SummaryPath) -match 'Could not open' -and
-            $Enc1.ExitCode -eq 0 -and $Enc1.SnapshotFile -match '\.json\.enc$' -and $Enc1.Report.firstRun -and
-            $Enc2.ExitCode -eq 0 -and -not $Enc2.Report.firstRun -and $null -eq $Enc2.Report.previousError -and -not $Enc2.Report.notable -and
-            (Get-UnFileText $Enc2.SnapshotFile) -notmatch 'UnSecretCommunity99' -and (Get-UnFileText $Enc2.SummaryPath) -notmatch $UnEncPassword
+    # A store without a switch login: the configuration's login is used instead.
+    $UnCfgLoginDir = Join-Path $UnRoot 'cfglogin'
+    New-Item -ItemType Directory -Path $UnCfgLoginDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $UnCfgLoginDir 'Configuration.json'), '{"credentials":{"username":"unuser","password":"Un-Switch-Pass#1"},"settings":{"allowedScopes":["10.8.0."]},"devices":[]}')
+    Save-MapperUnattendedSecret -Path (Join-Path $UnCfgLoginDir 'UnattendedSecrets.json') -Values @{} -Codec $UnCodec
+    $CfgLoginRun = Invoke-UnRun -Dir $UnCfgLoginDir
+    Test-Case "unattended: a secrets file without a switch login falls back to the configuration's login" {
+        $Sum = Get-UnFileText $CfgLoginRun.SummaryPath
+        $CfgLoginRun.ExitCode -eq 0 -and $Sum -match 'Switch login: from the configuration file' -and $Sum -notmatch 'Un-Switch-Pass'
     }
 
     # ---- Start-NetworkMapper.ps1 itself, in a child engine (argument validation and exit codes)
@@ -7268,13 +7034,13 @@ return @{ Node = $Node; Logs = @() }
         $Proc.WaitForExit()
         return @{ Code = $Proc.ExitCode; Out = ((Get-UnFileText $OutF) + (Get-UnFileText $ErrF)) }
     }
-    $C1 = Invoke-UnChild @('-Unattended', '-NoEncryption')
+    $C1 = Invoke-UnChild @('-Unattended')
     Test-Case "Start-NetworkMapper.ps1 -Unattended without -SwitchIP exits 2 without prompting or starting the server" {
         $C1.Code -eq 2 -and $C1.Out -match 'needs -SwitchIP' -and $C1.Out -notmatch 'psnm_launch='
     }
     if ($UnIsWindows) {
         Save-MapperUnattendedSecret -Path (Join-Path $UnLive 'UnattendedSecrets.json') -Values @{ JunosUsername = 'unuser'; JunosPassword = 'Un-Switch-Pass#1' }
-        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption', '-MaxConcurrent', '2')
+        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-MaxConcurrent', '2')
         Test-Case "Start-NetworkMapper.ps1 -Unattended (Windows): reads the real DPAPI store, crawls, writes the change report and exits 0" {
             $C2Reports = @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md' -ErrorAction SilentlyContinue).Count
             $C2Runs = @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log' -ErrorAction SilentlyContinue).Count
@@ -7290,8 +7056,8 @@ return @{ Node = $Node; Logs = @() }
                 $C2.Out -notmatch 'Un-Switch-Pass'
         }
     } else {
-        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended', '-NoEncryption')
-        $C3 = Invoke-UnChild @('-SaveUnattendedSecret', '-NoEncryption')
+        $C2 = Invoke-UnChild @('-SwitchIP', '10.8.0.1', '-Unattended')
+        $C3 = Invoke-UnChild @('-SaveUnattendedSecret')
         Test-Case "Start-NetworkMapper.ps1 -Unattended / -SaveUnattendedSecret off Windows: exit 2 with the DPAPI explanation, nothing stored" {
             $C2.Code -eq 2 -and $C2.Out -match 'DPAPI' -and $C3.Code -eq 2 -and $C3.Out -match 'DPAPI' -and -not (Test-Path -LiteralPath (Join-Path $UnLive 'UnattendedSecrets.json'))
         }
@@ -7315,13 +7081,13 @@ Test-Case "schedule: the task runs powershell.exe -File Start-NetworkMapper.ps1 
         $S.WorkingDirectory -eq 'C:\Tools\PS_NetworkMapper' -and $S.Trigger.Kind -eq 'Daily' -and $S.Trigger.At.Hour -eq 3 -and $S.Trigger.At.Minute -eq 15 -and
         $S.TaskName -eq 'PS_NetworkMapper unattended crawl' -and $S.Description -match 'exit code'
 }
-Test-Case "schedule: a folder with spaces is quoted; -NoEncryption, -MaxConcurrent, -Log and -EveryHours carry through" {
-    $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\My Tools\Mapper\' -SwitchIP 'core-1.example.net' -EveryHours 4 -NoEncryption -MaxConcurrent 10 -Log -PowerShellPath 'p.exe'
-    $S.Argument -eq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\My Tools\Mapper\Start-NetworkMapper.ps1" -SwitchIP core-1.example.net -Unattended -NoEncryption -MaxConcurrent 10 -Log' -and
+Test-Case "schedule: a folder with spaces is quoted; -MaxConcurrent, -Log and -EveryHours carry through" {
+    $S = Get-MapperScheduleTaskSpec -ScriptDir 'C:\My Tools\Mapper\' -SwitchIP 'core-1.example.net' -EveryHours 4 -MaxConcurrent 10 -Log -PowerShellPath 'p.exe'
+    $S.Argument -eq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\My Tools\Mapper\Start-NetworkMapper.ps1" -SwitchIP core-1.example.net -Unattended -MaxConcurrent 10 -Log' -and
         $S.Trigger.Kind -eq 'Hourly' -and $S.Trigger.EveryHours -eq 4 -and @($S.ArgumentList)[5] -eq '"C:\My Tools\Mapper\Start-NetworkMapper.ps1"'
 }
 Test-Case "schedule: a seed that is not an address or host name is refused (nothing can ride on the task's command line)" -ExpectThrowMatch 'not an IPv4 address or a host name' {
-    $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1 -NoEncryption; calc'
+    $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1 -Log; calc'
     $false
 }
 Test-Case "schedule: a bad -DailyAt is refused" -ExpectThrowMatch '24-hour time' {

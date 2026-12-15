@@ -1,6 +1,6 @@
 # GENERATED FILE - DO NOT EDIT. Built by tools/Build-AnonymizeLog.ps1 from tools/Anonymize-Log.template.ps1
-# and the functions it needs from lib/LogAnonymizer.ps1, lib/AgentExport.ps1, lib/TopologyCrypto.ps1 and
-# lib/FileHelpers.ps1. To change it, edit those files and regenerate (then commit both):
+# and the functions it needs from lib/LogAnonymizer.ps1, lib/AgentExport.ps1 and lib/FileHelpers.ps1.
+# To change it, edit those files and regenerate (then commit both):
 #     .\tools\Build-AnonymizeLog.ps1
 # Run-Tests.ps1 fails when this file differs from a fresh build. Self-contained on purpose: copy it
 # alone anywhere and run it. Runs on Windows PowerShell 5.1 and PowerShell 7.
@@ -56,15 +56,15 @@
 
 .PARAMETER MapFile
     Where to write the map. Default: <first-input-name>.anon-map.json next to the first input (or,
-    with -Map, the -Map file itself, updated). ".enc" is appended when it is encrypted.
+    with -Map, the -Map file itself, updated).
 
 .PARAMETER Map
-    An earlier run's map (.json or .json.enc): known values keep their pseudonyms and new ones are
-    numbered after them, so separate runs stay consistent. The updated map is written back to it
-    (encrypted again if it was) unless -MapFile says otherwise.
+    An earlier run's map: known values keep their pseudonyms and new ones are numbered after them,
+    so separate runs stay consistent. The updated map is written back to it unless -MapFile says
+    otherwise.
 
 .PARAMETER Snapshot
-    A PS_NetworkMapper snapshot (NetworkMap_*.json or .json.enc), or a folder holding them (the
+    A PS_NetworkMapper snapshot (NetworkMap_*.json), or a folder holding them (the
     newest is used). Every host name, IP, MAC, serial, user and description it knows is registered
     first, so a bare switch name in an error message is caught too. Without it, only the pattern
     rules (and -Seed, -Map) apply.
@@ -72,14 +72,6 @@
 .PARAMETER Seed
     Extra literal strings to replace wherever they appear as a word, e.g. a company name or the
     names of people: -Seed 'Acme Corp','Jane Doe'. Each becomes SEED-NNNN.
-
-.PARAMETER Password
-    The password for an encrypted -Snapshot / -Map, and for -EncryptMap, as a SecureString. When it
-    is needed and not given, you are prompted (Read-Host -AsSecureString).
-
-.PARAMETER EncryptMap
-    Write the map encrypted (AES-256 + HMAC, PBKDF2; the PS_NetworkMapper envelope, which
-    lib\Protect-MapperFile.ps1 -Decrypt opens). Prompts for a password unless -Password is given.
 
 .PARAMETER DropOui
     Replace the MAC vendor prefix (OUI) too. By default it is kept, the rest of the MAC is a counter.
@@ -105,8 +97,7 @@
 .EXAMPLE
     Get-ChildItem .\logs -Filter *.log | .\Anonymize-Log.ps1 -Snapshot .\Network_Maps -Seed 'Acme Corp'
 
-    Seeds from the newest snapshot (asks for its password if it is encrypted) and always replaces
-    "Acme Corp".
+    Seeds from the newest snapshot and always replaces "Acme Corp".
 
 .EXAMPLE
     .\Anonymize-Log.ps1 today.log -Map .\Mapper_Debug.anon-map.json
@@ -114,7 +105,7 @@
     Continues the numbering of an earlier run: the same switch is sw-0003 in both outputs.
 
 .EXAMPLE
-    .\Anonymize-Log.ps1 Mapper_Debug.log -EncryptMap -DropOui -AnonymizeVlanNames
+    .\Anonymize-Log.ps1 Mapper_Debug.log -DropOui -AnonymizeVlanNames
 #>
 [CmdletBinding()]
 param(
@@ -130,8 +121,6 @@ param(
     [string]$Map,
     [string]$Snapshot,
     [string[]]$Seed,
-    [System.Security.SecureString]$Password,
-    [switch]$EncryptMap,
     [switch]$DropOui,
     [switch]$AnonymizeVlanNames,
     [switch]$Force
@@ -141,179 +130,6 @@ begin {
 $ErrorActionPreference = 'Stop'
 $AnonLogInputs = [System.Collections.Generic.List[string]]::new()
 $AnonLogProcessRan = $false
-
-# ================================================================================================
-# From lib/TopologyCrypto.ps1 (5 statement(s); generated - edit lib/TopologyCrypto.ps1, not this copy)
-# ================================================================================================
-
-# Single source of truth for the iteration count, so it can't drift between crawler and webserver. A
-# function so it resolves through dot-sourcing layers. Safe to raise: it is stored per envelope.
-function Get-TopologyPbkdf2Iterations {
-    return 600000
-}
-
-# The SHA-256 Rfc2898DeriveBytes overload Get-TopologyKeyMaterial needs (the 3-arg constructor is
-# SHA-1 only and derives different keys) requires .NET Framework 4.7.2+. Windows Server 2016 and
-# Windows 10 up to 1709 ship 4.6.2/4.7/4.7.1 by default, so this is reachable on plausible targets.
-# Without the check the shortfall surfaces from inside a password-retry loop, re-prompting three
-# times for something no password can fix. Called once at startup, not at dot-source time.
-function Assert-TopologyCryptoRuntime {
-    $Signature = [type[]]@([string], [byte[]], [int], [System.Security.Cryptography.HashAlgorithmName])
-    if ($null -eq [System.Security.Cryptography.Rfc2898DeriveBytes].GetConstructor($Signature)) {
-        throw "This computer's .NET Framework is too old for the mapper's encryption (it needs .NET Framework 4.7.2 or later for PBKDF2-SHA256). Install .NET Framework 4.7.2+, run under PowerShell 7 (pwsh), or start with -NoEncryption."
-    }
-}
-
-function Get-TopologyKeyMaterial {
-    param(
-        [Parameter(Mandatory=$true)][string]$Password,
-        [Parameter(Mandatory=$true)][byte[]]$Salt,
-        [Parameter(Mandatory=$true)][int]$Iterations
-    )
-    $Kdf = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
-    $KeyMaterial = $Kdf.GetBytes(64)
-    $Kdf.Dispose()
-    return @{ EncKey = $KeyMaterial[0..31]; MacKey = $KeyMaterial[32..63] }
-}
-
-# IV is fresh per call; caller derives EncKey/MacKey/Salt via Get-TopologyKeyMaterial.
-function Protect-TopologyPayload {
-    param(
-        [Parameter(Mandatory=$true)][string]$PlainJson,
-        [Parameter(Mandatory=$true)][byte[]]$EncKey,
-        [Parameter(Mandatory=$true)][byte[]]$MacKey,
-        [Parameter(Mandatory=$true)][byte[]]$Salt,
-        [Parameter(Mandatory=$true)][int]$Iterations,
-        [string]$Format = "PSNetworkMapper-EncryptedTopology"
-    )
-
-    $Aes = [System.Security.Cryptography.Aes]::Create()
-    $Aes.KeySize = 256
-    $Aes.Key = $EncKey
-    $Aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
-    $Aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-    $Aes.GenerateIV()
-    $IvBytes = $Aes.IV
-
-    $PlainBytes = [System.Text.Encoding]::UTF8.GetBytes($PlainJson)
-    $Encryptor = $Aes.CreateEncryptor()
-    $CipherBytes = $Encryptor.TransformFinalBlock($PlainBytes, 0, $PlainBytes.Length)
-    $Encryptor.Dispose()
-    $Aes.Dispose()
-
-    $Hmac = [System.Security.Cryptography.HMACSHA256]::new($MacKey)
-    # Hashed in two blocks rather than over ($IvBytes + $CipherBytes): PowerShell's + on byte[]
-    # builds an Object[] and boxes every byte, which costs ~30x the ciphertext in memory and throws
-    # "Array dimensions exceeded supported range" on a fleet-sized snapshot. The bytes fed to
-    # HMACSHA256 are identical, so the envelope stays compatible with topology-crypto.js.
-    $null = $Hmac.TransformBlock($IvBytes, 0, $IvBytes.Length, $null, 0)
-    $null = $Hmac.TransformFinalBlock($CipherBytes, 0, $CipherBytes.Length)
-    $MacBytes = $Hmac.Hash
-    $Hmac.Dispose()
-
-    return [ordered]@{
-        format       = $Format
-        version      = 1
-        kdf          = "PBKDF2-SHA256"
-        iterations   = $Iterations
-        cipher       = "AES-256-CBC"
-        macAlgorithm = "HMAC-SHA256"
-        salt         = [Convert]::ToBase64String($Salt)
-        iv           = [Convert]::ToBase64String($IvBytes)
-        mac          = [Convert]::ToBase64String($MacBytes)
-        ciphertext   = [Convert]::ToBase64String($CipherBytes)
-    }
-}
-
-# Must stay in lockstep with topology-crypto.js's decryptEnvelope. Verifies the HMAC before
-# decrypting, so a wrong password fails with one clear error instead of an AES padding exception.
-function Unprotect-TopologyPayload {
-    param(
-        [Parameter(Mandatory=$true)]$Envelope,
-        [Parameter(Mandatory=$true)][string]$Password,
-        [string[]]$ExpectedFormats = @("PSNetworkMapper-EncryptedTopology")
-    )
-
-    if (-not $Envelope -or $ExpectedFormats -cnotcontains $Envelope.format) {
-        throw "Not a recognized encrypted file: its format is '$(if ($Envelope) { $Envelope.format })', expected $($ExpectedFormats -join ' or '). Check that this is the right file (a snapshot, Configuration.json.enc, or an anonymizer map)."
-    }
-    # PowerShell's -ne coerces the right operand, so a JSON string "1" compares equal - check the type.
-    if ($Envelope.version -isnot [int] -and $Envelope.version -isnot [long] -and $Envelope.version -isnot [double] -and $Envelope.version -isnot [decimal]) {
-        throw "Unsupported envelope version: $($Envelope.version). The file is damaged, or was written by a newer PS_NetworkMapper."
-    }
-    if ($Envelope.version -cne 1) {
-        throw "Unsupported envelope version: $($Envelope.version). The file is damaged, or was written by a newer PS_NetworkMapper."
-    }
-    if ($Envelope.kdf -cne "PBKDF2-SHA256" -or $Envelope.cipher -cne "AES-256-CBC" -or $Envelope.macAlgorithm -cne "HMAC-SHA256") {
-        throw "Unsupported encryption parameters: $($Envelope.kdf)/$($Envelope.cipher)/$($Envelope.macAlgorithm). The file is damaged, or was written by a newer PS_NetworkMapper."
-    }
-    # Same bounds as topology-crypto.js - a CPU-burn guard against a tampered file, not a security
-    # boundary. A numeric runtime type is required, mirroring the JS Number.isInteger check.
-    $IterationsValue = $Envelope.iterations
-    $IsNumericType = $IterationsValue -is [int] -or $IterationsValue -is [long] -or $IterationsValue -is [double] -or $IterationsValue -is [decimal]
-    if (-not $IsNumericType) {
-        throw "Iteration count out of range: $($Envelope.iterations)"
-    }
-    # 1e300 parses as a double whose [long] cast throws before the range check - bound it as a double.
-    if ($IterationsValue -lt [long]::MinValue -or $IterationsValue -gt [long]::MaxValue) {
-        throw "Iteration count out of range: $($Envelope.iterations)"
-    }
-    $IterCheck = [long]$IterationsValue
-    if ($IterCheck -ne $IterationsValue -or $IterCheck -lt 1000 -or $IterCheck -gt 5000000) {
-        throw "Iteration count out of range: $($Envelope.iterations)"
-    }
-
-    try {
-        $SaltBytes = [Convert]::FromBase64String($Envelope.salt)
-        $IvBytes = [Convert]::FromBase64String($Envelope.iv)
-        $CipherBytes = [Convert]::FromBase64String($Envelope.ciphertext)
-        $MacBytes = [Convert]::FromBase64String($Envelope.mac)
-    } catch {
-        throw "Incorrect password, or the file is corrupted."
-    }
-
-    # FromBase64String("") succeeds with a 0-length array, escaping the catch above and surfacing as
-    # a raw binding exception downstream instead of this function's clean error.
-    if ($SaltBytes.Length -eq 0 -or $IvBytes.Length -eq 0 -or $CipherBytes.Length -eq 0 -or $MacBytes.Length -eq 0) {
-        throw "Incorrect password, or the file is corrupted."
-    }
-    # Below PBKDF2's 8-byte salt minimum, Rfc2898DeriveBytes throws a raw exception on some runtimes.
-    if ($SaltBytes.Length -lt 8) {
-        throw "Incorrect password, or the file is corrupted."
-    }
-
-    $KeyMaterial = Get-TopologyKeyMaterial -Password $Password -Salt $SaltBytes -Iterations $IterCheck
-
-    $Hmac = [System.Security.Cryptography.HMACSHA256]::new($KeyMaterial.MacKey)
-    # Two blocks, not ($IvBytes + $CipherBytes) - see the note in Protect-TopologyPayload.
-    $null = $Hmac.TransformBlock($IvBytes, 0, $IvBytes.Length, $null, 0)
-    $null = $Hmac.TransformFinalBlock($CipherBytes, 0, $CipherBytes.Length)
-    $ComputedMac = $Hmac.Hash
-    $Hmac.Dispose()
-
-    # Not constant-time - acceptable for a localhost-only server with a single local operator.
-    $MacOk = $ComputedMac.Length -eq $MacBytes.Length
-    if ($MacOk) {
-        for ($i = 0; $i -lt $ComputedMac.Length; $i++) {
-            if ($ComputedMac[$i] -ne $MacBytes[$i]) { $MacOk = $false; break }
-        }
-    }
-    if (-not $MacOk) { throw "Incorrect password, or the file is corrupted." }
-
-    $Aes = [System.Security.Cryptography.Aes]::Create()
-    $Aes.KeySize = 256
-    $Aes.Key = $KeyMaterial.EncKey
-    $Aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
-    $Aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-    $Aes.IV = $IvBytes
-
-    $Decryptor = $Aes.CreateDecryptor()
-    $PlainBytes = $Decryptor.TransformFinalBlock($CipherBytes, 0, $CipherBytes.Length)
-    $Decryptor.Dispose()
-    $Aes.Dispose()
-
-    return [System.Text.Encoding]::UTF8.GetString($PlainBytes)
-}
 
 # ================================================================================================
 # From lib/FileHelpers.ps1 (3 statement(s); generated - edit lib/FileHelpers.ps1, not this copy)
@@ -583,7 +399,7 @@ function Get-AgentSnapshotFiles {
     param([Parameter(Mandatory = $true)][string]$SnapshotDir)
     if (-not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return }
     $Files = @(Get-ChildItem -LiteralPath $SnapshotDir -File |
-        Where-Object { $_.Name -match '^NetworkMap_.*\.json(\.enc)?$' -and $_.Name -notmatch '\.tmp(\.json)?(\.enc)?$' })
+        Where-Object { $_.Name -match '^NetworkMap_.*\.json$' -and $_.Name -notmatch '\.tmp(\.json)?$' })
     $Rows = foreach ($F in $Files) {
         $Stamp = $F.LastWriteTimeUtc
         $M = [regex]::Match($F.Name, '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
@@ -1477,7 +1293,7 @@ $script:LogAnonHashRx = [regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s";\\<]*', 'Cul
 
 $script:LogAnonPrivateKeyRx = [regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', 'Singleline, CultureInvariant')
 
-$script:LogAnonJsonSecretRx = [regex]::new('(?<p>"(?:password|passwd|secret|community|passphrase|token|apiKey|api_key|privateKey|authKey|sharedSecret|preSharedKey|ciphertext|salt|iv|hmac|EncryptionPassword|JunosPassword|SnapshotPassword|ConfigPassword|Authorization)"\s*:\s*")(?<v>(?:[^"\\]|\\.)+)"', 'IgnoreCase, CultureInvariant')
+$script:LogAnonJsonSecretRx = [regex]::new('(?<p>"(?:password|passwd|secret|community|passphrase|token|apiKey|api_key|privateKey|authKey|sharedSecret|preSharedKey|ciphertext|salt|iv|hmac|JunosPassword|Authorization)"\s*:\s*")(?<v>(?:[^"\\]|\\.)+)"', 'IgnoreCase, CultureInvariant')
 
 $script:LogAnonJsonMacSecretRx = [regex]::new('(?<p>"mac"\s*:\s*")(?<v>[A-Za-z0-9+/]{16,}={0,2})"', 'CultureInvariant')
 
@@ -1493,7 +1309,7 @@ $script:LogAnonTempCredRx = [regex]::new('(?<![^\s"''<>|])[^\s"''<>|]*?(?:ssh_pa
 
 $script:LogAnonKvSecretRx = [regex]::new('(?<p>\b(?:password|passwd|pwd|secret|community|passphrase|api[_-]?key|token)\b[ \t]*[:=][ \t]*)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;"''}\]]+)', 'IgnoreCase, CultureInvariant')
 
-$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?:^|\s)-(?:Password|JunosPassword|EncryptionPassword|SnapshotPassword|ConfigPassword|SessionPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
+$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?:^|\s)-(?:Password|JunosPassword|WebPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
 
 $script:LogAnonBase64Rx = [regex]::new('(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])', 'CultureInvariant')
 
@@ -1726,7 +1542,7 @@ function Test-AnonymizedOutput {
     $SecretRx = @(
         @([regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s"<]', 'CultureInvariant'), 'secret-hash'),
         @([regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY', 'CultureInvariant'), 'secret-key'),
-        @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|EncryptionPassword|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
+        @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
         @([regex]::new('(?:^|(?<=["''\s]))set\s[^\r\n]*?\b(?:secret|chap-secret|shared-secret|encrypted-password|plain-text-password-value|authentication-password|privacy-password|authentication-key|privacy-key|hmac-key|community|pre-shared-key|simple-password|key-string|hello-authentication-key|passphrase|md5\s+\d+\s+key)\s+(?:(?:ascii-text|hexadecimal)\s+)?(?!\\?"<REDACTED|<REDACTED|\d+\s+type\s)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bauthentication-key\s+\S+\s+type\s+\S+\s+value\s+(?!\\?"<REDACTED|<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bAuthorization[ \t]*[:=][ \t]*(?:Basic|Bearer)[ \t]+(?!<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-header')
@@ -1795,11 +1611,9 @@ function Test-AnonymizedOutput {
     return @{ Total = $Total; ByCategory = $ByCat; Findings = $Findings }
 }
 
-# Writes pseudonym -> real as JSON, encrypted with -Password when one is given (TopologyCrypto
-# envelope, format PSNetworkMapper-EncryptedAnonMap; lib\Protect-MapperFile.ps1 -Decrypt opens it).
-# Returns the path written (".enc" appended when encrypted).
+# Writes pseudonym -> real as JSON. Returns the path written.
 function Save-LogPseudonymMap {
-    param([Parameter(Mandatory = $true)]$Map, [Parameter(Mandatory = $true)][string]$Path, [AllowNull()][AllowEmptyString()][string]$Password, [hashtable]$Info = @{})
+    param([Parameter(Mandatory = $true)]$Map, [Parameter(Mandatory = $true)][string]$Path, [hashtable]$Info = @{})
     $Doc = [ordered]@{
         format  = $Map.Format
         version = 1
@@ -1811,39 +1625,17 @@ function Save-LogPseudonymMap {
     $Json = ConvertTo-AgentJson $Doc
     $Dir = Split-Path -Parent $Path
     if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
-    if ($Password) {
-        $Salt = New-Object byte[] 16
-        $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-        $Rng.GetBytes($Salt)
-        $Rng.Dispose()
-        $Iter = Get-TopologyPbkdf2Iterations
-        $Keys = Get-TopologyKeyMaterial -Password $Password -Salt $Salt -Iterations $Iter
-        $Env = Protect-TopologyPayload -PlainJson $Json -EncKey $Keys.EncKey -MacKey $Keys.MacKey -Salt $Salt -Iterations $Iter -Format 'PSNetworkMapper-EncryptedAnonMap'
-        if (-not $Path.EndsWith('.enc')) { $Path = $Path + '.enc' }
-        Set-FileContentAtomic -DestinationPath $Path -Content (ConvertTo-AgentJson $Env) -Encoding utf8
-    } else {
-        Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
-    }
+    Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
     return $Path
 }
 
-# Reads a map file written by Save-LogPseudonymMap (plaintext, or encrypted: -GetPassword is then
-# called for the password). Returns @{ Entries; Info; Encrypted; Password } - Password is the one
-# that opened it, so a continued map can be written back encrypted the same way.
+# Reads a map file written by Save-LogPseudonymMap. Returns @{ Entries; Info }.
 function Read-LogPseudonymMapFile {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Doc = ConvertFrom-AgentJsonText -Text $Text
-    $Encrypted = $false
-    $Pw = $null
-    if ($Doc.format -is [string] -and $Doc.format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$([System.IO.Path]::GetFileName($Path)) is encrypted and no password is available." }
-        $Pw = & $GetPassword
-        $Doc = ConvertFrom-AgentJsonText -Text (Unprotect-TopologyPayload -Envelope $Doc -Password $Pw -ExpectedFormats @('PSNetworkMapper-EncryptedAnonMap'))
-        $Encrypted = $true
-    }
     if ($Doc.format -cne 'PSNetworkMapper-AnonymizationMap') { throw "$([System.IO.Path]::GetFileName($Path)) is not an anonymization map (format '$($Doc.format)')." }
-    return @{ Entries = @(ConvertTo-AgentList $Doc.entries); Info = $Doc.info; Encrypted = $Encrypted; Password = $Pw }
+    return @{ Entries = @(ConvertTo-AgentList $Doc.entries); Info = $Doc.info }
 }
 
 # The fake /24 index Get-LogAnonFakeSubnet handed out for a fake prefix ('198.18.4' -> 4).
@@ -1945,19 +1737,12 @@ function Read-LogAnonFile {
     } finally { $Fs.Dispose() }
 }
 
-# One snapshot file (NetworkMap_*.json or .json.enc) as @{ Name; Json; Topology }.
+# One snapshot file (NetworkMap_*.json) as @{ Name; Json; Topology }.
 function Read-LogAnonSnapshotFileSeed {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    if ($Parsed.format -is [string] -and $Parsed.format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$([System.IO.Path]::GetFileName($Path)) is encrypted and no password is available." }
-        $Text = Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
-        $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    }
-    $Topology = $Parsed.Topology
-    if ($null -eq $Topology -and ($Parsed -is [System.Collections.IEnumerable]) -and -not ($Parsed -is [System.Collections.IDictionary])) { $Topology = $Parsed }
-    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text; Topology = @(ConvertTo-AgentList $Topology) }
+    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text; Topology = @(ConvertTo-AgentList $Parsed.Topology) }
 }
 
 # ------------------------------------------------------------------------------------------------
@@ -1983,7 +1768,7 @@ function Resolve-AnonLogInputs {
         else { $Items = @(Get-ChildItem -Path $P -File -Force -ErrorAction SilentlyContinue) }
         if ($Items.Count -eq 0) { $Notes.Add("Not found: $P"); continue }
         foreach ($I in $Items) {
-            if ($I.Name -match '\.anon-map\.json(\.enc)?$' -or $I.Name -match '\.anon(\.[^.]*)?$') { $Notes.Add("Skipped (an output of this script): $($I.Name)"); continue }
+            if ($I.Name -match '\.anon-map\.json$' -or $I.Name -match '\.anon(\.[^.]*)?$') { $Notes.Add("Skipped (an output of this script): $($I.Name)"); continue }
             if ($Seen.Add($I.FullName)) { $Out.Add($I) }
         }
     }
@@ -1998,12 +1783,6 @@ function Test-AnonLogInside {
     $D = $Dir.TrimEnd('\', '/')
     $Cmp = [System.StringComparison]::OrdinalIgnoreCase
     return ($P.Equals($D, $Cmp) -or $P.StartsWith($D + $Sep, $Cmp) -or $P.StartsWith($D + '/', $Cmp))
-}
-
-function ConvertTo-AnonLogPlain {
-    param([System.Security.SecureString]$Secure)
-    if ($null -eq $Secure) { return $null }
-    return [System.Net.NetworkCredential]::new('', $Secure).Password
 }
 
 function Format-AnonLogCounts {
@@ -2035,39 +1814,14 @@ try {
     if ($Notes.Count -gt 0 -and @($Notes | Where-Object { $_ -like 'Not found:*' }).Count -gt 0) { $ExitCode = 1 }
     if ($OutFile -and $Inputs.Count -ne 1) { throw "-OutFile needs exactly one input file ($($Inputs.Count) given); use -OutDir for several." }
 
-    # One password for every encrypted input; asked for at most once (again only after a wrong one).
-    $PwState = @{ Value = (ConvertTo-AnonLogPlain $Password); Given = ($null -ne $Password) }
-    $GetPassword = {
-        if ([string]::IsNullOrEmpty($PwState.Value)) {
-            $Secure = Read-Host -Prompt 'Encryption password (Enter to cancel)' -AsSecureString
-            $Plain = ConvertTo-AnonLogPlain $Secure
-            if ([string]::IsNullOrEmpty($Plain)) { throw 'No password given, so the encrypted file(s) could not be read. Nothing was written.' }
-            $PwState.Value = $Plain
-        }
-        return $PwState.Value
-    }
-    $WithPassword = {
-        param([scriptblock]$Action)
-        for ($Try = 1; ; $Try++) {
-            try { return (& $Action) } catch {
-                if ($PwState.Given -or $Try -ge 3 -or "$_" -notmatch 'Incorrect password') { throw }
-                Write-Host "  $_ Try again." -ForegroundColor Yellow
-                $PwState.Value = $null
-            }
-        }
-    }
-
     $Opt = @{ KeepOui = (-not $DropOui); AnonymizeVlanNames = [bool]$AnonymizeVlanNames; SecretValues = @() }
     $PseudoMap = New-LogPseudonymMap
-    $MapEncrypted = [bool]$EncryptMap
-    $MapPassword = $null
     $MapInPath = $null
     if ($Map) {
         $MapInPath = Get-AnonLogFullPath $Map
         if (-not (Test-Path -LiteralPath $MapInPath -PathType Leaf)) { throw "-Map not found: $Map (give the path of an existing *.anon-map.json, or leave -Map out to start a new map)" }
-        $Old = & $WithPassword { Read-LogPseudonymMapFile -Path $MapInPath -GetPassword $GetPassword }
+        $Old = Read-LogPseudonymMapFile -Path $MapInPath
         Import-LogPseudonymMap -Map $PseudoMap -Entries $Old.Entries
-        if ($Old.Encrypted) { $MapEncrypted = $true; $MapPassword = $Old.Password }
         Write-Host "Continuing map $([System.IO.Path]::GetFileName($MapInPath)) ($($PseudoMap.Entries.Count) known value(s))." -ForegroundColor Cyan
     }
 
@@ -2077,11 +1831,11 @@ try {
         $SnapPath = Get-AnonLogFullPath $Snapshot
         if (Test-Path -LiteralPath $SnapPath -PathType Container) {
             $Newest = @(Get-AgentSnapshotFiles -SnapshotDir $SnapPath)
-            if ($Newest.Count -eq 0) { throw "No NetworkMap_*.json(.enc) snapshot in $Snapshot" }
+            if ($Newest.Count -eq 0) { throw "No NetworkMap_*.json snapshot in $Snapshot" }
             $SnapPath = $Newest[0].FullName
         } elseif (-not (Test-Path -LiteralPath $SnapPath -PathType Leaf)) { throw "-Snapshot not found: $Snapshot" }
         Write-Host "Reading snapshot $([System.IO.Path]::GetFileName($SnapPath)) to seed known names ..." -ForegroundColor Cyan
-        $Snap = & $WithPassword { Read-LogAnonSnapshotFileSeed -Path $SnapPath -GetPassword $GetPassword }
+        $Snap = Read-LogAnonSnapshotFileSeed -Path $SnapPath
         $SnapName = $Snap.Name
     }
     $Users = @([Environment]::UserName)
@@ -2092,9 +1846,6 @@ try {
     } else {
         Register-LogAnonymizerSeed -Map $PseudoMap -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt
     }
-    # An encryption password that ended up in a log is removed, like any secret.
-    $Secrets = @($PwState.Value, $MapPassword) | Where-Object { $_ } | Select-Object -Unique
-    $Opt.SecretValues = @($Secrets)
 
     # Pass 1 registers what every file reveals (a user named after "user:" in one file is then caught
     # bare in another); pass 2 writes. Without it the result would depend on the file order.
@@ -2131,7 +1882,7 @@ try {
         }
         if ($Target -eq $F.Item.FullName) { throw "The output would overwrite the input: $Target" }
         $F.Target = $Target
-        $F.Leaks = Test-AnonymizedOutput -Map $PseudoMap -Texts @{ $F.Item.Name = $F.Safe; "$($F.Item.Name) (output file name)" = [System.IO.Path]::GetFileName($Target) } -SecretValues @($Secrets)
+        $F.Leaks = Test-AnonymizedOutput -Map $PseudoMap -Texts @{ $F.Item.Name = $F.Safe; "$($F.Item.Name) (output file name)" = [System.IO.Path]::GetFileName($Target) }
         $F.Written = $false
     }
 
@@ -2145,7 +1896,6 @@ try {
         if (-not $MapDir) { throw 'There is no folder outside -OutDir to put the map in; pass -MapFile <path> to choose where it goes.' }
         $MapOut = Join-Path $MapDir ([System.IO.Path]::GetFileNameWithoutExtension($Files[0].Item.Name) + '.anon-map.json')
     }
-    if ($MapEncrypted -and -not $MapOut.EndsWith('.enc', [System.StringComparison]::OrdinalIgnoreCase)) { $MapOut += '.enc' }
     if ($OutDirFull -and (Test-AnonLogInside -Path $MapOut -Dir $OutDirFull)) { throw "The map must not be written into -OutDir (it would be shared with the copies): $MapOut" }
     foreach ($F in $Files) { if ($F.Target -eq $MapOut) { throw "-MapFile is also an output file: $MapOut" } }
 
@@ -2163,21 +1913,11 @@ try {
 
     $MapWritten = $null
     if (@($Files | Where-Object { $_.Written }).Count -gt 0) {
-        if ($MapEncrypted -and -not $MapPassword) {
-            if ($PwState.Given) { $MapPassword = $PwState.Value }
-            else {
-                $A = ConvertTo-AnonLogPlain (Read-Host -Prompt 'Password to encrypt the map' -AsSecureString)
-                $B = ConvertTo-AnonLogPlain (Read-Host -Prompt 'Repeat the password' -AsSecureString)
-                if ([string]::IsNullOrEmpty($A) -or $A -cne $B) { throw 'The map passwords were empty or did not match; the copies were written, the map was not.' }
-                $MapPassword = $A
-            }
-        }
-        if ($MapEncrypted) { Assert-TopologyCryptoRuntime }
         $Info = [ordered]@{
             tool = 'Anonymize-Log.ps1'; files = @($Files | Where-Object { $_.Written } | ForEach-Object { [System.IO.Path]::GetFileName($_.Target) })
             snapshot = $SnapName; keepOui = (-not $DropOui); anonymizeVlanNames = [bool]$AnonymizeVlanNames
         }
-        $MapWritten = Save-LogPseudonymMap -Map $PseudoMap -Path $MapOut -Password $MapPassword -Info $Info
+        $MapWritten = Save-LogPseudonymMap -Map $PseudoMap -Path $MapOut -Info $Info
     }
 
     Write-Host ''
@@ -2196,14 +1936,10 @@ try {
         }
     }
     if ($MapWritten) {
-        $Kind = 'plaintext'
-        if ($MapEncrypted) { $Kind = 'encrypted' }
-        Write-Host "  Pseudonym map ($Kind): $MapWritten" -ForegroundColor Yellow
+        Write-Host "  Pseudonym map: $MapWritten" -ForegroundColor Yellow
         Write-Warning 'DO NOT UPLOAD OR SHARE THE MAP FILE. It turns every pseudonym back into the real value; keep it to translate answers.'
-        if (-not $MapEncrypted) {
-            Write-Host '  !!! The map is PLAINTEXT and sits next to the inputs: it holds every real name, IP, MAC and user.' -ForegroundColor Red
-            Write-Host '  !!! Share only the *.anon.* copies, never *.anon-map.json; use -EncryptMap to encrypt it.' -ForegroundColor Red
-        }
+        Write-Host '  !!! The map sits next to the inputs and holds every real name, IP, MAC and user.' -ForegroundColor Red
+        Write-Host '  !!! Share only the *.anon.* copies, never *.anon-map.json.' -ForegroundColor Red
     } else {
         Write-Host '  No file was written, so no map was written.' -ForegroundColor Yellow
     }

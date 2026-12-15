@@ -603,7 +603,7 @@ function Write-MapperChangeReportFiles {
     return @{ Markdown = $Md; Json = $Js }
 }
 
-# The stamp part of NetworkMap_<stamp>.json(.enc), so a report pairs with its snapshot by name.
+# The stamp part of NetworkMap_<stamp>.json, so a report pairs with its snapshot by name.
 function Get-MapperSnapshotStamp {
     param([string]$Path)
     $M = [regex]::Match([string](Split-Path -Leaf $Path), '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')

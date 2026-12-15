@@ -14,7 +14,6 @@
 # objects); PowerShell's member access ($Node.Field) reads all three, so code here uses it throughout.
 # $null in a snapshot means "not measured" and must stay null in every output - never coerce it to 0.
 
-. (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
 # The console's switch-change verbs (change / plan / discard / apply / changes) and the SSH session
 # layer they use. Off unless the server runs with -EnableChanges; see that file's header.
@@ -320,7 +319,7 @@ function Get-AgentSnapshotFiles {
     param([Parameter(Mandatory = $true)][string]$SnapshotDir)
     if (-not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return }
     $Files = @(Get-ChildItem -LiteralPath $SnapshotDir -File |
-        Where-Object { $_.Name -match '^NetworkMap_.*\.json(\.enc)?$' -and $_.Name -notmatch '\.tmp(\.json)?(\.enc)?$' })
+        Where-Object { $_.Name -match '^NetworkMap_.*\.json$' -and $_.Name -notmatch '\.tmp(\.json)?$' })
     $Rows = foreach ($F in $Files) {
         $Stamp = $F.LastWriteTimeUtc
         $M = [regex]::Match($F.Name, '^NetworkMap_(\d{4}-\d{2}-\d{2}_\d{6})')
@@ -334,35 +333,13 @@ function Get-AgentSnapshotFiles {
     $Rows | Sort-Object -Property @{ Expression = 'Stamp'; Descending = $true }, @{ Expression = { $_.File.LastWriteTimeUtc }; Descending = $true } | ForEach-Object { $_.File }
 }
 
-# Returns @{ Topology; ScanTimestamp; Path; Encrypted }. -GetPassword is a scriptblock returning the
-# plaintext password, called only when the file is an encrypted envelope.
+# Returns @{ Topology; ScanTimestamp; Path }.
 function Read-AgentSnapshotFile {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Parsed = ConvertFrom-AgentJsonText -Text $Text
     $Text = $null
-    $Encrypted = $false
-    $Format = $Parsed.format
-    if ($Format -is [string] -and $Format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$Path is encrypted and no password was supplied." }
-        $PlainPassword = & $GetPassword
-        try {
-            $Plain = Unprotect-TopologyPayload -Envelope $Parsed -Password $PlainPassword -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
-        } catch {
-            throw "Could not decrypt $(Split-Path -Leaf $Path): $($_.Exception.Message) It was probably written under a different password than this session's (for example after a startup where Configuration.json.enc could not be opened). Pick another file with -Snapshot (type 'snapshots' to list them), or decrypt this one with lib\Protect-MapperFile.ps1 -Decrypt and the password it was written with."
-        }
-        $Parsed = $null
-        $Parsed = ConvertFrom-AgentJsonText -Text $Plain
-        $Plain = $null
-        $Encrypted = $true
-    }
-    $Topology = $Parsed.Topology
-    $Scan = $Parsed.ScanTimestamp
-    if ($null -eq $Topology -and ($Parsed -is [System.Collections.IEnumerable]) -and -not ($Parsed -is [System.Collections.IDictionary])) {
-        # Very old snapshots were a bare array of nodes.
-        $Topology = $Parsed
-    }
-    return @{ Topology = @(ConvertTo-AgentList $Topology); ScanTimestamp = (Format-AgentDate $Scan); Path = $Path; Encrypted = $Encrypted }
+    return @{ Topology = @(ConvertTo-AgentList $Parsed.Topology); ScanTimestamp = (Format-AgentDate $Parsed.ScanTimestamp); Path = $Path }
 }
 
 # Only the non-secret location fields ever leave this function - never credentials or settings.
@@ -378,15 +355,9 @@ function ConvertTo-AgentLocationList {
 }
 
 function Read-AgentConfigLocations {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    $Format = $Parsed.format
-    if ($Format -is [string] -and $Format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$Path is encrypted and no password was supplied." }
-        $Plain = Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedConfig')
-        $Parsed = ConvertFrom-AgentJsonText -Text $Plain
-    }
     # Copy out the locations and drop the rest (credentials included) immediately.
     $Locations = @(ConvertTo-AgentLocationList $Parsed.devices)
     $Parsed = $null
@@ -2058,10 +2029,10 @@ Options:
                                   selected ports and VLANs). Secrets are always redacted.
   -OutFile <path>                 Dump path (default AgentDumps\dump_<timestamp>.json). The path is printed at the end.
   -Context [-ContextPath <path>]  Also (re)write this context file from the selected snapshot (the 'context' command does only that).
-  -SnapshotDir <dir> -ConfigFile <path>   Override the Network_Maps folder / Configuration.json(.enc) used for locations.
+  -SnapshotDir <dir> -ConfigFile <path>   Override the Network_Maps folder / Configuration.json used for locations.
 Values are literal: quote text with spaces ("-Find 'HP LaserJet'"), separate lists with commas (-Vlan 400,401). Parameter
-names may be shortened while unambiguous. The console uses the server's in-memory encryption password and device locations,
-so it does not prompt. With no selectors 'diag' writes a fleet overview (every device's summary plus fleet-wide high/medium
+names may be shortened while unambiguous. The console uses the server's in-memory device locations, so it does not
+prompt. With no selectors 'diag' writes a fleet overview (every device's summary plus fleet-wide high/medium
 findings). Other console commands: 'context' (rewrite this file from the newest snapshot), 'snapshots' (list), 'help'.
 '@
 }
@@ -2181,7 +2152,7 @@ function New-AgentContextMarkdown {
     [void]$Sb.Append("## Instructions for the AI agent$Nl$Nl")
     [void]$Sb.Append("You are helping an operator debug a Juniper EX/QFX campus network crawled by PS_NetworkMapper. Workflow:$Nl$Nl")
     [void]$Sb.Append("1. From the user's question and the tables below, identify the switch(es), port, VLAN, and client MAC/IP involved.$Nl")
-    [void]$Sb.Append("2. Give the user exactly ONE ``diag ...`` line (reference below) to type into the running PS_NetworkMapper console - the PowerShell window where ``Start-NetworkMapper.ps1`` is serving the web viewer (start it with ``.\Start-NetworkMapper.ps1 -AgentContext`` if it is not running; -AgentContext keeps this file fresh after every scan). It is NOT a separate script and NOT a PowerShell command line: do not prefix it with ``.\`` or a script name. Prefer one combined line over several. It reads the newest snapshot with the session's encryption password, writes a JSON dump, and prints the dump's path in that console.$Nl")
+    [void]$Sb.Append("2. Give the user exactly ONE ``diag ...`` line (reference below) to type into the running PS_NetworkMapper console - the PowerShell window where ``Start-NetworkMapper.ps1`` is serving the web viewer (start it with ``.\Start-NetworkMapper.ps1 -AgentContext`` if it is not running; -AgentContext keeps this file fresh after every scan). It is NOT a separate script and NOT a PowerShell command line: do not prefix it with ``.\`` or a script name. Prefer one combined line over several. It reads the newest snapshot, writes a JSON dump, and prints the dump's path in that console.$Nl")
     [void]$Sb.Append("3. Ask the user to attach the dump file whose path the console printed. Diagnose from it: start with ``findings`` (heuristic hints, verify them), then confirm in ``devices``, ``paths``, ``matches`` and ``history``. The dump's ``readme`` explains every section.$Nl")
     [void]$Sb.Append("4. If something is missing, give one narrower follow-up ``diag`` line (e.g. add -Port, -Mac, -Detail Full, -Config Full, -Snapshots 6).$Nl")
     [void]$Sb.Append("5. Snapshots are point-in-time; if the problem started after the scan time above, ask the user to run a new scan first (from the web viewer), then type ``context`` in the console if this file is not refreshed automatically.$Nl$Nl")
@@ -2822,11 +2793,8 @@ function Resolve-AgentUserPath {
     return (Join-Path (Get-Location).ProviderPath $Path)
 }
 
-# Returns @{ DumpPath; Dump; ContextPath; SnapshotFile }. -Password/-ConfigPassword are plaintext
-# passwords the caller already holds (the server's session password); when an encrypted file needs
-# one and none was given, the operator is prompted once (unless -NoPrompt). -Locations (config
-# "devices" entries) is used when -ConfigFile is not given. Progress goes to Write-Host; nothing
-# here prints or returns a password.
+# Returns @{ DumpPath; Dump; ContextPath; SnapshotFile }. -Locations (config "devices" entries) is
+# used when -ConfigFile is not given. Progress goes to Write-Host.
 function Invoke-AgentDiagnosticsExport {
     [CmdletBinding()]
     param(
@@ -2842,28 +2810,8 @@ function Invoke-AgentDiagnosticsExport {
         [string]$OutFile,
         [string]$DumpDir,
         [switch]$Context,
-        [string]$ContextPath,
-        [AllowNull()][AllowEmptyString()][string]$Password,
-        [AllowNull()][AllowEmptyString()][string]$ConfigPassword,
-        [switch]$NoPrompt
+        [string]$ContextPath
     )
-
-    # Read lazily (and dynamically scoped) by the scriptblocks below; one prompt per run at most.
-    $AgentExportPwState = @{ Snapshot = $Password; Config = $ConfigPassword; NoPrompt = [bool]$NoPrompt }
-    $GetPassword = {
-        if ([string]::IsNullOrEmpty($AgentExportPwState.Snapshot)) {
-            if ($AgentExportPwState.NoPrompt) { throw "This snapshot is encrypted and no encryption password is available in this session. Start the server without -NoEncryption (it then asks for the password), or decrypt a copy with lib\Protect-MapperFile.ps1 -Decrypt." }
-            $Secure = Read-Host -Prompt 'Enter encryption password' -AsSecureString
-            $Plain = [System.Net.NetworkCredential]::new('', $Secure).Password
-            if ([string]::IsNullOrEmpty($Plain)) { throw 'The password cannot be empty. Nothing was written.' }
-            $AgentExportPwState.Snapshot = $Plain
-        }
-        return $AgentExportPwState.Snapshot
-    }
-    $GetConfigPassword = {
-        if (-not [string]::IsNullOrEmpty($AgentExportPwState.Config)) { return $AgentExportPwState.Config }
-        return (& $GetPassword)
-    }
 
     $SnapshotDir = Resolve-AgentUserPath $SnapshotDir
     $AllSnapshots = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)
@@ -2876,7 +2824,7 @@ function Invoke-AgentDiagnosticsExport {
         }
         if (-not $Chosen) { throw "Snapshot '$Snapshot' not found (looked in $SnapshotDir). Type 'snapshots' to list the available files." }
     } else {
-        if ($AllSnapshots.Count -eq 0) { throw "No snapshots (NetworkMap_*.json or .json.enc) in $SnapshotDir yet. Run a scan first (Scan Network in the viewer, or Start-NetworkMapper.ps1 -SwitchIP <ip>), or point -SnapshotDir at the folder that has them." }
+        if ($AllSnapshots.Count -eq 0) { throw "No snapshots (NetworkMap_*.json) in $SnapshotDir yet. Run a scan first (Scan Network in the viewer, or Start-NetworkMapper.ps1 -SwitchIP <ip>), or point -SnapshotDir at the folder that has them." }
         $Chosen = $AllSnapshots[0]
     }
     # Older = everything after the chosen one in newest-first order (a -Snapshot path outside the
@@ -2886,13 +2834,13 @@ function Invoke-AgentDiagnosticsExport {
     $Older = if ($Pos -ge 0) { @($AllSnapshots | Select-Object -Skip ($Pos + 1)) } else { @() }
 
     Write-Host "Reading snapshot $($Chosen.Name) ..." -ForegroundColor Cyan
-    $Current = Read-AgentSnapshotFile -Path $Chosen.FullName -GetPassword $GetPassword
+    $Current = Read-AgentSnapshotFile -Path $Chosen.FullName
 
     $LocationList = @()
     if ($ConfigFile) {
         $ConfigFile = Resolve-AgentUserPath $ConfigFile
-        if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { throw "-ConfigFile '$ConfigFile' not found (it should be Configuration.json or Configuration.json.enc)." }
-        try { $LocationList = @(Read-AgentConfigLocations -Path $ConfigFile -GetPassword $GetConfigPassword) }
+        if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { throw "-ConfigFile '$ConfigFile' not found (it should be Configuration.json)." }
+        try { $LocationList = @(Read-AgentConfigLocations -Path $ConfigFile) }
         catch { Write-Warning "Device locations are left out: could not read $ConfigFile ($_). The rest of the dump is unaffected." }
     } elseif ($Locations) {
         $LocationList = @(ConvertTo-AgentLocationList $Locations)
@@ -2917,7 +2865,7 @@ function Invoke-AgentDiagnosticsExport {
     $StatusCounts = [ordered]@{}
     foreach ($D in $Index.Devices) { $S = [string]$D.Node.ScanStatus; if (-not $S) { $S = 'Unknown' }; if ($StatusCounts.Contains($S)) { $StatusCounts[$S]++ } else { $StatusCounts[$S] = 1 } }
     $SnapshotInfo = [ordered]@{
-        file = $Chosen.Name; encrypted = $Current.Encrypted; scanTimestamp = $Current.ScanTimestamp
+        file = $Chosen.Name; scanTimestamp = $Current.ScanTimestamp
         deviceCount = $Index.Devices.Count; scanStatusCounts = $StatusCounts; lldpLinks = $Index.Links.Count
         locationsLoaded = @($LocationList).Count
         newerSnapshotsExist = ($Pos -gt 0)
@@ -2941,7 +2889,7 @@ function Invoke-AgentDiagnosticsExport {
         $HistFiles = @($Older | Select-Object -First ($Snapshots - 1))
         if ($HistFiles.Count -gt 0) {
             Write-Host "Comparing with $($HistFiles.Count) older snapshot(s) ..." -ForegroundColor Cyan
-            $Reader = { param($File) Read-AgentSnapshotFile -Path $File.FullName -GetPassword $GetPassword }
+            $Reader = { param($File) Read-AgentSnapshotFile -Path $File.FullName }
             $Hist = Get-AgentHistory -Targets $Built.HistoryTargets -Files $HistFiles -ReadSnapshot $Reader -Current @{ Label = $Chosen.Name; ScanTimestamp = $Current.ScanTimestamp; Topology = $Current.Topology }
             Add-AgentHistoryToDump -Dump $Dump -History $Hist
         }
@@ -3114,7 +3062,7 @@ function ConvertFrom-AgentConsoleLineCore {
             $I++; continue
         }
         if ($Name -eq 'compare' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
-            # 'compare NetworkMap_....json.enc': a bare value names the older snapshot, like -Snapshot.
+            # 'compare NetworkMap_....json': a bare value names the older snapshot, like -Snapshot.
             $R = ConvertFrom-AgentConsoleValueAst $E
             if ($R.Error) { $Out.Error = $R.Error; return $Out }
             if ($R.IsList -or $Out.Parameters.ContainsKey('Snapshot')) { $Out.Error = "compare takes one snapshot to compare against (got '$($E.Extent.Text)'); use -To for the newer one."; return $Out }
@@ -3227,14 +3175,14 @@ Share logs safely:
 
 More detail: help diag | help compare | help change | help anonymize | help all
 Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).
-Nothing typed here runs as PowerShell; the session's encryption password is used, so you are not asked again.
+Nothing typed here runs as PowerShell.
 '@
     $Context = @'
 context [-ContextPath <path>] [-Snapshot <file>]
   Rewrites AgentContext.md - the fleet summary and command guide an AI assistant reads first - from the
   newest snapshot (or -Snapshot <file name in Network_Maps, or a path>). The path is printed at the end.
   Example:  context
-            context -Snapshot NetworkMap_2026-09-07_143207.json.enc
+            context -Snapshot NetworkMap_2026-09-07_143207.json
 '@
     $Snapshots = @'
 snapshots [-Count <N>] [-SnapshotDir <folder>]
@@ -3255,8 +3203,8 @@ compare [<snapshot>] [-To <snapshot>] [-Json] [-SnapshotDir <folder>]
   Unattended runs (Start-NetworkMapper.ps1 -Unattended) write the same report as
   Network_Maps\ChangeReport_<time>.md / .json after each crawl.
   Examples: compare
-            compare NetworkMap_2026-09-01_020000.json.enc
-            changes-since NetworkMap_2026-09-01_020000.json.enc -To NetworkMap_2026-09-07_020000.json.enc
+            compare NetworkMap_2026-09-01_020000.json
+            changes-since NetworkMap_2026-09-01_020000.json -To NetworkMap_2026-09-07_020000.json
 '@
     $DiagExamples = @'
 
@@ -3278,7 +3226,7 @@ anonymize [options] [<log name>[,...]]
   Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log, RawDumps, ChangeLog and the newest AgentDumps file ->
   AnonymizedLogs\anon_<time>.zip (+ README.txt). Host names, IPs, MACs, serials, users, descriptions and
   locations become consistent pseudonyms; secrets are removed. A leak check runs before anything is written.
-  The pseudonym map goes to AnonymizedLogs\map_<time>.json (encrypted with the session password) - never upload the map.
+  The pseudonym map goes to AnonymizedLogs\map_<time>.json - never upload the map.
 Options:
   <log name>[,...]            convert just these existing logs: a name as the viewer's Logs panel lists
                               it (Mapper_Debug.log, ScanNetwork_Debug.log, Raw_10.1.2.3.txt,
@@ -3340,8 +3288,8 @@ function Test-AgentConsoleOutputPath {
     return $null
 }
 
-# The console's `compare`: resolves the two snapshots (default: newest vs the one before), reads them
-# with the session password, prints the Markdown report (or JSON) and returns the report.
+# The console's `compare`: resolves the two snapshots (default: newest vs the one before), reads them,
+# prints the Markdown report (or JSON) and returns the report.
 function Resolve-AgentSnapshotChoice {
     param([string]$Name, [string]$SnapshotDir, [object[]]$Files)
     $Candidate = Resolve-AgentUserPath $Name
@@ -3363,19 +3311,16 @@ function Invoke-AgentCompareCommand {
         if ($null -eq $OldFile) { throw "There is no snapshot older than $($NewFile.Name) to compare with." }
     }
     if ($OldFile.FullName -eq $NewFile.FullName) { throw 'Both sides of the comparison are the same snapshot.' }
-    $Pw = [string]$Session.Password
-    $GetPw = { if (-not $Pw) { throw 'No snapshot password is known in this session.' }; $Pw }.GetNewClosure()
     Write-Host "Comparing $($OldFile.Name) -> $($NewFile.Name) ..." -ForegroundColor DarkGray
-    $Old = Read-AgentSnapshotFile -Path $OldFile.FullName -GetPassword $GetPw
-    $New = Read-AgentSnapshotFile -Path $NewFile.FullName -GetPassword $GetPw
+    $Old = Read-AgentSnapshotFile -Path $OldFile.FullName
+    $New = Read-AgentSnapshotFile -Path $NewFile.FullName
     $Report = New-MapperChangeReport -Previous $Old -Current $New
     if ($Parameters.Json) { Write-Host (ConvertTo-MapperChangeReportJson -Report $Report) }
     else { Write-Host (Format-MapperChangeReportMarkdown -Report $Report) }
     return $Report
 }
 
-# Runs one typed line. -Session: @{ SnapshotDir; DumpDir; ContextPath; Locations; Password;
-# ConfigPassword; ConfigFile } plus, for the change verbs, @{ ChangesEnabled; ChangeStore;
+# Runs one typed line. -Session: @{ SnapshotDir; DumpDir; ContextPath; Locations; ConfigFile } plus, for the change verbs, @{ ChangesEnabled; ChangeStore;
 # ChangeLogDir; JunosUsername; JunosPassword; AllowedScopes; CrawlBusy }. Never throws: errors are
 # printed and returned in .Error. Returns @{ Command; Ok; Error; DumpPath; ContextPath; Findings;
 # Snapshots; ApprovalRequest; Change } - a non-null ApprovalRequest means 'apply' printed a review
@@ -3435,9 +3380,7 @@ function Invoke-AgentConsoleCommand {
                 $Res.Snapshots = @($Files | Select-Object -First $Count | ForEach-Object { $_.Name })
             }
             default {
-                $Args2 = @{ SnapshotDir = $SnapDir; NoPrompt = [bool]$Session.NoPrompt }
-                if ($Session.Password) { $Args2.Password = [string]$Session.Password }
-                if ($Session.ConfigPassword) { $Args2.ConfigPassword = [string]$Session.ConfigPassword }
+                $Args2 = @{ SnapshotDir = $SnapDir }
                 if ($Session.DumpDir) { $Args2.DumpDir = $Session.DumpDir }
                 if ($null -ne $Session.Locations) { $Args2.Locations = @($Session.Locations) }
                 if ($Parsed.Command -eq 'context') {

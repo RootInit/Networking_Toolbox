@@ -11,8 +11,8 @@
     switch name in an error message is caught too. A leak check scans the result and nothing is
     written if it finds anything (unless -Force).
 
-    The pseudonym -> real map is written separately (AnonymizedLogs\map_<time>.json, encrypted when
-    a password was entered). Never upload the map.
+    The pseudonym -> real map is written separately (AnonymizedLogs\map_<time>.json). Never upload
+    the map.
 
 .EXAMPLE
     .\Export-AnonymizedLogs.ps1
@@ -42,9 +42,7 @@ param(
     [switch]$Force,
     [string]$SnapshotDir,
     [string]$ConfigFile,
-    [string]$MapFile,
-    # Never prompt for the encryption password (skip seeding from encrypted files instead).
-    [switch]$NoPrompt
+    [string]$MapFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,15 +50,13 @@ $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ConfigFile -and -not $NoSeed) {
-    foreach ($Candidate in @('Configuration.json.enc', 'Configuration.json')) {
-        $C = Join-Path $ProjectRoot $Candidate
-        if (Test-Path -LiteralPath $C) { $ConfigFile = $C; break }
-    }
+    $C = Join-Path $ProjectRoot 'Configuration.json'
+    if (Test-Path -LiteralPath $C) { $ConfigFile = $C }
 }
 
 $ExportArgs = @{
     ProjectRoot = $ProjectRoot; Last = $Last; KeepOui = ([bool]$KeepOui -and -not $DropOui)
-    AnonymizeVlanNames = $AnonymizeVlanNames; NoSeed = $NoSeed; Force = $Force; NoPrompt = $NoPrompt
+    AnonymizeVlanNames = $AnonymizeVlanNames; NoSeed = $NoSeed; Force = $Force
 }
 if ($Path) { $ExportArgs.Path = $Path }
 if ($Since) { $ExportArgs.Since = $Since }

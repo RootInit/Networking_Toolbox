@@ -1,11 +1,10 @@
 # HttpListener-based local webserver for Network_Visualizer. It can open an SSH session with in-memory
-# switch credentials and hands the browser the session's encryption password, so every request
+# switch credentials and serves the saved switch login to the Settings tab, so every request
 # passes Get-MapperRequestRejection first: loopback peer only (on Windows http.sys listens on every
 # interface whatever the "localhost" prefix says), a localhost Host header, a per-launch session
 # token on every /api/* call, and a request-body cap. A browser without the token signs in at /login
 # with the startup password (Invoke-MapperLoginAction). Dot-source it, then Start-MapperWebServer.
 
-. (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "SshHelpers.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
 . (Join-Path $PSScriptRoot "FleetCrawl.ps1")
@@ -63,7 +62,7 @@ function Write-MapperDebugLog {
     if (-not $script:DebugLogPath) { return }
     if ($null -eq $Message -or $Message.Count -eq 0) { return }
     # The session's passwords, the switch login in user@host form and askpass paths never reach the log.
-    $LogSecrets = @($script:MapperLogSecrets) + @($script:JunosPassword, $script:MapperConsoleSnapshotPassword, $script:MapperConsoleConfigPassword)
+    $LogSecrets = @($script:MapperLogSecrets) + @($script:JunosPassword)
     $Message = @(foreach ($Line in $Message) { Protect-JunosLogLine -Text $Line -Secrets $LogSecrets -Username $script:JunosUsername })
     # Best-effort (Add-JunosLogText never throws): a full disk must not take down the caller. The
     # shared, mutex-guarded append, because a rescan worker writes this same file concurrently.
@@ -178,7 +177,7 @@ function Read-WebRequestBody {
 # curl sets any header it likes. So, before any route runs:
 #   - the TCP peer must be loopback. On Windows the "http://localhost:<port>/" prefix makes http.sys
 #     ROUTE by Host header, but it still listens on every interface, so a LAN host sending
-#     "Host: localhost:8787" reached /api/session-password.
+#     "Host: localhost:8787" reached the API (/api/config hands out the saved switch login).
 #   - the Host header must name this server on loopback (DNS-rebinding guard; http.sys checks it too).
 #   - every /api/* call must carry the per-launch session token: another OS user on the same machine
 #     (an RDS or shared jump host) IS loopback. The token reaches the browser without any viewer
@@ -326,9 +325,8 @@ function Test-MapperEntryPagePath {
 # ------------------------------------------------------------------------------------------------
 # Password sign-in. A browser without this launch's cookie (a bookmark, a tab from an earlier run, a
 # second browser) gets a small sign-in page instead of the viewer. The right password earns the same
-# session cookie the launch link sets. The password is the one typed at startup - the encryption
-# password that unlocked Configuration.json.enc, or the web viewer password (-WebPassword, or the
-# prompt under -NoEncryption). None set: the page says sign-in is off and points at the launch link.
+# session cookie the launch link sets. The password is the web viewer password (-WebPassword, or the
+# one chosen at the startup prompt). None set: the page says sign-in is off and points at the launch link.
 #   - compared in constant time (both sides hashed to a fixed length first);
 #   - never logged, and on the MapperLogSecrets scrub list;
 #   - $script:MapperLoginMaxFailures wrong passwords in a row lock sign-in for a lockout that doubles
@@ -384,7 +382,7 @@ function Get-MapperLoginPageHtml {
         '.hint{color:#9aa3b0;font-size:.9em}code{background:#232833;padding:0 .25em;border-radius:3px}</style></head><body><main class="card">'
     if ($LoginEnabled) {
         $Body = '<h1>Sign in to the network viewer</h1>' + $Note +
-            '<p>Type the password you entered when the mapper started: the encryption password that unlocks its saved settings, or the web viewer password if you set one.</p>' +
+            '<p>Type the web viewer password set when the mapper started.</p>' +
             '<form method="post" action="' + $script:MapperLoginApiPath + '">' +
             '<label for="password">Password</label>' +
             '<input type="password" id="password" name="password" autocomplete="current-password" autofocus required>' +
@@ -395,7 +393,7 @@ function Get-MapperLoginPageHtml {
             '<p>Password sign-in is off for this session: no password was set when the mapper started.</p>' +
             '<p>Copy the <code>http://localhost:...?psnm_launch=...</code> link printed in the PowerShell window running Start-NetworkMapper.ps1 and open it in this browser. ' +
             'The link changes every time the mapper starts.</p>' +
-            '<p class="hint">To sign in with a password next time, start the mapper with encryption on (its password then works here), or set a web viewer password when it asks at startup (or with -WebPassword).</p>'
+            '<p class="hint">To sign in with a password next time, set a web viewer password when the mapper asks at startup (or start it with -WebPassword).</p>'
     }
     return $Head + $Body + '</main></body></html>'
 }
@@ -610,13 +608,13 @@ function Invoke-ConnectAction {
 # same Get-JunosPoeHintTable the crawl uses), then runs the worker and returns its result unchanged.
 # Any hint failure just means no hint - the worker then sends "show poe interface" as it always did.
 $script:RescanWithPoeHintScript = @'
-param($WorkerPath, $TargetIP, $Username, $Password, $DebugLogPath, $SnapshotDir, $SnapshotPassword, $PoeHintsPath)
+param($WorkerPath, $TargetIP, $Username, $Password, $DebugLogPath, $SnapshotDir, $PoeHintsPath)
 $WorkerArgs = @{ TargetIP = $TargetIP; Username = $Username; Password = $Password }
 if ($DebugLogPath) { $WorkerArgs.DebugLogPath = $DebugLogPath }
 try {
     . $PoeHintsPath
     if (Test-JunosWorkerTakesPoeHint -WorkerPath $WorkerPath) {
-        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir -Password $SnapshotPassword
+        $PoeHintTable = Get-JunosPoeHintTable -SnapshotDir $SnapshotDir
         $WorkerArgs.PoeHint = Get-JunosPoeHintForDevice -IP $TargetIP -Table $PoeHintTable
     }
 } catch {}
@@ -697,13 +695,13 @@ function Invoke-RescanAction {
 
     # Never -HumanReadable (it ends in `exit`) and never -Log; -DebugLogPath IS passed.
     $JobId = [guid]::NewGuid().ToString()
-    # The PoE hint is resolved INSIDE the job, not here: reading (and decrypting) the previous snapshot
+    # The PoE hint is resolved INSIDE the job, not here: reading the previous snapshot
     # takes seconds, and this thread is the accept loop. The script returns exactly what the worker
     # returns, so Invoke-RescanStatusAction is unchanged.
     $PS = [powershell]::Create().AddScript($script:RescanWithPoeHintScript).
         AddArgument($WorkerPath).AddArgument($TargetIP).AddArgument($JunosUsername).AddArgument($JunosPassword).
         AddArgument([string]$script:DebugLogPath).AddArgument([string]$script:MapperConsoleSnapshotDir).
-        AddArgument([string]$script:MapperConsoleSnapshotPassword).AddArgument((Join-Path $PSScriptRoot "PoeHints.ps1"))
+        AddArgument((Join-Path $PSScriptRoot "PoeHints.ps1"))
     $PS.RunspacePool = $script:RescanPool
     # Nothing else references $PS until BeginInvoke succeeds, so a throw here leaks it.
     try {
@@ -948,7 +946,6 @@ function Invoke-RescanStatusAction {
 function Invoke-ScanNetworkAction {
     param($Response, [string]$Body, [string]$WorkerPath, [string]$JunosUsername, [string]$JunosPassword,
           [string]$MaxConcurrent, [string[]]$AllowedScopes, [string]$SnapshotDir,
-          [byte[]]$EncKey, [byte[]]$MacKey, [byte[]]$Salt, [int]$Iterations,
           [string]$AgentContextPath, [object[]]$AgentContextLocations)
 
     if ([string]::IsNullOrWhiteSpace($JunosUsername) -or [string]::IsNullOrWhiteSpace($JunosPassword)) {
@@ -1011,12 +1008,9 @@ function Invoke-ScanNetworkAction {
         AddParameter("SnapshotDir", $SnapshotDir).
         AddParameter("ProgressTable", $ProgressTable).
         AddParameter("DebugLogPath", $DebugLogPath)
-    if ($EncKey) { $PS.AddParameter("EncKey", $EncKey).AddParameter("MacKey", $MacKey).AddParameter("Salt", $Salt).AddParameter("Iterations", $Iterations) | Out-Null }
     # Start-NetworkMapper.ps1 -AgentContext: FleetCrawl.ps1 (the runspace's startup script) loads
     # AgentExport.ps1 and rewrites the context after the final snapshot write.
     if ($AgentContextPath) { $PS.AddParameter("AgentContextPath", $AgentContextPath).AddParameter("AgentContextLocations", @($AgentContextLocations)) | Out-Null }
-    # Reads the previous snapshot for per-device PoE hints (lib\PoeHints.ps1) inside the scan's runspace.
-    if ($script:MapperConsoleSnapshotPassword) { $PS.AddParameter("SnapshotPassword", [string]$script:MapperConsoleSnapshotPassword) | Out-Null }
 
     # A fresh runspace doesn't inherit Invoke-FleetCrawl's definition from this session.
     $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -1101,7 +1095,8 @@ function Invoke-ScanNetworkStatusAction {
     }
 }
 
-# Serves the envelope as-is (the browser decrypts). Bypasses Send-WebJson: -AsHashtable is pwsh 6+.
+# Serves Configuration.json as-is: it holds the saved switch login, which the Settings tab shows.
+# Bypasses Send-WebJson: -AsHashtable is pwsh 6+.
 function Invoke-GetConfigAction {
     param($Response, [string]$ConfigPath)
 
@@ -1113,6 +1108,8 @@ function Invoke-GetConfigAction {
     try {
         # -Encoding UTF8 explicit, or 5.1 reads a BOM-less UTF-8 file as ANSI and mangles non-ASCII.
         $Raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
+        # The body holds the switch password - keep it out of proxy and browser disk caches.
+        $Response.Headers.Add("Cache-Control", "no-store")
         Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Raw)) -ContentType "application/json; charset=utf-8"
     } catch {
         if ($script:WebResponseStarted) {
@@ -1122,16 +1119,6 @@ function Invoke-GetConfigAction {
         Write-MapperDebugLog "GET-CONFIG ERROR [$ConfigPath] Failed to read configuration file: $_"
         Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not read the settings file $($ConfigPath): $_" }
     }
-}
-
-# Hands the browser the startup encryption password so it can decrypt client-side - a deliberate
-# exception to "the password never crosses the wire". Same-origin gated despite being a GET: a leak
-# decrypts every archived snapshot offline. Returns "" when there is nothing to offer.
-function Invoke-GetSessionPasswordAction {
-    param($Response, [string]$EncryptionPassword)
-    # This body is the plaintext password - keep it out of proxy and browser disk caches.
-    $Response.Headers.Add("Cache-Control", "no-store")
-    Send-WebJson -Response $Response -StatusCode 200 -Object @{ password = [string]$EncryptionPassword }
 }
 
 # ------------------------------------------------------------------------------------------------
@@ -1205,7 +1192,6 @@ function Invoke-GetAnonymizedLogAction {
         }
         $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("psnm_anon_" + [guid]::NewGuid().ToString('N'))
         $Session = Get-MapperConsoleSession
-        $Session.NoPrompt = $true
         Write-MapperDebugLog "LOG ANONYMIZE [$SafeName] started from the viewer"
         # The engine's progress lines are for the console command; here they would break into the prompt.
         $Res = Invoke-LogAnonymizerConsoleCommand -Parameters @{ Path = @($Entry.FullPath); OutFile = $Temp } -Session $Session 6>$null 3>$null
@@ -1250,7 +1236,7 @@ function Invoke-GetSnapshotsAction {
         # Most-recent-first covers the use case; older files stay on disk, just aren't offered.
         $MaxSnapshots = 20
         $Files = Get-ChildItem -LiteralPath $SnapshotDir -File |
-            Where-Object { $_.Name -match '^NetworkMap_.*\.json(\.enc)?$' -and $_.Name -notmatch '\.tmp\.json(\.enc)?$' } |
+            Where-Object { $_.Name -match '^NetworkMap_.*\.json$' -and $_.Name -notmatch '\.tmp\.json$' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First $MaxSnapshots
 
@@ -1274,9 +1260,9 @@ function Invoke-GetSnapshotAction {
 
     # Same filter the listing applies. \z, not $, which also matches before a trailing newline.
     if ([string]::IsNullOrWhiteSpace($Name) -or
-        $Name -notmatch '^NetworkMap_.*\.json(\.enc)?\z' -or
-        $Name -match '\.tmp\.json(\.enc)?\z') {
-        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Not a snapshot file name (expected NetworkMap_<date>.json or .json.enc)." }
+        $Name -notmatch '^NetworkMap_.*\.json\z' -or
+        $Name -match '\.tmp\.json\z') {
+        Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Not a snapshot file name (expected NetworkMap_<date>.json)." }
         return
     }
 
@@ -1302,15 +1288,9 @@ function Invoke-GetSnapshotAction {
     }
 }
 
-# The browser sends PLAINTEXT config JSON - the password never crosses in this request.
+# The browser sends the config JSON; it is written to Configuration.json, readable by this user only.
 function Invoke-SaveConfigAction {
-    param($Response, [string]$Body, [string]$ConfigPath, [string]$EncryptionPassword, [switch]$NoEncryption)
-
-    # Fail closed: a blanked $EncryptionPassword would lock every future session out.
-    if (-not $NoEncryption -and [string]::IsNullOrWhiteSpace($EncryptionPassword)) {
-        Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Saving is turned off for this session: Configuration.json.enc could not be opened at startup, and saving now would overwrite it under an unchecked password. Restart Start-NetworkMapper.ps1 and enter the right password." }
-        return
-    }
+    param($Response, [string]$Body, [string]$ConfigPath)
 
     $Parsed = $null
     try { $Parsed = $Body | ConvertFrom-Json } catch {}
@@ -1353,24 +1333,10 @@ function Invoke-SaveConfigAction {
     }
 
     try {
-        if ($NoEncryption) {
-            # Atomic: this is the operator's only copy of their device list and credentials.
-            Set-FileContentAtomic -DestinationPath $ConfigPath -Content ($Parsed | ConvertTo-Json -Depth 10) -Encoding utf8
-            # The atomic rename gives the file a default ACL, and it may hold plaintext credentials.
-            Protect-JunosSensitiveFileAcl -Path $ConfigPath
-        } else {
-            $SaltBytes = [byte[]]::new(16)
-            $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-            $Rng.GetBytes($SaltBytes)
-            $Rng.Dispose()
-
-            # Shared via TopologyCrypto.ps1 so the count can't drift between crawler and webserver.
-            $Iterations = Get-TopologyPbkdf2Iterations
-            $KeyMaterial = Get-TopologyKeyMaterial -Password $EncryptionPassword -Salt $SaltBytes -Iterations $Iterations
-            $Envelope = Protect-TopologyPayload -PlainJson $Body -EncKey $KeyMaterial.EncKey -MacKey $KeyMaterial.MacKey -Salt $SaltBytes -Iterations $Iterations -Format "PSNetworkMapper-EncryptedConfig"
-
-            Set-FileContentAtomic -DestinationPath $ConfigPath -Content ($Envelope | ConvertTo-Json -Depth 10) -Encoding utf8
-        }
+        # Atomic: this is the operator's only copy of their device list and credentials.
+        Set-FileContentAtomic -DestinationPath $ConfigPath -Content ($Parsed | ConvertTo-Json -Depth 10) -Encoding utf8
+        # The atomic rename gives the file a default ACL, and it holds the switch login.
+        Protect-JunosSensitiveFileAcl -Path $ConfigPath
 
         # Push saved credentials into the live copies, after the file write - a failed save must not
         # update them. Presence check: `credentials:null` leaves them alone.
@@ -1541,8 +1507,8 @@ function Get-MapperCrawlBusy {
     return $null
 }
 
-# The in-memory session state a console command runs with. The passwords are handed to the export
-# and change code only; nothing here prints or logs them. Junos credentials and scopes are read live,
+# The in-memory session state a console command runs with. The switch password is handed to the
+# change code only; nothing here prints or logs it. Junos credentials and scopes are read live,
 # so a Settings save is picked up.
 function Get-MapperConsoleSession {
     return @{
@@ -1550,9 +1516,6 @@ function Get-MapperConsoleSession {
         DumpDir        = $script:MapperConsoleDumpDir
         ContextPath    = $(if ($script:AgentContextPath) { $script:AgentContextPath } else { $script:MapperConsoleContextPath })
         Locations      = @($script:AgentContextLocations)
-        Password       = $script:MapperConsoleSnapshotPassword
-        ConfigPassword = $script:MapperConsoleConfigPassword
-        NoPrompt       = $false
         ChangesEnabled = [bool]$script:MapperChangesEnabled
         ChangeStore    = $script:MapperChangeStore
         ChangeLogDir   = $script:MapperChangeLogDir
@@ -1793,36 +1756,26 @@ function Close-MapperRunspacePoolBounded {
 
 function Start-MapperWebServer {
     param(
-        # Makes Invoke-SaveConfigAction write plaintext Configuration.json.
-        [switch]$NoEncryption,
         [Parameter(Mandatory=$true)][string]$VisualizerRoot,
         # Set only when Start-NetworkMapper.ps1 found a single-file bundle next to itself.
         [AllowNull()][AllowEmptyString()][string]$SingleFileVisualizerPath,
         [Parameter(Mandatory=$true)][string]$ConnectScriptPath,
         [Parameter(Mandatory=$true)][string]$WorkerPath,
         [Parameter(Mandatory=$true)][string]$ConfigPath,
-        # Empty/null is a legal VALUE ("no verified password this session"), not "omit".
-        [Parameter(Mandatory=$true)][AllowNull()][AllowEmptyString()][string]$EncryptionPassword,
         [string]$JunosUsername = "",
         [string]$JunosPassword = "",
         [Parameter(Mandatory=$true)][int]$MaxConcurrent,
         # Empty is legal and fail-closed: nothing is crawlable until a scope is saved in Settings.
         [Parameter(Mandatory=$true)][AllowEmptyCollection()][string[]]$AllowedScopes,
         [Parameter(Mandatory=$true)][string]$SnapshotDir,
-        [byte[]]$EncKey,
-        [byte[]]$MacKey,
-        [byte[]]$Salt,
-        [int]$Iterations,
         [int]$Port = 8787,
         # Optional - Write-MapperDebugLog no-ops without it rather than failing to start.
         [AllowNull()][AllowEmptyString()][string]$DebugLogPath,
         # Optional - when set, web-triggered scans also rewrite the AI agent context file here.
         [AllowNull()][AllowEmptyString()][string]$AgentContextPath,
         [object[]]$AgentContextLocations = @(),
-        # Console diagnostics commands: the password new snapshots are encrypted with (normally the
-        # same as -EncryptionPassword), where dumps go, and where 'context' writes when
+        # Console diagnostics commands: where dumps go, and where 'context' writes when
         # -AgentContextPath is not set. -NoConsoleCommands turns the keyboard prompt off.
-        [AllowNull()][AllowEmptyString()][string]$SnapshotPassword,
         [AllowNull()][AllowEmptyString()][string]$AgentDumpDir,
         [AllowNull()][AllowEmptyString()][string]$AgentConsoleContextPath,
         [switch]$NoConsoleCommands,
@@ -1832,11 +1785,11 @@ function Start-MapperWebServer {
         [AllowNull()][AllowEmptyString()][string]$ChangeLogDir,
         [switch]$NoBrowser,
         # Turns the per-launch session token off (loopback, Host and body-size checks stay on). An
-        # escape hatch only: without the token any local account can call /api/session-password.
+        # escape hatch only: without the token any local account can call /api/config (the switch login).
         [switch]$DisableApiToken,
         # The password the sign-in page (/login) accepts; empty turns password sign-in off (the
-        # launch link still works). Start-NetworkMapper.ps1 passes the encryption password, or the
-        # web viewer password under -NoEncryption.
+        # launch link still works). Start-NetworkMapper.ps1 passes -WebPassword or the password
+        # chosen at its startup prompt.
         [AllowNull()][AllowEmptyString()][string]$WebLoginPassword
     )
 
@@ -1846,7 +1799,7 @@ function Start-MapperWebServer {
     # The token is a credential too: scrub it should it ever reach a log line.
     $script:MapperWebLoginPassword = $WebLoginPassword
     $script:MapperLoginState = @{ Failures = 0; LockedUntil = [DateTime]::MinValue }
-    $script:MapperLogSecrets = @($JunosPassword, $EncryptionPassword, $SnapshotPassword, $script:MapperApiToken, $WebLoginPassword) | Where-Object { $_ }
+    $script:MapperLogSecrets = @($JunosPassword, $script:MapperApiToken, $WebLoginPassword) | Where-Object { $_ }
     $script:JunosUsername = $JunosUsername
 
     $Listener = [System.Net.HttpListener]::new()
@@ -1892,8 +1845,6 @@ function Start-MapperWebServer {
     $script:MapperConsoleSnapshotDir = $SnapshotDir
     $script:MapperConsoleDumpDir = $(if ($AgentDumpDir) { $AgentDumpDir } else { Join-Path (Split-Path -Parent $SnapshotDir) 'AgentDumps' })
     $script:MapperConsoleContextPath = $(if ($AgentConsoleContextPath) { $AgentConsoleContextPath } else { Join-Path (Split-Path -Parent $SnapshotDir) 'AgentContext.md' })
-    $script:MapperConsoleSnapshotPassword = $(if ($SnapshotPassword) { $SnapshotPassword } else { $EncryptionPassword })
-    $script:MapperConsoleConfigPassword = $(if ($EncryptionPassword) { $EncryptionPassword } else { $SnapshotPassword })
     $script:MapperChangesEnabled = [bool]$EnableChanges
     $script:MapperChangeLogDir = $(if ($ChangeLogDir) { $ChangeLogDir } else { Join-Path (Split-Path -Parent $SnapshotDir) 'ChangeLog' })
     $script:MapperChangeStore = $null
@@ -1909,13 +1860,13 @@ function Start-MapperWebServer {
         Write-Host "Open the viewer with this link (it changes every time the mapper starts; use it again to reconnect a browser tab):" -ForegroundColor Cyan
         Write-Host "  $LaunchUrl" -ForegroundColor White
         if ($WebLoginPassword) {
-            Write-Host "Another browser or a stale tab can sign in at $($Prefix.TrimEnd('/'))$($script:MapperLoginPagePath) with the password typed at startup." -ForegroundColor DarkGray
+            Write-Host "Another browser or a stale tab can sign in at $($Prefix.TrimEnd('/'))$($script:MapperLoginPagePath) with the web viewer password set at startup." -ForegroundColor DarkGray
         } else {
             Write-Host "Password sign-in is off (no password set this session): only the link above opens the viewer." -ForegroundColor DarkGray
         }
     } else {
         Write-MapperDebugLog "API TOKEN DISABLED (-DisableApiToken): any local account can call the API"
-        Write-Warning "-DisableApiToken is set: the session token is off, so any program or user on this computer can call the viewer's API (including the one that hands out the encryption password)."
+        Write-Warning "-DisableApiToken is set: the session token is off, so any program or user on this computer can call the viewer's API (including the one that hands out the saved switch login)."
     }
     # Guarded: an unguarded throw would leave the listener bound with the accept loop never entered.
     try {
@@ -2086,7 +2037,7 @@ function Start-MapperWebServer {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request
-                        Invoke-ScanNetworkAction -Response $Response -Body $Body -WorkerPath $WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $script:AllowedScopes -SnapshotDir $SnapshotDir -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations $Iterations -AgentContextPath $script:AgentContextPath -AgentContextLocations $script:AgentContextLocations
+                        Invoke-ScanNetworkAction -Response $Response -Body $Body -WorkerPath $WorkerPath -JunosUsername $script:JunosUsername -JunosPassword $script:JunosPassword -MaxConcurrent $MaxConcurrent -AllowedScopes $script:AllowedScopes -SnapshotDir $SnapshotDir -AgentContextPath $script:AgentContextPath -AgentContextLocations $script:AgentContextLocations
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/scan-network/status") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
@@ -2099,12 +2050,6 @@ function Start-MapperWebServer {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         Invoke-GetConfigAction -Response $Response -ConfigPath $ConfigPath
-                    }
-                } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/session-password") {
-                    if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
-                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
-                    } else {
-                        Invoke-GetSessionPasswordAction -Response $Response -EncryptionPassword $EncryptionPassword
                     }
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/snapshots") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
@@ -2124,7 +2069,7 @@ function Start-MapperWebServer {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxSaveConfigBodyBytes
-                        Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath -EncryptionPassword $EncryptionPassword -NoEncryption:$NoEncryption
+                        Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath
                     }
                 } elseif ($SingleFileVisualizerPath) {
                     Invoke-SingleFileVisualizer -Response $Response -AbsolutePath $Request.Url.AbsolutePath -SingleFileVisualizerPath $SingleFileVisualizerPath

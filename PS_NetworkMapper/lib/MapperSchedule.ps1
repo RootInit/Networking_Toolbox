@@ -29,7 +29,6 @@ function Get-MapperScheduleTaskSpec {
         [string]$TaskName = 'PS_NetworkMapper unattended crawl',
         [string]$DailyAt = '02:30',
         [int]$EveryHours = 0,
-        [switch]$NoEncryption,
         [ValidateRange(1, 64)][int]$MaxConcurrent = 25,
         [switch]$Log,
         [string]$PowerShellPath,
@@ -51,7 +50,6 @@ function Get-MapperScheduleTaskSpec {
     $ArgList.Add((ConvertTo-MapperScheduleArg $Start))
     $ArgList.Add('-SwitchIP'); $ArgList.Add($SwitchIP)
     $ArgList.Add('-Unattended')
-    if ($NoEncryption) { $ArgList.Add('-NoEncryption') }
     if ($MaxConcurrent -ne 25) { $ArgList.Add('-MaxConcurrent'); $ArgList.Add([string]$MaxConcurrent) }
     if ($Log) { $ArgList.Add('-Log') }
 

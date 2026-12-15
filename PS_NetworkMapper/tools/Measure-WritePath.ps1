@@ -10,7 +10,7 @@
     Generates a synthetic topology whose OBJECT TYPES and BYTE DENSITY match a real scanned node
     (Hashtable node, Object[] of PSCustomObject interfaces, nested hashtables for StpDetail /
     InputErrors / OutputErrors / Vlans), then times each stage of Write-TopologyOutputLocal
-    separately for both the plaintext and the encrypted branch.
+    separately: serialize, touch + ACL + write, and the atomic move with its ACL re-hardening.
 
     Nothing here is derived from a real capture except the per-field byte counts used to size the
     filler, so the script is safe to commit.
@@ -31,8 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $LibPath 'FileHelpers.ps1')
-. (Join-Path $LibPath 'TopologyCrypto.ps1')
-# Protect-JunosSensitiveFileAcl: the shipped plaintext branch hardens the file's ACL before writing.
+# Protect-JunosSensitiveFileAcl: the shipped write path hardens the file's ACL before writing.
 . (Join-Path $LibPath 'SshHelpers.ps1')
 
 $OutDir = Join-Path ([System.IO.Path]::GetTempPath()) 'pnm-writepath-bench'
@@ -173,13 +172,6 @@ Emit ("Runs per case  : {0} (plus one discarded warmup)" -f $Runs)
 Emit ("Serializer     : {0}" -f $(if ($PrettyJson) { 'ConvertTo-Json -Depth 100 (pretty, NOT shipped - comparison only)' } else { 'ConvertTo-Json -Depth 100 -Compress (shipped)' }))
 Emit ""
 
-$Salt = New-Object byte[] 16
-$EncKey = New-Object byte[] 32
-$MacKey = New-Object byte[] 32
-(New-Object System.Random 7).NextBytes($Salt)
-(New-Object System.Random 8).NextBytes($EncKey)
-(New-Object System.Random 9).NextBytes($MacKey)
-
 foreach ($Kib in $ConfigKiB) {
     $Config = if ($Kib -gt 0) { Get-Filler ($Kib * 1024) } else { 'Unknown' }
 
@@ -218,45 +210,35 @@ foreach ($Kib in $ConfigKiB) {
         }
         $Json = $Serialize.Result
 
-        $Prot = Measure-Stage 'Protect-TopologyPayload' {
-            Protect-TopologyPayload -PlainJson $Json -EncKey $EncKey -MacKey $MacKey -Salt $Salt -Iterations 200000
-        }
-        $Env5 = Measure-Stage 'envelope ConvertTo-Json -Depth 5' { $Prot.Result | ConvertTo-Json -Depth 5 }
-
         $PlainPath = Join-Path $OutDir 'plain.json'
-        $EncPath   = Join-Path $OutDir 'enc.json'
         # As shipped: touch the file empty and harden its ACL BEFORE the plaintext lands, then write.
         $WritePlain = Measure-Stage 'touch+ACL+Out-File plaintext' {
             [System.IO.File]::WriteAllText($PlainPath, '')
             Protect-JunosSensitiveFileAcl -Path $PlainPath
             $Json | Out-File -LiteralPath $PlainPath -Encoding utf8; (Get-Item -LiteralPath $PlainPath).Length
         }
-        $WriteEnc   = Measure-Stage 'Out-File envelope'  { $Env5.Result | Out-File -LiteralPath $EncPath -Encoding utf8; (Get-Item -LiteralPath $EncPath).Length }
 
         $DestPath = Join-Path $OutDir 'dest.json'
-        $Move = Measure-Stage 'Move-FileAtomic' { Move-FileAtomic -SourcePath $EncPath -DestinationPath $DestPath; $true }
+        $Move = Measure-Stage 'Move-FileAtomic+ACL' { Move-FileAtomic -SourcePath $PlainPath -DestinationPath $DestPath; Protect-JunosSensitiveFileAcl -Path $DestPath; $true }
 
         $Peak = [System.Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64
         $Managed = [System.GC]::GetTotalMemory($false)
 
-        $PlainTotal = $Serialize.Ms + $WritePlain.Ms
-        $EncTotal   = $Serialize.Ms + $Prot.Ms + $Env5.Ms + $WriteEnc.Ms + $Move.Ms
+        $Total = $Serialize.Ms + $WritePlain.Ms + $Move.Ms
 
         Emit ("  run {0}:" -f $run)
-        foreach ($S in $Serialize, $Prot, $Env5, $WritePlain, $WriteEnc, $Move) {
+        foreach ($S in $Serialize, $WritePlain, $Move) {
             Emit ("    {0,-34} {1,7} ms" -f $S.Stage, $S.Ms)
         }
         Emit ("    JSON chars                         {0,7}  ({1:n1} MiB)" -f $Json.Length, ($Json.Length / 1mb))
-        Emit ("    plaintext file bytes               {0,7}  ({1:n1} MiB)" -f $WritePlain.Result, ($WritePlain.Result / 1mb))
-        Emit ("    envelope file bytes                {0,7}  ({1:n1} MiB)" -f $WriteEnc.Result, ($WriteEnc.Result / 1mb))
+        Emit ("    file bytes                         {0,7}  ({1:n1} MiB)" -f $WritePlain.Result, ($WritePlain.Result / 1mb))
         [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
         $LiveAfter = [System.GC]::GetTotalMemory($true)
         Emit ("    managed heap after                 {0:n0} MiB   live set after full collect {1:n0} MiB   process peak WS {2:n0} MiB" -f ($Managed/1mb), ($LiveAfter/1mb), ($Peak/1mb))
-        Emit ("    TOTAL plaintext branch             {0,7} ms" -f $PlainTotal)
-        Emit ("    TOTAL encrypted branch             {0,7} ms" -f $EncTotal)
+        Emit ("    TOTAL                              {0,7} ms" -f $Total)
         Emit ""
 
-        $Json = $null; $Serialize = $null; $Prot = $null; $Env5 = $null
+        $Json = $null; $Serialize = $null
     }
 
     $Topology = $null; $Wrap = $null

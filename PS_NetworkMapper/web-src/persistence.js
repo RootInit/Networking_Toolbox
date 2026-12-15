@@ -5,7 +5,7 @@
 // Dark mode only: index.html stamps data-theme="dark" at first paint and nothing changes it. There is
 // no toggle; a darkMode key left in an older Configuration.json is ignored (and dropped on next save).
 
-// --- Configurable Thresholds (#sidebar-tab-settings) --- persisted in Configuration.json.enc.
+// --- Configurable Thresholds (#sidebar-tab-settings) --- persisted in Configuration.json.
 // The layout values must mirror index.html's static defaults, the fallback until a config loads.
 var DEFAULT_SETTINGS = {
     cpuWarnPct: 70, cpuCriticalPct: 90,
@@ -124,7 +124,7 @@ window.saveSettingsPanel = async function() {
     if (!loaded) {
         settingsMessage(window.isFileOrigin
             ? "Settings not saved. " + window.describeServerError()
-            : "Settings not saved: the saved configuration has not finished loading (or its password prompt was cancelled). Wait a moment and click Save again.", "red");
+            : "Settings not saved: the saved configuration has not finished loading. Wait a moment and click Save again.", "red");
         return;
     }
 
@@ -196,7 +196,7 @@ window.saveSettingsPanel = async function() {
     }
 };
 
-// Resets the form fields only; nothing reaches Configuration.json.enc until Save is clicked.
+// Resets the form fields only; nothing reaches Configuration.json until Save is clicked.
 window.resetSettingsPanel = function() {
     Object.keys(DEFAULT_SETTINGS).forEach(key => {
         var el = document.getElementById(settingInputId(key));

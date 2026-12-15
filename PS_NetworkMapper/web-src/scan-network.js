@@ -130,8 +130,7 @@ function pollRunningScan() {
         }
 
         // The crawl already wrote this snapshot to disk, so fetch the file rather than have the
-        // status endpoint return it inline - that re-serialized the whole fleet on every poll. It
-        // also means an encrypted setup gets the real .enc envelope and decrypts it normally.
+        // status endpoint return it inline - that re-serialized the whole fleet on every poll.
         if (!status.outputFile) {
             finish("Scan finished but the server did not report an output file - use Load Folder to open the snapshot manually.", "red");
             return;

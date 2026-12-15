@@ -1,5 +1,5 @@
-// App entry point: global error handler, cross-cutting session state, file loading (incl. the
-// encrypted-file password flow), snapshot switching, and app-shell chrome.
+// App entry point: global error handler, cross-cutting session state, file loading, snapshot
+// switching, and app-shell chrome.
 
 // "ResizeObserver loop completed/limit exceeded" is a benign warning Chromium dispatches as a
 // window `error` event; vis-network raises it during panel transitions and would pop the modal.
@@ -85,62 +85,6 @@ window.onSnapshotSwitcherChange = function() {
     var select = document.getElementById('snapshotSwitcher');
     var idx = parseInt(select.value, 10);
     if (Number.isFinite(idx)) window.setActiveSnapshot(idx);
-};
-
-// Rejects with Error('Cancelled') so callers can tell a deliberate cancel from a real failure.
-window.promptForPassword = function(errorMsg) {
-    return new Promise((resolve, reject) => {
-        var modal = document.getElementById('password-modal');
-        var input = document.getElementById('password-input');
-        var errEl = document.getElementById('password-error');
-        var unlockBtn = document.getElementById('password-unlock-btn');
-        var cancelBtn = document.getElementById('password-cancel-btn');
-
-        errEl.textContent = errorMsg || '';
-        errEl.style.display = errorMsg ? 'block' : 'none';
-        input.value = '';
-        modal.style.display = 'flex';
-        input.focus();
-
-        function cleanup() {
-            modal.style.display = 'none';
-            unlockBtn.removeEventListener('click', onUnlock);
-            cancelBtn.removeEventListener('click', onCancel);
-            input.removeEventListener('keydown', onKeydown);
-        }
-        function onUnlock() {
-            // Captured before clearing, so the password leaves the DOM immediately.
-            var value = input.value;
-            input.value = '';
-            cleanup();
-            resolve(value);
-        }
-        function onCancel() { cleanup(); reject(new Error('Cancelled')); }
-        function onKeydown(e) {
-            if (e.key === 'Enter') onUnlock();
-            if (e.key === 'Escape') onCancel();
-        }
-
-        unlockBtn.addEventListener('click', onUnlock);
-        cancelBtn.addEventListener('click', onCancel);
-        input.addEventListener('keydown', onKeydown);
-    });
-};
-
-// Cached and in-flight-deduped; resolves to '' rather than rejecting, so falsy means "prompt".
-var sessionPasswordPromise = null;
-window.getSessionEncryptionPassword = function() {
-    if (!sessionPasswordPromise) {
-        sessionPasswordPromise = fetch('/api/session-password')
-            .then(resp => resp.ok ? resp.json() : { password: '' })
-            .then(json => json.password || '')
-            .catch(() => {
-                // A transport failure is transient (the single-threaded server is busy) - don't cache it.
-                sessionPasswordPromise = null;
-                return '';
-            });
-    }
-    return sessionPasswordPromise;
 };
 
 
@@ -293,53 +237,11 @@ window.switchSidebarTab = async function(tabId) {
     }
 };
 
-// Parses, and if needed decrypts, one snapshot already in memory as text. `batch` carries the last
-// password that worked. Split out of readSnapshotFile so the autoload path - which fetches text
-// over HTTP - does not have to wrap it in a File and read it straight back out again; at fleet size
-// that round-trip doubled the peak for no benefit.
-window.parseSnapshotText = async function(name, text, batch) {
+// Parses one snapshot already in memory as text. Split out of readSnapshotFile so the autoload
+// path - which fetches text over HTTP - does not have to wrap it in a File and read it straight back
+// out again; at fleet size that round-trip doubled the peak for no benefit.
+window.parseSnapshotText = async function(name, text) {
     var data = JSON.parse(text);
-
-    if (data && data.format === 'PSNetworkMapper-EncryptedTopology') {
-        var decryptedText = null;
-        var errorMsg = null;
-        // The session password is tried silently first.
-        var sessionPassword = await window.getSessionEncryptionPassword();
-        var triedSessionPassword = false;
-        var triedBatchPassword = false;
-        while (decryptedText === null) {
-            var password;
-            if (sessionPassword && !triedSessionPassword) {
-                password = sessionPassword;
-                triedSessionPassword = true;
-            } else if (batch && batch.password && !triedBatchPassword) {
-                password = batch.password;
-                triedBatchPassword = true;
-            } else if (batch && batch.noPrompt) {
-                // Autoload must never raise a surprise password dialog. Abort the whole batch:
-                // one archive's password failing means the rest will fail the same way.
-                var silent = new Error('AutoloadPasswordUnavailable');
-                silent.abortBatch = true;
-                throw silent;
-            } else {
-                password = await window.promptForPassword(errorMsg); // rejects on Cancel, exiting the loop
-            }
-            try {
-                decryptedText = await window.TopologyCrypto.decryptEnvelope(data, password);
-                if (batch) batch.password = password;
-            } catch (decErr) {
-                // Only a wrong password is worth another attempt.
-                if (!decErr.wrongPassword) throw decErr;
-                errorMsg = decErr.message;
-            }
-        }
-        // Released before the plaintext is parsed: at fleet size the envelope's base64 ciphertext
-        // is tens of MB and would otherwise stay reachable through the whole parse.
-        data = null;
-        var parsed = JSON.parse(decryptedText);
-        decryptedText = null;
-        data = parsed;
-    }
 
     if (!data || !data.Topology) throw new Error(`"${name}": missing 'Topology' array.`);
     // A one-device topology written by a producer that unwraps single-element arrays arrives as an
@@ -356,25 +258,25 @@ window.parseSnapshotText = async function(name, text, batch) {
 // autoload supplies. Lazy is what keeps the autoload's peak flat - the text is fetched, parsed and
 // dropped one snapshot at a time instead of every snapshot being held as text, then again as a
 // File, then again as a FileReader result.
-function readSnapshotSource(source, batch) {
+function readSnapshotSource(source) {
     if (source && typeof source.fetchText === 'function') {
         return (async () => {
             var text = await source.fetchText();
-            var parsed = await window.parseSnapshotText(source.name, text, batch);
+            var parsed = await window.parseSnapshotText(source.name, text);
             return parsed; // `text` goes out of scope here, before the next source is fetched
         })();
     }
-    return readSnapshotFile(source, batch);
+    return readSnapshotFile(source);
 }
 
-// Reads and, if needed, decrypts one File, for the manual Load / Load Folder paths.
-function readSnapshotFile(file, batch) {
+// Reads one File, for the manual Load / Load Folder paths.
+function readSnapshotFile(file) {
     return new Promise((resolve, reject) => {
         var reader = new FileReader();
         reader.onerror = () => reject(new Error(`The browser could not read "${file.name}" (it may have been moved, renamed or changed since it was picked). Choose the file again.`));
         reader.onload = async (e) => {
             try {
-                resolve(await window.parseSnapshotText(file.name, e.target.result, batch));
+                resolve(await window.parseSnapshotText(file.name, e.target.result));
             } catch (err) {
                 reject(err);
             }
@@ -385,7 +287,7 @@ function readSnapshotFile(file, batch) {
 }
 
 // Startup autoload of the archived snapshots, through the same path "Load Folder" uses. Every failure
-// is silent - in particular an encrypted archive whose surprise password prompt would be worse.
+// is silent.
 window.autoloadLastScan = async function() {
     if (loadedSnapshots.length > 0) return;
     // Captured before any await: a competing load is only detectable as a bumped generation.
@@ -429,10 +331,9 @@ window.autoloadLastScan = async function() {
     });
 
     if (loadFilesGeneration !== myGenerationAtStart || loadedSnapshots.length > 0 || scanNetworkPollActive) return;
-    // noPrompt: a password the session does not already hold must not surface a dialog at startup.
     // Nothing here was user-initiated, so a corrupt snapshot must not surface the fatal error state.
     try {
-        await window.processSelectedFiles(sources, { noPrompt: true });
+        await window.processSelectedFiles(sources);
     } catch (err) {
         console.warn('Autoload of the last scan failed - leaving manual load available.', err);
     }
@@ -441,10 +342,10 @@ window.autoloadLastScan = async function() {
 document.addEventListener('DOMContentLoaded', async function() {
     // Before anything renders: loadSettings() is synchronous and silently returns defaults until the
     // config has arrived, so a dashboard built first would answer with no allowed scopes and the
-    // default thresholds. noPrompt keeps the preload silent - no dialog, no status note - and leaves
-    // the gate closed for the Settings/Map paths if an encrypted config needs a password.
+    // default thresholds. silent keeps the preload off the status note, and a failure leaves the gate
+    // closed for the Settings/Map paths to retry.
     if (typeof window.ensureConfigLoaded === 'function') {
-        await window.ensureConfigLoaded({ noPrompt: true }).catch(function () {});
+        await window.ensureConfigLoaded({ silent: true }).catch(function () {});
         // The settings inputs are the only copy of the layout and clustering values that getLayoutSettings
         // and getClusterThreshold read - so without this the first
         // diagram lays out on the HTML defaults.
@@ -475,10 +376,10 @@ window.forceLoadFolder = async function() {
     }
     // A folder picker returns every file; the .tmp exclusion keeps a mid-crawl file out.
     var files = Array.from(input.files).filter(f =>
-        /^NetworkMap_.*\.json(\.enc)?$/i.test(f.name) && !/\.tmp\.json(\.enc)?$/i.test(f.name)
+        /^NetworkMap_.*\.json$/i.test(f.name) && !/\.tmp\.json$/i.test(f.name)
     );
     if (files.length === 0) {
-        window.setStatus("That folder has no NetworkMap_*.json or NetworkMap_*.json.enc files in it. Pick the folder the mapper saves its scans to (normally the Output folder next to Start-NetworkMapper.ps1).", "red");
+        window.setStatus("That folder has no NetworkMap_*.json files in it. Pick the folder the mapper saves its scans to (normally the Output folder next to Start-NetworkMapper.ps1).", "red");
         return;
     }
     await window.processSelectedFiles(files);
@@ -525,8 +426,6 @@ window.processSelectedFiles = async function(files, batchOptions) {
     var parseSucceeded = false;
     // A single file's failure aborts the load; in a folder batch one bad file must not discard the rest.
     var tolerateFailures = files.length > 1;
-    // Scoped to this call, so a manually entered password is reused across the batch.
-    var batch = { password: null, noPrompt: !!(batchOptions && batchOptions.noPrompt) };
 
     try {
         for (var i = 0; i < files.length; i++) {
@@ -539,15 +438,13 @@ window.processSelectedFiles = async function(files, batchOptions) {
 
             if (tolerateFailures) {
                 try {
-                    newSnapshots.push(await readSnapshotSource(files[i], batch));
+                    newSnapshots.push(await readSnapshotSource(files[i]));
                 } catch (fileErr) {
-                    // A cancelled prompt aborts the batch; otherwise Cancel re-prompts per file.
-                    if (fileErr && fileErr.message === 'Cancelled') throw fileErr;
                     if (fileErr && fileErr.abortBatch) throw fileErr;
                     skipped.push({ name: files[i].name, reason: fileErr.message, err: fileErr });
                 }
             } else {
-                newSnapshots.push(await readSnapshotSource(files[i], batch));
+                newSnapshots.push(await readSnapshotSource(files[i]));
             }
             if (myGeneration !== loadFilesGeneration) return; // superseded mid-read
         }
@@ -618,11 +515,8 @@ window.processSelectedFiles = async function(files, batchOptions) {
         );
     } catch (err) {
         if (myGeneration !== loadFilesGeneration) return; // a newer call owns the status line
-        if (err && err.message === 'Cancelled') {
-            window.setStatus("Loading stopped: no password was entered for the encrypted file. Load it again and enter the password when asked.", "orange");
-        } else if (err && err.abortBatch) {
-            // Autoload only: no snapshot could be decrypted with the session password. Stay quiet
-            // and leave manual load available, exactly as the old pre-flight probe did.
+        if (err && err.abortBatch) {
+            // Autoload only: a scan started meanwhile. Stay quiet and leave manual load available.
             window.setStatus("Choose a NetworkMap file and click Render Topology, or click Scan Network to start a new scan.", "orange");
         } else {
             if (parseSucceeded) {

@@ -4,10 +4,9 @@
 # reads the snapshot. Dot-sourced by FleetCrawl.ps1 (CLI crawl, and the web scan's runspace) and by
 # the web rescan's runspace.
 #
-# Everything here is best-effort: a missing, unreadable or undecryptable snapshot means "no hints",
+# Everything here is best-effort: a missing or unreadable snapshot means "no hints",
 # and with no hint the worker sends the command exactly as before.
 
-. (Join-Path $PSScriptRoot "TopologyCrypto.ps1")
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
 . (Join-Path $PSScriptRoot "JunosParsers.ps1")
 
@@ -30,7 +29,7 @@ function Get-JunosPoeHintSnapshotFile {
     param([string]$SnapshotDir)
     if ([string]::IsNullOrWhiteSpace($SnapshotDir) -or -not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return $null }
     $Files = @(Get-ChildItem -LiteralPath $SnapshotDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}\.json(\.enc)?$' })
+        Where-Object { $_.Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}\.json$' })
     if ($Files.Count -eq 0) { return $null }
     # The timestamp in the name orders them; LastWriteTime breaks ties.
     return @($Files | Sort-Object -Property @{ Expression = { $_.Name.Substring(11, 17) }; Descending = $true }, @{ Expression = 'LastWriteTimeUtc'; Descending = $true })[0]
@@ -40,11 +39,9 @@ function Get-JunosPoeHintSnapshotFile {
 #   Records - DeviceIP -> ConvertTo-JunosPoeHintRecord (models, HadPoeData, Evidence)
 #   Lldp    - management IP -> the LLDP System Descriptions other switches saw for it
 #   File / Error - what was read, or why nothing was
-# -Password is the snapshot password; only needed for an encrypted (.json.enc) snapshot.
 function Get-JunosPoeHintTable {
     param(
         [string]$SnapshotDir,
-        [AllowNull()][AllowEmptyString()][string]$Password,
         # Read the snapshot through this file rather than the newest in -SnapshotDir (tests).
         [string]$Path
     )
@@ -60,18 +57,7 @@ function Get-JunosPoeHintTable {
         $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
         $Parsed = ConvertFrom-JunosPoeHintJson -Text $Text
         $Text = $null
-        $Format = Get-JunosPoeHintField $Parsed 'format'
-        if ($Format -is [string] -and $Format -match '^PSNetworkMapper-Encrypted') {
-            if ([string]::IsNullOrEmpty($Password)) { $Table.Error = 'previous snapshot is encrypted and no snapshot password is available'; return $Table }
-            # Unprotect-TopologyPayload reads the envelope's fields as properties.
-            $Envelope = if ($Parsed -is [System.Collections.IDictionary]) { New-Object PSObject -Property $Parsed } else { $Parsed }
-            $Plain = Unprotect-TopologyPayload -Envelope $Envelope -Password $Password -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
-            $Parsed = $null
-            $Parsed = ConvertFrom-JunosPoeHintJson -Text $Plain
-            $Plain = $null
-        }
         $Topology = Get-JunosPoeHintField $Parsed 'Topology'
-        if ($null -eq $Topology -and $Parsed -is [System.Collections.IEnumerable] -and $Parsed -isnot [System.Collections.IDictionary]) { $Topology = $Parsed }
         foreach ($Node in @($Topology)) {
             if ($null -eq $Node) { continue }
             $Ip = [string](Get-JunosPoeHintField $Node 'DeviceIP')

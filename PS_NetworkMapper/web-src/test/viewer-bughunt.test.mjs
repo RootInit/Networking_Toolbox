@@ -378,7 +378,7 @@ function loadProcessSelectedFiles(existing) {
         'var loadedSnapshots = existing;',
         'function nextPaint() { return Promise.resolve(); }',
         'function setTimeout(fn) { fn(); }',
-        pick(/function readSnapshotSource\(source, batch\)[\s\S]*?\n\}/),
+        pick(/function readSnapshotSource\(source\)[\s\S]*?\n\}/),
         pick(/window\.processSelectedFiles = async function[\s\S]*?\n\};/),
         'return { get loaded() { return loadedSnapshots; } };',
     ].join('\n');

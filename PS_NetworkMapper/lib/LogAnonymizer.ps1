@@ -854,7 +854,7 @@ $script:LogAnonFqdnEval = [System.Text.RegularExpressions.MatchEvaluator]{
 
 $script:LogAnonHashRx = [regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s";\\<]*', 'CultureInvariant')
 $script:LogAnonPrivateKeyRx = [regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', 'Singleline, CultureInvariant')
-$script:LogAnonJsonSecretRx = [regex]::new('(?<p>"(?:password|passwd|secret|community|passphrase|token|apiKey|api_key|privateKey|authKey|sharedSecret|preSharedKey|ciphertext|salt|iv|hmac|EncryptionPassword|JunosPassword|SnapshotPassword|ConfigPassword|Authorization)"\s*:\s*")(?<v>(?:[^"\\]|\\.)+)"', 'IgnoreCase, CultureInvariant')
+$script:LogAnonJsonSecretRx = [regex]::new('(?<p>"(?:password|passwd|secret|community|passphrase|token|apiKey|api_key|privateKey|authKey|sharedSecret|preSharedKey|ciphertext|salt|iv|hmac|JunosPassword|Authorization)"\s*:\s*")(?<v>(?:[^"\\]|\\.)+)"', 'IgnoreCase, CultureInvariant')
 $script:LogAnonJsonMacSecretRx = [regex]::new('(?<p>"mac"\s*:\s*")(?<v>[A-Za-z0-9+/]{16,}={0,2})"', 'CultureInvariant')
 $script:LogAnonAuthRx = [regex]::new('(?<p>\b(?:Proxy-)?Authorization[ \t]*[:=][ \t]*(?:(?:Basic|Bearer|Digest|NTLM|Negotiate|Token)[ \t]+)?)(?<v>[^\s"'',;]+)', 'IgnoreCase, CultureInvariant')
 $script:LogAnonAskPassRx = [regex]::new('(?<p>\bSSH_ASKPASS[ \t]*[=:][ \t]*)(?<v>"[^"\r\n]*"|\S+)', 'IgnoreCase, CultureInvariant')
@@ -863,7 +863,7 @@ $script:LogAnonAtTypeRx = [regex]::new('(?<p>@type[ \t]+)(?<v>"[^"\r\n]*"|\S+)',
 # retried at every character of a long token.
 $script:LogAnonTempCredRx = [regex]::new('(?<![^\s"''<>|])[^\s"''<>|]*?(?:ssh_pass_|ssh_askpass_|junos_cred_)[\w-]+\.(?:txt|bat|json)', 'IgnoreCase, CultureInvariant')
 $script:LogAnonKvSecretRx = [regex]::new('(?<p>\b(?:password|passwd|pwd|secret|community|passphrase|api[_-]?key|token)\b[ \t]*[:=][ \t]*)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;"''}\]]+)', 'IgnoreCase, CultureInvariant')
-$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?:^|\s)-(?:Password|JunosPassword|EncryptionPassword|SnapshotPassword|ConfigPassword|SessionPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
+$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?:^|\s)-(?:Password|JunosPassword|WebPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
 $script:LogAnonBase64Rx = [regex]::new('(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])', 'CultureInvariant')
 # Lines that look like Junos configuration get the shared config redaction (Protect-AgentConfigText).
 # A JSON line ({..} or "key": ..) is left to the JSON-string pass, which keeps the escaping valid.
@@ -1105,7 +1105,7 @@ function Test-AnonymizedOutput {
     $SecretRx = @(
         @([regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s"<]', 'CultureInvariant'), 'secret-hash'),
         @([regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY', 'CultureInvariant'), 'secret-key'),
-        @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|EncryptionPassword|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
+        @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
         @([regex]::new('(?:^|(?<=["''\s]))set\s[^\r\n]*?\b(?:secret|chap-secret|shared-secret|encrypted-password|plain-text-password-value|authentication-password|privacy-password|authentication-key|privacy-key|hmac-key|community|pre-shared-key|simple-password|key-string|hello-authentication-key|passphrase|md5\s+\d+\s+key)\s+(?:(?:ascii-text|hexadecimal)\s+)?(?!\\?"<REDACTED|<REDACTED|\d+\s+type\s)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bauthentication-key\s+\S+\s+type\s+\S+\s+value\s+(?!\\?"<REDACTED|<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bAuthorization[ \t]*[:=][ \t]*(?:Basic|Bearer)[ \t]+(?!<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-header')
@@ -1178,11 +1178,9 @@ function Test-AnonymizedOutput {
 # The map file
 # ------------------------------------------------------------------------------------------------
 
-# Writes pseudonym -> real as JSON, encrypted with -Password when one is given (TopologyCrypto
-# envelope, format PSNetworkMapper-EncryptedAnonMap; lib\Protect-MapperFile.ps1 -Decrypt opens it).
-# Returns the path written (".enc" appended when encrypted).
+# Writes pseudonym -> real as JSON. Returns the path written.
 function Save-LogPseudonymMap {
-    param([Parameter(Mandatory = $true)]$Map, [Parameter(Mandatory = $true)][string]$Path, [AllowNull()][AllowEmptyString()][string]$Password, [hashtable]$Info = @{})
+    param([Parameter(Mandatory = $true)]$Map, [Parameter(Mandatory = $true)][string]$Path, [hashtable]$Info = @{})
     $Doc = [ordered]@{
         format  = $Map.Format
         version = 1
@@ -1194,39 +1192,17 @@ function Save-LogPseudonymMap {
     $Json = ConvertTo-AgentJson $Doc
     $Dir = Split-Path -Parent $Path
     if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
-    if ($Password) {
-        $Salt = New-Object byte[] 16
-        $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-        $Rng.GetBytes($Salt)
-        $Rng.Dispose()
-        $Iter = Get-TopologyPbkdf2Iterations
-        $Keys = Get-TopologyKeyMaterial -Password $Password -Salt $Salt -Iterations $Iter
-        $Env = Protect-TopologyPayload -PlainJson $Json -EncKey $Keys.EncKey -MacKey $Keys.MacKey -Salt $Salt -Iterations $Iter -Format 'PSNetworkMapper-EncryptedAnonMap'
-        if (-not $Path.EndsWith('.enc')) { $Path = $Path + '.enc' }
-        Set-FileContentAtomic -DestinationPath $Path -Content (ConvertTo-AgentJson $Env) -Encoding utf8
-    } else {
-        Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
-    }
+    Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
     return $Path
 }
 
-# Reads a map file written by Save-LogPseudonymMap (plaintext, or encrypted: -GetPassword is then
-# called for the password). Returns @{ Entries; Info; Encrypted; Password } - Password is the one
-# that opened it, so a continued map can be written back encrypted the same way.
+# Reads a map file written by Save-LogPseudonymMap. Returns @{ Entries; Info }.
 function Read-LogPseudonymMapFile {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Doc = ConvertFrom-AgentJsonText -Text $Text
-    $Encrypted = $false
-    $Pw = $null
-    if ($Doc.format -is [string] -and $Doc.format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$([System.IO.Path]::GetFileName($Path)) is encrypted and no password is available." }
-        $Pw = & $GetPassword
-        $Doc = ConvertFrom-AgentJsonText -Text (Unprotect-TopologyPayload -Envelope $Doc -Password $Pw -ExpectedFormats @('PSNetworkMapper-EncryptedAnonMap'))
-        $Encrypted = $true
-    }
     if ($Doc.format -cne 'PSNetworkMapper-AnonymizationMap') { throw "$([System.IO.Path]::GetFileName($Path)) is not an anonymization map (format '$($Doc.format)')." }
-    return @{ Entries = @(ConvertTo-AgentList $Doc.entries); Info = $Doc.info; Encrypted = $Encrypted; Password = $Pw }
+    return @{ Entries = @(ConvertTo-AgentList $Doc.entries); Info = $Doc.info }
 }
 
 # The fake /24 index Get-LogAnonFakeSubnet handed out for a fake prefix ('198.18.4' -> 4).
@@ -1419,7 +1395,7 @@ function Get-LogAnonInputFiles {
         foreach ($F in @($Files)) {
             $I = $F.Item
             $Ext = $I.Extension.ToLowerInvariant()
-            if ($I.Name -match '^map_.*\.json(\.enc)?$' -or $I.Name -match '\.anon-map\.json(\.enc)?$' -or $I.FullName -match '[\\/]AnonymizedLogs[\\/]') { $Notes.Add("Skipped (an anonymization output): $($F.Entry)"); continue }
+            if ($I.Name -match '^map_.*\.json$' -or $I.Name -match '\.anon-map\.json$' -or $I.FullName -match '[\\/]AnonymizedLogs[\\/]') { $Notes.Add("Skipped (an anonymization output): $($F.Entry)"); continue }
             if ($script:LogAnonTextExtensions -notcontains $Ext) { $Notes.Add("Skipped (not a text log): $($F.Entry)"); continue }
             if ($I.Length -gt 200MB) { $Notes.Add("Skipped (over 200 MB): $($F.Entry)"); continue }
             if ($null -ne $Since -and $I.LastWriteTime -lt $Since) { continue }
@@ -1477,7 +1453,7 @@ function Get-MapperLogCatalog {
         foreach ($F in @($Found)) {
             $I = $F.Item
             if ($I.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
-            if ($I.Name -match '^map_.*\.json(\.enc)?$' -or $I.Name -match '\.anon-map\.json(\.enc)?$' -or $I.Name -match '\.anon\.[^.]+$' -or $I.FullName -match '[\\/]AnonymizedLogs[\\/]') { continue }
+            if ($I.Name -match '^map_.*\.json$' -or $I.Name -match '\.anon-map\.json$' -or $I.Name -match '\.anon\.[^.]+$' -or $I.FullName -match '[\\/]AnonymizedLogs[\\/]') { continue }
             if ($script:LogAnonTextExtensions -notcontains $I.Extension.ToLowerInvariant()) { continue }
             if (-not $SeenPath.Add($I.FullName) -or -not $SeenName.Add($F.Name)) { continue }
             $Out.Add(@{ Name = $F.Name; FullPath = $I.FullName; Size = [long]$I.Length; Modified = $I.LastWriteTime; Kind = $S.Kind })
@@ -1500,40 +1476,28 @@ function Find-MapperLogCatalogEntry {
     return $Res
 }
 
-# Reads the newest snapshot as (plaintext JSON, parsed topology). -GetPassword: scriptblock, called
-# only for an encrypted snapshot.
+# Reads the newest snapshot as (JSON text, parsed topology).
 function Read-LogAnonSnapshotSeed {
-    param([Parameter(Mandatory = $true)][string]$SnapshotDir, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$SnapshotDir)
     $Files = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)
     if ($Files.Count -eq 0) { return $null }
-    return (Read-LogAnonSnapshotFileSeed -Path $Files[0].FullName -GetPassword $GetPassword)
+    return (Read-LogAnonSnapshotFileSeed -Path $Files[0].FullName)
 }
 
-# One snapshot file (NetworkMap_*.json or .json.enc) as @{ Name; Json; Topology }.
+# One snapshot file (NetworkMap_*.json) as @{ Name; Json; Topology }.
 function Read-LogAnonSnapshotFileSeed {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    if ($Parsed.format -is [string] -and $Parsed.format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$([System.IO.Path]::GetFileName($Path)) is encrypted and no password is available." }
-        $Text = Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedTopology')
-        $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    }
-    $Topology = $Parsed.Topology
-    if ($null -eq $Topology -and ($Parsed -is [System.Collections.IEnumerable]) -and -not ($Parsed -is [System.Collections.IDictionary])) { $Topology = $Parsed }
-    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text; Topology = @(ConvertTo-AgentList $Topology) }
+    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text; Topology = @(ConvertTo-AgentList $Parsed.Topology) }
 }
 
-# Configuration.json(.enc): locations, the Junos login name and password (the latter only to be
-# removed from the logs and checked for afterwards).
+# Configuration.json: locations, the Junos login name and password (the latter only to be removed
+# from the logs and checked for afterwards).
 function Read-LogAnonConfigSeed {
-    param([Parameter(Mandatory = $true)][string]$Path, [scriptblock]$GetPassword)
+    param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
     $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    if ($Parsed.format -is [string] -and $Parsed.format -match '^PSNetworkMapper-Encrypted') {
-        if (-not $GetPassword) { throw "$Path is encrypted and no password is available." }
-        $Parsed = ConvertFrom-AgentJsonText -Text (Unprotect-TopologyPayload -Envelope $Parsed -Password (& $GetPassword) -ExpectedFormats @('PSNetworkMapper-EncryptedConfig'))
-    }
     return @{ Locations = @(ConvertTo-AgentLocationList $Parsed.devices); Username = [string]$Parsed.credentials.username; Password = [string]$Parsed.credentials.password }
 }
 
@@ -1562,7 +1526,7 @@ function Get-LogAnonReadme {
     $Lines.Add('  Descriptions     -> DESC-NNNN (port/interface/LLDP descriptions). Hardware/model descriptions are kept.')
     $Lines.Add('  Locations        -> LOC-NNNN (SNMP location/contact, building, room, notes); lat/lng -> 0.')
     $Lines.Add('  Secrets          -> <REDACTED>: $9$/$1$/$5$/$6$/$8$ hashes, secret/community/key/password values,')
-    $Lines.Add('                      encryption envelope fields, Authorization headers, askpass/credential temp files.')
+    $Lines.Add('                      cipher/salt/IV/HMAC JSON fields, Authorization headers, askpass/credential temp files.')
     $Lines.Add('Kept on purpose: interface names (ge-0/0/1, ae0, irb.100), VLAN IDs, Junos versions, models, timestamps,')
     $Lines.Add('error messages and stack traces' + $(if ($Info.AnonymizeVlanNames) { '.' } else { ', VLAN names.' }))
     $Lines.Add('')
@@ -1604,8 +1568,8 @@ function Write-LogAnonZip {
 # Anonymizes logs into a zip (or a folder) plus README.txt, writes the map separately and refuses to
 # write anything when the leak check finds something (unless -Force). Returns @{ Ok; Error; OutPath;
 # MapPath; Files; Counts; Leaks; Seeded; Notes }. Progress goes to Write-Host; passwords are never
-# printed. -Password reads an encrypted snapshot/config and encrypts the map; -SecretValues are
-# removed wherever they appear (the session's passwords) and checked for afterwards.
+# printed. -SecretValues are removed wherever they appear (the session's passwords) and checked for
+# afterwards.
 function Invoke-LogAnonymizerExport {
     [CmdletBinding()]
     param(
@@ -1627,25 +1591,10 @@ function Invoke-LogAnonymizerExport {
         [string[]]$Usernames,
         [string[]]$Hostnames,
         [string[]]$SecretValues,
-        [AllowNull()][AllowEmptyString()][string]$Password,
-        [AllowNull()][AllowEmptyString()][string]$ConfigPassword,
-        [string]$MapFile,
-        [switch]$NoPrompt
+        [string]$MapFile
     )
     $Res = @{ Ok = $false; Error = $null; OutPath = $null; MapPath = $null; Files = @(); Counts = @{}; Leaks = $null; Seeded = $false; Notes = @() }
     $Notes = [System.Collections.Generic.List[string]]::new()
-    $PwState = @{ Value = $Password; NoPrompt = [bool]$NoPrompt }
-    $GetPassword = {
-        if ([string]::IsNullOrEmpty($PwState.Value)) {
-            if ($PwState.NoPrompt) { throw 'it is encrypted and no encryption password is available in this session' }
-            $Secure = Read-Host -Prompt 'Enter encryption password (to read the snapshot for seeding; Enter to skip)' -AsSecureString
-            $Plain = [System.Net.NetworkCredential]::new('', $Secure).Password
-            if ([string]::IsNullOrEmpty($Plain)) { $PwState.NoPrompt = $true; throw 'no password given' }
-            $PwState.Value = $Plain
-        }
-        return $PwState.Value
-    }
-    $GetConfigPassword = { if (-not [string]::IsNullOrEmpty($ConfigPassword)) { return $ConfigPassword }; return (& $GetPassword) }
 
     $ProjectRoot = Resolve-AgentUserPath $ProjectRoot
     if (-not $SnapshotDir) { $SnapshotDir = Join-Path $ProjectRoot 'Network_Maps' }
@@ -1653,7 +1602,7 @@ function Invoke-LogAnonymizerExport {
     $SinceDate = ConvertTo-LogAnonSince $Since
     $Opt = @{ KeepOui = $KeepOui; AnonymizeVlanNames = [bool]$AnonymizeVlanNames; SecretValues = @() }
     $Secrets = [System.Collections.Generic.List[string]]::new()
-    foreach ($S in @($SecretValues) + @($Password, $ConfigPassword)) { if ($S -and -not $Secrets.Contains([string]$S)) { $Secrets.Add([string]$S) } }
+    foreach ($S in @($SecretValues)) { if ($S -and -not $Secrets.Contains([string]$S)) { $Secrets.Add([string]$S) } }
 
     $Inputs = Get-LogAnonInputFiles -Path $Path -Last $Last -Since $SinceDate -ProjectRoot $ProjectRoot -DebugLogPath $DebugLogPath -SnapshotDir $SnapshotDir -ChangeLogDir $ChangeLogDir -DumpDir $DumpDir -Notes $Notes
     foreach ($N in $Notes) { Write-Host "  $N" -ForegroundColor DarkGray }
@@ -1670,7 +1619,7 @@ function Invoke-LogAnonymizerExport {
     if (-not $NoSeed) {
         if ($ConfigFile) {
             try {
-                $Cfg = Read-LogAnonConfigSeed -Path (Resolve-AgentUserPath $ConfigFile) -GetPassword $GetConfigPassword
+                $Cfg = Read-LogAnonConfigSeed -Path (Resolve-AgentUserPath $ConfigFile)
                 if ($Cfg.Locations.Count -gt 0) { $LocationList = $Cfg.Locations }
                 if ($Cfg.Username) { $UserSeeds.Add($Cfg.Username) }
                 if ($Cfg.Password -and -not $Secrets.Contains($Cfg.Password)) { $Secrets.Add($Cfg.Password) }
@@ -1678,7 +1627,7 @@ function Invoke-LogAnonymizerExport {
         }
         try {
             Write-Host 'Reading the newest snapshot to seed known names ...' -ForegroundColor Cyan
-            $Snap = Read-LogAnonSnapshotSeed -SnapshotDir $SnapshotDir -GetPassword $GetPassword
+            $Snap = Read-LogAnonSnapshotSeed -SnapshotDir $SnapshotDir
             if ($Snap) {
                 Register-LogAnonymizerSeed -Map $Map -Topology $Snap.Topology -SnapshotJson $Snap.Json -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
                 $SnapName = $Snap.Name
@@ -1802,10 +1751,8 @@ function Invoke-LogAnonymizerExport {
             [System.IO.File]::WriteAllText($Target, $E.Text, [System.Text.UTF8Encoding]::new($false))
         }
     }
-    $MapPw = $PwState.Value
-    if (-not $MapPw) { $MapPw = $ConfigPassword }
     $MapInfo = [ordered]@{ export = [System.IO.Path]::GetFileName($OutFile); snapshot = $SnapName; keepOui = [bool]$KeepOui; anonymizeVlanNames = [bool]$AnonymizeVlanNames }
-    $MapFile = Save-LogPseudonymMap -Map $Map -Path $MapFile -Password $MapPw -Info $MapInfo
+    $MapFile = Save-LogPseudonymMap -Map $Map -Path $MapFile -Info $MapInfo
     $Res.OutPath = (Resolve-Path -LiteralPath $OutFile).ProviderPath
     $Res.MapPath = (Resolve-Path -LiteralPath $MapFile).ProviderPath
     $Res.Ok = $true
@@ -1816,25 +1763,19 @@ function Invoke-LogAnonymizerExport {
     if ($Leaks.Total -eq 0) { Write-Host 'Leak check: no findings.' -ForegroundColor Green }
     Write-Host "Anonymized export ($($Entries.Count) file(s) + README.txt):" -ForegroundColor Green
     Write-Host $Res.OutPath
-    if ($MapPw) {
-        Write-Host 'Pseudonym map (encrypted with the session password) - DO NOT UPLOAD OR SHARE IT, it turns every pseudonym back into the real value:' -ForegroundColor Yellow
-        Write-Host $Res.MapPath
-    } else {
-        $Bar = '!' * 78
-        Write-Host $Bar -ForegroundColor Red
-        Write-Host '!!! The pseudonym map was written in PLAINTEXT (this session has no encryption password).' -ForegroundColor Red
-        Write-Host '!!! It holds every real host name, IP, MAC and user of the export. DO NOT UPLOAD OR SHARE IT,' -ForegroundColor Red
-        Write-Host '!!! keep it out of the folder you share, and delete it when you no longer need to decode the answer:' -ForegroundColor Red
-        Write-Host "!!! $($Res.MapPath)" -ForegroundColor Red
-        Write-Host $Bar -ForegroundColor Red
-    }
+    $Bar = '!' * 78
+    Write-Host $Bar -ForegroundColor Red
+    Write-Host '!!! The pseudonym map holds every real host name, IP, MAC and user of the export. DO NOT UPLOAD OR' -ForegroundColor Red
+    Write-Host '!!! SHARE IT, keep it out of the folder you share, and delete it when you no longer need to decode the answer:' -ForegroundColor Red
+    Write-Host "!!! $($Res.MapPath)" -ForegroundColor Red
+    Write-Host $Bar -ForegroundColor Red
     Write-Host 'Anonymized is not public: topology shape, models, versions and error text remain. Skim the export before you share it.' -ForegroundColor DarkGray
     return $Res
 }
 
 # The console's `anonymize` command. -Session as for Invoke-AgentConsoleCommand (ProjectRoot,
-# DebugLogPath, SnapshotDir, DumpDir, ChangeLogDir, Locations, Password, ConfigPassword,
-# JunosUsername, JunosPassword, NoPrompt).
+# DebugLogPath, SnapshotDir, DumpDir, ChangeLogDir, Locations, ConfigFile, JunosUsername,
+# JunosPassword).
 function Invoke-LogAnonymizerConsoleCommand {
     param([hashtable]$Parameters = @{}, [hashtable]$Session = @{})
     $P = $Parameters
@@ -1842,7 +1783,7 @@ function Invoke-LogAnonymizerConsoleCommand {
     if (-not $Root -and $Session.SnapshotDir) { $Root = Split-Path -Parent (Resolve-AgentUserPath ([string]$Session.SnapshotDir)) }
     if (-not $Root -and $Session.DebugLogPath) { $Root = Split-Path -Parent ([string]$Session.DebugLogPath) }
     if (-not $Root) { $Root = (Get-Location).ProviderPath }
-    $A = @{ ProjectRoot = $Root; NoPrompt = [bool]$Session.NoPrompt }
+    $A = @{ ProjectRoot = $Root }
     foreach ($K in @('Path', 'Since', 'Last', 'OutFile', 'MapFile', 'SnapshotDir')) { if ($P.ContainsKey($K)) { $A[$K] = $P[$K] } }
     if (-not $A.ContainsKey('SnapshotDir') -and $Session.SnapshotDir) { $A.SnapshotDir = [string]$Session.SnapshotDir }
     $Keep = $true
@@ -1855,8 +1796,6 @@ function Invoke-LogAnonymizerConsoleCommand {
     if ($Session.DumpDir) { $A.DumpDir = [string]$Session.DumpDir }
     if ($null -ne $Session.Locations) { $A.Locations = @($Session.Locations) }
     if ($Session.ConfigFile) { $A.ConfigFile = [string]$Session.ConfigFile }
-    if ($Session.Password) { $A.Password = [string]$Session.Password }
-    if ($Session.ConfigPassword) { $A.ConfigPassword = [string]$Session.ConfigPassword }
     if ($Session.JunosUsername) { $A.Usernames = @([string]$Session.JunosUsername) }
     $Sec = @()
     if ($Session.JunosPassword) { $Sec += [string]$Session.JunosPassword }

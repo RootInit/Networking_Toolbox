@@ -1,7 +1,7 @@
 # Unattended (scheduled) crawls: Start-NetworkMapper.ps1 -Unattended and -SaveUnattendedSecret.
 #
-# Secrets: an unattended run cannot type the encryption password, so -SaveUnattendedSecret stores it
-# (and the switch login) in UnattendedSecrets.json next to the configuration, each value protected with Windows DPAPI in CurrentUser scope
+# Secrets: the switch login an unattended run uses is stored by -SaveUnattendedSecret in
+# UnattendedSecrets.json next to the configuration, each value protected with Windows DPAPI in CurrentUser scope
 # (ConvertFrom-SecureString without -Key). Only the same Windows account on the same computer can read
 # it back, so the scheduled task must run as the account that saved it. Nothing is ever stored in
 # plaintext: off Windows (pwsh on Linux/macOS) ConvertFrom-SecureString without -Key only hex-encodes
@@ -16,16 +16,14 @@
 #
 # Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&.
 
-. (Join-Path $PSScriptRoot 'TopologyCrypto.ps1')
 . (Join-Path $PSScriptRoot 'FileHelpers.ps1')
 # Invoke-FleetCrawl, Test-IpInAllowedScopes, and (through AgentExport.ps1) the snapshot reader and
 # lib\ChangeReport.ps1.
 . (Join-Path $PSScriptRoot 'FleetCrawl.ps1')
 
 $script:MapperSecretFormat = 'PSNetworkMapper-UnattendedSecrets'
-# The only keys the store accepts; anything else in the file is ignored (stores saved by earlier
-# versions may still hold SmtpPassword / WebhookUrl entries: they are skipped, not decrypted).
-$script:MapperSecretKeys = @('EncryptionPassword', 'JunosUsername', 'JunosPassword')
+# The only keys the store accepts; anything else in the file is ignored.
+$script:MapperSecretKeys = @('JunosUsername', 'JunosPassword')
 $script:MapperUnattendedExit = @{ Ok = 0; CrawlProblems = 1; ConfigError = 2 }
 
 function Test-MapperDpapiAvailable {
@@ -107,20 +105,17 @@ function Read-MapperUnattendedSecret {
     return @{ Values = $Values; Account = [string]$Doc.account; Computer = [string]$Doc.computer; Saved = [string]$Doc.saved }
 }
 
-# Configuration.json(.enc) -> @{ Parsed; Error }. Never prompts.
+# Configuration.json -> @{ Parsed; Error }. Never prompts.
 function Read-MapperConfigForUnattended {
-    param([string]$ConfigPath, [switch]$NoEncryption, [string]$EncryptionPassword)
+    param([string]$ConfigPath)
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        return @{ Parsed = $null; Error = "$ConfigPath does not exist. Run .\Start-NetworkMapper.ps1$(if ($NoEncryption) { ' -NoEncryption' }) interactively first and save the switch login and Allowed Scopes in the viewer's Settings tab." }
+        return @{ Parsed = $null; Error = "$ConfigPath does not exist. Run .\Start-NetworkMapper.ps1 interactively first and save the switch login and Allowed Scopes in the viewer's Settings tab." }
     }
     try {
         $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $ConfigPath), [System.Text.Encoding]::UTF8)
-        if ($NoEncryption) { return @{ Parsed = ($Text | ConvertFrom-Json); Error = $null } }
-        if ([string]::IsNullOrEmpty($EncryptionPassword)) { return @{ Parsed = $null; Error = 'No encryption password is stored for unattended runs. Run .\Start-NetworkMapper.ps1 -SaveUnattendedSecret (or use -NoEncryption on purpose).' } }
-        $Plain = Unprotect-TopologyPayload -Envelope ($Text | ConvertFrom-Json) -Password $EncryptionPassword -ExpectedFormats @('PSNetworkMapper-EncryptedConfig')
-        return @{ Parsed = ($Plain | ConvertFrom-Json); Error = $null }
+        return @{ Parsed = ($Text | ConvertFrom-Json); Error = $null }
     } catch {
-        return @{ Parsed = $null; Error = "Could not open ${ConfigPath}: $($_.Exception.Message) If the encryption password changed, run -SaveUnattendedSecret again." }
+        return @{ Parsed = $null; Error = "Could not read ${ConfigPath}: $($_.Exception.Message)" }
     }
 }
 
@@ -136,7 +131,6 @@ function Set-MapperUnattendedSecret {
     param(
         [Parameter(Mandatory = $true)][string]$ConfigPath,
         [Parameter(Mandatory = $true)][string]$SecretPath,
-        [switch]$NoEncryption,
         [scriptblock]$ReadSecret,
         [scriptblock]$ReadLine,
         [hashtable]$Codec
@@ -145,26 +139,8 @@ function Set-MapperUnattendedSecret {
     if (-not $ReadSecret) { $ReadSecret = { param($Prompt) [System.Net.NetworkCredential]::new('', (Read-Host -Prompt $Prompt -AsSecureString)).Password } }
     if (-not $ReadLine) { $ReadLine = { param($Prompt) Read-Host -Prompt $Prompt } }
 
-    if (Test-Path -LiteralPath $SecretPath -PathType Leaf) {
-        try { [void](Read-MapperUnattendedSecret -Path $SecretPath -Codec $C) } catch { Write-Host "The existing $SecretPath cannot be read ($_); it will be replaced." -ForegroundColor Yellow }
-    }
     $Values = @{}
-    $Parsed = $null
-    if (-not $NoEncryption) {
-        if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { throw "$ConfigPath does not exist yet. Run .\Start-NetworkMapper.ps1 interactively first, choose the encryption password and save the switch login and Allowed Scopes in the viewer's Settings tab." }
-        $Opened = $null
-        for ($Attempt = 1; $Attempt -le 3 -and $null -eq $Opened; $Attempt++) {
-            $Pw = [string](& $ReadSecret 'Encryption password for Configuration.json.enc and the snapshots')
-            if ([string]::IsNullOrEmpty($Pw)) { Write-Host 'The password cannot be empty.' -ForegroundColor Red; continue }
-            $R = Read-MapperConfigForUnattended -ConfigPath $ConfigPath -EncryptionPassword $Pw
-            if ($R.Error) { Write-Host "That password does not open Configuration.json.enc." -ForegroundColor Red } else { $Opened = $R.Parsed; $Values.EncryptionPassword = $Pw }
-        }
-        if ($null -eq $Opened) { throw 'Configuration.json.enc could not be opened with the password typed; nothing was saved.' }
-        $Parsed = $Opened
-    } elseif (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-        $R = Read-MapperConfigForUnattended -ConfigPath $ConfigPath -NoEncryption
-        $Parsed = $R.Parsed
-    }
+    $Parsed = (Read-MapperConfigForUnattended -ConfigPath $ConfigPath).Parsed
 
     $CfgUser = $null; $CfgPass = $null
     if ($Parsed -and $Parsed.credentials) { $CfgUser = [string]$Parsed.credentials.username; $CfgPass = [string]$Parsed.credentials.password }
@@ -214,7 +190,6 @@ function Invoke-MapperUnattendedRun {
     param(
         [string]$SwitchIP,
         [Parameter(Mandatory = $true)][string]$ScriptDir,
-        [switch]$NoEncryption,
         [int]$MaxConcurrent = 25,
         [switch]$Log,
         [string]$ConfigPath,
@@ -228,7 +203,7 @@ function Invoke-MapperUnattendedRun {
         [int]$KeepRunLogs = 90
     )
     $Ci = [System.Globalization.CultureInfo]::InvariantCulture
-    if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir $(if ($NoEncryption) { 'Configuration.json' } else { 'Configuration.json.enc' }) }
+    if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir 'Configuration.json' }
     if (-not $SnapshotDir) { $SnapshotDir = Join-Path $ScriptDir 'Network_Maps' }
     if (-not $DebugLogPath) { $DebugLogPath = Join-Path $ScriptDir 'Mapper_Debug.log' }
     if (-not $WorkerPath) { $WorkerPath = Join-Path $ScriptDir 'lib\Get-JunosNodeData.ps1' }
@@ -247,7 +222,7 @@ function Invoke-MapperUnattendedRun {
         if (-not $Color) { $Color = 'White' }
         Write-Host $Text -ForegroundColor $Color
     }
-    & $Note "PS_NetworkMapper unattended run started $($Started.ToString('o', $Ci)) as $(Get-MapperCurrentAccount) on $([System.Environment]::MachineName); seed $SwitchIP; $(if ($NoEncryption) { 'unencrypted snapshots (-NoEncryption)' } else { 'encrypted snapshots' })." 'Cyan'
+    & $Note "PS_NetworkMapper unattended run started $($Started.ToString('o', $Ci)) as $(Get-MapperCurrentAccount) on $([System.Environment]::MachineName); seed $SwitchIP." 'Cyan'
 
     try {
         # ---- configuration and credentials (exit 2 on any problem; nothing is crawled)
@@ -261,7 +236,7 @@ function Invoke-MapperUnattendedRun {
         foreach ($K in @($SV.Keys)) { if ($SV[$K] -and ([string]$SV[$K]).Length -ge 4 -and $K -ne 'JunosUsername') { $Secrets.Add([string]$SV[$K]) } }
         & $Note "Secrets: $SecretPath (saved by $($Store.Account) on $($Store.Computer), $($Store.Saved))."
 
-        $Cfg = Read-MapperConfigForUnattended -ConfigPath $ConfigPath -NoEncryption:$NoEncryption -EncryptionPassword ([string]$SV.EncryptionPassword)
+        $Cfg = Read-MapperConfigForUnattended -ConfigPath $ConfigPath
         if ($Cfg.Error) { throw [System.ArgumentException]::new($Cfg.Error) }
         $Parsed = $Cfg.Parsed
         $User = [string]$SV.JunosUsername; $Pass = [string]$SV.JunosPassword
@@ -277,17 +252,6 @@ function Invoke-MapperUnattendedRun {
         if (-not (Test-Path -LiteralPath $WorkerPath -PathType Leaf)) { throw [System.ArgumentException]::new("$WorkerPath is missing. Copy the complete lib folder next to Start-NetworkMapper.ps1.") }
         if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
 
-        $KeyArgs = @{}
-        if (-not $NoEncryption) {
-            Assert-TopologyCryptoRuntime
-            $Salt = [byte[]]::new(16)
-            $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-            try { $Rng.GetBytes($Salt) } finally { $Rng.Dispose() }
-            $Iter = Get-TopologyPbkdf2Iterations
-            $Km = Get-TopologyKeyMaterial -Password ([string]$SV.EncryptionPassword) -Salt $Salt -Iterations $Iter
-            $KeyArgs = @{ EncKey = $Km.EncKey; MacKey = $Km.MacKey; Salt = $Salt; Iterations = $Iter; SnapshotPassword = [string]$SV.EncryptionPassword }
-        }
-
         # The previous snapshot, found before the crawl writes its own first file.
         $PrevFile = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir) | Select-Object -First 1
 
@@ -301,7 +265,6 @@ function Invoke-MapperUnattendedRun {
             DebugLogPath = $DebugLogPath; Log = [bool]$Log
             ViewerHint = 'Unattended run: no viewer. The change report and the run summary are written next to the snapshot and in UnattendedLogs.'
         }
-        foreach ($K in $KeyArgs.Keys) { $CrawlArgs[$K] = $KeyArgs[$K] }
         if ($AgentContextFile) { $CrawlArgs.AgentContextPath = $AgentContextFile; if ($Parsed.devices) { $CrawlArgs.AgentContextLocations = @($Parsed.devices) } }
         & $Note "Crawling from $SwitchIP (Allowed Scopes: $($Scopes -join ', '))..." 'Cyan'
         $Result = $null
@@ -326,8 +289,7 @@ function Invoke-MapperUnattendedRun {
                 $Prev = $null; $PrevErr = $null
                 if ($PrevFile) {
                     try {
-                        $Pw = [string]$SV.EncryptionPassword
-                        $Prev = Read-AgentSnapshotFile -Path $PrevFile.FullName -GetPassword { $Pw }.GetNewClosure()
+                        $Prev = Read-AgentSnapshotFile -Path $PrevFile.FullName
                     } catch { $PrevErr = "$(Split-Path -Leaf $PrevFile.FullName): $($_.Exception.Message)" }
                 }
                 $Current = @{ Topology = $Topology; ScanTimestamp = [string]$Result.ScanTimestampIso; Path = [string]$Result.OutputFile }

@@ -211,13 +211,6 @@
         #fatal-error-close { position: absolute; top: 10px; right: 20px; font-size: 20px; cursor: pointer; font-weight: bold; }
         #fatal-error-text { color: var(--text); white-space: pre-wrap; word-wrap: break-word; background: var(--subtle-bg); padding: 10px; border: 1px solid var(--border); max-height: 400px; overflow-y: auto;}
 
-        /* Password Prompt (encrypted NetworkMap files - see window.promptForPassword) */
-        #password-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 9999; display: none; justify-content: center; align-items: center; }
-        #password-modal-box { background: var(--panel-bg); width: 340px; border-radius: 8px; box-shadow: 0 4px 20px rgba(0,0,0,0.3); overflow: hidden; }
-        #password-modal-box .drawer-header { padding: 14px 18px; }
-        #password-modal-box .drawer-header h2 { font-size: 1.05rem; }
-        #password-modal-body { padding: 18px; }
-        #password-modal-body p { margin: 0 0 12px; font-size: 0.85rem; color: var(--text-muted); }
         /* utils.js showSessionEndedBanner: the server restarted and this tab's launch token is gone. */
         #session-ended-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 10000; background: var(--danger-bg); color: var(--danger-text); border-bottom: 2px solid var(--danger-border); padding: 10px 16px; font-size: 0.9rem; text-align: center; }
         #session-ended-banner .session-ended-detail { display: block; font-size: 0.78rem; opacity: 0.85; margin-top: 2px; }
@@ -231,11 +224,6 @@
         #logs-panel .logs-meta, #logs-panel .logs-empty { font-size: 0.72rem; color: var(--text-dim); }
         #logs-panel .logs-anon-btn { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; white-space: nowrap; }
         #logs-panel #logs-status { font-size: 0.8rem; font-weight: bold; margin: 8px 0 0; }
-        #password-error { display: none; background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); border-radius: 4px; padding: 8px 10px; font-size: 0.8rem; margin-bottom: 12px; }
-        #password-modal-actions { display: flex; gap: 10px; margin-top: 4px; }
-        #password-modal-actions button { flex: 1; width: auto; margin-bottom: 0; }
-        #password-cancel-btn { background: var(--hover-neutral-bg); color: var(--text); }
-        #password-cancel-btn:hover { background: var(--border); }
 
         /* Multi-snapshot analysis, inline in the Analysis centre view rather than an overlay.
            Positioned like #mapview rather than sized with height:100%: #center-panel is a block, so
@@ -901,21 +889,6 @@
         <button style="margin-top:20px; width:150px;" onclick="document.getElementById('fatal-error-modal').style.display='none'">Dismiss</button>
     </div>
 
-    <div id="password-modal">
-        <div id="password-modal-box">
-            <div class="drawer-header"><h2>Encrypted Topology File</h2></div>
-            <div id="password-modal-body">
-                <p>This file is encrypted. Enter the password to view it.</p>
-                <div id="password-error"></div>
-                <input type="password" id="password-input" placeholder="Password" autocomplete="off">
-                <div id="password-modal-actions">
-                    <button id="password-cancel-btn" type="button">Cancel</button>
-                    <button id="password-unlock-btn" type="button">Unlock</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <!-- Scan Network: starting-IP prompt (see window.startNetworkScan) -->
     <div id="scan-start-ip-modal" style="position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9999; display:none; justify-content:center; align-items:center;">
         <div style="background:var(--panel-bg); width:340px; border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,0.3); overflow:hidden;">
@@ -941,7 +914,7 @@
         </div>
         <div id="tool-panel">
         <div id="sidebar-tab-load" class="sidebar-tab-content active">
-            <input type="file" id="jsonUpload" accept=".json,.enc,.json.enc" multiple>
+            <input type="file" id="jsonUpload" accept=".json" multiple>
             <button id="loadBtn" onclick="window.forceLoadFile()">Render Topology</button>
             <input type="file" id="jsonUploadFolder" webkitdirectory multiple style="display:none;" onchange="window.forceLoadFolder()">
             <button id="loadFolderBtn" type="button" style="background:var(--hover-neutral-bg); color:var(--text);" onclick="document.getElementById('jsonUploadFolder').click()">Load Folder of Snapshots</button>
@@ -985,7 +958,7 @@
                 <label for="setting-junosPassword">Password</label>
                 <input type="password" id="setting-junosPassword" autocomplete="current-password">
             </div>
-            <p style="font-size:0.75rem; color:var(--text-dim); margin:0 0 4px;">Optional - required for Crawl, Rescan, and Launch SSH Session. Stored in the encrypted Configuration.json.enc, same as saved device locations.</p>
+            <p style="font-size:0.75rem; color:var(--text-dim); margin:0 0 4px;">Optional - required for Crawl, Rescan, and Launch SSH Session. Stored in Configuration.json, same as saved device locations.</p>
 
             <div class="settings-subhead">Allowed Scopes</div>
             <div class="settings-row">
@@ -1450,7 +1423,6 @@
     <!-- Classic scripts sharing one global scope, loaded after the DOM; load order is not significant. -->
     <script src="junos-time.js"></script>
     <script src="utils.js"></script>
-    <script src="topology-crypto.js"></script>
     <script src="persistence.js"></script>
     <script src="topology-graph.js"></script>
     <script src="device-marker.js"></script>

@@ -123,8 +123,8 @@ test('the watcher ignores non-API URLs and API calls that succeed', async () => 
 
 test('readApiError reads a body the caller had not, and survives one that cannot be read', async () => {
   reset();
-  assert.equal(await w.readApiError(json(500, { error: 'Configuration.json.enc could not be decrypted' })),
-    'Configuration.json.enc could not be decrypted');
+  assert.equal(await w.readApiError(json(500, { error: 'Configuration.json could not be read' })),
+    'Configuration.json could not be read');
   assert.equal(await w.readApiError({ status: 503, text: async () => { throw new Error('aborted'); } }), 'HTTP 503');
 });
 

@@ -3623,9 +3623,6 @@ process.stderr.write(
 // The visualizer reads Configuration.json, not the .fixture.json beside the maps, so a fixture whose
 // placements aren't copied over resolves every serial against the PREVIOUS fleet's buildings and
 // every pin lands on the wrong building. Refreshed here rather than left to the operator.
-//
-// Only ever this path: Start-NetworkMapper reads Configuration.json under -NoEncryption alone, so a
-// real encrypted Configuration.json.enc is never touched or shadowed by what is written here.
 const serverConfigPath = path.join(OUT_DIR, '..', 'Configuration.json');
 const isFixtureKey = d => /^SYN\d+$/.test(String(d && d.key));
 

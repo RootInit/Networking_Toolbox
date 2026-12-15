@@ -41,8 +41,6 @@ param(
     [string]$DailyAt = '02:30',
     # Run every N hours (1-23) instead of once a day.
     [ValidateRange(0, 24)][int]$EveryHours = 0,
-    # Pass -NoEncryption to Start-NetworkMapper.ps1 (plain .json snapshots, Configuration.json).
-    [switch]$NoEncryption,
     [ValidateRange(1, 64)][int]$MaxConcurrent = 25,
     [switch]$Log,
     # Only run while this account is logged on (no password asked).
@@ -76,7 +74,7 @@ if ($Unregister) {
 
 if (-not $SwitchIP) { throw 'Give -SwitchIP <seed switch address> (or -Unregister to remove the task).' }
 $Spec = Get-MapperScheduleTaskSpec -ScriptDir $ScriptDir -SwitchIP $SwitchIP -TaskName $TaskName -DailyAt $DailyAt -EveryHours $EveryHours `
-    -NoEncryption:$NoEncryption -MaxConcurrent $MaxConcurrent -Log:$Log
+    -MaxConcurrent $MaxConcurrent -Log:$Log
 
 $Account = [System.Environment]::UserName
 try { $Account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name } catch {}
@@ -87,7 +85,7 @@ Write-Host "Command:   $($Spec.Execute) $($Spec.Argument)"
 Write-Host "Start in:  $($Spec.WorkingDirectory)"
 
 if (-not (Test-Path -LiteralPath (Join-Path $ScriptDir 'UnattendedSecrets.json'))) {
-    Write-Host "Note: no UnattendedSecrets.json yet. Run .\Start-NetworkMapper.ps1$(if ($NoEncryption) { ' -NoEncryption' }) -SaveUnattendedSecret as $Account before the first run, or every run exits with code 2." -ForegroundColor Yellow
+    Write-Host "Note: no UnattendedSecrets.json yet. Run .\Start-NetworkMapper.ps1 -SaveUnattendedSecret as $Account before the first run, or every run exits with code 2." -ForegroundColor Yellow
 }
 
 if (-not $PSCmdlet.ShouldProcess($Spec.TaskName, 'Register or update scheduled task')) { return }

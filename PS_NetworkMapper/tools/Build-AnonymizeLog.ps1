@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     Anonymize-Log.ps1 must work when copied alone to any machine, so it cannot dot-source lib\. Its
-    engine still lives in lib\ (LogAnonymizer.ps1, plus the helpers it uses from AgentExport.ps1,
-    TopologyCrypto.ps1 and FileHelpers.ps1) and is copied in here, never edited by hand:
+    engine still lives in lib\ (LogAnonymizer.ps1, plus the helpers it uses from AgentExport.ps1 and
+    FileHelpers.ps1) and is copied in here, never edited by hand:
 
       - every top-level statement of lib\LogAnonymizer.ps1 that is not a function (the patterns,
         word lists and match evaluators), except its dot-source of AgentExport.ps1;
@@ -36,7 +36,7 @@ $TemplatePath = Join-Path $PSScriptRoot 'Anonymize-Log.template.ps1'
 if (-not $OutFile) { $OutFile = Join-Path $Root 'Anonymize-Log.ps1' }
 $Marker = '#@@LIBRARY@@'
 # Source order in the output; LogAnonymizer.ps1 last, since its top-level statements run at load.
-$Sources = @('TopologyCrypto.ps1', 'FileHelpers.ps1', 'AgentExport.ps1', 'LogAnonymizer.ps1')
+$Sources = @('FileHelpers.ps1', 'AgentExport.ps1', 'LogAnonymizer.ps1')
 $Engine = 'LogAnonymizer.ps1'
 
 function Read-BuildSource {
@@ -168,8 +168,8 @@ $Library = $Sb.ToString().TrimEnd("`n")
 
 $Header = @(
     '# GENERATED FILE - DO NOT EDIT. Built by tools/Build-AnonymizeLog.ps1 from tools/Anonymize-Log.template.ps1'
-    '# and the functions it needs from lib/LogAnonymizer.ps1, lib/AgentExport.ps1, lib/TopologyCrypto.ps1 and'
-    '# lib/FileHelpers.ps1. To change it, edit those files and regenerate (then commit both):'
+    '# and the functions it needs from lib/LogAnonymizer.ps1, lib/AgentExport.ps1 and lib/FileHelpers.ps1.'
+    '# To change it, edit those files and regenerate (then commit both):'
     '#     .\tools\Build-AnonymizeLog.ps1'
     '# Run-Tests.ps1 fails when this file differs from a fresh build. Self-contained on purpose: copy it'
     '# alone anywhere and run it. Runs on Windows PowerShell 5.1 and PowerShell 7.'

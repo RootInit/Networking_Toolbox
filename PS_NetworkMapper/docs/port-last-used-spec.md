@@ -405,7 +405,7 @@ Already retained: `InputBytes`, `OutputBytes`, `InputBps`, `OutputBps`, `Carrier
 
 ### 8.1 Primary computation needs no persistence
 
-`loadedSnapshots` are already decrypted and in memory. The loaded window **is** the resolution
+`loadedSnapshots` are already parsed and in memory. The loaded window **is** the resolution
 window. This is the default and it requires no storage.
 
 ### 8.2 The naive store does not fit, by more than revision 1 said

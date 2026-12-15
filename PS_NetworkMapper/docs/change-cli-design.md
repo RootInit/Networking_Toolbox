@@ -42,7 +42,7 @@ legible in the switch's own audit trail, and no execution of typed text.
   process plumbing. **Nothing today reads output incrementally or reacts to it.** That is the main
   piece of new plumbing. A config change must not be blind-piped: if `configure private` fails, the
   following `set` lines land in operational mode.
-* **Credentials** come from Configuration.json(.enc) (`credentials.username/password`). They are held
+* **Credentials** come from Configuration.json (`credentials.username/password`). They are held
   in `$script:JunosUsername/$script:JunosPassword` in WebServer.ps1, where save-config updates them live.
   They reach ssh via `New-JunosAskPass`, which writes plaintext askpass temp files with hardened ACLs
   and removes them in a `finally`. `Get-JunosSshArgs` is the one choke point that validates the
@@ -62,7 +62,7 @@ legible in the switch's own audit trail, and no execution of typed text.
   switch's own audit log". Changes are a deliberate departure, so they must be opt-in and the README
   must say so. The crawl itself stays read-only.
 * **Evidence already captured that the AI needs:** `BpduError` (from interfaces extensive), STP
-  `DIS`, PoE, dot1x detail, LLDP detail, VLAN membership, and full `display set` config (encrypted
+  `DIS`, PoE, dot1x detail, LLDP detail, VLAN membership, and full `display set` config (in the
   snapshot). **Missing:** `show ethernet-switching interface` (ELS), which shows MAC-limit, storm and
   MAC-move blocking. Without it the AI cannot tell an errdisable port from a down one.
 * `docs/port-last-used-spec.md` §P2: `Statistics last cleared` is **not parsed**, so a
@@ -488,7 +488,7 @@ changes [-Count N]               list recent changes and any pending auto-revert
   - an auto-revert tracker, `changes` showing "pending auto-revert at 12:05";
   - the `undo` planner.
 * AgentExport.ps1: per-port `ConfiguredMode`, `PoeStanza`, `ConfigInherited` and
-  `AdminDisabledInConfig` (derived from the snapshot's `Configuration`, which is already decrypted for
+  `AdminDisabledInConfig` (derived from the snapshot's `Configuration`, which is already loaded for
   `-Config Relevant`); the context grammar.
 * Get-JunosNodeData.ps1 + JunosParsers.ps1: `show ethernet-switching interface` section (it can land
   in phase 1 if there is room in the 120 s cap).
