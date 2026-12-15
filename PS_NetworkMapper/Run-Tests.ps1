@@ -8454,7 +8454,8 @@ Test-Case "task spec -QuickCheck with -FullCrawl is refused" -ExpectThrowMatch '
     $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -QuickCheck -FullCrawl
 }
 Test-Case "Register-MapperSchedule.ps1 -QuickCheck -WhatIf builds the quick task without a seed and changes nothing" {
-    $Out = & (Join-Path $ProjectRoot 'Register-MapperSchedule.ps1') -QuickCheck -EveryMinutes 10 -WhatIf *>&1 | Out-String
+    # Joined as text, not Out-String: 5.1's Out-String wraps at the console width and splits the command line.
+    $Out = @(& (Join-Path $ProjectRoot 'Register-MapperSchedule.ps1') -QuickCheck -EveryMinutes 10 -WhatIf 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
     $Out -match 'every 10 minute\(s\)' -and $Out -match '-Unattended -QuickCheck'
 }
 Test-Case "Start-NetworkMapper.ps1 hands -QuickCheck to the unattended run and refuses it without -Unattended" {
