@@ -436,11 +436,21 @@ function allowedScopesNow() {
     return window.asArray(settings.allowedScopes);
 }
 
+// The firmware targets and config baseline saved in Settings (compliance.js), as the rule engine's
+// `compliance` option, and their signature for the cache key: a saved target changes the answer.
+function complianceNow() {
+    var settings = window.loadSettings ? window.loadSettings() : {};
+    return { firmwareTargets: settings.firmwareTargets, configBaseline: settings.configBaseline };
+}
+function complianceSignatureNow() {
+    return window.Compliance ? window.Compliance.signature(complianceNow()) : '';
+}
+
 function diagnosticsCached(snapshot) {
     if (!snapshot) return false;
     var cached = diagnosticsCache.get(snapshot);
     return !!(cached && cached.allowedScopes.join(',') === allowedScopesNow().join(',')
-        && cached.previous === previousSnapshotOf(snapshot));
+        && cached.previous === previousSnapshotOf(snapshot) && cached.compliance === complianceSignatureNow());
 }
 
 function diagnosticsFor(snapshot) {
@@ -452,15 +462,18 @@ function diagnosticsFor(snapshot) {
     // the fleet at all, so a cached evaluation from before the edit is an answer to a different question.
     // And on the snapshot before it: loading an earlier capture turns a cumulative error counter from
     // "nonzero since the last clear" into "rising since then", which is a different severity.
-    if (cached && cached.allowedScopes.join(',') === scopes.join(',') && cached.previous === previous) return cached;
+    var complianceSig = complianceSignatureNow();
+    if (cached && cached.allowedScopes.join(',') === scopes.join(',') && cached.previous === previous
+        && cached.compliance === complianceSig) return cached;
     var result = window.Rules.evaluate(
         { Topology: snapshot.topology, ScanTimestamp: snapshot.scanTimestamp },
         {
             records: false, allowedScopes: scopes.length ? scopes : null,
+            compliance: window.Compliance ? complianceNow() : null,
             previous: previous ? { Topology: previous.topology, ScanTimestamp: previous.scanTimestamp } : null,
         });
     var bundle = {
-        result: result, graph: result.graph, allowedScopes: scopes, previous: previous,
+        result: result, graph: result.graph, allowedScopes: scopes, previous: previous, compliance: complianceSig,
         byDevice: null, counts: null,
     };
     diagnosticsCache.set(snapshot, bundle);
@@ -984,7 +997,7 @@ function diagFindingsByRuleHtml(bands) {
                 return '<details class="diag-rule" data-rule="' + esc(entry.ruleId) + '" data-severity="' + esc(band.severity) + '"'
                     + ' ontoggle="window.diagFillRule(this)"><summary><span class="diag-badge">'
                     + entry.findings.length + '</span> ' + esc(ruleTitle(entry.ruleId))
-                    + ' <span class="diag-layer" title="Network layer this check looks at">' + esc({ L1: 'Layer 1', L2: 'Layer 2', L3: 'Layer 3' }[entry.layer] || entry.layer) + '</span></summary>'
+                    + ' <span class="diag-layer" title="Network layer this check looks at">' + esc(DIAG_LAYER_LABEL[entry.layer] || entry.layer) + '</span></summary>'
                     + (hint ? '<p class="diag-hint"><b>What to check:</b> ' + esc(hint) + '</p>' : '')
                     + '<table class="diag-table"><thead><tr><th>Switch</th><th>Port</th><th>What was found</th></tr></thead>'
                     + '<tbody></tbody></table></details>';
@@ -992,6 +1005,9 @@ function diagFindingsByRuleHtml(bands) {
             + '</div>';
     }).join('');
 }
+
+// The tag beside a rule: the network layer it reads, or for the compliance rules the policy it judges.
+var DIAG_LAYER_LABEL = { L1: 'Layer 1', L2: 'Layer 2', L3: 'Layer 3', Firmware: 'Firmware', Config: 'Config baseline' };
 
 // One finding: the sentence, what to check, and the measured values behind it on request.
 function findingItemHtml(finding) {
@@ -1001,7 +1017,9 @@ function findingItemHtml(finding) {
     return '<div class="diag-item">'
         + '<div class="diag-item-head">' + severityPill(finding.severity)
         + (finding.port ? ' ' + portOnlyLink(finding.deviceIp, finding.port) : ' <span class="diag-dim">whole switch</span>')
-        + ' <span class="diag-item-text">' + esc(findingSummaryText(finding)) + '</span></div>'
+        + ' <span class="diag-item-text">' + esc(findingSummaryText(finding)) + '</span>'
+        + (finding.category ? ' <span class="diag-layer" title="Compliance check: judged against the policy in Settings">' + esc(DIAG_LAYER_LABEL[finding.layer] || finding.category) + '</span>' : '')
+        + '</div>'
         + (hint ? '<div class="diag-hint"><b>What to check:</b> ' + esc(hint) + '</div>' : '')
         + '<details class="diag-more"><summary>Details</summary><dl class="diag-dl">'
         + details.map(function (row) { return '<dt>' + esc(row.label) + '</dt><dd>' + esc(row.value) + '</dd>'; }).join('')

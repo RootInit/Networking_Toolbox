@@ -435,7 +435,7 @@ function applyMapLabels() {
         panel && panel.style.display !== 'none' ? panel : null,
         document.querySelector('#layers-map.open .layers-body'), document.querySelector('#layers-map:not(.open) .layers-pill'),
         document.getElementById('mapSaveConfigBtn'), container.querySelector('.leaflet-control-zoom'),
-        container.querySelector('.leaflet-control-attribution'),
+        container.querySelector('.leaflet-control-attribution'), document.getElementById('export-map'),
     ]);
     if (mapBadgeLayer && mapLayerOn('map.badges')) {
         mapBadgeLayer.eachLayer(function (b) {
@@ -715,6 +715,13 @@ window.renderMapMarkers = function(opts) {
             entry: window.DeviceMarker.deviceEntry({ ip: ip, meta: metaByIp.get(ip), device: device,
                 diag: typeof window.deviceDiag === 'function' ? window.deviceDiag(ip) : undefined }),
         });
+    });
+
+    // What the GeoJSON export writes (export.js): every placed device with its location fields.
+    mapPlacedForExport = placements.map(function (p) {
+        var loc = entryByIp.get(p.ip) || {};
+        var meta = metaByIp.get(p.ip) || {};
+        return { ip: p.ip, lat: p.lat, lng: p.lng, entry: p.entry, model: meta.model || null, building: loc.building || '', room: loc.room || '' };
     });
 
     // One marker per rack: a virtual chassis is one device with a unit per member, and devices pinned
@@ -1403,4 +1410,97 @@ window.exportUnplacedDevicesCsv = function() {
         ]);
     });
     downloadCsv('unplaced_devices.csv', rows);
+};
+
+// ---- Export (export.js) ----
+var mapPlacedForExport = [];   // set by renderMapMarkers
+
+// The map as drawn right now, in container pixels: the tiles Leaflet shows, every filed link line and
+// fan-out leg, the LAG badges, the racks and group bubbles (with their models, dimming and the
+// selection) and the placed labels. export.js paints this onto a canvas.
+window.mapExportScene = function () {
+    if (!leafletMap) return null;
+    var container = leafletMap.getContainer();
+    var size = leafletMap.getSize();
+    var crect = container.getBoundingClientRect();
+    var tiles = [];
+    container.querySelectorAll('.leaflet-tile-pane img.leaflet-tile').forEach(function (img) {
+        if (!img.complete || !img.naturalWidth || img.style.visibility === 'hidden') return;
+        var r = img.getBoundingClientRect();
+        if (r.right < crect.left || r.bottom < crect.top || r.left > crect.right || r.top > crect.bottom) return;
+        var op = parseFloat(getComputedStyle(img.parentNode).opacity);
+        tiles.push({ src: img.src, x: r.left - crect.left, y: r.top - crect.top, w: r.width, h: r.height, opacity: isFinite(op) ? op : 1 });
+    });
+    var pane = container.querySelector('.leaflet-tile-pane');
+    var lineOf = function (line) {
+        var o = line.options || {};
+        return {
+            points: line.getLatLngs().map(function (ll) { var p = leafletMap.latLngToContainerPoint(ll); return [p.x, p.y]; }),
+            color: o.color, weight: o.weight, opacity: o.opacity === undefined ? 1 : o.opacity,
+            dash: o.dashArray ? String(o.dashArray).split(/[ ,]+/).map(Number).filter(isFinite) : null,
+        };
+    };
+    var lines = [], legs = [], dots = [], badges = [];
+    if (window.mapEdgeLayer) window.mapEdgeLayer.eachLayer(function (l) { if (l.getLatLngs) lines.push(lineOf(l)); });
+    if (mapLegLayer) mapLegLayer.eachLayer(function (l) {
+        if (l.getRadius) { var p = leafletMap.latLngToContainerPoint(l.getLatLng()); dots.push({ x: p.x, y: p.y, r: l.getRadius(), fill: l.options.fillColor, stroke: l.options.color }); }
+        else if (l.getLatLngs) legs.push(lineOf(l));
+    });
+    if (mapBadgeLayer && mapLayerOn('map.badges')) mapBadgeLayer.eachLayer(function (b) {
+        var p = leafletMap.latLngToContainerPoint(b.getLatLng());
+        var el = b.getElement && b.getElement();
+        badges.push({ x: p.x, y: p.y, text: el ? el.textContent : '' });
+    });
+    var focusOn = container.classList.contains('map-focus');
+    var selected = mapSelectedIps();
+    var markers = mapShownMarkers().map(function (marker) {
+        var p = leafletMap.latLngToContainerPoint(marker.getLatLng());
+        var el = marker.getElement && marker.getElement();
+        var dim = focusOn && !(el && el.classList.contains('dm-focus'));
+        if (marker._bubble) {
+            var b = marker._bubble;
+            return { kind: 'bubble', id: b.id, x: p.x, y: p.y, model: b.model, dim: dim,
+                allDim: b.ips.length > 0 && b.ips.every(function (ip) { return mapDimmedIps.has(ip); }),
+                selected: b.ips.some(function (ip) { return selected.has(ip); }) };
+        }
+        var rack = marker._rackState.rack, m = window.MapRacks.rackModel(rack);
+        return { kind: 'rack', id: rack.key, x: p.x, y: p.y, model: m.model, layout: m.layout, dim: dim };
+    });
+    var labels = [];
+    mapLabelState.placed.forEach(function (pl, id) {
+        var mk = markers.find(function (m) { return m.id === id; });
+        if (mk) labels.push({ x: mk.x, y: mk.y, placed: pl, dim: mk.dim });
+    });
+    return {
+        width: size.x, height: size.y, tiles: tiles, tileFilter: pane ? getComputedStyle(pane).filter : 'none',
+        background: getComputedStyle(container).backgroundColor,
+        lines: lines, legs: legs, legDots: dots, badges: badges, markers: markers, labels: labels,
+        k: mapMarkerSc.k, lod: mapMarkerSc.lod, health: mapLayerOn('map.health'), selectedIps: selected, dimmedIps: mapDimmedIps,
+        layers: mapLayersPanel ? mapLayersPanel.state : null,
+    };
+};
+
+// What the GeoJSON export writes: every placed device and every link between two placed devices.
+window.mapExportGeo = function () {
+    var TS = window.TopologyStyle;
+    var details = TS.computeLinkDetails(globalTopologyData);
+    var placed = new Map(mapPlacedForExport.map(function (p) { return [String(p.ip), p]; }));
+    var devices = mapPlacedForExport.map(function (p) {
+        var e = p.entry || {};
+        return { ip: p.ip, lat: p.lat, lng: p.lng, hostname: e.hostname && e.hostname !== 'Unknown' ? e.hostname : null,
+            model: p.model || ((e.units || []).map(function (u) { return u.model; }).filter(Boolean)[0] || null),
+            health: e.health || null, memberCount: (e.units || []).length || 1, kind: e.kind || null, building: p.building, room: p.room };
+    });
+    var links = [];
+    window.TopologyGraph.computeNeighborEdges(globalTopologyData).forEach(function (edge) {
+        var a = String(edge.from), b = String(edge.to);
+        if (!placed.has(a) || !placed.has(b)) return;
+        var info = details.get(TS.pairKey(a, b)) || null;
+        var base = TS.edgeStyle(info ? Object.assign({}, info, { unscanned: false }) : null);
+        var aIsA = info && String(info.a) === a;
+        links.push({ from: a, to: b, kind: base.kind, state: info ? (info.errDisabled ? 'error-disabled' : info.state) : null,
+            speedMbps: info ? info.speedMbps : null, members: info ? info.members : 1,
+            aPorts: info ? (aIsA ? info.aPorts : info.bPorts) : [], bPorts: info ? (aIsA ? info.bPorts : info.aPorts) : [] });
+    });
+    return { devices: devices, links: links };
 };

@@ -520,8 +520,10 @@ function updateDiagramLabels(force) {
         });
     });
     // Nothing is labelled under the floating navigation ring or the open Layers panel.
-    var obstacles = LD.overlayRects(container, [document.getElementById('diagram-nav'),
-        document.querySelector('#layers-diagram.open .layers-body'), document.querySelector('#layers-diagram:not(.open) .layers-pill')]);
+    // An export render (renderDiagramToCanvas) has no overlays over it.
+    var obstacles = exportRendering ? [] : LD.overlayRects(container, [document.getElementById('diagram-nav'),
+        document.querySelector('#layers-diagram.open .layers-body'), document.querySelector('#layers-diagram:not(.open) .layers-pill'),
+        document.getElementById('export-diagram')]);
     var res = LD.declutter(items, { measure: measureLabelText, width: W, height: H, mode: labelMode(), prev: labelState.placed, obstacles: obstacles });
     labelState.placed = res.placed;
     labelState.stats = res.stats;
@@ -1225,3 +1227,122 @@ function rotateDiagram(deg) {
         network.moveNode(id, centre.x + dx * cos - dy * sin, centre.y + dx * sin + dy * cos);
     });
 }
+
+// ---- Export (export.js): the shown diagram as data, and the canvas re-rendered off-screen ----
+
+// The shown devices and links with their current positions, what export-svg.js and export-drawio.js
+// build from. Hidden layers stay out; a link is in only if both its ends are.
+window.diagramExportScene = function () {
+    if (!network || typeof network.getPositions !== 'function') return null;
+    var positions = network.getPositions();
+    var TS = window.TopologyStyle, LD = window.LabelDeclutter;
+    var nodes = [], shown = new Set();
+    nodeVisuals.forEach(function (v, id) {
+        var p = positions[id];
+        if (!p || layerHidden.nodes.has(id)) return;
+        shown.add(id);
+        var meta = allNodeMeta.get(id);
+        nodes.push({
+            id: id, x: p.x, y: p.y, model: v.model, layout: v.layout, variants: v.variants, meta: meta || null,
+            priority: LD.labelPriority({ health: layerOn('ov.health') ? v.health : 'ok',
+                role: meta && meta.scanned ? window.GraphLayout.roleRank(meta.hostname) : 3,
+                degree: nodeDegree.get(id) || 0, maxDegree: maxNodeDegree, stack: v.kind === 'cluster' ? 0 : v.units.length }),
+        });
+    });
+    var edges = [];
+    edgeBase.forEach(function (e, id) {
+        if (layerHidden.edges.has(id) || !shown.has(e.from) || !shown.has(e.to)) return;
+        edges.push({
+            id: id, from: e.from, to: e.to, base: e.base, info: e.info,
+            path: highlightedPathEdgeIds.indexOf(id) !== -1,
+            vlan: vlanEdgeTrunks ? !!vlanEdgeTrunks.get(id) : null,
+            badge: layerOn('ov.badges') ? (TS.edgeBadge(e.info) || '') : '',
+        });
+    });
+    var layers = layersPanel ? layersPanel.state.layers : null;
+    return {
+        nodes: nodes, edges: edges,
+        options: { health: layerOn('ov.health'), widthBySpeed: layerOn('ov.width'), badges: layerOn('ov.badges'), labelMode: labelMode(),
+            k: window.DeviceMarker.markerScale('diagram', 1).k },
+        layers: layers, nameOf: nameOfIp,
+    };
+};
+
+// Re-renders the network into a fresh canvas at `ratio` device pixels per CSS pixel, through vis's
+// own renderer, so the image is exactly what the canvas draws - layers, labels mode, selection, path,
+// VLAN and focus dimming included - at any resolution. opts.fit: frame every shown device instead of
+// the current view (the output is then sized to the diagram, within EXPORT_MAX_CSS_*).
+// vis reads its canvas's size from clientWidth/Height and its context from canvas.getContext(), so
+// for one synchronous redraw those are pointed at the off-screen canvas; everything is put back in
+// `finally`, and the live canvas repaints from its own state.
+var EXPORT_MAX_CSS_PX = 4096;
+var EXPORT_MAX_CSS_AREA = 9e6;
+var exportRendering = false;
+window.renderDiagramToCanvas = function (opts) {
+    var o = opts || {};
+    var ratio = o.ratio || 2;
+    if (!network || !network.canvas || !network.renderer || !network.body || typeof network.renderer._redraw !== 'function') return null;
+    var cv = network.canvas, frame = cv.frame, el = frame && frame.canvas;
+    var container = document.getElementById('mynetwork');
+    if (!el || !container) return null;
+    var view = network.body.view;
+    var saved = { scale: view.scale, x: view.translation.x, y: view.translation.y };
+    var W = container.clientWidth, H = container.clientHeight;
+    if (o.fit) {
+        var positions = network.getPositions();
+        var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        Object.keys(positions).forEach(function (id) {
+            if (layerHidden.nodes.has(String(id))) return;
+            var p = positions[id];
+            minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+        });
+        if (!isFinite(minX)) return null;
+        // The natural scale (1), shrunk until the image fits the caps. Markers and labels keep a
+        // minimum screen size, so the margin round the centres is in screen pixels.
+        var PADX = 110, PADTOP = 60, PADBOT = 90;
+        var s = 1;
+        for (var i = 0; i < 40; i++) {
+            W = Math.ceil((maxX - minX) * s + 2 * PADX); H = Math.ceil((maxY - minY) * s + PADTOP + PADBOT);
+            if (W <= EXPORT_MAX_CSS_PX && H <= EXPORT_MAX_CSS_PX && W * H <= EXPORT_MAX_CSS_AREA) break;
+            s *= 0.85;
+        }
+        view.scale = s;
+        view.translation = { x: PADX - minX * s, y: PADTOP - minY * s };
+    }
+    var out = document.createElement('canvas');
+    out.width = Math.round(W * ratio); out.height = Math.round(H * ratio);
+    var outCtx = out.getContext('2d');
+    var usedScale = view.scale;
+    var shadowed = [el, frame, container];
+    var shadow = function (target) {
+        Object.defineProperty(target, 'clientWidth', { configurable: true, get: function () { return W; } });
+        Object.defineProperty(target, 'clientHeight', { configurable: true, get: function () { return H; } });
+    };
+    var hadOwnGetContext = Object.prototype.hasOwnProperty.call(cv, 'getContext');
+    var ownGetContext = cv.getContext, savedRatio = cv.pixelRatio;
+    var savedLabels = labelState.placed;
+    exportRendering = true;
+    try {
+        shadowed.forEach(shadow);
+        cv.getContext = function () { return outCtx; };
+        cv.pixelRatio = ratio;
+        labelState.dirty = true;
+        labelState.placed = new Map();   // no hysteresis from the live view's placement
+        // Edge widths and dashes are in world units for a zoom band: restyle for the export's zoom
+        // now, since the frame's own restyle is deferred to after it.
+        if (edgeScaleStepFor(view.scale) !== edgeScaleStep) { edgeScaleStep = edgeScaleStepFor(view.scale); restyleEdges(); }
+        network.renderer._redraw();
+    } finally {
+        shadowed.forEach(function (t) { delete t.clientWidth; delete t.clientHeight; });
+        if (hadOwnGetContext) cv.getContext = ownGetContext; else delete cv.getContext;
+        cv.pixelRatio = savedRatio;
+        view.scale = saved.scale;
+        view.translation = { x: saved.x, y: saved.y };
+        exportRendering = false;
+        labelState.placed = savedLabels;
+        labelState.dirty = true;
+        if (edgeScaleStepFor(view.scale) !== edgeScaleStep) { edgeScaleStep = edgeScaleStepFor(view.scale); restyleEdges(); }
+        network.redraw();
+    }
+    return { canvas: out, width: W, height: H, ratio: ratio, scale: usedScale };
+};

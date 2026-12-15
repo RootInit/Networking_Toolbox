@@ -456,7 +456,8 @@ test('the clean fleet holds no disagreement between two ends of one wire', () =>
 
 test('every rule reaches the fleet, and the counts add up per subject', () => {
     const result = evaluate(clean.snapshots[0], FLEET);
-    const idle = RULES.filter(rule => {
+    // Compliance rules are opt-in (no `compliance` option here, so no subjects); compliance.test.mjs.
+    const idle = RULES.filter(rule => !rule.category).filter(rule => {
         const stats = result.stats[rule.id];
         return stats.evaluated === 0 && stats.notEvaluated === 0;
     }).map(rule => rule.id);
@@ -1119,7 +1120,9 @@ const located = (finding) => `${finding.ruleId} ${finding.deviceIp} ${finding.po
 // fault: it is what every frame-to-closet uplink in the clean fleet looks like, and the test after this
 // one holds it to that.
 // (`remote-fault` had none while the parser did not store the detected values; it has one again.)
-const NO_INJECTOR = ['trunk-carries-unused-vlans'];
+// The compliance rules (rules.js COMPLIANCE_RULES) judge the operator's policy, not a fault, and run
+// only when evaluate() is given a `compliance` option; test/compliance.test.mjs covers them.
+const NO_INJECTOR = ['trunk-carries-unused-vlans'].concat(RULES.filter(rule => rule.category).map(rule => rule.id));
 
 test('one injector per rule, and the manifest says which rule each fault is for', () => {
     const promised = new Set(faulted.faults.flatMap(m => m.Faults)

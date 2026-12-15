@@ -681,6 +681,70 @@
         .intf-detail-grid label { display: block; font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-dim); margin-bottom: 2px; }
         .intf-detail-wide { grid-column: 1 / -1; }
 
+        /* ---- Interfaces table fit (drawer.js renderInterfaces) ----
+           The table never grows wider than the side panel: a fixed layout with the Port, Status and
+           Description columns sized and Type taking the rest, so the expanded detail strip and the
+           nested client cards (colspan rows) are exactly as wide as the panel and wrap inside it.
+           Long text wraps instead of pushing the table out. Below ~600px of tab width the
+           Description column folds into a second line under the port name (it is also in the
+           expanded detail); its th stays in the fixed layout at zero width, so colspan="4" holds. */
+        #tab-interfaces { container-type: inline-size; container-name: intf-tab; }
+        #interfaces-table { table-layout: fixed; }
+        #interfaces-table th:nth-child(1) { width: 32%; }
+        #interfaces-table th:nth-child(3) { width: 92px; }
+        #interfaces-table th:nth-child(4) { width: 24%; }
+        #interfaces-table th { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #interfaces-table tr.intf-row td:first-child { overflow: hidden; text-overflow: ellipsis; }
+        #interfaces-table tr.intf-row td.intf-type { white-space: normal; overflow-wrap: anywhere; }
+        #interfaces-table .intf-mac { display: inline-block; white-space: nowrap; }
+        #interfaces-table .intf-desc { max-width: none; }
+        .intf-desc-inline { display: none; font-weight: normal; font-style: italic; font-size: 0.72rem; color: var(--text-muted);
+            margin: 2px 0 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #interfaces-table .intf-detail-grid > div { min-width: 0; overflow-wrap: anywhere; }
+        #interfaces-table .client-subrow-inner { min-width: 0; }
+        #interfaces-table .client-subrow-inner > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+        @container intf-tab (max-width: 600px) {
+            #interfaces-table th:nth-child(4) { width: 0; padding: 0; border-left: 0; border-right: 0; visibility: hidden; }
+            #interfaces-table tr.intf-row td.intf-desc { padding: 0; visibility: hidden; }
+            .intf-desc-inline { display: block; }
+            tr.intf-detail td { padding-left: 20px; padding-right: 10px; }
+            tr.client-subrow td { padding-left: 20px; padding-right: 8px; }
+        }
+        /* ---- end Interfaces table fit ---- */
+
+        /* ---- Export menus (export.js; markup after #diagram-nav) ----
+           A pill in the bottom-right corner of each view, the same dark glass as the Layers pill; the menu
+           opens upward. An open Layers panel takes the right edge, so the pill steps left of it. */
+        .export-ctl { position: absolute; z-index: 900; display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+            color: var(--map-ui-fg); font-size: 12px; font-family: 'Segoe UI', Tahoma, sans-serif; transition: right .16s ease; }
+        #export-diagram { right: 14px; bottom: 14px; }
+        #layers-diagram.open ~ #export-diagram { right: 262px; }
+        #export-map { right: 10px; bottom: 26px; z-index: 1001; }
+        #layers-map.open ~ #export-map { right: 258px; }
+        .export-ctl button { width: auto; margin: 0; font-size: 12px; }
+        .export-ctl .export-pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 13px 7px 11px; border-radius: 999px;
+            background: rgba(22,27,34,0.94); color: var(--map-ui-fg); border: 1px solid var(--map-ui-border); box-shadow: 0 4px 14px rgba(0,0,0,0.5);
+            font-weight: 600; backdrop-filter: blur(4px); transition: background .15s; }
+        .export-ctl .export-pill:hover { background: var(--map-ui-hover); }
+        .export-ctl .export-pill svg { width: 15px; height: 15px; flex: none; }
+        .export-ctl.busy .export-pill { opacity: .7; cursor: progress; }
+        .export-ctl.busy .export-pill span::after { content: "ing\2026"; }
+        .export-menu { order: -2; width: 270px; box-sizing: border-box; padding: 4px; background: rgba(22,27,34,0.97); border: 1px solid var(--map-ui-border);
+            border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.55); backdrop-filter: blur(6px); }
+        .export-menu[hidden] { display: none; }
+        .export-menu-head { padding: 6px 10px 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--map-ui-muted); }
+        .export-ctl .export-menu button { display: block; width: 100%; text-align: left; padding: 6px 10px; border: none; border-radius: 6px;
+            background: none; color: #dfe5ee; font-weight: normal; line-height: 1.3; }
+        .export-ctl .export-menu button:hover, .export-ctl .export-menu button:focus-visible { background: var(--map-ui-hover); outline: none; }
+        .export-menu button b { color: #fff; margin-right: 4px; }
+        .export-menu button small { display: block; color: var(--map-ui-muted); font-size: 10.5px; }
+        .export-note { order: -1; margin: 0; max-width: 320px; padding: 6px 10px; border-radius: 6px; background: rgba(15,19,24,0.92);
+            border: 1px solid var(--map-ui-border); color: #9fd8b8; font-size: 11px; word-break: break-all; }
+        .export-note.warn { color: #e8c27e; }
+        .export-note[hidden] { display: none; }
+        .export-ctl :focus-visible { outline: 2px solid #7ab8ff; outline-offset: 2px; }
+        /* ---- end Export menus ---- */
+
         .toggle-container { padding: 10px 15px; background: var(--subtle-bg); border-bottom: 1px solid var(--border); font-size: 0.85rem; display: flex; align-items: center; }
         .toggle-container input { width: auto; margin: 0 10px 0 0; }
         .c-ip { font-weight: bold; color: var(--accent); font-size: 0.95rem; }
@@ -764,6 +828,67 @@
         .diag-port-finding .diag-port-rule { display: inline-block; margin-top: 2px; color: var(--accent); text-decoration: none; font-size: 0.76rem; }
         .diag-port-finding .diag-port-rule:hover { text-decoration: underline; }
         .diag-port-finding .diag-port-evidence { display: block; color: var(--text-muted); font-size: 0.74rem; word-break: break-word; }
+        /* ===== Compliance tab and its Settings editors (compliance-view.js). Dark-theme variables only. ===== */
+        .cmp-head { display: flex; align-items: center; gap: 12px; margin: 0 0 8px; flex-wrap: wrap; }
+        .cmp-head .diag-subhead { flex: 1; }
+        .cmp-btn { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; }
+        .cmp-filter { font-size: 0.78rem; color: var(--text-muted); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+        .cmp-filter input { width: auto; margin: 0; }
+        .cmp-table th, .cmp-matrix th { text-align: left; }
+        .cmp-sort { background: none; color: var(--heading); font-weight: bold; padding: 2px 0; margin: 0; width: auto; font-size: 0.78rem; }
+        .cmp-sort:hover { text-decoration: underline; background: none; }
+        .cmp-expand { background: none; color: var(--text); padding: 0; margin: 0; width: auto; font-weight: normal; font-size: 0.8rem; text-align: left; }
+        .cmp-expand:hover { background: none; color: var(--accent); }
+        .cmp-fw-row td { border-top: 1px solid var(--border); padding: 6px 6px; }
+        .cmp-fw-detail > td { background: var(--subtle-bg); padding: 4px 10px 8px 26px; }
+        .cmp-subtable { font-size: 0.76rem; }
+        .cmp-chip { display: inline-block; font-family: monospace; font-size: 0.74rem; background: var(--subtle-bg); border: 1px solid var(--border); border-radius: 10px; padding: 0 7px; margin: 1px 2px 1px 0; white-space: nowrap; }
+        .cmp-pill { display: inline-block; font-size: 0.68rem; font-weight: bold; padding: 1px 7px; border-radius: 10px; border: 1px solid transparent; white-space: nowrap; }
+        .cmp-st-ok { background: var(--success-bg); color: var(--success-text); border-color: var(--success-text); }
+        .cmp-st-info { background: var(--hover-accent-bg); color: var(--info-text); border-color: var(--info-text); }
+        .cmp-st-warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-text); }
+        .cmp-st-crit { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
+        .cmp-st-neutral { background: var(--hover-neutral-bg); color: var(--text-muted); border-color: var(--border); }
+        .cmp-matrix-wrap { overflow: auto; max-height: 70vh; border: 1px solid var(--border); border-radius: 6px; }
+        .cmp-matrix { border-collapse: collapse; }
+        .cmp-matrix thead th { position: sticky; top: 0; background: var(--panel-bg); z-index: 1; font-size: 0.72rem; vertical-align: bottom; padding: 6px; border-bottom: 1px solid var(--border); }
+        .cmp-matrix thead tr.cmp-counts th { top: 52px; font-weight: normal; color: var(--text-muted); white-space: nowrap; }
+        .cmp-matrix td { border-top: 1px solid var(--border); padding: 3px 6px; }
+        .cmp-devcol { min-width: 200px; position: sticky; left: 0; background: var(--panel-bg); z-index: 1; }
+        .cmp-matrix thead .cmp-devcol { z-index: 2; }
+        .cmp-checkcol { min-width: 96px; max-width: 140px; }
+        .cmp-count-fail { color: var(--danger-text); font-weight: bold; }
+        .cmp-cellwrap { text-align: center; }
+        .cmp-cell { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 22px; margin: 0; padding: 0; border-radius: 4px; font-size: 0.82rem; font-weight: bold; border: 1px solid var(--border); background: var(--subtle-bg); color: var(--text-muted); cursor: pointer; }
+        .cmp-cell.cmp-legend { width: 20px; height: 18px; cursor: default; font-size: 0.72rem; vertical-align: middle; }
+        .cmp-cell.cmp-pass { background: var(--success-bg); color: var(--success-text); border-color: var(--success-text); }
+        .cmp-cell.cmp-fail { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-text); }
+        .cmp-cell.cmp-fail.cmp-sev-warning, .cmp-cell.cmp-fail.cmp-sev-error { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-text); }
+        .cmp-cell:hover, .cmp-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+        #cmp-popover { position: fixed; z-index: 3000; width: min(460px, 92vw); max-height: 70vh; overflow: auto; background: var(--panel-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,0.5); padding: 10px 12px; font-size: 0.8rem; }
+        .cmp-pop-head { display: flex; align-items: center; gap: 6px; }
+        .cmp-pop-head b { flex: 1; }
+        .cmp-pop-close { width: auto; margin: 0; padding: 0 8px; background: var(--hover-neutral-bg); color: var(--text); font-size: 1rem; line-height: 1.4; }
+        .cmp-pop-dev { margin: 4px 0 6px; color: var(--text-muted); }
+        .cmp-pop-text { margin: 4px 0; }
+        .cmp-pop-sec { margin-top: 8px; }
+        .cmp-pop-label { font-size: 0.7rem; font-weight: bold; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-dim); margin-bottom: 3px; }
+        .cmp-pop-sec ul { margin: 0; padding-left: 18px; }
+        .cmp-pop-lines { margin: 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; font-size: 0.74rem; white-space: pre-wrap; word-break: break-all; }
+        .cmp-settings-help { font-size: 0.75rem; color: var(--text-dim); margin: -4px 0 8px; }
+        .cmp-fw-edit { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
+        .cmp-fw-edit th { font-size: 0.7rem; color: var(--text-muted); text-align: left; font-weight: bold; padding: 0 4px 3px 0; }
+        .cmp-fw-edit td { padding: 0 4px 4px 0; }
+        .cmp-fw-edit input { margin: 0; padding: 5px 6px; font-family: monospace; font-size: 0.78rem; }
+        .cmp-fw-edit input.cmp-invalid { border-color: var(--danger-text); background: var(--danger-bg); }
+        .cmp-row-del { width: auto; margin: 0; padding: 2px 8px; background: var(--hover-neutral-bg); color: var(--text); }
+        .cmp-add-btn { width: auto; padding: 5px 10px; font-size: 0.75rem; margin: 0 0 6px; background: var(--hover-neutral-bg); color: var(--text); }
+        .cmp-check-edit { border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; background: var(--subtle-bg); }
+        .cmp-check-edit .settings-toggle-row label { flex: 1; }
+        .cmp-check-desc { font-size: 0.72rem; color: var(--text-dim); margin: 0 0 4px 22px; }
+        .cmp-param-label { display: block; font-size: 0.72rem; font-weight: bold; color: var(--text-muted); margin: 4px 0 2px 22px; }
+        .cmp-check-edit textarea { margin: 0 0 2px 22px; width: calc(100% - 22px); font-family: monospace; font-size: 0.76rem; box-sizing: border-box; }
+        /* ===== end Compliance ===== */
     </style>
 </head>
 <body>
@@ -890,6 +1015,17 @@
                 <label title="A port counts as in use, rather than merely having a transmitter attached, once its traffic between two crawls clears either value.">Port "in use" floor: mean frame (bytes) / packets per second</label>
                 <div class="settings-pair"><input type="number" id="setting-lastUsedFloorFrameBytes" min="0" aria-label="Port in-use floor: mean frame size (bytes)"><input type="number" id="setting-lastUsedFloorPps" min="0" step="0.1" aria-label="Port in-use floor: packets per second"></div>
             </div>
+
+            <!-- ===== Compliance settings (compliance-view.js ComplianceEditor; saved by persistence.js as
+                 settings.firmwareTargets and settings.configBaseline) ===== -->
+            <div class="settings-subhead">Firmware Targets</div>
+            <p class="cmp-settings-help">The Junos release each model should run, checked on the Analysis &rarr; Compliance tab and in Diagnostics. A pattern may use * and ? (ex2300-*); the most specific match wins. Versions look like 23.4R2-S3 or 21.4R3-S5.4. Switches below the minimum are flagged as a warning.</p>
+            <div id="cmp-fw-editor"></div>
+            <button type="button" class="cmp-add-btn" onclick="window.ComplianceEditor.addRow()">+ Add firmware target</button>
+            <div class="settings-subhead">Config Baseline Checks</div>
+            <p class="cmp-settings-help">Best-practice checks run against each switch&#39;s captured configuration. Switch a check off to hide it everywhere.</p>
+            <div id="cmp-baseline-editor"></div>
+            <!-- ===== end Compliance settings ===== -->
 
             <div class="settings-subhead">Graph Layout</div>
             <label for="clusterThreshold" style="font-size: 0.85rem; font-weight: bold;">Max children before grouping</label>
@@ -1049,6 +1185,8 @@
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-ipspace')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-ipspace'))" id="btn-analysis-tab-ipspace">IP Space</div>
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-reliability')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-reliability'))" id="btn-analysis-tab-reliability">Reliability</div>
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-diagnostics')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-diagnostics'))" id="btn-analysis-tab-diagnostics">Diagnostics</div>
+                <!-- Compliance tab (compliance-view.js) -->
+                <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-compliance')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-compliance'))" id="btn-analysis-tab-compliance">Compliance</div>
             </div>
             <div id="analysis-tab-fleethealth" class="analysis-tab-content active">
                 <div id="fleet-health-content"></div>
@@ -1146,6 +1284,12 @@
                 <p class="diag-note">Ports that have carried no real traffic, worked out from the traffic counters across the loaded scans (not from &quot;last flapped&quot;, which only records link up/down). The dates are only as precise as the gap between scans; &quot;Accurate to&quot; shows how precise. Disabled ports are left out. Ports with a device plugged in that sends almost nothing are included, because that is usually a powered device nobody uses.</p>
                 <div id="diagnostics-reclaim"></div>
             </div>
+
+            <!-- ===== Compliance tab: firmware targets and config baseline, painted by compliance-view.js ===== -->
+            <div id="analysis-tab-compliance" class="analysis-tab-content">
+                <div id="compliance-content"></div>
+            </div>
+            <!-- ===== end Compliance tab ===== -->
         </div>
         <!-- Not theme-var'd: it floats over the map, which is dark in both themes (.map-overlay-panel). -->
         <div id="mapUnplacedPanel" class="map-overlay-panel" style="display:none; position:absolute; top:50px; left:10px; z-index:1001; max-width:320px; max-height:60vh; overflow-y:auto;">
@@ -1251,6 +1395,30 @@
             </div>
         </section>
         <div id="diagram-nav" class="diagram-overlay" aria-label="Diagram navigation"></div>
+        <!-- ---- Export menus (export.js) ----
+             After both Layers panels, so "#layers-*.open ~ #export-*" can move each pill clear of its open panel. -->
+        <div id="export-diagram" class="export-ctl diagram-overlay">
+            <div class="export-menu" id="export-diagram-menu" role="menu" aria-label="Export the diagram" hidden>
+                <div class="export-menu-head">Export diagram</div>
+                <button type="button" role="menuitem" data-export="diagram-png-view"><b>PNG</b> current view<small>As on screen, at 2x, with layers, labels and highlighting</small></button>
+                <button type="button" role="menuitem" data-export="diagram-png-fit"><b>PNG</b> whole diagram<small>Every shown device fitted into one image, at 2x</small></button>
+                <button type="button" role="menuitem" data-export="diagram-svg"><b>SVG</b> whole diagram<small>Vector, for documents and further editing</small></button>
+                <button type="button" role="menuitem" data-export="diagram-drawio"><b>draw.io</b> .drawio file<small>Editable in diagrams.net (and from there, Visio)</small></button>
+                <button type="button" role="menuitem" data-export="links-csv"><b>CSV</b> links<small>Every link: devices, ports, kind, speed, state</small></button>
+            </div>
+            <button type="button" class="export-pill" aria-haspopup="menu" aria-expanded="false" aria-controls="export-diagram-menu" title="Save the diagram as an image, a draw.io file or a list of links"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8 8 10.3l3.5-3.5M2.5 11.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Export</span></button>
+            <p class="export-note" role="status" aria-live="polite" hidden></p>
+        </div>
+        <div id="export-map" class="export-ctl map-overlay">
+            <div class="export-menu" id="export-map-menu" role="menu" aria-label="Export the map" hidden>
+                <div class="export-menu-head">Export map</div>
+                <button type="button" role="menuitem" data-export="map-png"><b>PNG</b> current view<small>Map tiles, links and racks as on screen, at 2x</small></button>
+                <button type="button" role="menuitem" data-export="map-geojson"><b>GeoJSON</b> devices and links<small>Placed devices as points, links as lines, for GIS tools</small></button>
+            </div>
+            <button type="button" class="export-pill" aria-haspopup="menu" aria-expanded="false" aria-controls="export-map-menu" title="Save the map as an image or as GeoJSON"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8 8 10.3l3.5-3.5M2.5 11.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Export</span></button>
+            <p class="export-note" role="status" aria-live="polite" hidden></p>
+        </div>
+        <!-- ---- end Export menus ---- -->
         <div id="mapStatusNote" style="display:none; position:absolute; bottom:16px; left:16px; z-index:900; background:rgba(20,22,26,0.9); color:white; padding:8px 14px; border-radius:6px; font-size:0.82rem;"></div>
     </div>
 
@@ -1293,6 +1461,9 @@
     <script src="l2-graph.js"></script>
     <script src="endpoint-resolution.js"></script>
     <script src="l2-path.js"></script>
+    <!-- Compliance (loaded before rules.js, which generates its baseline rules from compliance.js) -->
+    <script src="junos-version.js"></script>
+    <script src="compliance.js"></script>
     <script src="rules.js"></script>
     <script src="finding-text.js"></script>
     <script src="port-last-used.js"></script>
@@ -1300,6 +1471,7 @@
     <script src="graph.js"></script>
     <script src="dashboard.js"></script>
     <script src="diagnostics.js"></script>
+    <script src="compliance-view.js"></script>
     <script src="search.js"></script>
     <script src="chassis.js"></script>
     <script src="drawer.js"></script>
@@ -1309,6 +1481,11 @@
     <script src="map-racks.js"></script>
     <script src="map-cluster.js"></script>
     <script src="map.js"></script>
+    <!-- Export menus (export.js) and the pure builders behind them. -->
+    <script src="export-data.js"></script>
+    <script src="export-svg.js"></script>
+    <script src="export-drawio.js"></script>
+    <script src="export.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

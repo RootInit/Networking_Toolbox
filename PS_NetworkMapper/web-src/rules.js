@@ -2874,6 +2874,143 @@ var RULES = [
     },
 ];
 
+// ---------------------------------------------------------------------------------------------------
+// Compliance: firmware targets and the configuration baseline (compliance.js, junos-version.js).
+//
+// Both read the operator's policy, not the network's state, so their settings arrive through
+// evaluate()'s `compliance` option ({firmwareTargets, configBaseline}, as stored in Configuration.json)
+// and are normalised once per evaluation into fleet.options.compliance. A device with no firmware
+// target, or a baseline check that is switched off, is not a subject (skipped): "no policy" is not a
+// pass. A configuration that was never captured IS a subject, NOT_EVALUATED with the CONFIG section
+// named, so a truncated capture cannot read as a compliant switch.
+var ComplianceModule = (typeof module !== 'undefined' && module.exports) ? require('./compliance.js') : null;
+function complianceLib() {
+    return ComplianceModule || (typeof window !== 'undefined' ? window.Compliance : null);
+}
+function complianceOptions(ctx) {
+    return ctx.fleet.options.compliance || { firmwareTargets: [], configBaseline: { checks: {} } };
+}
+function complianceActive(ctx) { return !!ctx.fleet.options.compliance; }
+function firmwareOf(ctx) {
+    return memoOf(ctx, 'firmware', function () {
+        return complianceLib().firmwareStatusOf(ctx.device, complianceOptions(ctx).firmwareTargets);
+    });
+}
+function versionGap(ctx) {
+    if (!hasSection(ctx, 'VERSION')) return 'section:VERSION';
+    var v = ctx.device.JunosVersion;
+    return (v === null || v === undefined || String(v).trim() === '' || v === 'Unknown') ? 'Device.JunosVersion' : null;
+}
+function firmwareEvidence(ctx) {
+    var fw = firmwareOf(ctx);
+    var evidence = { model: fw.model, version: fw.version, target: fw.target, targetPattern: fw.pattern };
+    if (fw.minimum) evidence.minimum = fw.minimum;
+    evidence.status = complianceLib().statusLabel(fw.status, fw);
+    return evidence;
+}
+function configGap(ctx) {
+    if (!hasSection(ctx, 'CONFIG')) return 'section:CONFIG';
+    return complianceLib().hasConfig(ctx.device) ? null : 'Device.Configuration';
+}
+function baselineResult(ctx, checkId) {
+    return memoOf(ctx, 'baseline', function () {
+        return complianceLib().runBaseline(ctx.device, complianceOptions(ctx).configBaseline);
+    })[checkId];
+}
+
+var COMPLIANCE_RULES = [
+    {
+        // Below the operator's own floor for this model. Warning, not error: the floor is usually a
+        // security or support baseline (a fixed vulnerability, an end-of-support release), which is
+        // real risk but does not stop traffic - and Diagnostics reserves error for broken or breaking.
+        id: 'firmware-below-minimum', layer: 'Firmware', category: 'firmware', severity: 'warning', scope: 'device',
+        title: 'Junos version is below the minimum set for this model',
+        hint: 'Upgrade this switch to the target release set in Settings, Firmware targets. Releases below the minimum are usually ones with known security fixes missing.',
+        only: function (ctx) { if (!complianceActive(ctx)) return false; var fw = firmwareOf(ctx); return !!(fw.target && fw.minimum); },
+        guard: versionGap,
+        when: function (ctx) { return firmwareOf(ctx).status === 'below-minimum'; },
+        datum: 'Device.JunosVersion',
+        evidence: firmwareEvidence,
+    },
+    {
+        // Older or newer than the target (but not below the minimum, which is its own finding), or on a
+        // release train the target cannot be ordered against.
+        id: 'firmware-not-target', layer: 'Firmware', category: 'firmware', severity: 'info', scope: 'device',
+        title: 'Junos version differs from the target for this model',
+        hint: 'Plan an upgrade (or downgrade) to the target release in Settings, Firmware targets, or update the target if this release is the new standard.',
+        only: function (ctx) { return complianceActive(ctx) && !!firmwareOf(ctx).target; },
+        guard: versionGap,
+        when: function (ctx) { return ['older', 'newer', 'not-comparable'].indexOf(firmwareOf(ctx).status) !== -1; },
+        datum: 'Device.JunosVersion',
+        evidence: firmwareEvidence,
+    },
+    {
+        // A virtual chassis runs one Junos image; a member on another version is held out of the VC (or
+        // is mid-upgrade). The crawler records one version per device today, so this needs a per-member
+        // JunosVersion: without one every multi-member VC is NOT_EVALUATED, never a pass.
+        id: 'vc-mixed-firmware', layer: 'Firmware', category: 'firmware', severity: 'warning', scope: 'device',
+        title: 'Virtual-chassis members run different Junos versions',
+        hint: 'Run \'show version\' on the virtual chassis and upgrade the odd member to the same release (\'request system software add ... member N\').',
+        only: function (ctx) {
+            if (!complianceActive(ctx)) return false;
+            return !hasSection(ctx, 'VIRTUAL_CHASSIS') || complianceLib().memberVersions(ctx.device).applies;
+        },
+        guard: function (ctx) {
+            var gap = needDevice(ctx, 'StackMembers');
+            if (gap) return gap;
+            return complianceLib().memberVersions(ctx.device).known ? null : 'Device.StackMembers[].JunosVersion';
+        },
+        when: function (ctx) { return complianceLib().memberVersions(ctx.device).mixed; },
+        datum: 'Device.StackMembers[].JunosVersion',
+        evidence: function (ctx) {
+            var vc = complianceLib().memberVersions(ctx.device);
+            return {
+                versions: vc.versions,
+                members: vc.members.map(function (m) { return 'FPC ' + m.fpc + (m.model ? ' (' + m.model + ')' : '') + ': ' + (m.version || 'not reported'); }),
+            };
+        },
+    },
+];
+
+// One rule per baseline check, generated from compliance.js's list so the two cannot drift.
+(complianceLib() ? complianceLib().CHECKS : []).forEach(function (check) {
+    COMPLIANCE_RULES.push({
+        id: 'baseline-' + check.id, layer: 'Config', category: 'config baseline', severity: check.severity, scope: 'device',
+        title: 'Config baseline: ' + check.failTitle,
+        hint: check.hint,
+        baselineCheck: check.id,
+        only: function (ctx) {
+            var entry = complianceOptions(ctx).configBaseline.checks[check.id];
+            return !!(entry && entry.enabled);
+        },
+        guard: function (ctx) {
+            if (check.needsInterfaces) {
+                var gap = needDevice(ctx, 'Interfaces');
+                if (gap) return gap;
+            }
+            var cfg = configGap(ctx);
+            if (cfg) return cfg;
+            var r = baselineResult(ctx, check.id);
+            if (r.status === 'unknown') return 'Device.Configuration.Unreadable';
+            return null;
+        },
+        // Not applicable is no subject; reported as a pass so the per-rule counts still see the switch.
+        when: function (ctx) { return baselineResult(ctx, check.id).status === 'fail'; },
+        datum: 'Device.Configuration',
+        evidence: function (ctx) {
+            var r = baselineResult(ctx, check.id);
+            var e = { check: check.title };
+            if (r.problem) e.problem = r.problem;
+            if (r.ports) e.ports = r.ports;
+            if (r.found) e.found = r.found;
+            if (r.expected) e.expected = r.expected;
+            if (r.note) e.note = r.note;
+            return e;
+        },
+    });
+});
+RULES.push.apply(RULES, COMPLIANCE_RULES);
+
 var RULES_BY_ID = new Map(RULES.map(function (rule) { return [rule.id, rule]; }));
 
 // ---------------------------------------------------------------------------------------------------
@@ -3002,6 +3139,9 @@ function evaluate(input, options) {
     fleet.factsByIp = factsByIp;
     fleet.options = {
         dot1xOutageMinPorts: opts.dot1xOutageMinPorts, unmanagedSegmentMinMacs: opts.unmanagedSegmentMinMacs,
+        // Opt-in: without a `compliance` option no compliance rule has a subject, so a caller that asks
+        // only about the network (the test oracles, the agent export) is not handed policy findings.
+        compliance: opts.compliance && complianceLib() ? complianceLib().normalizeSettings(opts.compliance) : null,
     };
     fleet.hasHistory = attachHistory(devices, factsByIp, opts.previous);
     var subjects = buildSubjects(devices, factsByIp, graph, fleet);
@@ -3085,6 +3225,7 @@ function evaluate(input, options) {
             counts.fired += 1;
             findings.push({
                 key: key, ruleId: rule.id, layer: rule.layer, severity: severity, title: rule.title,
+                category: rule.category || null,
                 scope: rule.scope, deviceIp: anchor.ip,
                 hostname: (graph && graph.deviceByIp.get(anchor.ip) || ctx.device).Hostname,
                 port: anchor.port === undefined ? null : anchor.port,

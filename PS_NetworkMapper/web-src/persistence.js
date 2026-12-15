@@ -49,6 +49,33 @@ function parseScopeList(text) {
     return String(text || '').split(/[\s,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
 }
 
+// Firmware targets and the config baseline (compliance.js, edited by compliance-view.js's
+// ComplianceEditor). Also outside DEFAULT_SETTINGS: they are a list and a nested object, not numbers.
+// Stored as settings.firmwareTargets and settings.configBaseline; a config saved before they existed
+// has neither, which Compliance.normalizeSettings reads as "no targets, default checks".
+function complianceEditor() {
+    return window.ComplianceEditor && window.Compliance && window.ComplianceEditor.mounted() ? window.ComplianceEditor : null;
+}
+
+// {firmwareTargets, configBaseline} from the form, or {error} naming the row and field to fix. With no
+// editor on the page (an older bundle, a test stub) the stored values are carried over untouched.
+function readComplianceSettings() {
+    var editor = complianceEditor();
+    if (!editor) {
+        var prior = window.getLoadedSettings ? window.getLoadedSettings() : {};
+        var kept = {};
+        if (prior && prior.firmwareTargets !== undefined) kept.firmwareTargets = prior.firmwareTargets;
+        if (prior && prior.configBaseline !== undefined) kept.configBaseline = prior.configBaseline;
+        return { value: kept };
+    }
+    var form = editor.read();
+    var fw = window.Compliance.validateFirmwareTargets(form.firmwareTargets);
+    var bl = window.Compliance.validateBaseline(form.configBaseline);
+    var errors = fw.errors.concat(bl.errors);
+    if (errors.length) return { error: errors.join('; ') };
+    return { value: { firmwareTargets: fw.value, configBaseline: bl.value } };
+}
+
 // Synchronous by design: called every render tick, long before the config fetch completes.
 window.loadSettings = function() {
     var loaded = window.getLoadedSettings ? window.getLoadedSettings() : {};
@@ -77,6 +104,9 @@ window.populateSettingsInputs = function() {
 
     var scopesEl = document.getElementById('setting-allowedScopes');
     if (scopesEl) scopesEl.value = (settings.allowedScopes || []).join('\n');
+
+    var editor = complianceEditor();
+    if (editor) editor.populate(settings);
 
     // Programmatic el.value doesn't fire the layout inputs' onchange, so re-layout is triggered by
     // hand - only on a real change, since this runs twice per tab-open.
@@ -133,6 +163,13 @@ window.saveSettingsPanel = async function() {
         if (priorSettings && priorSettings.allowedScopes) settings.allowedScopes = priorSettings.allowedScopes;
     }
 
+    var compliance = readComplianceSettings();
+    if (compliance.error) {
+        settingsMessage("Settings not saved. " + compliance.error + ".", "red");
+        return;
+    }
+    Object.assign(settings, compliance.value);
+
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');
     window.setLoadedCredentials({
@@ -146,6 +183,9 @@ window.saveSettingsPanel = async function() {
         // Refresh threshold/layout-dependent UI in place; `network` is null pre-snapshot.
         if (loadedSnapshots[activeSnapshotIndex]) window.renderCrawlAge(loadedSnapshots[activeSnapshotIndex].scanTimestamp);
         if (typeof window.renderVisibleGraph === 'function' && network) window.renderVisibleGraph();
+        // The Compliance tab and Diagnostics both key their caches on these settings; repaint whichever shows.
+        var complianceTab = document.getElementById('analysis-tab-compliance');
+        if (complianceTab && complianceTab.classList.contains('active') && typeof window.renderCompliance === 'function') window.renderCompliance();
         settingsMessage("Settings saved.", "green");
     } else {
         // saveConfiguration wrote the detailed reason to #mapStatusNote, which is on the Map view;
@@ -162,6 +202,8 @@ window.resetSettingsPanel = function() {
         var el = document.getElementById(settingInputId(key));
         if (el) el.value = DEFAULT_SETTINGS[key];
     });
+    var editor = complianceEditor();
+    if (editor) editor.reset();
     if (typeof window.renderVisibleGraph === 'function' && network) window.renderVisibleGraph();
 };
 

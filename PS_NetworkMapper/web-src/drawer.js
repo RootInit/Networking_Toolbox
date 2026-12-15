@@ -913,7 +913,7 @@ window.renderInterfaces = function() {
             var portFindings = findingsByPort.get(window.normalizePort(intf.Port)) || [];
 
             html += `<tr class="intf-row${selected ? ' selected' : ''}" data-port="${esc(portName)}" tabindex="0" role="button" aria-pressed="${selected}" onclick="window.selectInterfacePort(this.dataset.port, {source:'table'})" onkeydown="window.activateOnKey(event, () => window.selectInterfacePort(this.dataset.port, {source:'table'}))">
-                <td><span class="intf-chev">&#9656;</span><b>${esc(intf.Port)}</b>${portFindingBadge(portFindings)}</td>
+                <td><span class="intf-chev">&#9656;</span><b>${esc(intf.Port)}</b>${portFindingBadge(portFindings)}${desc ? `<span class="intf-desc-inline" title="${esc(desc)}">${esc(desc)}</span>` : ''}</td>
                 <td class="intf-type"><span class="badge ${type.badge}">${type.label}</span>${type.detailHtml}${chain ? ' ' + window.renderDaisyChainBadge(chain) : ''}${ine ? ' ' + window.renderEncryptorBadge(ine) : ''}${wap ? ' ' + window.renderAccessPointBadge(wap) : ''}</td>
                 <td><span class="badge ${linkBadge}">${esc(intf.Admin)}/${esc(intf.Link)}</span></td>
                 <td class="intf-desc" title="${esc(desc)}">${esc(desc)}</td>

@@ -1,5 +1,6 @@
 // Analysis Dashboard (#analysisview): Fleet Health, New Devices, Trends, Local Accounts, Topology
-// Diff, IP Space and Reliability, plus stat-card drill-down into a search.js results list.
+// Diff, IP Space and Reliability (Diagnostics and Compliance paint from diagnostics.js and
+// compliance-view.js), plus stat-card drill-down into a search.js results list.
 
 // Re-renders every dashboard view; called on activation and after a load while showing.
 window.refreshAnalysisDashboard = function() {
@@ -16,6 +17,9 @@ window.refreshAnalysisDashboard = function() {
     // builds the port graph and every fleet-level join, which is the most expensive thing in the app.
     var diagnostics = document.getElementById('analysis-tab-diagnostics');
     if (diagnostics && diagnostics.classList.contains('active')) window.renderDiagnostics();
+    // Same gate: the baseline parses every switch's configuration.
+    var compliance = document.getElementById('analysis-tab-compliance');
+    if (compliance && compliance.classList.contains('active') && typeof window.renderCompliance === 'function') window.renderCompliance();
 };
 
 window.switchAnalysisTab = function(tabId) {
@@ -31,6 +35,7 @@ window.switchAnalysisTab = function(tabId) {
     if (tabId === 'analysis-tab-ipspace') window.renderIpSpaceUtilization();
     if (tabId === 'analysis-tab-reliability') window.renderReliabilityHeatmap();
     if (tabId === 'analysis-tab-diagnostics') window.renderDiagnostics();
+    if (tabId === 'analysis-tab-compliance' && typeof window.renderCompliance === 'function') window.renderCompliance();
 };
 
 // A finding in the device drawer links back to the rule that fired it. Best-effort by design: the

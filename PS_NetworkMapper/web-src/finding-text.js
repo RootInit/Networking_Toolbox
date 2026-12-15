@@ -388,6 +388,40 @@
         },
     };
 
+    // ---- Compliance (rules.js COMPLIANCE_RULES) --------------------------------------------------
+
+    function modelWords(e) { return e.model ? ' (' + e.model + ')' : ''; }
+    SUMMARY['firmware-below-minimum'] = function (f, e, n) {
+        if (!e.version || !e.minimum) return null;
+        return n(f.deviceIp) + modelWords(e) + ' runs Junos ' + e.version + ', below the minimum ' + e.minimum
+            + ' set for ' + (e.targetPattern || 'this model') + (e.target ? '; the target is ' + e.target : '') + '.';
+    };
+    SUMMARY['firmware-not-target'] = function (f, e, n) {
+        if (!e.version || !e.target) return null;
+        var status = String(e.status || '');
+        var how = /^newer/i.test(status) ? 'newer than' : /train/i.test(status) ? 'on a different release train from' : 'older than';
+        return n(f.deviceIp) + modelWords(e) + ' runs Junos ' + e.version + ', ' + how + ' the target ' + e.target
+            + ' set for ' + (e.targetPattern || 'this model') + '.';
+    };
+    SUMMARY['vc-mixed-firmware'] = function (f, e, n) {
+        var versions = list(e.versions);
+        if (versions.length < 2) return null;
+        return n(f.deviceIp) + ' is a virtual chassis whose members run different Junos versions: ' + joinWords(versions) + '.';
+    };
+    // One per baseline check, from compliance.js's list (the same list rules.js generates its rules from).
+    (function () {
+        var C = (typeof module !== 'undefined' && module.exports) ? require('./compliance.js')
+            : (typeof window !== 'undefined' ? window.Compliance : null);
+        if (!C) return;
+        C.CHECKS.forEach(function (check) {
+            SUMMARY['baseline-' + check.id] = function (f, e, n) {
+                if (!e.problem) return null;
+                var t = /^[A-Z][a-z]/.test(check.title) ? check.title.charAt(0).toLowerCase() + check.title.slice(1) : check.title;
+                return n(f.deviceIp) + ' ' + e.problem + ' (config baseline: ' + t + ').';
+            };
+        });
+    })();
+
     function supplicantNames(supplicants, state) {
         var rows = list(supplicants).filter(function (s) { return lowerWord(s.State) === state; });
         if (!rows.length) rows = list(supplicants);
@@ -455,6 +489,10 @@
         BpduError: 'BPDU error', LoopDetectPduError: 'Loop-detect error', MacRewriteError: 'MAC-rewrite error',
         EthernetSwitchingError: 'Ethernet-switching error', InterfaceFlags: 'Interface flags', ActiveAlarms: 'Active alarms',
         Duplex: 'Duplex', NegotiationStatus: 'Autonegotiation status', duplex: 'Duplex',
+        // Compliance.
+        model: 'Model', version: 'Junos version', target: 'Target version', targetPattern: 'Target applies to',
+        minimum: 'Minimum version', status: 'Firmware status', versions: 'Versions found', check: 'Baseline check',
+        problem: 'Problem', found: 'Configuration lines found', expected: 'Expected', note: 'Note',
     };
     var BASIS_WORDS = {
         increased: 'rising since the previous scan', unchanged: 'no change since the previous scan',
@@ -535,6 +573,7 @@
         State: '802.1X state', AuthenticatedVlan: 'authenticated VLAN', Link: 'link state', MacAddress: 'MAC addresses',
         VlanName: 'VLAN names', LocalAddress: 'interface addresses', IP: 'client addresses', Tagged: 'VLAN tagging',
         ManagementIP: 'neighbour management address',
+        Configuration: 'configuration', JunosVersion: 'Junos version',
     };
 
     function fieldWord(path) {
@@ -563,6 +602,12 @@
         }
         if (/^Neighbors\[\]\.OrgInfo\[(.+?)\]/.test(bare)) {
             return 'The neighbour did not advertise its ' + /^Neighbors\[\]\.OrgInfo\[(.+?)[\]\s]/.exec(bare + ' ')[1].replace(/ Configuration\/Status$/, '') + ' details over LLDP.';
+        }
+        if (bare === 'Device.Configuration.Unreadable') {
+            return 'The setting this check reads is redacted in the captured configuration, so it could not be compared.';
+        }
+        if (/^Device\.StackMembers\[\]\.JunosVersion$/.test(bare)) {
+            return 'The virtual-chassis members\' own Junos versions were not captured (the scan records one version per switch).';
         }
         if (/:condition$/.test(bare)) return 'A value the check needs was not a readable number.';
         if (/^Device\./.test(bare)) return 'The switch did not report its ' + fieldWord(bare) + where + '.';
