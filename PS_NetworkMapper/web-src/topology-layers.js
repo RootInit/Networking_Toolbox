@@ -30,7 +30,6 @@
         { id: 'link.degraded',  section: 'links', label: 'LAG degraded' },
         { id: 'link.down',      section: 'links', label: 'Down / error-disabled' },
 
-        { id: 'ov.labels', section: 'overlays', label: 'Device labels' },
         { id: 'ov.ports',  section: 'overlays', label: 'Port labels at link ends' },
         { id: 'ov.badges', section: 'overlays', label: 'LAG member badges' },
         { id: 'ov.width',  section: 'overlays', label: 'Width by speed' },
@@ -45,11 +44,18 @@
         { id: 'link.blocked',  section: 'links',   label: 'STP blocking' },
         { id: 'link.degraded', section: 'links',   label: 'LAG degraded' },
         { id: 'link.down',     section: 'links',   label: 'Down / error-disabled' },
-        { id: 'map.labels',    section: 'display', label: 'Rack labels' },
+        { id: 'map.badges',    section: 'display', label: 'LAG member badges' },
+        { id: 'map.health',    section: 'display', label: 'Health stripe and dot' },
+        { id: 'map.focus',     section: 'display', label: 'Dim non-neighbours on hover' },
         { id: 'map.unplaced',  section: 'display', label: 'Unplaced-devices panel' },
     ];
     // Not a checkbox: auto (by zoom, the default) | full | compact.
     var RACK_DETAIL_VALUES = ['auto', 'full', 'compact'];
+    // "Device labels", on both panels, not a checkbox either: auto (label-declutter.js decides, the
+    // default) | all (every label, overlaps and all) | off.
+    var LABEL_MODE_VALUES = ['auto', 'all', 'off'];
+    // The checkbox each panel used to store the labels under, read once to migrate it.
+    var LEGACY_LABEL_LAYER = { diagram: 'ov.labels', map: 'map.labels' };
 
     var PROBLEM_LINK_KINDS = ['down', 'blocked', 'degraded'];
     var PROBLEM_HEALTH = ['health.warn', 'health.partial', 'health.error', 'health.failed'];
@@ -218,9 +224,9 @@
     var DIAGRAM_KEY = 'psnm.layers.diagram.v1';
     var MAP_KEY = 'psnm.layers.map.v1';
 
-    // { layers: {id: bool}, open: bool|null (null = not chosen yet), rackDetail? }.
+    // { layers: {id: bool}, open: bool|null (null = not chosen yet), labelMode, rackDetail? }.
     function defaultState(spec) {
-        var s = { layers: allOn(spec), open: null };
+        var s = { layers: allOn(spec), open: null, labelMode: 'auto' };
         if (spec === MAP_LAYERS) s.rackDetail = 'auto';
         return s;
     }
@@ -241,8 +247,20 @@
             });
         }
         if (typeof parsed.open === 'boolean') state.open = parsed.open;
+        // labelMode, or a state saved while labels were a checkbox: on -> auto, off -> off.
+        if (LABEL_MODE_VALUES.indexOf(parsed.labelMode) !== -1) state.labelMode = parsed.labelMode;
+        else {
+            var legacy = parsed.layers && typeof parsed.layers === 'object'
+                ? parsed.layers[spec === MAP_LAYERS ? LEGACY_LABEL_LAYER.map : LEGACY_LABEL_LAYER.diagram] : undefined;
+            state.labelMode = migrateLabelMode(legacy);
+        }
         if (spec === MAP_LAYERS && RACK_DETAIL_VALUES.indexOf(parsed.rackDetail) !== -1) state.rackDetail = parsed.rackDetail;
         return state;
+    }
+
+    function migrateLabelMode(value) {
+        if (LABEL_MODE_VALUES.indexOf(value) !== -1) return value;
+        return value === false ? 'off' : 'auto';
     }
 
     function writeState(storage, key, state) {
@@ -261,6 +279,7 @@
 
     var TopologyLayers = {
         DIAGRAM_LAYERS: DIAGRAM_LAYERS, MAP_LAYERS: MAP_LAYERS, RACK_DETAIL_VALUES: RACK_DETAIL_VALUES,
+        LABEL_MODE_VALUES: LABEL_MODE_VALUES, migrateLabelMode: migrateLabelMode,
         PRESETS: PRESETS, PROBLEM_LINK_KINDS: PROBLEM_LINK_KINDS, DIAGRAM_KEY: DIAGRAM_KEY, MAP_KEY: MAP_KEY,
         matchingPreset: matchingPreset, healthLayer: healthLayer, nodeLayers: nodeLayers, edgeLayer: edgeLayer,
         isProblemLink: isProblemLink, computeVisibility: computeVisibility, countLayers: countLayers,

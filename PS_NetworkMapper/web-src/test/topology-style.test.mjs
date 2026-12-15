@@ -22,7 +22,7 @@ test('shortLabel drops the domain suffix and keeps the full name out of the card
   assert.equal(shortLabel('fe80::1', 'x'), 'fe80::1');
   const long = shortLabel('a-really-long-hostname-for-a-closet-switch', 'x');
   assert.equal(long.length, 22);
-  assert.ok(long.endsWith('…'));
+  assert.equal(long, 'a-really-long-h…switch', 'cut in the middle, keeping the end that numbers the unit');
 });
 
 test('node metadata carries what the card and its tooltip show', () => {
@@ -259,24 +259,48 @@ function stubCtx() {
   return { ctx, calls };
 }
 
-test('a selected card is ringed in the selection green; an unselected one is not', () => {
-  const visual = { kind: 'stack', name: 'sw1', sub: '10.0.0.1', count: 3, health: 'ok', errorCount: 0 };
-  const sel = stubCtx();
-  TS.drawNodeCard(sel.ctx, 0, 0, Object.assign({}, visual), { selected: true, scale: 1 });
-  assert.ok(sel.calls.some(c => c.fn === 'stroke' && c.strokeStyle === TS.COLORS.selected));
-  const plain = stubCtx();
-  TS.drawNodeCard(plain.ctx, 0, 0, Object.assign({}, visual), { selected: false, scale: 1 });
-  assert.ok(!plain.calls.some(c => c.fn === 'stroke' && c.strokeStyle === TS.COLORS.selected));
-  assert.ok(plain.calls.some(c => c.fn === 'fillText' && c.args[0] === 'sw1'), 'the short name is drawn');
+const DM = require('../device-marker.js');
+const vcMarker = () => {
+  const model = DM.markerModel([DM.deviceEntry({ ip: '10.0.0.1', meta: { scanned: true, isStack: true, hostname: 'sw1' },
+    device: { StackMembers: [{ FPC: '0', Role: 'Master' }, { FPC: '1', Role: 'Backup' }, { FPC: '2', Role: 'Linecard' }] } })]);
+  return { model, lay: DM.layout(model) };
+};
+
+test('a selected marker is ringed in the selection green; an unselected one is not', () => {
+  const { model, lay } = vcMarker();
+  for (const scale of [1, 0.05]) {
+    const sc = DM.markerScale('diagram', scale);
+    const sel = stubCtx();
+    DM.drawMarker(sel.ctx, 0, 0, model, lay, { k: sc.k, lod: sc.lod, scale, selected: true });
+    assert.ok(sel.calls.some(c => /stroke/.test(c.fn) && c.strokeStyle === TS.COLORS.selected), `ring at ${scale}`);
+    const plain = stubCtx();
+    DM.drawMarker(plain.ctx, 0, 0, model, lay, { k: sc.k, lod: sc.lod, scale, selected: false });
+    assert.ok(!plain.calls.some(c => /stroke/.test(c.fn) && c.strokeStyle === TS.COLORS.selected));
+  }
+  // A Set selects by IP, as a shared map rack does.
+  const set = stubCtx();
+  DM.drawMarker(set.ctx, 0, 0, model, lay, { k: 1, lod: 'full', scale: 1, selected: new Set(['10.0.0.1']) });
+  assert.ok(set.calls.some(c => c.fn === 'stroke' && c.strokeStyle === TS.COLORS.selected));
+  assert.equal(TS.COLORS.selected, DM.COLORS.selected);
 });
 
-test('far zoom drops the text; the card keeps its dimensions at every zoom', () => {
-  const visual = { kind: 'switch', name: 'sw1', sub: '10.0.0.1', health: 'warn' };
+test('close zoom draws member numbers and M/B tags; far zoom is a text-free block; the size follows the scale', () => {
+  const { model, lay } = vcMarker();
+  const near = stubCtx();
+  const nsc = DM.markerScale('diagram', 1);
+  assert.equal(nsc.lod, 'full');
+  DM.drawMarker(near.ctx, 0, 0, model, lay, { k: nsc.k, lod: nsc.lod, scale: 1 });
+  const texts = near.calls.filter(c => c.fn === 'fillText').map(c => c.args[0]);
+  for (const t of ['0', '1', '2', 'M', 'B']) assert.ok(texts.includes(t), `draws ${t}`);
   const far = stubCtx();
-  const size = TS.drawNodeCard(far.ctx, 0, 0, visual, { scale: 0.05 });
+  const fsc = DM.markerScale('diagram', 0.05);
+  assert.equal(fsc.lod, 'block');
+  const size = DM.drawMarker(far.ctx, 0, 0, model, lay, { k: fsc.k, lod: fsc.lod, scale: 0.05 });
   assert.ok(!far.calls.some(c => c.fn === 'fillText'));
-  assert.deepEqual(size, TS.cardSize(null, visual));
-  assert.ok(size.width >= 118 && size.width <= 210 && size.height === 38);
+  // The returned size is in world units: k screen px per layout px, divided by the zoom.
+  const box = DM.iconBox(lay, fsc);
+  assert.ok(Math.abs(size.width - box.w / 0.05) < 1e-6 && Math.abs(size.height - box.h / 0.05) < 1e-6);
+  assert.ok(box.w >= 18, 'the far block is never smaller than 18 px across');
 });
 
 // ---- legend: every colour the diagram draws has an entry ----

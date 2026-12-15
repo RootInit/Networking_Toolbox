@@ -120,14 +120,25 @@ window.refreshDiagnosticMarks = function() {
     nodesDataset.update(updates);
     // A device's status may have changed, and with it which status layer it is in.
     window.applyDiagramLayers();
+    // The Map draws the same health marks.
+    if (typeof window.refreshMapMarkers === 'function') window.refreshMapMarkers();
     return diagnosticErrorIps.size;
 };
 
-// ---- Card rendering, edge encodings and neighbourhood focus (styles live in topology-style.js) ----
+// ---- Markers, labels, edge encodings and neighbourhood focus ----
+// The marker is device-marker.js's (the Map draws the same one), its label is placed by
+// label-declutter.js, and every link is styled by topology-style.js linkStyle (the Map's too).
 
-// id -> { kind, name, sub, count, health, errorCount }: what deviceCtxRenderer paints for a node.
+// id -> a DeviceMarker entry plus its { model, layout, variants }: what deviceCtxRenderer paints.
 // Kept outside the DataSet so dimming and focus are a repaint, not a dataset rewrite.
 var nodeVisuals = new Map();
+// The snapshot's devices by IP, for the member units a marker draws.
+var graphDeviceByIp = new Map();
+// IP -> how many links it has: one input to which labels win when space is short.
+var nodeDegree = new Map();
+var maxNodeDegree = 1;
+// The marker's screen scale and level of detail at the current zoom (DeviceMarker.markerScale).
+var markerSc = { k: 1, lod: 'full' };
 // Sorted-IP-pair -> TopologyStyle.computeLinkDetails entry. Rebuilt with the graph and after a rescan.
 var linkDetails = new Map();
 // edge id -> { from, to, info, base: edgeStyle(), secondary }
@@ -141,14 +152,12 @@ var focusNodes = null;                // null = nothing focused; else the Set of
 var focusEdges = null;
 var focusSingle = null;               // the one focused device, for its port labels
 var currentScale = 1;
-// Edges are drawn in world units, so a far overview would thin them to nothing; widened per zoom band.
-var edgeWidthBoost = 1;
-function widthBoostFor(scale) { return scale < 0.1 ? 3.2 : scale < 0.2 ? 2 : scale < 0.35 ? 1.35 : 1; }
+// Edges are drawn in world units, so their screen widths are re-derived as the zoom changes - in
+// steps of ~15%, so a continuous zoom restyles the edges a handful of times rather than every frame.
+var edgeScaleStep = 1;
+function edgeScaleStepFor(scale) { return Math.pow(1.15, Math.round(Math.log(Math.max(scale, 1e-4)) / Math.log(1.15))); }
 var FOCUS_DIM = 0.24;
 var VLAN_DIM = 0.3;
-var EDGE_DIM_OPACITY = 0.12;
-// Links to unscanned neighbours are long secondary spokes across the canvas; they recede further.
-var UNSCANNED_EDGE_OPACITY = 0.42;
 
 // ---- Layers: topology-layers.js decides what a layer state hides; layers-panel.js owns the checkboxes ----
 // Hiding is a `hidden` flag on the DataSet rows, never a re-layout, so every position stays put.
@@ -281,6 +290,7 @@ window.applyDiagramLayers = function (opts) {
     if (styleChanged) restyleEdges();
     if (!nodeUpdates.length && !edgeUpdates.length && network && opts) network.redraw();
     layerNote();
+    labelState.dirty = true;
     lastLayerApplyMs = ((typeof performance !== 'undefined') ? performance.now() : Date.now()) - t0;
     return lastLayerApplyMs;
 };
@@ -294,20 +304,23 @@ function tooltipElement(html) {
     return el;
 }
 
-function deviceVisual(meta, ip) {
-    var TS = window.TopologyStyle;
-    var kind = TS.nodeKind(meta);
+// A marker entry with its model, layout and label variants, computed once per visual.
+function markerVisual(entry) {
+    var DM = window.DeviceMarker;
+    var model = DM.markerModel([entry]);
+    return Object.assign({}, entry, { model: model, layout: DM.layout(model), variants: DM.labelVariants(model) });
+}
+
+// What a device's findings say, in the shape DeviceMarker.deviceEntry and the tooltip read.
+function deviceDiag(ip) {
     var errors = diagnosticErrorIps.get(String(ip)) || [];
     var warnings = (diagnosticErrorIps.warningCounts && diagnosticErrorIps.warningCounts.get(String(ip))) || 0;
-    var diag = { errors: errors, warnings: warnings };
-    var health = TS.healthLevel(meta, diag);
-    var sub = String(ip);
-    if (kind === 'other' || (kind === 'unscanned' && meta && meta.description)) {
-        var vendor = TS.vendorOf(meta.description);
-        if (vendor) sub = vendor + ' · ' + ip;
-    }
-    return { kind: kind, name: meta ? meta.label : String(ip), sub: sub, count: meta ? meta.memberCount : 1,
-        health: health, errorCount: errors.length, diag: diag };
+    return { errors: errors, warnings: warnings };
+}
+window.deviceDiag = deviceDiag;
+
+function deviceVisual(meta, ip) {
+    return markerVisual(window.DeviceMarker.deviceEntry({ ip: ip, meta: meta, device: graphDeviceByIp.get(String(ip)), diag: deviceDiag(ip) }));
 }
 
 // Turns a device row (already through applyDiagnosticMark) into a drawn card with a rich tooltip.
@@ -332,23 +345,24 @@ function nodeDimFactor(id) {
 
 function deviceCtxRenderer(args) {
     var id = String(args.id);
-    var visual = nodeVisuals.get(id) || { kind: 'unscanned', name: id, sub: '', health: 'unknown' };
-    var TS = window.TopologyStyle;
+    var visual = nodeVisuals.get(id);
+    if (!visual) { visual = markerVisual(window.DeviceMarker.deviceEntry({ ip: id, meta: null })); nodeVisuals.set(id, visual); }
+    var DM = window.DeviceMarker;
+    var sc = markerSc, scale = currentScale || 1;
+    var box = DM.iconBox(visual.layout, sc);
     return {
         drawNode: function () {
             var fade = layerFadeAlpha(id);
             if (fade <= 0.02) return;
             var alpha = (nodeDimFactor(id) || 1) * fade;
-            TS.drawNodeCard(args.ctx, args.x, args.y, visual, {
-                selected: args.state.selected, hover: args.state.hover || hoverNodeId === id,
-                dimmed: alpha < 1 ? alpha : 0, scale: currentScale,
-                labels: layerOn('ov.labels'), health: layerOn('ov.health'), revealed: layerRevealed.has(id),
+            DM.drawMarker(args.ctx, args.x, args.y, visual.model, visual.layout, {
+                k: sc.k, lod: sc.lod, scale: scale, alpha: alpha,
+                selected: !!args.state.selected, hover: !!args.state.hover || hoverNodeId === id,
+                health: layerOn('ov.health'), revealed: layerRevealed.has(id),
             });
         },
-        nodeDimensions: (function () {
-            var size = TS.cardSize(args.ctx, visual), k = TS.midZoomInflation ? TS.midZoomInflation(currentScale) : 1;
-            return k > 1 ? { width: size.width * k, height: size.height * k } : size;
-        })(),
+        // The icon only: the label is placed (and hit-tested) apart from it.
+        nodeDimensions: { width: box.w / scale, height: box.h / scale },
     };
 }
 
@@ -356,26 +370,19 @@ function edgeRowFor(id) {
     var e = edgeBase.get(id);
     if (!e) return null;
     var TS = window.TopologyStyle;
-    var base = e.base;
-    var color = base.color, width = base.width, opacity = e.secondary ? 0.8 : 1;
-    if (base.kind === 'unscanned') opacity = UNSCANNED_EDGE_OPACITY;
-    // "Thicker: faster / more members" off: one width for every link, access a touch thinner.
-    if (!layerOn('ov.width')) width = base.kind === 'access' || base.kind === 'unscanned' ? Math.min(width, 1.6) : 2;
-    var isPath = highlightedPathEdgeIds.indexOf(id) !== -1;
-    if (isPath) {
-        color = PATH_EDGE_COLOR; width = Math.max(base.width + 2, 4.5); opacity = 1;
-    } else if (vlanEdgeTrunks) {
-        if (vlanEdgeTrunks.get(id)) { color = TS.EDGE_COLORS.vlan; width = base.width + 1; opacity = 1; }
-        else opacity = 0.15;
-    }
-    if (focusEdges && layerOn('ov.focus')) {
-        if (focusEdges.has(id)) { opacity = 1; width = width + 0.8; }
-        else if (!isPath) opacity = Math.min(opacity, EDGE_DIM_OPACITY);
-    }
-    var labelColor = opacity < 0.5 ? 'rgba(159,176,198,0.15)' : '#9fb0c6';
+    // The one link style both views use; the edge's screen width follows the marker scale.
+    var st = TS.linkStyle(e.base, {
+        surface: 'diagram', scale: edgeScaleStep,
+        k: window.DeviceMarker.markerScale('diagram', edgeScaleStep).k,
+        widthBySpeed: layerOn('ov.width'),
+        path: highlightedPathEdgeIds.indexOf(id) !== -1,
+        vlan: vlanEdgeTrunks ? !!vlanEdgeTrunks.get(id) : null,
+        focus: (focusEdges && layerOn('ov.focus')) ? focusEdges.has(id) : null,
+    });
+    var labelColor = st.opacity < 0.5 ? 'rgba(159,176,198,0.15)' : '#9fb0c6';
     return {
-        id: id, width: width * edgeWidthBoost, dashes: base.dashes,
-        color: { color: color, highlight: color, hover: color, opacity: opacity },
+        id: id, width: st.width, dashes: st.dashes,
+        color: { color: st.color, highlight: st.color, hover: st.color, opacity: st.opacity },
         font: { color: labelColor },
     };
 }
@@ -386,7 +393,7 @@ function restyleEdges() {
     var updates = [];
     edgeBase.forEach(function (_, id) {
         var row = edgeRowFor(id);
-        var sig = row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color;
+        var sig = row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color + '|' + row.dashes;
         if (lastEdgeSig.get(id) === sig) return;
         lastEdgeSig.set(id, sig);
         updates.push(row);
@@ -406,7 +413,7 @@ function buildEdgeRow(id, from, to, secondary) {
     var base = TS.edgeStyle(info);
     edgeBase.set(id, { from: String(from), to: String(to), info: info, base: base, secondary: !!secondary });
     var row = edgeRowFor(id);
-    lastEdgeSig.set(id, row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color);
+    lastEdgeSig.set(id, row.color.color + '|' + row.color.opacity + '|' + row.width + '|' + row.font.color + '|' + row.dashes);
     row.from = from; row.to = to;
     row.label = layerOn('ov.badges') ? (TS.edgeBadge(info) || undefined) : undefined;
     row.title = tooltipElement(TS.edgeTooltipHtml(info, nameOfIp));
@@ -438,12 +445,15 @@ function computeFocus() {
 var focusRestylePending = false;
 function onBeforeDrawing() {
     currentScale = network.getScale();
-    var boost = widthBoostFor(currentScale);
-    var bandChanged = boost !== edgeWidthBoost;
-    edgeWidthBoost = boost;
+    markerSc = window.DeviceMarker.markerScale('diagram', currentScale);
+    var step = edgeScaleStepFor(currentScale);
+    var bandChanged = step !== edgeScaleStep;
+    edgeScaleStep = step;
     // Selection also changes programmatically (search, the drawer, the path tool) without an event, so
     // it is read here; nodes repaint this frame, edges on the next.
-    if ((computeFocus() || bandChanged) && !focusRestylePending) {
+    var focusChanged = computeFocus();
+    if (focusChanged) labelState.dirty = true;
+    if ((focusChanged || bandChanged) && !focusRestylePending) {
         focusRestylePending = true;
         setTimeout(function () { focusRestylePending = false; restyleEdges(); }, 0);
     }
@@ -452,10 +462,91 @@ function onBeforeDrawing() {
         lastRevealKey = layerRevealIds().join(',');
         setTimeout(function () { window.applyDiagramLayers(); }, 0);
     }
+    // At most once per frame, and only when the view or what ranks the labels changed.
+    updateDiagramLabels();
 }
 
-// Port names at both ends of the focused device's links, only while it is focused and legible.
+// ---- device labels (label-declutter.js) ----
+// Re-placed whenever the view moves (every frame of a continuous zoom or pan, inside the frame's own
+// beforeDrawing, so never more than once a frame) or something that ranks them changes (hover,
+// selection, a layer, a path, diagnostics). The last result feeds the next as its hysteresis.
+var labelState = { key: '', dirty: true, placed: new Map(), stats: null, ms: 0, runs: 0 };
+var labelMeasureCtx = null;
+function labelMode() { return layersPanel && layersPanel.labelMode ? layersPanel.labelMode() : 'auto'; }
+function measureLabelText(text, font) {
+    if (!labelMeasureCtx) {
+        var c = typeof document !== 'undefined' && document.createElement ? document.createElement('canvas') : null;
+        labelMeasureCtx = c && c.getContext ? c.getContext('2d') : null;
+    }
+    if (!labelMeasureCtx) return String(text).length * 6.5;
+    labelMeasureCtx.font = font;
+    return labelMeasureCtx.measureText(text).width;
+}
+function updateDiagramLabels(force) {
+    if (!network || typeof network.canvasToDOM !== 'function') return;
+    var container = document.getElementById('mynetwork');
+    var W = container ? container.clientWidth : 0, H = container ? container.clientHeight : 0;
+    if (!W || !H) return;
+    var origin = network.canvasToDOM({ x: 0, y: 0 });
+    var s = currentScale;
+    var key = s.toFixed(6) + ',' + origin.x.toFixed(1) + ',' + origin.y.toFixed(1) + ',' + W + 'x' + H + ',' + labelMode();
+    if (!force && !labelState.dirty && key === labelState.key) return;
+    var t0 = performance.now();
+    labelState.key = key;
+    labelState.dirty = false;
+    var DM = window.DeviceMarker, LD = window.LabelDeclutter;
+    var selected = new Set();
+    try { network.getSelectedNodes().forEach(function (n) { selected.add(String(n)); }); } catch (err) { /* none */ }
+    var onPath = new Set(pathNodeIds.map(String));
+    var positions = network.getPositions();
+    var items = [];
+    nodeVisuals.forEach(function (v, id) {
+        if (layerHidden.nodes.has(id) || layerFadeAlpha(id) <= 0.02) return;
+        var p = positions[id];
+        if (!p) return;
+        var box = DM.iconBox(v.layout, markerSc);
+        var isSel = selected.has(id), isHover = hoverNodeId === id, isPath = onPath.has(id);
+        var meta = allNodeMeta.get(id);
+        items.push({
+            id: id, x: p.x * s + origin.x, y: p.y * s + origin.y, iw: box.w, ih: box.h,
+            variants: v.variants, name: v.name, force: isSel || isHover || isPath,
+            priority: LD.labelPriority({
+                selected: isSel, hovered: isHover, onPath: isPath,
+                health: layerOn('ov.health') ? v.health : 'ok',
+                role: meta && meta.scanned ? window.GraphLayout.roleRank(meta.hostname) : 3,
+                degree: nodeDegree.get(id) || 0, maxDegree: maxNodeDegree,
+                stack: v.kind === 'cluster' ? 0 : v.units.length,
+            }),
+        });
+    });
+    // Nothing is labelled under the floating navigation ring or the open Layers panel.
+    var obstacles = LD.overlayRects(container, [document.getElementById('diagram-nav'),
+        document.querySelector('#layers-diagram.open .layers-body'), document.querySelector('#layers-diagram:not(.open) .layers-pill')]);
+    var res = LD.declutter(items, { measure: measureLabelText, width: W, height: H, mode: labelMode(), prev: labelState.placed, obstacles: obstacles });
+    labelState.placed = res.placed;
+    labelState.stats = res.stats;
+    labelState.ms = performance.now() - t0;
+    labelState.runs++;
+}
+
+function drawDiagramLabels(ctx) {
+    if (!labelState.placed.size) return;
+    var LD = window.LabelDeclutter;
+    var ids = Array.from(labelState.placed.keys());
+    var pos = network.getPositions(ids);
+    ids.forEach(function (id) {
+        var p = pos[id];
+        if (!p || layerHidden.nodes.has(id)) return;
+        var alpha = (nodeDimFactor(id) || 1) * layerFadeAlpha(id);
+        if (alpha <= 0.02) return;
+        LD.drawLabel(ctx, p.x, p.y, labelState.placed.get(id), currentScale, alpha);
+    });
+}
+
+// Device labels, then the port names at both ends of the focused device's links (only while it is
+// focused and legible).
 function onAfterDrawing(ctx) {
+    drawDiagramLabels(ctx);
     if (!focusSingle || currentScale < 0.45 || !focusEdges || !focusEdges.size || !layerOn('ov.ports')) return;
     var TS = window.TopologyStyle;
     var ids = [];
@@ -475,10 +566,18 @@ function onAfterDrawing(ctx) {
         return true;
     };
     var pos = network.getPositions(Array.from(nodeIds));
-    // The cards themselves are obstacles too: a pill must never cover a device's name.
-    nodeIds.forEach(function (n) {
+    // The markers and their labels are obstacles too: a pill must never cover a device's name.
+    var iconWorld = function (n) {
         var v = nodeVisuals.get(n);
-        if (pos[n]) placed.push({ x: pos[n].x, y: pos[n].y, w: v && v._w ? v._w : 120, h: 38 });
+        var b = v ? window.DeviceMarker.iconBox(v.layout, markerSc) : { w: 60, h: 20 };
+        return { w: b.w / currentScale, h: b.h / currentScale };
+    };
+    nodeIds.forEach(function (n) {
+        if (!pos[n]) return;
+        var b = iconWorld(n);
+        placed.push({ x: pos[n].x, y: pos[n].y, w: b.w, h: b.h });
+        var l = labelState.placed.get(n);
+        if (l) placed.push({ x: pos[n].x + (l.x + l.w / 2) / currentScale, y: pos[n].y + (l.y + l.h / 2) / currentScale, w: l.w / currentScale, h: l.h / currentScale });
     });
     ctx.save();
     ctx.font = '600 10px "Segoe UI", Tahoma, Arial, sans-serif';
@@ -504,8 +603,8 @@ function onAfterDrawing(ctx) {
             var ports = pair[0] === e.info.a ? e.info.aPorts : e.info.bPorts;
             var text = TS.portSummary(ports);
             if (!text) return;
-            var v = nodeVisuals.get(pair[0]);
-            var hw = (v && v._w ? v._w : 120) / 2, hh = 19;
+            var ib = iconWorld(pair[0]);
+            var hw = ib.w / 2, hh = ib.h / 2;
             var dx = q.x - p.x, dy = q.y - p.y, len = Math.sqrt(dx * dx + dy * dy) || 1;
             var ux = dx / len, uy = dy / len;
             var exit = Math.min(Math.abs(ux) > 1e-6 ? hw / Math.abs(ux) : 1e9, Math.abs(uy) > 1e-6 ? hh / Math.abs(uy) : 1e9);
@@ -562,6 +661,10 @@ window.__debug = {
     get layerHidden() { return layerHidden; },
     get layerRevealed() { return layerRevealed; },
     get lastLayerApplyMs() { return lastLayerApplyMs; },
+    get labelState() { return labelState; },
+    get markerScale() { return markerSc; },
+    get vlanDimmedNodes() { return vlanDimmedNodes; },
+    updateLabels: function () { updateDiagramLabels(true); return labelState; },
 };
 
 // A failed vis.js load surfaces here rather than as a cryptic ReferenceError at first use.
@@ -626,6 +729,13 @@ window.buildSwitchMap = async function() {
     renderGeneration++;
     allNodeMeta.clear();
     allEdges = window.TopologyGraph.computeNeighborEdges(globalTopologyData);
+    graphDeviceByIp = new Map(globalTopologyData.filter(function (d) { return d && d.DeviceIP; }).map(function (d) { return [String(d.DeviceIP), d]; }));
+    nodeDegree = new Map();
+    allEdges.forEach(function (e) {
+        nodeDegree.set(String(e.from), (nodeDegree.get(String(e.from)) || 0) + 1);
+        nodeDegree.set(String(e.to), (nodeDegree.get(String(e.to)) || 0) + 1);
+    });
+    maxNodeDegree = Math.max.apply(null, [1].concat(Array.from(nodeDegree.values())));
 
     // Copied in place rather than reassigned: other code holds a reference to this same Map.
     window.TopologyGraph.buildSwitchMapNodeMeta(globalTopologyData).forEach(function (meta, ip) {
@@ -670,13 +780,15 @@ window.buildSwitchMap = async function() {
     });
     network.on('beforeDrawing', onBeforeDrawing);
     network.on('afterDrawing', onAfterDrawing);
-    network.on('hoverNode', function (params) { hoverNodeId = String(params.node); network.redraw(); });
-    network.on('blurNode', function () { hoverNodeId = null; network.redraw(); });
+    network.on('hoverNode', function (params) { hoverNodeId = String(params.node); labelState.dirty = true; network.redraw(); });
+    network.on('blurNode', function () { hoverNodeId = null; labelState.dirty = true; network.redraw(); });
+    // A dragged node moves without the view moving.
+    network.on('dragging', function (params) { if (params.nodes && params.nodes.length) labelState.dirty = true; });
     // vis sends no blurNode when the pointer leaves the canvas straight off a node.
     if (!container.dataset.hoverLeave) {
         container.dataset.hoverLeave = '1';
         container.addEventListener('mouseleave', function () {
-            if (hoverNodeId !== null && network) { hoverNodeId = null; network.redraw(); }
+            if (hoverNodeId !== null && network) { hoverNodeId = null; labelState.dirty = true; network.redraw(); }
         });
     }
     fitOnNextRender = true;
@@ -758,7 +870,7 @@ async function doRenderVisibleGraph() {
                 })));
             } else {
                 var cluster = visible.clusters.get(id);
-                nodeVisuals.set(id, { kind: 'cluster', name: '+' + cluster.memberIds.length + ' devices', sub: 'Click to expand', health: 'unknown' });
+                nodeVisuals.set(id, markerVisual(window.DeviceMarker.clusterEntry(id, cluster.memberIds.length)));
                 nodeRows.push({
                     id: id, label: `+${cluster.memberIds.length} devices`, shape: 'custom', ctxRenderer: deviceCtxRenderer, isCluster: true,
                     // Drawn amber by the card renderer; selected, it keeps its amber with the selection ring.
@@ -796,6 +908,7 @@ async function doRenderVisibleGraph() {
         applyLayerFlags(nodeRows, edgeRows);
         nodesDataset.add(nodeRows);
         edgesDataset.add(edgeRows);
+        labelState.dirty = true;
 
         if (fitOnNextRender) {
             fitOnNextRender = false;
@@ -879,6 +992,7 @@ window.refreshNodeVisual = function(ip) {
     if (!device) return;
 
     var switchIp = String(device.DeviceIP);
+    graphDeviceByIp.set(switchIp, device);
     // The same construction buildSwitchMap uses, from this device alone - always scanned:true, so a
     // rescan also promotes a gray unscanned placeholder.
     var meta = window.TopologyGraph.buildSwitchMapNodeMeta([device]).get(switchIp);
@@ -929,6 +1043,7 @@ function edgePairKey(from, to) {
 }
 
 window.clearPathHighlight = function() {
+    if (typeof window.clearMapPath === 'function') window.clearMapPath();
     if (!highlightedPathEdgeIds.length && !pathNodeIds.length) return;
     highlightedPathEdgeIds = [];
     pathNodeIds = [];
@@ -939,6 +1054,8 @@ window.clearPathHighlight = function() {
 
 window.highlightPathOnDiagram = function(deviceIps) {
     window.clearPathHighlight();
+    // The Map draws the same path (its links cyan, its devices ringed).
+    if (typeof window.highlightPathOnMap === 'function' && deviceIps && deviceIps.length >= 2) window.highlightPathOnMap(deviceIps);
     if (!edgesDataset || !nodesDataset || !deviceIps || deviceIps.length < 2) return 0;
     var wanted = new Set();
     for (var i = 1; i < deviceIps.length; i++) wanted.add(edgePairKey(String(deviceIps[i - 1]), String(deviceIps[i])));
@@ -994,7 +1111,7 @@ function fitDiagram(animation) {
     Object.keys(positions).forEach(function (id) {
         if (layerHidden.nodes.has(String(id))) return;
         var p = positions[id], v = nodeVisuals.get(String(id));
-        var hw = (v && v._w ? v._w : 130) / 2;
+        var hw = (v && v.layout ? v.layout.w : 130) / 2 + 20;
         minX = Math.min(minX, p.x - hw); maxX = Math.max(maxX, p.x + hw);
         // The name hangs under the card at middle zoom.
         minY = Math.min(minY, p.y - 26); maxY = Math.max(maxY, p.y + 64);

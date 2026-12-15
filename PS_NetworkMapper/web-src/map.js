@@ -64,6 +64,7 @@ window.switchCenterView = function(view) {
     } else {
         // Markers that appeared while hidden deferred their fit; retry now the size is right.
         maybeFitBoundsToMarkers();
+        scheduleMapLabels();
     }
 };
 
@@ -71,7 +72,11 @@ window.initMapView = async function() {
     // preferCanvas: the edge polylines go to one <canvas> rather than hundreds of SVG paths. The racks
     // stay DOM markers: measured smooth with a 350-device campus, so there is no WebGL layer.
     leafletMap = L.map('mapview', { zoomControl: true, preferCanvas: true }).setView([0, 0], 2);
-    leafletMap.on('zoomend', applyLabelVisibility);
+    // The marker scale follows the zoom; the labels are re-placed after any move and, throttled to one
+    // pass a frame, while a zoom is in progress.
+    leafletMap.on('zoomend', function () { applyMarkerScale(); restyleMapEdges(); scheduleMapLabels(); });
+    leafletMap.on('zoom', scheduleMapLabels);
+    leafletMap.on('moveend resize', scheduleMapLabels);
     // Keyless standard OSM tiles; no {r} retina placeholder, since OSM doesn't serve @2x.
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         // OSM has no tiles past z19, so Leaflet upscales rather than 404ing - closets need the room.
@@ -237,16 +242,28 @@ window.updateMapSelection = function(ip) {
     if (next === selectedMapIp) return;
     var previous = selectedMapIp;
     selectedMapIp = next;
+    repaintRacksOf([previous, next]);
+    // The selection leads the label ranking and the hover-or-selection focus.
+    applyMapFocus();
+    scheduleMapLabels();
+};
+
+// Rebuilds the icons of the racks holding these IPs, once each, and lifts the selected one.
+function repaintRacksOf(ips) {
     var repainted = new Set();
-    [previous, next].forEach(function (target) {
+    ips.forEach(function (target) {
         if (!target) return;
-        var marker = mapMarkersByIp.get(target);
+        var marker = mapMarkersByIp.get(String(target));
         if (!marker || !marker._rackState || repainted.has(marker)) return;
         repainted.add(marker);
         marker.setIcon(rackIcon(marker._rackState));
         marker.setZIndexOffset(rackHoldsSelection(marker._rackState) ? SELECTED_RACK_Z : 0);
+        // A new icon element has an empty label and no focus class until the next passes fill them.
+        marker._labelSig = null;
+        mapFocusKey = '?';
     });
-};
+    return repainted.size;
+}
 
 window.showMapStatus = function(message) {
     var el = document.getElementById('mapStatusNote');
@@ -254,87 +271,249 @@ window.showMapStatus = function(message) {
     el.style.display = message ? 'block' : 'none';
 };
 
-var MARKER_COLORS = {
-    scannedStack: { background: '#D2E5FF', border: '#2B7CE9' },
-    scanned: { background: '#97C2FC', border: '#2B7CE9' },
-    unscanned: { background: '#E8E8E8', border: '#B0B0B0' },
-    // Matches applyVlanFilter's non-matching node color, for parity with the diagram.
-    vlanDimmed: { background: '#f2f2f2', border: '#e6e6e6' },
-    selected: { background: '#4CAF50', border: '#2E7D32' },
-};
-
 // Tracked here, not read from currentSelectedNodeData, so a pre-Map-view selection still paints.
 var selectedMapIp = null;
-
-// Selection outranks every other state, VLAN dimming included. The rack's per-device LED colour.
-function colorsForClassification(meta, dimmedByVlan, selected) {
-    var m = meta || {};
-    return selected ? MARKER_COLORS.selected
-        : !m.scanned ? MARKER_COLORS.unscanned
-        : dimmedByVlan ? MARKER_COLORS.vlanDimmed
-        : (m.isStack ? MARKER_COLORS.scannedStack : MARKER_COLORS.scanned);
-}
+// A traced path's devices (diagnostics.js through graph.js highlightPathOnDiagram): ringed like the
+// selection, their links drawn in the path colour - as the Diagram draws them.
+var mapPathIps = [];
 
 // Lifted above its neighbours so the selected device's units are never hidden under another rack.
 var SELECTED_RACK_Z = 1000;
 
 function rackHoldsSelection(state) {
-    return state.rack.devices.some(function (d) { return d.ip === selectedMapIp; });
+    return state.rack.devices.some(function (d) { return d.ip === selectedMapIp || mapPathIps.indexOf(d.ip) !== -1; });
 }
 
-// state: { rack (MapRacks.groupRacks), metaByIp, dimmedIps }. iconSize null leaves the size to CSS,
-// which shrinks the rack at far zoom; .map-rack centres itself on the point, so edges meet its middle.
-// The HTML escapes every device-supplied string (see map-racks.js): divIcon html is innerHTML.
+function mapSelectedIps() {
+    var s = new Set(mapPathIps);
+    if (selectedMapIp) s.add(selectedMapIp);
+    return s;
+}
+
+// state: { rack (MapRacks.groupRacks), dimmedIps }. The marker is device-marker.js's - the one the
+// Diagram draws - and its label element is filled in by the label pass (applyMapLabels). iconSize
+// null: .dm centres itself on the point, so edges meet its middle. The HTML escapes every
+// device-supplied string (divIcon html is innerHTML).
 function rackIcon(state) {
     var html = window.MapRacks.rackHtml(state.rack, {
-        selectedIp: selectedMapIp,
-        isDimmed: function (ip) { return state.dimmedIps.has(ip); },
-        ledColor: function (ip) { return colorsForClassification(state.metaByIp.get(ip), state.dimmedIps.has(ip), ip === selectedMapIp).background; },
+        selectedIps: mapSelectedIps(),
+        dimmedIps: state.dimmedIps,
+        health: mapLayerOn('map.health'),
     });
-    return L.divIcon({ className: 'map-rack-icon', html: html, iconSize: null });
+    var allDim = state.rack.devices.length > 0 && state.rack.devices.every(function (d) { return state.dimmedIps.has(d.ip); });
+    return L.divIcon({ className: 'dm-icon', html: '<div class="dm-wrap">' + html + '<div class="dm-label' + (allDim ? ' vlan-dimmed' : '') + '" hidden></div></div>', iconSize: null });
 }
 
 // Two levels past OSM's last real tile - 4x the z19 separation between closets in one building.
 var MAX_MAP_ZOOM = 21;
+// Revealing a device zooms at least this far: the marker shows its full detail and its label.
+var REVEAL_MIN_ZOOM = 18;
 
-// Permanent tooltips bury a campus-sized fleet at the initial fit's zoom; below this they hide.
-var LABEL_MIN_ZOOM = 18;
-// Below this many placed devices nothing overlaps, so hiding names would only lose information.
-var LABEL_ALWAYS_BELOW = 20;
-
-// Below this a rack draws as a compact silhouette (no member numbers or role tags): at campus zoom
-// a full-size rack per closet would cover its neighbours.
-var RACK_DETAIL_MIN_ZOOM = 17;
-
-// One class, not per-label toggling: hundreds of labels can't be rebound during a pinch. The Layers
-// control can turn the labels off outright and pin the rack detail to full or compact.
-function applyLabelVisibility() {
+// ---- marker scale (DeviceMarker.markerScale) ----
+// One CSS variable and one class on the map container, not a per-marker restyle: hundreds of
+// markers cannot be rebound during a pinch. Auto scales with zoom; the Layers control can pin the
+// full detail or the compact form.
+var mapMarkerSc = { k: 1, lod: 'full' };
+function applyMarkerScale() {
     if (!leafletMap) return;
-    var hide = !mapLayerOn('map.labels') || (mapMarkersByIp.size >= LABEL_ALWAYS_BELOW && leafletMap.getZoom() < LABEL_MIN_ZOOM);
-    leafletMap.getContainer().classList.toggle('hide-marker-labels', hide);
     var detail = mapLayersPanel ? mapLayersPanel.state.rackDetail : 'auto';
-    var far = detail === 'compact' || (detail !== 'full' && leafletMap.getZoom() < RACK_DETAIL_MIN_ZOOM);
-    leafletMap.getContainer().classList.toggle('map-racks-far', far);
+    mapMarkerSc = window.DeviceMarker.markerScale('map', leafletMap.getZoom(), { detail: detail });
+    var el = leafletMap.getContainer();
+    var rule = window.DeviceMarker.scaleCss(mapMarkerSc.k);
+    var st = document.getElementById('dm-scale');
+    if (!st) { st = document.createElement('style'); st.id = 'dm-scale'; document.head.appendChild(st); }
+    if (st.textContent !== rule) st.textContent = rule;
+    var compact = mapMarkerSc.lod !== 'full';
+    if (el.classList.contains('dm-lod-compact') !== compact) el.classList.toggle('dm-lod-compact', compact);
 }
+
+// The generated marker and label stylesheet, once per page.
+function ensureMarkerStyles() {
+    if (typeof document === 'undefined' || document.getElementById('dm-styles')) return;
+    var st = document.createElement('style');
+    st.id = 'dm-styles';
+    st.textContent = window.DeviceMarker.css() + '\n' + window.LabelDeclutter.css()
+        + '\n.dm-label.vlan-dimmed{opacity:0.3}'
+        + '\n.map-focus .dm-icon:not(.dm-focus) .dm-wrap{opacity:' + MAP_FOCUS_DIM + '}'
+        + '\n.map-lag-badge{background:none;border:none}'
+        + '\n.map-lag-badge span{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;pointer-events:none;'
+        + 'font:700 10px \'Segoe UI\',Tahoma,Arial,sans-serif;color:#9fb0c6;text-shadow:0 0 2px #11151b,0 0 3px #11151b,0 0 4px #11151b}';
+    document.head.appendChild(st);
+}
+
+// ---- device labels (label-declutter.js, the same placer the Diagram uses) ----
+var mapLabelState = { placed: new Map(), stats: null, ms: 0, runs: 0, frame: null };
+var mapLabelMeasureCtx = null;
+function mapMeasureText(text, font) {
+    if (!mapLabelMeasureCtx) mapLabelMeasureCtx = document.createElement('canvas').getContext('2d');
+    mapLabelMeasureCtx.font = font;
+    return mapLabelMeasureCtx.measureText(text).width;
+}
+function mapLabelMode() { return mapLayersPanel && mapLayersPanel.labelMode ? mapLayersPanel.labelMode() : 'auto'; }
+// At most once per animation frame, however many events ask.
+function scheduleMapLabels() {
+    if (!leafletMap || mapLabelState.frame !== null) return;
+    mapLabelState.frame = requestAnimationFrame(function () { mapLabelState.frame = null; applyMapLabels(); });
+}
+var hoveredRackKey = null;
+var mapRoleCache = new Map();
+function applyMapLabels() {
+    if (!leafletMap) return null;
+    var t0 = performance.now();
+    var DM = window.DeviceMarker, LD = window.LabelDeclutter;
+    var size = leafletMap.getSize();
+    var markers = new Set(mapMarkersByIp.values());
+    var items = [], byKey = new Map();
+    var selected = mapSelectedIps();
+    markers.forEach(function (marker) {
+        var st = marker._rackState;
+        if (!st) return;
+        var rack = st.rack, m = window.MapRacks.rackModel(rack);
+        if (!rack._variants) rack._variants = DM.labelVariants(m.model);
+        var p = leafletMap.latLngToContainerPoint(marker.getLatLng());
+        var box = DM.iconBox(m.layout, mapMarkerSc);
+        var isSel = rack.devices.some(function (d) { return selected.has(d.ip); });
+        var isHover = hoveredRackKey === rack.key;
+        var role = 3, degree = 0;
+        rack.devices.forEach(function (d) {
+            if (!mapRoleCache.has(d.hostname)) mapRoleCache.set(d.hostname, window.GraphLayout.roleRank(d.hostname));
+            role = Math.min(role, mapRoleCache.get(d.hostname));
+            degree = Math.max(degree, mapDegree.get(d.ip) || 0);
+        });
+        byKey.set(rack.key, marker);
+        items.push({
+            id: rack.key, x: p.x, y: p.y, iw: box.w, ih: box.h, variants: rack._variants, name: rack.devices[0].name,
+            force: isSel || isHover,
+            priority: LD.labelPriority({ selected: isSel, hovered: isHover, health: mapLayerOn('map.health') ? m.model.health : 'ok',
+                role: role, degree: degree, maxDegree: mapMaxDegree, stack: m.model.units }),
+        });
+    });
+    // Nothing is labelled under the floating panels and controls, nor over a link's LAG badge.
+    var container = leafletMap.getContainer();
+    var panel = document.getElementById('mapUnplacedPanel');
+    var obstacles = LD.overlayRects(container, [
+        panel && panel.style.display !== 'none' ? panel : null,
+        document.querySelector('#layers-map.open .layers-body'), document.querySelector('#layers-map:not(.open) .layers-pill'),
+        document.getElementById('mapSaveConfigBtn'), container.querySelector('.leaflet-control-zoom'),
+        container.querySelector('.leaflet-control-attribution'),
+    ]);
+    if (mapBadgeLayer && mapLayerOn('map.badges')) {
+        mapBadgeLayer.eachLayer(function (b) {
+            var bp = leafletMap.latLngToContainerPoint(b.getLatLng());
+            obstacles.push({ x: bp.x - 12, y: bp.y - 7, w: 24, h: 14 });
+        });
+    }
+    var res = LD.declutter(items, { measure: mapMeasureText, width: size.x, height: size.y, mode: mapLabelMode(), prev: mapLabelState.placed, obstacles: obstacles });
+    byKey.forEach(function (marker, key) { paintMapLabel(marker, res.placed.get(key) || null); });
+    mapLabelState.placed = res.placed;
+    mapLabelState.stats = res.stats;
+    mapLabelState.ms = performance.now() - t0;
+    mapLabelState.runs++;
+    return res;
+}
+
+// Writes one marker's label element only when its placement changed. Text goes in with textContent.
+function paintMapLabel(marker, p) {
+    var el = marker.getElement && marker.getElement();
+    var label = el ? el.querySelector('.dm-label') : null;
+    if (!label) return;
+    var sig = p ? p.variant + '|' + p.x + '|' + p.y + '|' + p.lines.map(function (l) { return l.text; }).join('\n') : 'hidden';
+    if (marker._labelSig === sig) return;
+    marker._labelSig = sig;
+    if (!p) { label.hidden = true; return; }
+    while (label.firstChild) label.removeChild(label.firstChild);
+    p.lines.forEach(function (l) {
+        var line = document.createElement('div');
+        line.className = 'dm-l-' + l.kind;
+        line.textContent = l.text;
+        label.appendChild(line);
+    });
+    label.style.width = p.w + 'px';
+    label.style.transform = 'translate(' + p.x + 'px,' + p.y + 'px)';
+    label.hidden = false;
+}
+
+// ---- hover / selection focus: the Diagram's "dim non-neighbours", on the map ----
+var MAP_FOCUS_DIM = 0.24;
+var mapFocusKey = '';
+function applyMapFocus() {
+    if (!leafletMap) return;
+    var on = !mapLayersPanel || mapLayersPanel.on('map.focus');
+    var source = [];
+    if (on && hoveredRackKey) {
+        mapMarkersByIp.forEach(function (marker) { if (marker._rackState && marker._rackState.rack.key === hoveredRackKey && !source.length) source = marker._rackState.rack.devices.map(function (d) { return d.ip; }); });
+    } else if (on && selectedMapIp && mapMarkersByIp.has(selectedMapIp)) source = [selectedMapIp];
+    var key = source.join(',');
+    if (key === mapFocusKey) return;
+    mapFocusKey = key;
+    var container = leafletMap.getContainer();
+    var focusRacks = null;
+    if (source.length) {
+        focusRacks = new Set();
+        source.forEach(function (ip) {
+            var m = mapMarkersByIp.get(ip);
+            if (m) focusRacks.add(m._rackState.rack.key);
+            (mapNeighbours.get(ip) || []).forEach(function (n) { var nm = mapMarkersByIp.get(n); if (nm) focusRacks.add(nm._rackState.rack.key); });
+        });
+    }
+    container.classList.toggle('map-focus', !!focusRacks);
+    new Set(mapMarkersByIp.values()).forEach(function (marker) {
+        var el = marker.getElement && marker.getElement();
+        if (el) el.classList.toggle('dm-focus', !!focusRacks && focusRacks.has(marker._rackState.rack.key));
+    });
+    mapFocusRackKeys = focusRacks ? new Set(source.map(function (ip) { var m = mapMarkersByIp.get(ip); return m ? m._rackState.rack.key : null; })) : null;
+    restyleMapEdges();
+}
+var mapFocusRackKeys = null;   // the focused racks themselves (their links stay lit); null = no focus
 
 // ---- Map layers (the Layers control, #layers-map; topology-layers.js MAP_LAYERS) ----
 var mapLayersPanel = null;
 function mapLayerOn(id) { return !mapLayersPanel || mapLayersPanel.on(id); }
-var mapEdgeLines = [];    // [{ line, kind }] - every drawn link, shown or not, so a toggle is no rebuild
+var mapEdgeLines = [];    // [{ line, kind, base, info, ka, kb, badge }] - every drawn link, shown or not
+var mapBadgeLayer = null;
 var mapUnplacedCount = 0;
+var mapNeighbours = new Map();   // ip -> [neighbour ips], for the focus
+var mapDegree = new Map();
+var mapMaxDegree = 1;
 
-// A toggle re-files the existing polylines and flips two classes: no marker is rebuilt, so an
-// "Edit position" arming and the user's pan/zoom survive it.
-window.applyMapLayers = function () {
+// The one link style (topology-style.js linkStyle), in screen pixels at the current marker scale.
+function mapLineStyle(l) {
+    var onPath = mapPathPairs && mapPathPairs.has(l.ka + '|' + l.kb);
+    var focus = mapFocusRackKeys ? (mapFocusRackKeys.has(l.ka) || mapFocusRackKeys.has(l.kb)) : null;
+    var st = window.TopologyStyle.linkStyle(l.base, { surface: 'map', k: mapMarkerSc.k, path: onPath, vlan: l.vlan, focus: focus });
+    return { color: st.color, weight: st.width, opacity: st.opacity, dashArray: st.dashes ? st.dashes.join(' ') : null };
+}
+var mapPathPairs = null;   // Set of 'rackA|rackB' (both orders) on the traced path
+function restyleMapEdges() {
+    mapEdgeLines.forEach(function (l) {
+        var st = mapLineStyle(l);
+        var sig = st.color + '|' + st.weight + '|' + st.opacity + '|' + st.dashArray;
+        if (l.sig === sig) return;
+        l.sig = sig;
+        l.line.setStyle(st);
+    });
+}
+
+// A toggle re-files the existing polylines and badges and re-places the labels: no marker is
+// rebuilt, so an "Edit position" arming and the user's pan/zoom survive it.
+window.applyMapLayers = function (changed) {
     if (window.mapEdgeLayer) {
         window.mapEdgeLayer.clearLayers();
+        if (mapBadgeLayer) mapBadgeLayer.clearLayers();
+        // Problems draw on top of plain links, the path on top of all.
         mapEdgeLines.forEach(function (l) {
-            if (mapLayerOn(window.TopologyLayers.edgeLayer(l.kind))) window.mapEdgeLayer.addLayer(l.line);
+            if (!mapLayerOn(window.TopologyLayers.edgeLayer(l.kind))) return;
+            window.mapEdgeLayer.addLayer(l.line);
+            if (l.badge && mapBadgeLayer && mapLayerOn('map.badges')) mapBadgeLayer.addLayer(l.badge);
         });
     }
     var panel = document.getElementById('mapUnplacedPanel');
     if (panel && activeCenterView === 'map') panel.style.display = mapLayerOn('map.unplaced') ? 'block' : 'none';
-    applyLabelVisibility();
+    var ids = changed || [];
+    if (ids.indexOf('rackDetail') !== -1) { applyMarkerScale(); restyleMapEdges(); }
+    if (ids.indexOf('map.health') !== -1) window.renderMapMarkers();
+    if (ids.indexOf('map.focus') !== -1) { mapFocusKey = '?'; applyMapFocus(); }
+    scheduleMapLabels();
     if (mapLayersPanel) {
         var counts = { 'map.unplaced': mapUnplacedCount };
         mapEdgeLines.forEach(function (l) {
@@ -352,9 +531,37 @@ window.applyMapLayers = function () {
     mapLayersPanel = window.LayersPanel.create({
         root: root, spec: window.TopologyLayers.MAP_LAYERS, storageKey: window.TopologyLayers.MAP_KEY,
         defaultOpen: function () { return false; },   // the map keeps its corners clear until asked
-        onChange: function () { window.applyMapLayers(); },
+        onChange: function (state, changed) { window.applyMapLayers(changed); },
     });
 })();
+
+// Repaints the markers after the findings behind their health marks change (graph.js calls it).
+window.refreshMapMarkers = function () {
+    if (!leafletMap || currentlyArmedMarker) return;
+    window.renderMapMarkers();
+};
+
+// The traced path, on the map: its devices ringed, its links in the path colour.
+window.highlightPathOnMap = function (deviceIps) {
+    var before = mapPathIps.slice();
+    mapPathIps = (deviceIps || []).map(String);
+    mapPathPairs = null;
+    if (mapPathIps.length > 1) {
+        mapPathPairs = new Set();
+        for (var i = 1; i < mapPathIps.length; i++) {
+            var a = mapMarkersByIp.get(mapPathIps[i - 1]), b = mapMarkersByIp.get(mapPathIps[i]);
+            if (!a || !b || a === b) continue;
+            var ka = a._rackState.rack.key, kb = b._rackState.rack.key;
+            mapPathPairs.add(ka + '|' + kb); mapPathPairs.add(kb + '|' + ka);
+        }
+    }
+    if (!leafletMap) return;
+    repaintRacksOf(before.concat(mapPathIps));
+    restyleMapEdges();
+    applyMapFocus();
+    scheduleMapLabels();
+};
+window.clearMapPath = function () { if (mapPathIps.length) window.highlightPathOnMap([]); };
 
 // Defers rather than fitting against the 0x0 a hidden container reports; retried on return to Map.
 function maybeFitBoundsToMarkers() {
@@ -397,10 +604,15 @@ function mapEdgeTrunksVlan(subtreeVlanSets, fromId, toId, vlanTag) {
 window.renderMapMarkers = function(opts) {
     if (leafletMap === null) return;
     var detachIp = (opts && opts.detachIp) ? String(opts.detachIp) : null;
+    ensureMarkerStyles();
+    applyMarkerScale();
 
     new Set(mapMarkersByIp.values()).forEach(function (marker) { leafletMap.removeLayer(marker); });
     mapMarkersByIp.clear();
     if (window.mapEdgeLayer) { leafletMap.removeLayer(window.mapEdgeLayer); window.mapEdgeLayer = null; }
+    if (mapBadgeLayer) { leafletMap.removeLayer(mapBadgeLayer); mapBadgeLayer = null; }
+    mapFocusKey = ''; mapFocusRackKeys = null;
+    leafletMap.getContainer().classList.remove('map-focus');
     // Every marker is rebuilt below, so a prior arming points at an object no longer on the map.
     if (currentlyArmedMarker && currentlyArmedMarker._disarmOnMapClick) {
         leafletMap.off('click', currentlyArmedMarker._disarmOnMapClick);
@@ -408,6 +620,8 @@ window.renderMapMarkers = function(opts) {
     currentlyArmedMarker = null;
 
     var classification = window.TopologyGraph.computeDeviceClassification(globalTopologyData);
+    // The same per-device reading the Diagram's markers are built from (kind, health, member units).
+    var metaByIp = window.TopologyGraph.buildSwitchMapNodeMeta(globalTopologyData);
     var deviceByIpLocal = new Map(globalTopologyData.filter(d => d && d.DeviceIP).map(d => [String(d.DeviceIP), d]));
     var placedByIp = new Map(); // ip -> {lat, lng}, used below for edges and the Unplaced panel
     var entryByIp = new Map();  // ip -> the location entry the marker was placed from (drag snap-back)
@@ -435,7 +649,11 @@ window.renderMapMarkers = function(opts) {
         placedByIp.set(ip, { lat: entry.lat, lng: entry.lng });
         entryByIp.set(ip, entry);
         if (selectedVlan !== 'ALL' && !(vlanCacheByIp.get(ip) || []).includes(selectedVlan.toString())) dimmedIps.add(ip);
-        placements.push({ ip: ip, lat: entry.lat, lng: entry.lng, device: device, hostname: meta.hostname });
+        placements.push({
+            ip: ip, lat: entry.lat, lng: entry.lng,
+            entry: window.DeviceMarker.deviceEntry({ ip: ip, meta: metaByIp.get(ip), device: device,
+                diag: typeof window.deviceDiag === 'function' ? window.deviceDiag(ip) : undefined }),
+        });
     });
 
     // One marker per rack: a virtual chassis is one device with a unit per member, and devices pinned
@@ -443,7 +661,7 @@ window.renderMapMarkers = function(opts) {
     var racks = window.MapRacks.groupRacks(placements, { separate: detachIp ? new Set([detachIp]) : null });
     var rackKeyByIp = new Map();
     racks.forEach(function (rack) {
-        var state = { rack: rack, metaByIp: classification, dimmedIps: dimmedIps };
+        var state = { rack: rack, dimmedIps: dimmedIps };
         var marker = L.marker([rack.lat, rack.lng], {
             icon: rackIcon(state),
             zIndexOffset: rackHoldsSelection(state) ? SELECTED_RACK_Z : 0,
@@ -455,6 +673,8 @@ window.renderMapMarkers = function(opts) {
             mapMarkersByIp.set(d.ip, marker);
             rackKeyByIp.set(d.ip, rack.key);
         });
+        marker.on('mouseover', function () { hoveredRackKey = rack.key; applyMapFocus(); scheduleMapLabels(); });
+        marker.on('mouseout', function () { if (hoveredRackKey === rack.key) { hoveredRackKey = null; applyMapFocus(); scheduleMapLabels(); } });
         marker.on('click', function (evt) {
             var ip = rackUnitIpFromEvent(evt, rack);
             // A click rather than a drag after arming means the user changed their mind.
@@ -469,8 +689,8 @@ window.renderMapMarkers = function(opts) {
             }
             var anchor = marker.getLatLng();
             var rackEl = evt.originalEvent && evt.originalEvent.target && evt.originalEvent.target.closest
-                ? evt.originalEvent.target.closest('.map-rack') : null;
-            var halfHeight = rackEl ? Math.round(rackEl.offsetHeight / 2) : 11;
+                ? evt.originalEvent.target.closest('.dm') : null;
+            var halfHeight = rackEl ? Math.round(rackEl.getBoundingClientRect().height / 2) : 11;
             // A device dragged out of its closet and then left where it was goes back into the rack.
             if (wasArmed && marker._detached) window.renderMapMarkers();
             window.openRightDrawer(ip);
@@ -519,9 +739,20 @@ window.renderMapMarkers = function(opts) {
     });
 
     var edges = window.TopologyGraph.computeNeighborEdges(globalTopologyData);
+    mapNeighbours = new Map(); mapDegree = new Map();
+    edges.forEach(function (e) {
+        [[e.from, e.to], [e.to, e.from]].forEach(function (p) {
+            var a = String(p[0]);
+            if (!mapNeighbours.has(a)) mapNeighbours.set(a, []);
+            mapNeighbours.get(a).push(String(p[1]));
+            mapDegree.set(a, (mapDegree.get(a) || 0) + 1);
+        });
+    });
+    mapMaxDegree = Math.max.apply(null, [1].concat(Array.from(mapDegree.values())));
     // The same per-link reading the diagram uses (trunk/access, blocked, degraded, down), so the Layers
-    // control can switch the same kinds.
-    var linkDetails = window.TopologyStyle ? window.TopologyStyle.computeLinkDetails(globalTopologyData) : new Map();
+    // control can switch the same kinds and both views draw a link alike.
+    var TS = window.TopologyStyle;
+    var linkDetails = TS.computeLinkDetails(globalTopologyData);
     // Links trunking the selected VLAN are emphasized, others fade - matching the diagram.
     var subtreeVlanSets = selectedVlan !== 'ALL'
         ? computeMapVlanTrunkSets(Array.from(classification.keys()), edges, vlanCacheByIp)
@@ -535,54 +766,49 @@ window.renderMapMarkers = function(opts) {
         if (!a || !b) return; // one or both ends have no resolved location - no line to draw
         var ka = rackKeyByIp.get(edge.from), kb = rackKeyByIp.get(edge.to);
         if (ka === kb) return;
-        var info = window.TopologyStyle ? linkDetails.get(window.TopologyStyle.pairKey(edge.from, edge.to)) || null : null;
-        var kind = window.TopologyStyle ? window.TopologyStyle.edgeStyle(info).kind : 'unknown';
-        if (kind === 'unscanned') kind = 'unknown';   // both ends are placed, so both were scanned
-        var style = mapEdgeStyle(kind);
-        if (subtreeVlanSets) {
-            var trunks = mapEdgeTrunksVlan(subtreeVlanSets, edge.from, edge.to, selectedVlan.toString());
-            style = trunks ? { color: MAP_EDGE_COLORS.trunk, weight: 3, opacity: 1, rank: 2 } : { color: MAP_EDGE_COLORS.faded, weight: 1, opacity: 0.7, rank: 0 };
-        }
-        var pairKey = (ka < kb ? ka + '|' + kb : kb + '|' + ka) + '|' + kind;
+        var info = linkDetails.get(TS.pairKey(edge.from, edge.to)) || null;
+        var base = TS.edgeStyle(info);
+        // Both ends are placed, so both were scanned: never the "to an unscanned neighbour" kind.
+        if (base.kind === 'unscanned') base = TS.edgeStyle(Object.assign({}, info, { unscanned: false }));
+        var vlan = subtreeVlanSets ? mapEdgeTrunksVlan(subtreeVlanSets, edge.from, edge.to, selectedVlan.toString()) : null;
+        var pairKey = (ka < kb ? ka + '|' + kb : kb + '|' + ka) + '|' + base.kind;
         var prev = linesByPair.get(pairKey);
-        if (prev && prev.style.rank >= style.rank) return;
-        linesByPair.set(pairKey, { from: a, to: b, style: style, kind: kind });
+        // Of several links of one kind between the same two racks: the one carrying the VLAN, then the widest.
+        var score = (vlan === true ? 1000 : 0) + base.width * 10 + (info ? Math.min(info.members, 9) : 0);
+        if (prev && prev.score >= score) return;
+        linesByPair.set(pairKey, { from: a, to: b, ka: ka, kb: kb, base: base, info: info, vlan: vlan, score: score });
     });
-    var ordered = Array.from(linesByPair.values()).sort(function (x, y) { return x.style.rank - y.style.rank || (MAP_KIND_Z[x.kind] || 0) - (MAP_KIND_Z[y.kind] || 0); });
+    var ordered = Array.from(linesByPair.values()).sort(function (x, y) {
+        return (x.vlan === true) - (y.vlan === true) || (MAP_KIND_Z[x.base.kind] || 0) - (MAP_KIND_Z[y.base.kind] || 0);
+    });
     mapEdgeLines = ordered.map(function (l) {
+        var rec = { kind: l.base.kind, base: l.base, info: l.info, ka: l.ka, kb: l.kb, vlan: l.vlan, sig: null, badge: null };
         // interactive:false - the canvas renderer would otherwise hit-test every line on mouse move.
-        return { kind: l.kind, line: L.polyline([[l.from.lat, l.from.lng], [l.to.lat, l.to.lng]],
-            { color: l.style.color, weight: l.style.weight, opacity: l.style.opacity, dashArray: l.style.dashArray || null, interactive: false }) };
+        rec.line = L.polyline([[l.from.lat, l.from.lng], [l.to.lat, l.to.lng]], Object.assign({ interactive: false }, mapLineStyle(rec)));
+        // The LAG badge the Diagram puts mid-edge, as a small marker at the line's midpoint.
+        var text = TS.edgeBadge(l.info);
+        if (text) {
+            rec.badge = L.marker([(l.from.lat + l.to.lat) / 2, (l.from.lng + l.to.lng) / 2], {
+                icon: L.divIcon({ className: 'map-lag-badge', html: '<span>' + window.esc(text) + '</span>', iconSize: null }),
+                interactive: false, keyboard: false,
+            });
+        }
+        return rec;
     });
     window.mapEdgeLayer = L.layerGroup([]).addTo(leafletMap);
+    mapBadgeLayer = L.layerGroup([]).addTo(leafletMap);
 
     maybeFitBoundsToMarkers();
-    // After the markers and any fit: both the zoom and the marker count decide this.
-    applyLabelVisibility();
-
     window.renderUnplacedDevicesList(classification, deviceByIpLocal, placedByIp);
-    // Files the lines into the edge layer by the Layers control's state, and sets its counts.
+    // Files the lines into the edge layer by the Layers control's state, sets its counts and places
+    // the labels; then the hover-or-selection focus.
     window.applyMapLayers();
+    applyMapFocus();
 };
 
-// Edge colours chosen for the dark basemap: a muted steel line, a bright trunk, a fade that recedes;
-// a link's state in the diagram's colours (topology-style.js EDGE_COLORS) so the two views agree.
-var MAP_EDGE_COLORS = { normal: '#7f9cc0', trunk: '#4da3ff', faded: '#3a4352',
-    access: '#5d6b7d', unknown: '#6b7787', blocked: '#e0a43a', degraded: '#ef8a3c', down: '#e5534b' };
+// Draw order of the rack-to-rack lines: problems on top of plain links. Their look is the shared
+// link style (topology-style.js linkStyle), the same as the Diagram's edges.
 var MAP_KIND_Z = { access: 0, unknown: 0, trunk: 1, degraded: 2, blocked: 3, down: 4 };
-
-// The resting style of one rack-to-rack line, by the kind of link it stands for.
-function mapEdgeStyle(kind) {
-    switch (kind) {
-        case 'access': return { color: MAP_EDGE_COLORS.access, weight: 1.6, opacity: 0.85, rank: 1 };
-        case 'unknown': return { color: MAP_EDGE_COLORS.unknown, weight: 2, opacity: 0.85, rank: 1 };
-        case 'blocked': return { color: MAP_EDGE_COLORS.blocked, weight: 2.5, opacity: 0.95, rank: 1, dashArray: '8 6' };
-        case 'degraded': return { color: MAP_EDGE_COLORS.degraded, weight: 2.5, opacity: 0.95, rank: 1 };
-        case 'down': return { color: MAP_EDGE_COLORS.down, weight: 2.5, opacity: 0.95, rank: 1, dashArray: '3 6' };
-        default: return { color: MAP_EDGE_COLORS.normal, weight: 2, opacity: 0.85, rank: 1 };
-    }
-}
-
 // The unit (or device block) under the pointer names the device; the cabinet frame falls back to
 // the rack's first device. data-ip is a dataset read, never parsed back into HTML.
 function rackUnitIpFromEvent(evt, rack) {
@@ -661,8 +887,8 @@ function armMarkerForDrag(ip) {
 window.revealDeviceOnMap = function(ip) {
     var marker = mapMarkersByIp.get(String(ip));
     if (!marker) return false;
-    // LABEL_MIN_ZOOM, so the device this reveals arrives with its name showing.
-    leafletMap.setView(marker.getLatLng(), Math.max(leafletMap.getZoom(), LABEL_MIN_ZOOM), { animate: true });
+    // Far enough in that the marker shows its full detail; the selection's label is always placed.
+    leafletMap.setView(marker.getLatLng(), Math.max(leafletMap.getZoom(), REVEAL_MIN_ZOOM), { animate: true });
     return true;
 };
 

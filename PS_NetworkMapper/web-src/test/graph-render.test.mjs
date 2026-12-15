@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
-const TopologyStyle = createRequire(import.meta.url)('../topology-style.js');
+const require = createRequire(import.meta.url);
+const TopologyStyle = require('../topology-style.js');
+const DeviceMarker = require('../device-marker.js');
+const LabelDeclutter = require('../label-declutter.js');
 
 // vis-network redraws the whole canvas synchronously on every DataSet change, so the cost is set by
 // how many times the datasets are written. doRenderVisibleGraph is run against stubs to count them.
@@ -47,8 +50,8 @@ const BODY = src.match(/var fitOnNextRender = false;/)[0] + '\n' +
   src.match(/var DIAG_ERROR_BORDER = '[^']*';/)[0] + '\n' +
   src.match(/var DIAG_ERROR_BORDER_WIDTH = \d+;/)[0] + '\n' +
   src.match(/function applyDiagnosticMark\(row\)[\s\S]*?\n\}/)[0] + '\n' +
-  // The card/edge-style block the rows are built through, and the path-highlight state it reads.
-  src.match(/\/\/ ---- Card rendering[\s\S]*?(?=\/\/ Read live from the DOM)/)[0] + '\n' +
+  // The marker/label/edge-style block the rows are built through, and the path-highlight state it reads.
+  src.match(/\/\/ ---- Markers, labels, edge encodings[\s\S]*?(?=\/\/ Read live from the DOM)/)[0] + '\n' +
   src.match(/var PATH_EDGE_COLOR = '[^']*';/)[0] + '\n' +
   src.match(/var highlightedPathEdgeIds = \[\];/)[0] + '\n' +
   src.match(/async function doRenderVisibleGraph\(\)[\s\S]*?\n\}/)[0] +
@@ -68,7 +71,7 @@ async function render(leaves, opts) {
   )(
     0,
     {
-      showProgress: () => {}, hideProgress: () => {}, applyVlanFilter: () => {}, TopologyStyle,
+      showProgress: () => {}, hideProgress: () => {}, applyVlanFilter: () => {}, TopologyStyle, DeviceMarker, LabelDeclutter,
       GraphLayout: { computeVisibleTree: () => fx.visible },
       ElkLayout: { computeLayout: async (ids) => new Map(ids.map(id => [id, { x: 0, y: 0 }])) },
     },
@@ -158,12 +161,21 @@ test('the error border tooltip lists the distinct error rule titles, capped at f
 
 // Every device and group is drawn by the card renderer, and every edge row carries a full colour
 // object (with its opacity, so focus/VLAN dimming is a restyle) and a tooltip.
-test('rendered rows are custom-drawn cards and fully styled edges', async () => {
+test('rendered rows are custom-drawn shared markers and fully styled edges', async () => {
   const { nodesDataset, edgesDataset } = await render(3);
   for (const row of nodesDataset.rows) {
     assert.equal(row.shape, 'custom');
     assert.equal(typeof row.ctxRenderer, 'function');
-    assert.ok(row.title, 'each card has a tooltip');
+    assert.ok(row.title, 'each marker has a tooltip');
+    // The renderer is device-marker.js's: it sizes the node by the shared layout and paints through
+    // DeviceMarker.drawMarker, with a label pass of its own (label-declutter.js), not a text inside the node.
+    const calls = [];
+    const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : (...a) => { calls.push(k); return { width: 10 }; }), set: (t, k, v) => { t[k] = v; return true; } });
+    const r = row.ctxRenderer({ ctx, id: row.id, x: 0, y: 0, state: { selected: false, hover: false }, style: {}, label: '' });
+    assert.ok(r.nodeDimensions.width > 0 && r.nodeDimensions.height > 0);
+    r.drawNode();
+    assert.ok(calls.includes('fill'), 'the marker body is painted');
+    assert.ok(!calls.includes('fillText') || DeviceMarker.markerScale('diagram', 1).lod === 'full');
   }
   for (const row of edgesDataset.rows) {
     assert.equal(typeof row.color, 'object');

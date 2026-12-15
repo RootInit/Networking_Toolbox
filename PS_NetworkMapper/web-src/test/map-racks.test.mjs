@@ -95,54 +95,60 @@ test('a separated device gets a rack of its own even at a shared spot (Edit posi
   assert.deepEqual([racks[0].lat, racks[0].lng], [1, 2], 'it keeps its coordinates');
 });
 
-test('labels name every device, capped for a crowded closet', () => {
-  const mk = (n) => ({ ip: '10.0.0.' + n, hostname: 'h' + n, units: [] });
-  assert.deepEqual(R.rackLabelLines({ devices: [mk(1)] }), ['h1']);
-  assert.deepEqual(R.rackLabelLines({ devices: [mk(1), mk(2), mk(3)] }), ['h1', 'h2', 'h3']);
-  assert.deepEqual(R.rackLabelLines({ devices: [mk(1), mk(2), mk(3), mk(4), mk(5)] }), ['h1', 'h2', '+3 more']);
-  assert.deepEqual(R.rackLabelLines({ devices: [{ ip: '10.0.0.9', hostname: 'Unknown', units: [] }] }), ['10.0.0.9']);
+test('a shared closet is labelled with every device, capped; then the first name with a count', () => {
+  const DM = require('../device-marker.js');
+  const mk = (n) => ({ ...STANDALONE, DeviceIP: '10.0.0.' + n, Hostname: 'h' + n });
+  const variants = (n) => DM.labelVariants(R.rackModel(R.groupRacks(Array.from({ length: n }, (_, i) => at(mk(i + 1), 1, 1)))[0]).model)
+    .map(v => v.map(l => l.text));
+  assert.deepEqual(variants(1)[0], ['h1', '10.0.0.1'], 'a lone device: name and IP');
+  assert.deepEqual(variants(3)[0], ['h1', 'h2', 'h3']);
+  assert.deepEqual(variants(5)[0], ['h1', 'h2', '+3 more']);
+  assert.deepEqual(variants(5)[1], ['h1 +4'], 'the first fallback: one line');
+  const unknown = DM.labelVariants(R.rackModel(R.groupRacks([at({ ...STANDALONE, DeviceIP: '10.0.0.9', Hostname: 'Unknown' }, 1, 1)])[0]).model);
+  assert.equal(unknown[0][0].text, '10.0.0.9', 'no hostname: the IP names it');
 });
 
 // ---- HTML ----
 
-const ipsInOrder = (html) => [...html.matchAll(/class="map-rack-unit[^"]*" data-ip="([^"]+)"/g)].map(m => m[1]);
+const ipsInOrder = (html) => [...html.matchAll(/class="dm-unit[^"]*" data-ip="([^"]+)"/g)].map(m => m[1]);
 
 test('each device\'s units stay contiguous, with one divider between devices', () => {
   const b = { DeviceIP: '10.0.0.9', Hostname: 'zz', StackMembers: [member(0, 'Master'), member(1, 'Backup')] };
   const [rack] = R.groupRacks([at(b, 1, 1), at(VC, 1, 1)]);
   const html = R.rackHtml(rack, {});
   assert.deepEqual(ipsInOrder(html), ['10.0.0.5', '10.0.0.5', '10.0.0.5', '10.0.0.5', '10.0.0.9', '10.0.0.9']);
-  assert.equal((html.match(/map-rack-divider/g) || []).length, 1);
-  assert.deepEqual([...html.matchAll(/map-rack-num">([^<]*)</g)].map(m => m[1]), ['0', '1', '2', '10', '0', '1']);
-  assert.deepEqual([...html.matchAll(/map-rack-role">([^<]*)</g)].map(m => m[1]), ['M', 'B', '', '', 'M', 'B']);
+  assert.equal((html.match(/class="dm-divider"/g) || []).length, 1);
+  assert.deepEqual([...html.matchAll(/dm-num">([^<]*)</g)].map(m => m[1]), ['0', '1', '2', '10', '0', '1']);
+  assert.deepEqual([...html.matchAll(/dm-role">([^<]*)</g)].map(m => m[1]), ['M', 'B', '', '', 'M', 'B']);
 });
 
 test('each unit\'s hover text names its device, IP, member and role', () => {
   const [rack] = R.groupRacks([at(VC, 1, 1)]);
-  const titles = [...R.rackHtml(rack, {}).matchAll(/title="([^"]*)"/g)].map(m => m[1]);
+  const titles = [...R.rackHtml(rack, { health: false }).matchAll(/title="([^"]*)"/g)].map(m => m[1]);
   assert.equal(titles[0], 'vc1 (10.0.0.5) - member 0 Master - EX4300-48P');
   assert.equal(titles[1], 'vc1 (10.0.0.5) - member 1 Backup - EX4300-48P');
 });
 
-test('LEDs take the device colour, an absent member shows the absent colour', () => {
+test('LEDs show presence: lit for a present member, the absent colour for a missing one', () => {
+  const DM = require('../device-marker.js');
   const dev = { DeviceIP: '10.0.0.5', Hostname: 'vc1', StackMembers: [member(0, 'Master'), member(1, 'Backup', { Status: 'NotPrsnt' })] };
   const [rack] = R.groupRacks([at(dev, 1, 1)]);
-  const html = R.rackHtml(rack, { ledColor: () => '#97C2FC' });
-  const leds = [...html.matchAll(/map-rack-led" style="background:([^;]+);/g)].map(m => m[1]);
-  assert.deepEqual(leds, ['#97C2FC', R.ABSENT_LED]);
-  assert.match(html, /map-rack-unit absent"/);
+  const html = R.rackHtml(rack, {});
+  const leds = [...html.matchAll(/dm-led" style="background:([^;]+);/g)].map(m => m[1]);
+  assert.deepEqual(leds, [DM.COLORS.ledOn, R.ABSENT_LED]);
+  assert.match(html, /dm-unit absent"/);
   assert.match(html, /NOT PRESENT/);
 });
 
 test('selection and VLAN dimming mark the device block, not the whole rack', () => {
   const b = { ...STANDALONE, DeviceIP: '10.0.0.8', Hostname: 'sw8' };
   const [rack] = R.groupRacks([at(VC, 1, 1), at(b, 1, 1)]);
-  const html = R.rackHtml(rack, { selectedIp: '10.0.0.8', isDimmed: (ip) => ip === '10.0.0.5' });
-  assert.match(html, /class="map-rack-dev selected" data-ip="10\.0\.0\.8"/);
-  assert.match(html, /class="map-rack-dev vlan-dimmed" data-ip="10\.0\.0\.5"/);
-  assert.match(html, /^<div class="map-rack">/, 'the rack itself dims only when every device in it is dimmed');
-  assert.match(R.rackHtml(rack, { isDimmed: () => true }), /^<div class="map-rack vlan-dimmed">/);
-  assert.match(R.rackHtml(rack, { isDimmed: () => true }), /class="map-marker-label vlan-dimmed"/);
+  const html = R.rackHtml(rack, { selectedIps: new Set(['10.0.0.8']), dimmedIps: new Set(['10.0.0.5']), health: false });
+  assert.match(html, /class="dm-dev selected" data-ip="10\.0\.0\.8"/);
+  assert.match(html, /class="dm-dev vlan-dimmed" data-ip="10\.0\.0\.5"/);
+  assert.equal((html.match(/class="dm-ring"/g) || []).length, 1, 'one selection ring, round the selected device only');
+  assert.match(html, /^<div class="dm" /, 'the cabinet itself dims only when every device in it is dimmed');
+  assert.match(R.rackHtml(rack, { dimmedIps: new Set(['10.0.0.5', '10.0.0.8']) }), /^<div class="dm vlan-dimmed" /);
 });
 
 test('device-supplied text is escaped everywhere it reaches the HTML', () => {
@@ -151,9 +157,9 @@ test('device-supplied text is escaped everywhere it reaches the HTML', () => {
     StackMembers: [member(0, 'Master', { Model: '"><b>', Role: 'Master<i>' }), member(1, '<svg onload=x>', { FPC: '1' })],
   };
   const [rack] = R.groupRacks([at(evil, 1, 1)]);
-  const html = R.rackHtml(rack, { ledColor: () => 'red;background:url(javascript:x)"' });
+  const html = R.rackHtml(rack, { selectedIps: new Set([evil.DeviceIP]) });
   assert.doesNotMatch(html, /<script|<img|<svg|<b>|<i>/);
-  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'the label shows the hostname literally');
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'the hover text shows the hostname literally');
   assert.match(html, /data-ip="10\.0\.0\.1&quot;&gt;&lt;img/);
   // Every attribute value stays one attribute: no raw quote survives inside a value.
   for (const m of html.matchAll(/(\w[\w-]*)="([^"]*)"/g)) assert.doesNotMatch(m[2], /[<>]/, m[0]);
@@ -197,5 +203,5 @@ test('every IP in a rack maps to the rack marker, so selection and reveal find i
 test('the location editor lets clicks through the racks while it waits for a pin', () => {
   assert.match(mapSrc, /classList\.add\('map-placing'\)/);
   assert.match(mapSrc, /classList\.remove\('map-placing'\)/);
-  assert.match(indexSrc, /\.map-placing \.map-rack-icon[^{]*\{ pointer-events: none; \}/);
+  assert.match(indexSrc, /\.map-placing \.dm-icon[^{]*\{ pointer-events: none; \}/);
 });

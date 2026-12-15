@@ -1,7 +1,8 @@
-// Pure visual encodings for the topology diagram: short labels, node health, per-link details pulled
-// from the snapshot, edge styles, escaped tooltip markup, and the canvas drawing of one device card.
-// No vis-network and no DOM beyond the canvas context handed to drawNodeCard, so node:test runs every
-// mapping directly. graph.js owns WHEN these are applied; this file owns WHAT they look like.
+// Pure visual encodings shared by the Diagram and the Map: per-link details pulled from the snapshot,
+// THE link style (linkStyle - one mapping from a link's kind and state to colour, width, dash and
+// opacity, used by the diagram's edges and the map's polylines alike), and escaped tooltip markup.
+// Device kind and health are device-marker.js's, re-exported here for existing callers; the marker
+// itself is drawn by device-marker.js. No vis-network, no Leaflet, no DOM: node:test runs it all.
 
 (function () {
     var ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -16,28 +17,9 @@
         return [val];
     }
 
-    // ---- palette (dark canvas; matches the Map view's rack markers and index.html's dark theme) ----
-    var COLORS = {
-        canvas: '#11151b',
-        card: '#1f252e', cardEdge: '#3a4351', cardHover: '#7ab8ff',
-        cardUnscanned: '#171b21', cardUnscannedEdge: '#4a5261',
-        text: '#e6ebf2', textMuted: '#8d97a4', textUnscanned: '#a3adb9',
-        glyph: '#9fb0c6', glyphPorts: '#0b0e12',
-        selected: '#4CAF50', selectedGlow: 'rgba(76,175,80,0.65)',
-        overviewOk: '#8fa6c4',
-        cluster: '#d9b34e', clusterCard: '#2a2617', clusterText: '#e8cf8a',
-    };
-
-    // Health, most severe first. Errors and a failed scan are red; warnings and a partial scan amber.
-    var HEALTH = {
-        error:       { color: '#e5534b', dot: 'solid',  label: 'Errors found (see Diagnostics)' },
-        failed:      { color: '#e5534b', dot: 'ring',   label: 'Scan failed' },
-        unreachable: { color: '#e5534b', dot: 'ring',   label: 'Neighbour reported unreachable' },
-        partial:     { color: '#e0a43a', dot: 'ring',   label: 'Partial scan' },
-        warn:        { color: '#e0a43a', dot: 'solid',  label: 'Warnings found' },
-        ok:          { color: '#3fb37f', dot: null,     label: 'Scanned, no errors or warnings' },
-        unknown:     { color: '#5b6573', dot: null,     label: 'Not scanned' },
-    };
+    var DM = (typeof module !== 'undefined' && module.exports) ? require('./device-marker.js') : window.DeviceMarker;
+    var COLORS = DM.COLORS;
+    var HEALTH = DM.HEALTH;
 
     var EDGE_COLORS = {
         trunk: '#7f9bbd', access: '#626e7e', unknown: '#6b7787',
@@ -45,48 +27,7 @@
         vlan: '#4f9dff', path: '#22d3ee',
     };
 
-    // ---- labels ----
-
-    // Short labels (hostname without the domain) come from topology-graph.js shortLabel.
-
-    // A short vendor word from an LLDP system description, for an unscanned neighbour's second line.
-    var VENDORS = [
-        [/juniper/i, 'Juniper'], [/cisco/i, 'Cisco'], [/aruba|hewlett|hpe|procurve/i, 'HPE/Aruba'],
-        [/arista/i, 'Arista'], [/extreme/i, 'Extreme'], [/fortinet|fortigate/i, 'Fortinet'],
-        [/palo ?alto/i, 'Palo Alto'], [/dell/i, 'Dell'], [/ubiquiti|unifi/i, 'Ubiquiti'],
-        [/mikrotik/i, 'MikroTik'], [/huawei/i, 'Huawei'], [/linux/i, 'Linux'], [/windows/i, 'Windows'],
-    ];
-    function vendorOf(description) {
-        if (!description) return null;
-        for (var i = 0; i < VENDORS.length; i++) if (VENDORS[i][0].test(description)) return VENDORS[i][1];
-        return null;
-    }
-
-    // switch | stack | unscanned | other (an unscanned neighbour that is plainly not a Juniper switch).
-    function nodeKind(meta) {
-        if (!meta) return 'unscanned';
-        if (meta.scanned) return meta.isStack ? 'stack' : 'switch';
-        var v = vendorOf(meta.description);
-        return v && v !== 'Juniper' ? 'other' : 'unscanned';
-    }
-
-    // ---- health ----
-
-    // meta: buildSwitchMapNodeMeta's row. diag: { errors: [titles], warnings: n }.
-    function healthLevel(meta, diag) {
-        if (!meta) return 'unknown';
-        var errors = diag && diag.errors ? diag.errors.length : 0;
-        var warnings = diag && diag.warnings ? diag.warnings : 0;
-        if (!meta.scanned) return meta.reachable === false ? 'unreachable' : 'unknown';
-        if (errors > 0) return 'error';
-        var status = meta.scanStatus;
-        if (status && status !== 'Ok' && status !== 'Partial') return 'failed';
-        if (status === 'Partial') return 'partial';
-        if (warnings > 0) return 'warn';
-        return 'ok';
-    }
-
-    function healthStyle(level) { return HEALTH[level] || HEALTH.unknown; }
+    var vendorOf = DM.vendorOf, nodeKind = DM.nodeKind, healthLevel = DM.healthLevel, healthStyle = DM.healthStyle;
 
     // ---- per-link details from the snapshot ----
 
@@ -296,6 +237,36 @@
         return { color: EDGE_COLORS.unknown, width: width, dashes: false, kind: 'unknown' };
     }
 
+    // THE link style, for both surfaces. base: edgeStyle(info) (its kind and resting screen width).
+    // opts: { surface: 'diagram' | 'map', k: the marker scale (DeviceMarker.markerScale) so lines grow
+    // and shrink gently with the icons, scale: vis-network's zoom (diagram only: its widths and dashes
+    // are in world units), widthBySpeed (default true), path, vlan (null | carries | not), focus (null |
+    // in the focused neighbourhood | not) }. Returns { kind, color, width, dashes (array | false),
+    // opacity, px } where width/dashes are in the surface's units and px is the on-screen width.
+    var LINK_OPACITY = { unscanned: 0.42 };
+    var LINK_DIM = { vlan: 0.15, focus: 0.12 };
+    function lineScale(k) { return Math.max(0.7, Math.min(1.2, 0.55 + 0.45 * (k || 1))); }
+    function linkStyle(base, opts) {
+        var o = opts || {};
+        var b = base || edgeStyle(null);
+        var color = b.color, w = b.width, opacity = LINK_OPACITY[b.kind] || 0.95;
+        if (o.widthBySpeed === false) w = b.kind === 'access' || b.kind === 'unscanned' ? Math.min(w, 1.6) : 2;
+        if (o.path) {
+            color = EDGE_COLORS.path; w = Math.max(b.width + 2, 4.5); opacity = 1;
+        } else if (o.vlan === true) {
+            color = EDGE_COLORS.vlan; w = w + 1; opacity = 1;
+        } else if (o.vlan === false) {
+            opacity = LINK_DIM.vlan;
+        }
+        if (o.focus === true) { opacity = 1; w = w + 0.8; }
+        else if (o.focus === false && !o.path) opacity = Math.min(opacity, LINK_DIM.focus);
+        var ls = lineScale(o.k);
+        var px = w * ls;
+        var per = o.surface === 'diagram' ? 1 / (o.scale || 1) : 1;
+        var dashes = b.dashes ? b.dashes.map(function (d) { return +(d * ls * per).toFixed(3); }) : false;
+        return { kind: b.kind, color: color, width: +(px * per).toFixed(3), dashes: dashes, opacity: opacity, px: px };
+    }
+
     // A short mid-edge badge only where it adds something: an aggregate or several parallel links.
     function edgeBadge(info) {
         if (!info) return '';
@@ -349,240 +320,14 @@
         return html + '</div>';
     }
 
-    // ---- node card drawing ----
-
-    var CARD_H = 38, CARD_MIN_W = 118, CARD_MAX_W = 210, ICON_W = 30, PAD_R = 12;
-    var FONT_MAIN = '600 12px "Segoe UI", Tahoma, Arial, sans-serif';
-    var FONT_SUB = '10px "Segoe UI", Tahoma, Arial, sans-serif';
-
-    // Width from the label text, measured once per visual and cached on it.
-    function cardSize(ctx, visual) {
-        if (!visual._w) {
-            var w = ICON_W + PAD_R + 8;
-            if (ctx && ctx.measureText) {
-                ctx.font = FONT_MAIN; var a = ctx.measureText(visual.name || '').width;
-                ctx.font = FONT_SUB; var b = ctx.measureText(visual.sub || '').width;
-                w += Math.max(a, b);
-            } else {
-                w += Math.max(String(visual.name || '').length * 7, String(visual.sub || '').length * 6);
-            }
-            visual._w = Math.max(CARD_MIN_W, Math.min(CARD_MAX_W, Math.ceil(w)));
-        }
-        return { width: visual._w, height: CARD_H };
-    }
-
-    function roundRect(ctx, x, y, w, h, r) {
-        ctx.beginPath();
-        ctx.moveTo(x + r, y);
-        ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-        ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-        ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-        ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y);
-        ctx.closePath();
-    }
-
-    function drawGlyph(ctx, kind, cx, cy, count) {
-        ctx.lineWidth = 1;
-        if (kind === 'stack') {
-            // One slab per member, like the Map's rack units; at most four drawn, the badge says how many.
-            var n = Math.max(2, Math.min(4, count || 2));
-            var slabH = 4, gap = 1.5, total = n * slabH + (n - 1) * gap, top = cy - total / 2;
-            for (var i = 0; i < n; i++) {
-                ctx.fillStyle = COLORS.glyph;
-                ctx.fillRect(cx - 9, top + i * (slabH + gap), 18, slabH);
-                ctx.fillStyle = COLORS.glyphPorts;
-                ctx.fillRect(cx - 6, top + i * (slabH + gap) + 1.5, 10, 1);
-            }
-            // Member-count badge.
-            ctx.fillStyle = '#d9b860';
-            ctx.beginPath(); ctx.arc(cx + 9, cy + total / 2 + 1, 5.5, 0, Math.PI * 2); ctx.fill();
-            ctx.fillStyle = '#1b1606'; ctx.font = '700 8px "Segoe UI", Tahoma, Arial, sans-serif';
-            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-            ctx.fillText(String(count > 9 ? '9+' : count), cx + 9, cy + total / 2 + 1.5);
-            return;
-        }
-        if (kind === 'switch') {
-            ctx.fillStyle = COLORS.glyph;
-            ctx.fillRect(cx - 10, cy - 4, 20, 8);
-            ctx.fillStyle = COLORS.glyphPorts;
-            for (var p = 0; p < 6; p++) ctx.fillRect(cx - 8 + p * 3, cy - 1, 2, 2);
-            return;
-        }
-        if (kind === 'other') {
-            // A generic third-party device: a hollow ring with a dot.
-            ctx.strokeStyle = COLORS.textMuted; ctx.lineWidth = 1.4;
-            ctx.beginPath(); ctx.arc(cx, cy, 7, 0, Math.PI * 2); ctx.stroke();
-            ctx.fillStyle = COLORS.textMuted; ctx.beginPath(); ctx.arc(cx, cy, 2.2, 0, Math.PI * 2); ctx.fill();
-            return;
-        }
-        if (kind === 'cluster') {
-            ctx.strokeStyle = COLORS.cluster; ctx.lineWidth = 1.6;
-            ctx.beginPath(); ctx.moveTo(cx - 6, cy); ctx.lineTo(cx + 6, cy); ctx.moveTo(cx, cy - 6); ctx.lineTo(cx, cy + 6); ctx.stroke();
-            return;
-        }
-        // Unscanned: a dashed outline slab with a question mark.
-        ctx.strokeStyle = COLORS.textMuted;
-        if (ctx.setLineDash) ctx.setLineDash([2, 2]);
-        ctx.strokeRect(cx - 10, cy - 5, 20, 10);
-        if (ctx.setLineDash) ctx.setLineDash([]);
-        ctx.fillStyle = COLORS.textMuted; ctx.font = '700 8px "Segoe UI", Tahoma, Arial, sans-serif';
-        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-        ctx.fillText('?', cx, cy + 0.5);
-    }
-
-    // A device shown although its layer is off (selected, searched for, on a traced path): a dashed
-    // amber outline, the same note the Layers panel gives in words.
-    var REVEALED_COLOR = '#e8c27e';
-
-    // visual: { kind, name, sub, count, health, errorCount }. state: { selected, hover, dimmed, scale,
-    // labels (default true), health (default true), revealed }.
-    function drawNodeCard(ctx, x, y, visual, state) {
-        var size = cardSize(ctx, visual);
-        var w = size.width, h = size.height, left = x - w / 2, top = y - h / 2;
-        var showLabels = state.labels !== false, showHealth = state.health !== false;
-        var health = healthStyle(showHealth ? visual.health : (visual.health === 'unknown' ? 'unknown' : 'ok'));
-        var isCluster = visual.kind === 'cluster';
-        var unscanned = visual.kind === 'unscanned' || visual.kind === 'other';
-        var scale = state.scale || 1;
-
-        ctx.save();
-        if (state.dimmed) ctx.globalAlpha = state.dimmed;
-
-        // Overview: a solid block, at least a few screen pixels tall, coloured by what matters at that
-        // distance - red/amber where something is wrong, steel for a healthy switch, grey if unscanned.
-        if (scale < 0.14) {
-            var bh = Math.max(h, 7 / scale), bw = Math.max(w, 14 / scale);
-            var lvl = showHealth ? visual.health : (visual.health === 'unknown' ? 'unknown' : 'ok');
-            ctx.fillStyle = isCluster ? COLORS.cluster
-                : (lvl === 'ok') ? COLORS.overviewOk
-                : (lvl === 'unknown') ? '#5b6573'
-                : health.color;
-            ctx.fillRect(x - bw / 2, y - bh / 2, bw, bh);
-            if (state.revealed) {
-                ctx.strokeStyle = REVEALED_COLOR; ctx.lineWidth = 2 / scale;
-                if (ctx.setLineDash) ctx.setLineDash([4 / scale, 3 / scale]);
-                ctx.strokeRect(x - bw / 2 - 6 / scale, y - bh / 2 - 6 / scale, bw + 12 / scale, bh + 12 / scale);
-                if (ctx.setLineDash) ctx.setLineDash([]);
-            }
-            if (state.selected) {
-                ctx.strokeStyle = COLORS.selected; ctx.lineWidth = 3 / scale;
-                ctx.strokeRect(x - bw / 2 - 3 / scale, y - bh / 2 - 3 / scale, bw + 6 / scale, bh + 6 / scale);
-            }
-            ctx.restore();
-            return size;
-        }
-
-        // Middle distance (a whole campus fitted to the screen): the card is drawn a little larger
-        // than its layout size, so it still reads as a card with a glyph rather than a sliver.
-        var k = midZoomInflation(scale);
-        if (k > 1) {
-            ctx.save();
-            ctx.translate(x, y); ctx.scale(k, k); ctx.translate(-x, -y);
-        }
-
-        if (state.revealed) {
-            ctx.save();
-            ctx.strokeStyle = REVEALED_COLOR; ctx.lineWidth = 1.5;
-            if (ctx.setLineDash) ctx.setLineDash([4, 3]);
-            roundRect(ctx, left - 8, top - 8, w + 16, h + 16, 11);
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        if (state.selected) {
-            ctx.save();
-            ctx.shadowColor = COLORS.selectedGlow; ctx.shadowBlur = 14;
-            ctx.strokeStyle = COLORS.selected; ctx.lineWidth = 2.5;
-            roundRect(ctx, left - 4, top - 4, w + 8, h + 8, 9);
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        roundRect(ctx, left, top, w, h, 6);
-        ctx.fillStyle = isCluster ? COLORS.clusterCard : unscanned ? COLORS.cardUnscanned : COLORS.card;
-        ctx.fill();
-        if (isCluster || unscanned) { if (ctx.setLineDash) ctx.setLineDash([5, 3]); }
-        var errorEdge = showHealth && visual.health === 'error';
-        ctx.lineWidth = errorEdge ? 1.6 : 1;
-        ctx.strokeStyle = state.hover ? COLORS.cardHover
-            : isCluster ? COLORS.cluster
-            : errorEdge ? health.color
-            : unscanned ? COLORS.cardUnscannedEdge : COLORS.cardEdge;
-        ctx.stroke();
-        if (ctx.setLineDash) ctx.setLineDash([]);
-
-        // Health accent along the left edge.
-        if (!isCluster && showHealth) {
-            ctx.save();
-            roundRect(ctx, left, top, w, h, 6); ctx.clip();
-            ctx.fillStyle = health.color;
-            ctx.fillRect(left, top, 3.5, h);
-            ctx.restore();
-        }
-
-        // Level of detail. Close: glyph, name and IP. Middle distance: the name alone, drawn at a
-        // constant ~10px on screen so an overview stays labelled. Far: the card and its accents only.
-        var detailed = scale >= 0.55;
-        if (detailed) drawGlyph(ctx, visual.kind, left + 4 + ICON_W / 2, y, visual.count);
-        if (detailed && showLabels) {
-            ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-            ctx.font = FONT_MAIN;
-            ctx.fillStyle = isCluster ? COLORS.clusterText : unscanned ? COLORS.textUnscanned : COLORS.text;
-            var textX = left + ICON_W + 6, maxW = w - ICON_W - PAD_R;
-            ctx.fillText(visual.name || '', textX, y - 1.5, maxW);
-            if (visual.sub) {
-                ctx.font = FONT_SUB; ctx.fillStyle = COLORS.textMuted;
-                ctx.fillText(visual.sub, textX, y + 11, maxW);
-            }
-        }
-        if (!detailed && scale >= 0.2) drawGlyph(ctx, visual.kind, x, y, visual.count);
-        // Status dot, top-right: solid for findings, a ring for an incomplete or failed scan.
-        if (health.dot && !isCluster && showHealth) {
-            var dx = left + w - 2, dy = top + 2, r = visual.errorCount ? 7 : 5;
-            ctx.beginPath(); ctx.arc(dx, dy, r, 0, Math.PI * 2);
-            ctx.fillStyle = health.dot === 'solid' ? health.color : COLORS.canvas;
-            ctx.fill();
-            ctx.lineWidth = 2; ctx.strokeStyle = health.color; ctx.stroke();
-            if (visual.errorCount && detailed) {
-                ctx.fillStyle = '#ffffff'; ctx.font = '700 8px "Segoe UI", Tahoma, Arial, sans-serif';
-                ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-                ctx.fillText(visual.errorCount > 9 ? '9+' : String(visual.errorCount), dx, dy + 0.5);
-            }
-        }
-        if (k > 1) ctx.restore();
-        if (!detailed && scale >= 0.14 && showLabels) {
-            var px = Math.min(34, 11 / scale);
-            ctx.font = '600 ' + px.toFixed(1) + 'px "Segoe UI", Tahoma, Arial, sans-serif';
-            // Hung under the card, as the Map hangs a hostname under its rack, so the card's health
-            // accents stay visible.
-            var ly = y + h * k / 2 + px * 0.75;
-            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-            ctx.lineJoin = 'round';
-            ctx.lineWidth = 3 / scale; ctx.strokeStyle = 'rgba(17,21,27,0.9)';
-            ctx.strokeText(visual.name || '', x, ly);
-            ctx.fillStyle = isCluster ? COLORS.clusterText : unscanned ? COLORS.textUnscanned : '#c9d3df';
-            ctx.fillText(visual.name || '', x, ly);
-        }
-
-        ctx.restore();
-        return size;
-    }
-
-    // How much larger than its layout size a card is drawn at middle zoom (1 = not at all). Capped so a
-    // card never grows into its neighbours at the layout's leaf spacing; graph.js hit-tests the same.
-    function midZoomInflation(scale) {
-        if (!(scale >= 0.14 && scale < 0.55)) return 1;
-        return Math.min(1.3, Math.max(1, 0.42 / scale));
-    }
-
     var TopologyStyle = {
         COLORS: COLORS, HEALTH: HEALTH, EDGE_COLORS: EDGE_COLORS,
         esc: esc, vendorOf: vendorOf, nodeKind: nodeKind,
         healthLevel: healthLevel, healthStyle: healthStyle,
         parseSpeedMbps: parseSpeedMbps, formatSpeed: formatSpeed, pairKey: pairKey,
         computeLinkDetails: computeLinkDetails, edgeWidth: edgeWidth, edgeStyle: edgeStyle, edgeBadge: edgeBadge,
+        linkStyle: linkStyle, lineScale: lineScale, LINK_DIM: LINK_DIM,
         portSummary: portSummary, edgeTooltipHtml: edgeTooltipHtml, nodeTooltipHtml: nodeTooltipHtml,
-        cardSize: cardSize, drawNodeCard: drawNodeCard, midZoomInflation: midZoomInflation,
     };
 
     // Dual-mode export: node:test (CJS/ESM interop) vs. browser <script> (no `module`).

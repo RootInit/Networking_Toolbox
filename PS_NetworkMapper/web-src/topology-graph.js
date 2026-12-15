@@ -72,7 +72,8 @@ function shortLabel(hostname, ip) {
   var h = hostname === null || hostname === undefined ? '' : String(hostname).trim();
   if (!h || h === 'Unknown') return String(ip);
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) && h.indexOf(':') === -1 && h.indexOf('.') > 0) h = h.slice(0, h.indexOf('.'));
-  return h.length > 22 ? h.slice(0, 21) + '\u2026' : h;
+  // Cut in the middle: the site prefix and the unit number at the end are what tell switches apart.
+  return h.length > 22 ? h.slice(0, 15) + '\u2026' + h.slice(h.length - 6) : h;
 }
 
 function deviceModel(device) {

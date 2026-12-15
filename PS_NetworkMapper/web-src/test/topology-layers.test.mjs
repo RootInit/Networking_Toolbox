@@ -197,7 +197,26 @@ test('the Map state validates its rack-detail choice', () => {
   assert.equal(TL.defaultState(TL.MAP_LAYERS).rackDetail, 'auto');
   assert.equal(read(JSON.stringify({ rackDetail: 'compact' })).rackDetail, 'compact');
   assert.equal(read(JSON.stringify({ rackDetail: '<script>' })).rackDetail, 'auto');
-  assert.equal(read(JSON.stringify({ layers: { 'map.labels': false } })).layers['map.labels'], false);
+  assert.equal(read(JSON.stringify({ layers: { 'map.badges': false } })).layers['map.badges'], false);
+  assert.equal(read(JSON.stringify({ layers: { 'map.nope': false } })).layers['map.nope'], undefined, 'unknown layers are dropped');
+});
+
+// "Device labels" was a checkbox; it is now Auto / All / Off. A stored boolean carries over.
+test('the label mode defaults to auto, is validated, and migrates the old labels checkbox', () => {
+  for (const [key, spec, legacy] of [[TL.DIAGRAM_KEY, TL.DIAGRAM_LAYERS, 'ov.labels'], [TL.MAP_KEY, TL.MAP_LAYERS, 'map.labels']]) {
+    const read = raw => TL.readState(memStorage({ [key]: raw }), key, spec);
+    assert.equal(TL.defaultState(spec).labelMode, 'auto');
+    assert.equal(read(null).labelMode, 'auto');
+    for (const m of ['auto', 'all', 'off']) assert.equal(read(JSON.stringify({ labelMode: m })).labelMode, m);
+    assert.equal(read(JSON.stringify({ labelMode: '<b>' })).labelMode, 'auto');
+    assert.equal(read(JSON.stringify({ layers: { [legacy]: true } })).labelMode, 'auto', 'labels on -> auto');
+    assert.equal(read(JSON.stringify({ layers: { [legacy]: false } })).labelMode, 'off', 'labels off -> off');
+    assert.equal(read(JSON.stringify({ labelMode: 'all', layers: { [legacy]: false } })).labelMode, 'all', 'an explicit mode wins');
+    assert.equal(read(JSON.stringify({ layers: { [legacy]: false } })).layers[legacy], undefined, 'the old layer is gone');
+  }
+  assert.equal(TL.migrateLabelMode(true), 'auto');
+  assert.equal(TL.migrateLabelMode(false), 'off');
+  assert.equal(TL.migrateLabelMode(undefined), 'auto');
 });
 
 // ---- the panels in index.html: the legend IS the switcher ----
@@ -220,9 +239,18 @@ for (const [id, spec] of [['layers-diagram', TL.DIAGRAM_LAYERS], ['layers-map', 
       return boxes[0][1];
     });
     assert.deepEqual([...seen].sort(), spec.map(l => l.id).sort());
-    // Every row in the panel that isn't a checkbox row is the rack-detail radio group.
+    // Every row in the panel that isn't a checkbox row is a radio group: the label mode (both panels)
+    // or the Map's marker detail.
     const other = rows(section).filter(r => !/type="checkbox"/.test(r));
-    for (const r of other) assert.match(r, /type="radio" name="mapRackDetail" data-setting="rackDetail" value="(auto|full|compact)"/);
+    const prefix = id === 'layers-map' ? 'map' : 'diagram';
+    const modes = [];
+    for (const r of other) {
+      const m = r.match(new RegExp(`type="radio" name="${prefix}LabelMode" data-setting="labelMode" value="(auto|all|off)"`));
+      if (m) { modes.push(m[1]); continue; }
+      assert.equal(id, 'layers-map', 'only the Map has a marker-detail choice');
+      assert.match(r, /type="radio" name="mapRackDetail" data-setting="rackDetail" value="(auto|full|compact)"/);
+    }
+    assert.deepEqual(modes, ['auto', 'all', 'off'], 'the label mode offers Auto, All and Off');
     // Counted rows: every device, status and link row says how many.
     for (const l of spec.filter(l => ['devices', 'status', 'links'].includes(l.section))) {
       assert.ok(section.includes(`data-count="${l.id}"`), `${l.id} shows a count`);
@@ -270,29 +298,44 @@ function stubCtx() {
   return { ctx, calls };
 }
 
-test('overlay toggles: labels off draws no text, health off draws no stripe, dot or red border', () => {
-  const visual = () => ({ kind: 'switch', name: 'sw1', sub: '10.0.0.1', health: 'error', errorCount: 2 });
-  for (const scale of [1, 0.3]) {
+const DM = require('../device-marker.js');
+function marker(entryArgs) {
+  const model = DM.markerModel([DM.deviceEntry(entryArgs)]);
+  return { model, lay: DM.layout(model) };
+}
+const errDiag = { errors: ['A VLAN is missing', 'Duplex mismatch'], warnings: 0 };
+
+test('overlay toggles: health off draws no stripe, dot or red border; the marker never carries its label', () => {
+  const { model, lay } = marker({ ip: '10.0.0.1', meta: { scanned: true, hostname: 'sw1' }, device: { StackMembers: [{ FPC: '0' }] }, diag: errDiag });
+  for (const scale of [1, 0.3, 0.05]) {
+    const sc = DM.markerScale('diagram', scale);
     const on = stubCtx();
-    TS.drawNodeCard(on.ctx, 0, 0, visual(), { scale });
-    assert.ok(on.calls.some(c => c.fn === 'fillText' && c.args[0] === 'sw1'), `name drawn at ${scale}`);
-    assert.ok(on.calls.some(c => c.fillStyle === TS.HEALTH.error.color || c.strokeStyle === TS.HEALTH.error.color));
+    DM.drawMarker(on.ctx, 0, 0, model, lay, { k: sc.k, lod: sc.lod, scale });
+    assert.ok(on.calls.some(c => c.fillStyle === TS.HEALTH.error.color || c.strokeStyle === TS.HEALTH.error.color), `red at ${scale}`);
     const off = stubCtx();
-    TS.drawNodeCard(off.ctx, 0, 0, visual(), { scale, labels: false, health: false });
-    assert.ok(!off.calls.some(c => c.fn === 'fillText' && /sw1|10\.0\.0\.1/.test(c.args[0])), `no name at ${scale}`);
+    DM.drawMarker(off.ctx, 0, 0, model, lay, { k: sc.k, lod: sc.lod, scale, health: false });
     assert.ok(!off.calls.some(c => c.fillStyle === TS.HEALTH.error.color || c.strokeStyle === TS.HEALTH.error.color), `no red at ${scale}`);
+    // The name and IP are the label pass's (label-declutter.js), so labels Off is a label-pass setting.
+    assert.ok(!on.calls.some(c => c.fn === 'fillText' && /sw1|10\.0\.0\.1/.test(c.args[0])), `no name inside the marker at ${scale}`);
   }
+  const ld = require('../label-declutter.js');
+  const variants = DM.labelVariants(model);
+  const items = [{ id: 'a', x: 100, y: 100, iw: 40, ih: 20, variants, priority: 1, name: 'sw1' }];
+  assert.equal(ld.declutter(items, { measure: t => t.length * 6, width: 400, height: 400, mode: 'off' }).placed.size, 0);
+  assert.equal(ld.declutter(items, { measure: t => t.length * 6, width: 400, height: 400, mode: 'auto' }).placed.size, 1);
 });
 
-test('a revealed card carries the dashed amber outline; middle zoom draws the card a little larger, capped', () => {
-  const v = { kind: 'unscanned', name: 'n', sub: '', health: 'unknown' };
-  const r = stubCtx();
-  TS.drawNodeCard(r.ctx, 0, 0, Object.assign({}, v), { scale: 1, revealed: true });
-  assert.ok(r.calls.some(c => c.fn === 'stroke' && c.strokeStyle === '#e8c27e'));
-  const plain = stubCtx();
-  TS.drawNodeCard(plain.ctx, 0, 0, Object.assign({}, v), { scale: 1 });
-  assert.ok(!plain.calls.some(c => c.strokeStyle === '#e8c27e'));
-  assert.equal(TS.midZoomInflation(1), 1);
-  assert.equal(TS.midZoomInflation(0.05), 1, 'far zoom keeps its block mode');
-  assert.ok(TS.midZoomInflation(0.3) > 1 && TS.midZoomInflation(0.15) <= 1.3);
+test('a revealed marker carries the dashed amber outline, at every level of detail', () => {
+  const { model, lay } = marker({ ip: '10.0.0.9', meta: { scanned: false, hostname: 'n' } });
+  for (const scale of [1, 0.3, 0.05]) {
+    const sc = DM.markerScale('diagram', scale);
+    const r = stubCtx();
+    DM.drawMarker(r.ctx, 0, 0, model, lay, { k: sc.k, lod: sc.lod, scale, revealed: true });
+    assert.ok(r.calls.some(c => /stroke/.test(c.fn) && c.strokeStyle === '#e8c27e'), `outlined at ${scale}`);
+    const plain = stubCtx();
+    DM.drawMarker(plain.ctx, 0, 0, model, lay, { k: sc.k, lod: sc.lod, scale });
+    assert.ok(!plain.calls.some(c => c.strokeStyle === '#e8c27e'));
+  }
+  assert.equal(DM.COLORS.revealed, '#e8c27e');
 });
+

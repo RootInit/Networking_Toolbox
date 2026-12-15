@@ -78,7 +78,8 @@
             var before = Object.assign({}, state.layers);
             state.layers = fresh.layers;
             if ('rackDetail' in fresh) state.rackDetail = fresh.rackDetail;
-            changed(Object.keys(state.layers).filter(function (k) { return before[k] !== state.layers[k]; }).concat(['rackDetail']));
+            state.labelMode = fresh.labelMode;
+            changed(Object.keys(state.layers).filter(function (k) { return before[k] !== state.layers[k]; }).concat(['rackDetail', 'labelMode']));
         });
         if (pill) pill.addEventListener('click', function () {
             setOpen(!root.classList.contains('open'), true);
@@ -99,6 +100,7 @@
         return {
             get state() { return state; },
             on: function (id) { return state.layers[id] !== false; },
+            labelMode: function () { return state.labelMode || 'auto'; },
             setCounts: function (counts) {
                 root.querySelectorAll('[data-count]').forEach(function (el) {
                     var n = counts ? counts[el.dataset.count] : undefined;
