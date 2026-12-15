@@ -374,7 +374,11 @@ function Invoke-MapperUnattendedRun {
     $Scrubbed = @(foreach ($L in $Lines) { Protect-MapperAlertText -Text $L -Secrets $Secrets.ToArray() -ValuesOnly })
     try {
         if (-not (Test-Path -LiteralPath $RunLogDir)) { New-Item -ItemType Directory -Path $RunLogDir -Force | Out-Null }
+        # Names are per second; a second run within the same second (a retry, a manual run next to the
+        # task) must not overwrite the first one's summary.
         $Out.SummaryPath = Join-Path $RunLogDir "Run_$Stamp.log"
+        $Suffix = 1
+        while (Test-Path -LiteralPath $Out.SummaryPath) { $Suffix++; $Out.SummaryPath = Join-Path $RunLogDir "Run_${Stamp}_$Suffix.log" }
         [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Out.SummaryPath), (($Scrubbed -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
         $Old = @(Get-ChildItem -LiteralPath $RunLogDir -File -Filter 'Run_*.log' | Sort-Object -Property Name -Descending | Select-Object -Skip $KeepRunLogs)
         foreach ($F in $Old) { Remove-Item -LiteralPath $F.FullName -Force -ErrorAction SilentlyContinue }

@@ -7271,6 +7271,15 @@ return @{ Node = $Node; Logs = @() }
         $Sum = Get-UnFileText $Run4.SummaryPath
         $Run4.ExitCode -eq 1 -and $Sum -match 'ALERT FAILED: webhook-teams' -and $Sum -match '503' -and $Sum -notmatch 'UnHookToken3' -and @($Run4.Alerts | Where-Object { $_.Sent }).Count -eq 1
     }
+    Test-Case "unattended: two runs in the same second keep both run summaries (the second gets a _2 suffix)" {
+        $SameDir = Join-Path $UnRoot 'samesecond'
+        New-Item -ItemType Directory -Path (Join-Path $SameDir 'UnattendedLogs') -Force | Out-Null
+        $Stamp = (Get-Date).ToString('yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+        foreach ($Sec in 0..2) { [System.IO.File]::WriteAllText((Join-Path $SameDir ('UnattendedLogs\Run_' + (Get-Date).AddSeconds($Sec).ToString('yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture) + '.log')), 'earlier run') }
+        $R = Invoke-MapperUnattendedRun -SwitchIP '' -ScriptDir $SameDir 6>$null
+        $R.ExitCode -eq 2 -and (Split-Path -Leaf $R.SummaryPath) -match '^Run_\d{4}-\d{2}-\d{2}_\d{6}_2\.log$' -and
+            @(Get-ChildItem -LiteralPath (Join-Path $SameDir 'UnattendedLogs') -File | Where-Object { [System.IO.File]::ReadAllText($_.FullName) -eq 'earlier run' }).Count -eq 3
+    }
     Test-Case "unattended: no secret reaches the summary files, the debug log or the change reports" {
         $All = (@(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'UnattendedLogs') -File) + @(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'Network_Maps') -File -Filter 'ChangeReport_*') |
             ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
@@ -7356,9 +7365,9 @@ return @{ Node = $Node; Logs = @() }
                 foreach ($F in @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -ErrorAction SilentlyContinue)) { Write-Host "       $($F.Name):`n$([System.IO.File]::ReadAllText($F.FullName))" -ForegroundColor Yellow }
             }
             $C2.Code -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'Network_Maps') -File -Filter 'ChangeReport_*.md').Count -eq 1 -and
-                # Two summaries: the -SwitchIP-less run above wrote one too (exit 2); the newest is this run's.
-                @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log').Count -eq 2 -and
-                [System.IO.File]::ReadAllText(@(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log' | Sort-Object -Property Name)[-1].FullName) -match 'exit code 0' -and
+                # Two summaries: the -SwitchIP-less run above wrote one too (exit 2), possibly in the same second.
+                $C2Runs -eq 2 -and
+                @(Get-ChildItem -LiteralPath (Join-Path $UnLive 'UnattendedLogs') -File -Filter 'Run_*.log' | Where-Object { [System.IO.File]::ReadAllText($_.FullName) -match 'exit code 0 \(ok\)' }).Count -eq 1 -and
                 $C2.Out -notmatch 'Un-Switch-Pass'
         }
     } else {
