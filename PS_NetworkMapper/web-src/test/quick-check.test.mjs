@@ -57,12 +57,22 @@ test('badge: renderCrawlAge uses the quick wording only for a quick snapshot; a 
   const badge = makeElement('div');
   elements['crawl-age-badge'] = badge;
   const realSetInterval = global.setInterval;
+  const realNow = Date.now;
   global.setInterval = () => 0;
   try {
-    const ts = new Date(Date.now() - 2 * 60000).toISOString();
-    W.renderCrawlAge(ts, { Mode: 'quick', DetailsFrom: new Date(Date.now() - 50 * 60000).toISOString() });
-    assert.match(badge.textContent, /^Status updated \d\d:\d\d \(quick check, 2 minutes ago\) - full details from (\w{3} \d+ )?\d\d:\d\d$/);
+    // A fixed clock just after midnight: the check ran 2 minutes ago, yesterday, so both times carry
+    // their date. (Read from the wall clock, this test failed every night between 00:00 and 00:02.)
+    const now = local(0, 1, 16);
+    Date.now = () => now;
+    const ts = new Date(now - 2 * 60000).toISOString();
+    W.renderCrawlAge(ts, { Mode: 'quick', DetailsFrom: new Date(now - 50 * 60000).toISOString() });
+    assert.equal(badge.textContent, 'Status updated Dec 15 23:59 (quick check, 2 minutes ago) - full details from Dec 15 23:11');
     assert.equal(badge.className, 'crawl-age fresh');
+    // Same day: times only.
+    Date.now = () => local(12, 8, 16);
+    W.renderCrawlAge(new Date(local(12, 6, 16)).toISOString(), { Mode: 'quick', DetailsFrom: new Date(local(11, 18, 16)).toISOString() });
+    assert.equal(badge.textContent, 'Status updated 12:06 (quick check, 2 minutes ago) - full details from 11:18');
+    Date.now = () => now;
     W.renderCrawlAge(ts, { Mode: 'warm', TotalSeconds: 100 });
     assert.match(badge.textContent, /^Captured .* \(2 minutes ago\)$/);
     W.renderCrawlAge(ts);
@@ -72,6 +82,7 @@ test('badge: renderCrawlAge uses the quick wording only for a quick snapshot; a 
     assert.doesNotMatch(badge.textContent, /<img/);
   } finally {
     global.setInterval = realSetInterval;
+    Date.now = realNow;
     delete elements['crawl-age-badge'];
   }
 });
@@ -139,15 +150,16 @@ test('panel: last quick check shows time, result, duration and how many switches
 
 test('panel: the status box adds the quick-check rows only when quick checks are on or have run, as text', () => {
   const box = makeElement('div');
-  S.renderStatus(box, { schedule: { enabled: false, quickCheck: false }, lastRun: null }, Date.now());
+  const now = local(12, 8);
+  S.renderStatus(box, { schedule: { enabled: false, quickCheck: false }, lastRun: null }, now);
   assert.doesNotMatch(box.textContent, /quick check/i);
   S.renderStatus(box, {
     schedule: { enabled: false, quickCheck: true }, quickNextRunAt: null,
-    quickLastRun: { result: 'ok', finishedAt: new Date().toISOString(), durationSeconds: 20, checkedCount: 3, failedCount: 0 },
+    quickLastRun: { result: 'ok', finishedAt: new Date(local(12, 5)).toISOString(), durationSeconds: 20, checkedCount: 3, failedCount: 0 },
     quickLastSkip: { at: null, reason: '<b>A network scan</b> is running, so this quick check was skipped.' },
-  }, Date.now());
+  }, now);
   assert.match(box.textContent, /Next quick checkNot planned/);
-  assert.match(box.textContent, /Last quick checkFinished OK today at \d\d:\d\d - took 20 s, 3 switches/);
+  assert.match(box.textContent, /Last quick checkFinished OK today at 12:05 - took 20 s, 3 switches/);
   assert.match(box.textContent, /Last quick check skipped<b>A network scan<\/b> is running/);
   assert.ok(box.all().every(e => e.tagName !== 'B'), 'server text stays text');
 });

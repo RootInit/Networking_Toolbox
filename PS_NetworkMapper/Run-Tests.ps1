@@ -6014,6 +6014,8 @@ $Base = @{
 return @{ Node = $Base; Logs = @('fake worker ran') }
 '@
     # th-TH: the current culture's calendar is Buddhist (2569), which used to name the snapshot file.
+    # Gregorian years before and after: a run across New Year's midnight may stamp either one.
+    $YearBefore = [DateTime]::Now.Year
     [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::new('th-TH')
     $BrCrawl = Invoke-FleetCrawl -StartIP '10.6.0.1' -AllowedScopes @('10.6.0.') -MaxConcurrent 2 -WorkerPath $BrWorker -Username 'u' -Password 'p' `
         -SnapshotDir $BrSnap -ProgressTable @{} -DebugLogPath (Join-Path $BrRoot 'ScanNetwork_Debug.log') 3>$null 6>$null
@@ -6021,13 +6023,13 @@ return @{ Node = $Base; Logs = @('fake worker ran') }
     $ThChangeId = New-JunosChangeId
     [System.Threading.Thread]::CurrentThread.CurrentCulture = $SavedCulture
     $BrFiles = @(Get-ChildItem -LiteralPath $BrSnap -File)
-    $Year = [string][DateTime]::Now.Year
+    $Years = @([string]$YearBefore, [string][DateTime]::Now.Year)
     Test-Case "[v2] folder: a crawl writes its snapshot and its debug log (Out-File -FilePath used to throw)" {
         $BrFiles.Count -eq 1 -and $BrFiles[0].Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}\.json$' -and
             [System.IO.File]::ReadAllText((Join-Path $BrRoot 'ScanNetwork_Debug.log')) -match 'Fleet Crawl Debug Log'
     }
     Test-Case "th-TH: the snapshot name, log stamps and change ids use the Gregorian year, not 2569" {
-        $BrFiles.Count -eq 1 -and $BrFiles[0].Name.StartsWith("NetworkMap_$Year-") -and $ThStamp.StartsWith("$Year-") -and $ThChangeId.StartsWith($Year)
+        $BrFiles.Count -eq 1 -and $Years -contains $BrFiles[0].Name.Substring(11, 4) -and $Years -contains $ThStamp.Substring(0, 4) -and $Years -contains $ThChangeId.Substring(0, 4)
     }
     Test-Case "[v2] folder: /api/snapshots lists the snapshot" {
         $R = New-MockResponse
@@ -9009,14 +9011,15 @@ try {
             (Get-Content -LiteralPath $LpCfg -Raw | ConvertFrom-Json).settings.anonymizeLogs -eq $true -and (Test-MapperLogPrivacyEnabled)
     }
     # The save started the seed in the background; wait for it, then make sure (idempotent per snapshot).
-    if ($script:MapperLogPrivacySeedJob) { [void]$script:MapperLogPrivacySeedJob.Handle.AsyncWaitHandle.WaitOne(120000) }
+    if ($script:MapperLogPrivacyFillJob) { [void]$script:MapperLogPrivacyFillJob.Handle.AsyncWaitHandle.WaitOne(120000) }
     [void](Update-MapperLogPrivacySeed -SnapshotPath $LpSnapPath -Locations $LaLocations -Usernames @('netops-svc'))
     Test-Case "anonymize logs: turning it on seeds the map from the newest snapshot (once, saved locations again) without holding up the save" {
         $Entries = @(Read-MapperLogPrivacyEntries -Path $LpMapPath)
         $Text = [System.IO.File]::ReadAllText($LpMapPath)
         $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Lp = Get-Content -LiteralPath (Join-Path $LibDir 'LogPrivacy.ps1') -Raw
         @($Entries | Where-Object { $_.real -eq '10.40.1.10' }).Count -eq 1 -and ([regex]::Matches($Text, '"seeded":"NetworkMap_2026-12-01_000000\.json"')).Count -eq 1 -and
-            $Web -match 'Start-MapperLogPrivacySeedJob -SnapshotDir' -and $Web -match '\$Handle = \$PS\.BeginInvoke\(\)\s*\} catch \{\s*\$PS\.Dispose\(\)\s*\$Runspace\.Dispose\(\)'
+            $Web -match 'Start-MapperLogPrivacyFillJob -SnapshotDir' -and $Lp -match '\$Handle = \$PS\.BeginInvoke\(\)\s*\} catch \{\s*\$PS\.Dispose\(\)\s*\$Runspace\.Dispose\(\)'
     }
 
     # ---- every log type is written anonymized ----
@@ -9121,6 +9124,70 @@ try {
             [Convert]::ToBase64String($Now) -eq [Convert]::ToBase64String($LpSnapBytes) -and ([System.IO.File]::ReadAllText($LpSnapPath)).Contains('uw-mor-acc01')
     }
 
+    # ---- the seed in the background: lines logged meanwhile are re-anonymized once it is done ----
+    $LpFull = [System.IO.Path]::GetFullPath($LpMapPath)
+    $LpBgDir = Join-Path $LpRoot 'bg'
+    New-Item -ItemType Directory -Path $LpBgDir -Force | Out-Null
+    # Names only this snapshot knows, and only nested (an LLDP neighbour, a port description): no pattern catches them.
+    [System.IO.File]::WriteAllText((Join-Path $LpBgDir 'NetworkMap_2026-12-02_000000.json'),
+        '{"Topology":[{"DeviceIP":"10.77.0.5","Hostname":"bg-core-77","Interfaces":[{"Name":"ge-0/0/1","Description":"Rm 4411 badge reader"}],"Neighbors":[{"LocalPort":"ge-0/0/2","Hostname":"closet77-ap-north","ManagementIP":"10.77.0.9"}]}],"ScanTimestamp":"2026-12-02T00:00:00Z"}')
+    $LpBgLog = Join-Path $LpRoot 'bg.log'
+    Add-JunosLogText -Path $LpBgLog -Lines @('before: nothing private here')
+    $LpBgBefore = [System.IO.File]::ReadAllText($LpBgLog)
+    [void](Invoke-MapperLogPrivacyLocked -Path $LpFull -StateOnly -Script { param($State) $State.FillPending++ })
+    Add-JunosLogText -Path $LpBgLog -Lines @('during: neighbour closet77-ap-north on "Rm 4411 badge reader"')
+    $LpBgDuring = [System.IO.File]::ReadAllText($LpBgLog)
+    Invoke-MapperLogPrivacyFill -Path $LpFull -SnapshotDir $LpBgDir -Usernames @('netops-svc')
+    Add-JunosLogText -Path $LpBgLog -Lines @('after: closet77-ap-north')
+    Test-Case "anonymize logs: a line logged while the seed ran in the background is re-anonymized when it is done, the lines before it untouched" {
+        $Now = [System.IO.File]::ReadAllText($LpBgLog)
+        $LpBgDuring.Contains('closet77-ap-north') -and $Now.StartsWith($LpBgBefore) -and $Now -notmatch 'closet77|Rm 4411' -and
+            $Now -match 'during: neighbour host-\d+ on "DESC-\d+"' -and $Now -match 'after: host-\d+' -and (Get-MapperLogPrivacyState -Path $LpFull).FillPending -eq 0
+    }
+    Test-Case "anonymize logs: the background seed says so in Mapper_Debug.log, with the post-check's leak check" {
+        [System.IO.File]::ReadAllText($LpDebug) -match "LOG PRIVACY: the newest snapshot's names were registered in the background \([0-9.]+ s\); 1 log\(s\) written meanwhile were re-anonymized with them, leak check clean\."
+    }
+    Test-Case "anonymize logs: startup hands the seed to the background, except for a one-shot -FieldCheck" {
+        $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        $Start -match "if \(\`$PSBoundParameters\.ContainsKey\('FieldCheck'\)\) \{\s*#[^\n]*\n\s*\[void\]\(Update-MapperLogPrivacySeedFromNewest" -and
+            $Start -match 'try \{ Start-MapperLogPrivacyFillJob -SnapshotDir \$SnapshotDir'
+    }
+
+    # ---- seed timing on a generated 350-switch fleet (web-src\tools\generate-fixture.mjs) ----
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        Write-Host "SKIPPED: the 350-switch seed timing needs node to generate its fixture" -ForegroundColor Yellow
+    } else {
+        $LtRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_seedtiming_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $LtMaps = Join-Path $LtRoot 'Network_Maps'
+        New-Item -ItemType Directory -Path $LtMaps -Force | Out-Null
+        try {
+            & node (Join-Path (Join-Path (Join-Path $ProjectRoot 'web-src') 'tools') 'generate-fixture.mjs') --devices 350 --snapshots 1 --out $LtMaps 2>&1 | Out-Null
+            $LtSnap = @(Get-AgentSnapshotFiles -SnapshotDir $LtMaps) | Select-Object -First 1
+            # The first switch's host name; an FQDN is registered by its first label (the domain gets its own token).
+            $LtFirst = [regex]::Match([System.IO.File]::ReadAllText($LtSnap.FullName), '"Hostname"\s*:\s*"([^".]+)').Groups[1].Value
+            $null = Set-MapperLogPrivacy -ProjectRoot $LtRoot -Enabled $true
+            $LtClock = [System.Diagnostics.Stopwatch]::StartNew()
+            Start-MapperLogPrivacyFillJob -SnapshotDir $LtMaps -Locations @() -Usernames @('netops-svc')
+            $LtStartMs = $LtClock.ElapsedMilliseconds
+            $LtDone = $script:MapperLogPrivacyFillJob.Handle.AsyncWaitHandle.WaitOne(600000)
+            $LtFillS = [Math]::Round($LtClock.Elapsed.TotalSeconds, 1)
+            $LtClock.Restart()
+            $LtAgain = Update-MapperLogPrivacySeedFromNewest -SnapshotDir $LtMaps -Usernames @('netops-svc')
+            $LtAgainMs = $LtClock.ElapsedMilliseconds
+            $LtEntries = @(Read-MapperLogPrivacyEntries -Path (Get-MapperLogPrivacyActivePath))
+            Write-Host "  seed timing, 350 switches ($([Math]::Round($LtSnap.Length / 1MB)) MB snapshot): startup $LtStartMs ms, background fill $LtFillS s, again $LtAgainMs ms, $($LtEntries.Count) map entries" -ForegroundColor DarkGray
+            Test-Case "seed timing (350-switch fixture): startup hands the seed to the background in under 2 s" { $LtSnap -and $LtStartMs -lt 2000 }
+            Test-Case "seed timing (350-switch fixture): the background seed finishes inside 3 minutes (the old seed took about as long on 120 switches) and registers every switch, first in topology order" {
+                $LtDone -and $LtFillS -lt 180 -and @($LtEntries | Where-Object { $_.category -eq 'switch' }).Count -ge 350 -and
+                    @($LtEntries | Where-Object { $_.pseudonym -eq 'sw-0001' -and $_.real -eq $LtFirst }).Count -eq 1 -and $LtEntries.Count -gt 30000
+            }
+            Test-Case "seed timing (350-switch fixture): an already seeded snapshot costs under 2 s and registers nothing" { $LtAgain -eq $false -and $LtAgainMs -lt 2000 }
+        } finally {
+            $null = Set-MapperLogPrivacy -ProjectRoot $LpRoot -Enabled $true
+            Remove-Item -LiteralPath $LtRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # ---- the map never leaves: not a log, not an export input ----
     Test-Case "anonymize logs: the map is not in the Logs list, cannot be fetched by name, and an export skips it" {
         $Catalog = Get-MapperLogCatalog -ProjectRoot $LpRoot
@@ -9152,9 +9219,9 @@ try {
 } finally {
     [System.Environment]::SetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP', $LpEnvBefore)
     $script:DebugLogPath, $script:MapperConsoleSnapshotDir, $script:MapperChangeLogDir, $script:MapperConsoleDumpDir = $LpServerBefore
-    if ($script:MapperLogPrivacySeedJob) {
-        try { [void]$script:MapperLogPrivacySeedJob.Handle.AsyncWaitHandle.WaitOne(60000); $script:MapperLogPrivacySeedJob.PS.Dispose(); $script:MapperLogPrivacySeedJob.Runspace.Dispose() } catch {}
-        $script:MapperLogPrivacySeedJob = $null
+    if ($script:MapperLogPrivacyFillJob) {
+        try { [void]$script:MapperLogPrivacyFillJob.Handle.AsyncWaitHandle.WaitOne(60000); $script:MapperLogPrivacyFillJob.PS.Dispose(); $script:MapperLogPrivacyFillJob.Runspace.Dispose() } catch {}
+        $script:MapperLogPrivacyFillJob = $null
     }
     Remove-Item -LiteralPath $LpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

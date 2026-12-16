@@ -60,7 +60,11 @@ global.activeSnapshotIndex = 0;
 global.deviceByIp = new Map([['10.1.1.1', { Hostname: 'core-1' }], ['10.1.1.8', { Hostname: 'acc-8' }]]);
 global.currentSelectedNodeData = null;
 
-const today = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 0); return d.toISOString(); };
+// A fixed clock: the reports are from "today" at 00:05-00:40, and the view words a time from today
+// without its date. Read from the wall clock, a run that crossed midnight would see them as yesterday.
+const today = (h, m) => new Date(2026, 11, 15, h, m, 0).toISOString();
+const fixedNow = new Date(2026, 11, 15, 1, 0, 0).getTime();
+Date.now = () => fixedNow;
 const P = (severity, code, device, ip, port, message) => ({ severity, code, device, ip, port, message });
 const reports = {
   'ChangeReport_A_quick.json': { row: { name: 'ChangeReport_A_quick.json', time: today(0, 5), mode: 'quick', counts: { error: 0, warning: 0, info: 1 }, headline: '1 port(s) newly down.' },

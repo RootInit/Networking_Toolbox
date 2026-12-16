@@ -42,6 +42,8 @@ $script:MapperLogPrivacyFormat = 'PSNetworkMapper-LogPseudonyms'
 $script:MapperLogPrivacyWaitMs = 60000
 # The sweep re-anonymizes a log in pieces of about this many characters, releasing the map between them.
 $script:MapperLogPrivacySweepChunk = 262144
+# A seed registers a snapshot's values this many at a time per hold of the map's lock.
+$script:MapperLogPrivacySeedBatch = 4000
 
 # ------------------------------------------------------------------------------------------------
 # The setting and the active map
@@ -123,7 +125,11 @@ function Get-MapperLogPrivacyState {
     $Key = 'PSNM.LogPrivacy|' + $Path.ToUpperInvariant()
     $S = [System.AppDomain]::CurrentDomain.GetData($Key)
     if ($null -eq $S) {
-        $S = [hashtable]::Synchronized(@{ Path = $Path; Map = $null; Offset = [long]0; Persisted = 0; Seeded = $null })
+        # Known: values a seed already handled in this process (Register-LogAnonSnapshotValues).
+        # FillPending: seeds running in the background (Start-MapperLogPrivacyFillJob); DirtyLogs: each log
+        # written meanwhile -> the offset its first such line starts at (the seed's post-check).
+        $S = [hashtable]::Synchronized(@{ Path = $Path; Map = $null; Offset = [long]0; Persisted = 0; Seeded = $null; Known = $null
+            FillPending = 0; DirtyLogs = [System.Collections.Generic.Dictionary[string, long]]::new([System.StringComparer]::OrdinalIgnoreCase) })
         [System.AppDomain]::CurrentDomain.SetData($Key, $S)
     }
     return $S
@@ -136,16 +142,17 @@ function Get-MapperLogPrivacyMutexName {
 }
 
 # Runs -Script with the map file's mutex held and the shared state synced with the file; appends what
-# -Script added to the map. Throws when the mutex is not had within -TimeoutMs.
+# -Script added to the map. Throws when the mutex is not had within -TimeoutMs. -StateOnly: for a
+# -Script that touches the state's counters only, the map is not read in (startup does not wait for it).
 function Invoke-MapperLogPrivacyLocked {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][scriptblock]$Script, [int]$TimeoutMs = $script:MapperLogPrivacyWaitMs)
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][scriptblock]$Script, [int]$TimeoutMs = $script:MapperLogPrivacyWaitMs, [switch]$StateOnly)
     $Mutex = New-Object System.Threading.Mutex($false, (Get-MapperLogPrivacyMutexName -Path $Path))
     $Acquired = $false
     try {
         try { $Acquired = $Mutex.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $Acquired = $true }
         if (-not $Acquired) { throw "the pseudonym map stayed locked for $([int]($TimeoutMs / 1000)) s" }
         $State = Get-MapperLogPrivacyState -Path $Path
-        Sync-MapperLogPrivacyMap -State $State
+        if (-not $StateOnly) { Sync-MapperLogPrivacyMap -State $State }
         try {
             return (& $Script $State)
         } finally {
@@ -184,6 +191,7 @@ function Sync-MapperLogPrivacyMap {
         $State.Offset = [long]0
         $State.Persisted = 0
         $State.Seeded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $State.Known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     }
     if ($Len -le $State.Offset) { return }
     $Fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -229,7 +237,8 @@ function Save-MapperLogPrivacyNewEntries {
     $Sb = [System.Text.StringBuilder]::new()
     for ($I = $State.Persisted; $I -lt $Map.Entries.Count; $I++) {
         $E = $Map.Entries[$I]
-        [void]$Sb.Append((ConvertTo-MapperLogPrivacyJsonLine @{ category = $E.category; pseudonym = $E.pseudonym; real = $E.real })).Append("`n")
+        # The same line ConvertTo-MapperLogPrivacyJsonLine writes (keys sorted), built without a sort per entry.
+        [void]$Sb.Append('{"category":"').Append((ConvertTo-LogAnonJsonEscaped ([string]$E.category))).Append('","pseudonym":"').Append((ConvertTo-LogAnonJsonEscaped ([string]$E.pseudonym))).Append('","real":"').Append((ConvertTo-LogAnonJsonEscaped ([string]$E.real))).Append("`"}`n")
     }
     Add-MapperLogPrivacyFileText -State $State -Text $Sb.ToString()
     $State.Persisted = $Map.Entries.Count
@@ -261,21 +270,32 @@ function Get-MapperLogPrivacyPathOrThrow {
 }
 
 # Anonymizes -Text with the install's map. Throws when it cannot (never returns the text unchanged).
+# -LogPath / -LogOffset: the log the text is about to be written to, and where in it. While a seed runs
+# in the background (Start-MapperLogPrivacyFillJob) the map does not know every name yet: the log is
+# noted from that offset on, and the seed re-anonymizes that part once it is done (its post-check).
 function ConvertTo-MapperPrivateText {
-    param([AllowNull()][AllowEmptyString()][string]$Text, [string]$Path, [string[]]$SecretValues, [int]$TimeoutMs = $script:MapperLogPrivacyWaitMs)
+    param([AllowNull()][AllowEmptyString()][string]$Text, [string]$Path, [string[]]$SecretValues, [int]$TimeoutMs = $script:MapperLogPrivacyWaitMs, [string]$LogPath, [long]$LogOffset = 0)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
     $Path = Get-MapperLogPrivacyPathOrThrow $Path
     $Opt = @{ SecretValues = @($SecretValues | Where-Object { $_ }) }
-    return (Invoke-MapperLogPrivacyLocked -Path $Path -TimeoutMs $TimeoutMs -Script { param($State) ConvertTo-AnonymizedText -Text $Text -Map $State.Map -Options $Opt })
+    return (Invoke-MapperLogPrivacyLocked -Path $Path -TimeoutMs $TimeoutMs -Script {
+        param($State)
+        if ($LogPath -and $State.FillPending -gt 0) {
+            $From = [long]0
+            if (-not $State.DirtyLogs.TryGetValue($LogPath, [ref]$From) -or $LogOffset -lt $From) { $State.DirtyLogs[$LogPath] = $LogOffset }
+        }
+        ConvertTo-AnonymizedText -Text $Text -Map $State.Map -Options $Opt
+    })
 }
 
-# Add-JunosLogText's hook: the lines as they may be written. Never throws; a line that cannot be
+# Add-JunosLogText's hook: the lines as they may be written to -Path at -Offset (Add-JunosLogText calls
+# it holding the log's mutex, so nothing else lands in between). Never throws; a line that cannot be
 # anonymized is withheld, with a note saying why.
 function ConvertTo-MapperPrivateLogLines {
-    param([AllowNull()][AllowEmptyCollection()][string[]]$Lines)
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Lines, [string]$Path, [long]$Offset = 0)
     if ($null -eq $Lines -or $Lines.Count -eq 0) { return , @() }
     try {
-        $Safe = ConvertTo-MapperPrivateText -Text ($Lines -join "`n")
+        $Safe = ConvertTo-MapperPrivateText -Text ($Lines -join "`n") -LogPath $Path -LogOffset $Offset
         return , ([string[]]$Safe.Split("`n"))
     } catch {
         $Why = ([string]$_.Exception.Message) -replace '[\r\n]+', ' '
@@ -323,6 +343,8 @@ function Write-MapperPrivateFile {
         [string[]]$SecretValues,
         [string]$MapPath
     )
+    # A report is not swept afterwards like a log: it waits for a seed running in the background.
+    [void](Wait-MapperLogPrivacyFill -Path $MapPath)
     $Safe = ConvertTo-MapperPrivateText -Text $Text -Path $MapPath -SecretValues $SecretValues
     $Leaf = [System.IO.Path]::GetFileName($Path)
     $Leaks = Test-MapperPrivateText -Texts @{ $Leaf = $Safe } -Path $MapPath -SecretValues $SecretValues
@@ -351,6 +373,13 @@ function Write-MapperPrivateFile {
 # saved locations, the switch login name and this computer's names, once per snapshot file. A crawl
 # calls it when it starts (the newest snapshot) and when it has written its own, so free-text mentions
 # that no pattern recognizes are replaced too. Returns $true when it registered something new.
+#
+# Fast on a big fleet (lib\LogAnonymizer.ps1 Get-LogAnonSnapshotValues): the snapshot is read and
+# scanned without the lock, each distinct value once; the registration then takes the lock once per
+# batch of values and appends each batch to the map file in one write, so log writers wait at most one
+# batch. Values this process already handled (State.Known) and values the map holds cost a lookup.
+# One seed at a time per map (a second named mutex, also across processes): a crawl that starts while
+# the startup seed runs waits for it and then finds the snapshot seeded.
 function Update-MapperLogPrivacySeed {
     param([string]$SnapshotPath, $Locations, [string[]]$Usernames, [string]$Path)
     $Path = Get-MapperLogPrivacyPathOrThrow $Path
@@ -360,68 +389,93 @@ function Update-MapperLogPrivacySeed {
     $Hosts = @($env:COMPUTERNAME, $env:USERDOMAIN) | Where-Object { $_ }
     $LocationList = @()
     if ($null -ne $Locations) { $LocationList = @(ConvertTo-AgentLocationList $Locations) }
-    $Done = Invoke-MapperLogPrivacyLocked -Path $Path -Script { param($State) ($Name -and $State.Seeded.Contains($Name)) }
-    if ($Done) {
-        # The snapshot is known; saved locations and the login can still have changed since, and are cheap.
-        [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
+    $SeedMutex = New-Object System.Threading.Mutex($false, ((Get-MapperLogPrivacyMutexName -Path $Path) + '_seed'))
+    $SeedHeld = $false
+    try {
+        # Not had in time (a seed of a huge snapshot elsewhere): this one runs anyway - registering is idempotent.
+        try { $SeedHeld = $SeedMutex.WaitOne(600000) } catch [System.Threading.AbandonedMutexException] { $SeedHeld = $true }
+        $Done = Invoke-MapperLogPrivacyLocked -Path $Path -Script {
             param($State)
-            Register-LogAnonymizerSeed -Map $State.Map -Topology @() -Locations $LocationList -Usernames $Users -Hostnames $Hosts
-        })
-        return $false
-    }
-    # Read and parsed without the lock: a big snapshot takes a while. The registration then runs in
-    # pieces - the topology's names, each switch's configuration, the snapshot JSON a slice at a time -
-    # each under the lock on its own, so log writers are never held up for the whole snapshot.
-    $Snap = $null
-    if ($SnapshotPath -and (Test-Path -LiteralPath $SnapshotPath -PathType Leaf)) { $Snap = Read-LogAnonSnapshotFileSeed -Path $SnapshotPath }
-    $Nodes = @()
-    $Configs = @()
-    $Subnets = [System.Collections.Generic.HashSet[string]]::new()
-    if ($Snap) {
-        # Every real /24 first, so no fake /24 handed out later is one the site really uses.
-        foreach ($M in $script:LogAnonIPv4Rx.Matches($Snap.Json)) { $V = $M.Value; [void]$Subnets.Add($V.Substring(0, $V.LastIndexOf('.'))) }
-        $Nodes = @(foreach ($N in @($Snap.Topology)) {
-            if ($null -eq $N) { continue }
-            [PSCustomObject]@{ Hostname = $N.Hostname; DeviceIP = $N.DeviceIP; Gateway = $N.Gateway; Vlans = $N.Vlans; StackMembers = $N.StackMembers; ChassisInventory = $N.ChassisInventory }
-        })
-        $Configs = @(foreach ($N in @($Snap.Topology)) { if ($null -ne $N -and $N.Configuration) { [string]$N.Configuration } })
-    }
-    $RegOpt = @{ RegisterOnly = $true }
-    [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
-        param($State)
-        $State.Map.RealSubnets.UnionWith($Subnets)
-        Register-LogAnonymizerSeed -Map $State.Map -Topology $Nodes -Locations $LocationList -Usernames $Users -Hostnames $Hosts
-    })
-    foreach ($C in $Configs) {
-        [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script { param($State) [void](ConvertTo-AnonymizedText -Text $C -Map $State.Map -Options $RegOpt) })
-    }
-    if ($Snap) {
-        $Json = [string]$Snap.Json
-        $Snap = $null
-        $Pos = 0
-        while ($Pos -lt $Json.Length) {
-            # Cut between two objects ("},"), never inside a "key":"value" pair the JSON rules read.
-            $End = [Math]::Min($Json.Length, $Pos + $script:MapperLogPrivacySweepChunk)
-            if ($End -lt $Json.Length) {
-                $Cut = $Json.IndexOf('},', $End, [System.StringComparison]::Ordinal)
-                if ($Cut -lt 0) { $End = $Json.Length } else { $End = $Cut + 2 }
-            }
-            $Piece = $Json.Substring($Pos, $End - $Pos)
-            [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script { param($State) [void](ConvertTo-AnonymizedText -Text $Piece -Map $State.Map -Options $RegOpt) })
-            $Pos = $End
+            $Known = [bool]($Name -and $State.Seeded.Contains($Name))
+            # The snapshot is known; saved locations and the login can have changed since, and are cheap.
+            # (Otherwise they come after the switches below, which are to be sw-NNNN, not host-NNNN.)
+            if ($Known) { Register-LogAnonymizerSeed -Map $State.Map -Topology @() -Locations $LocationList -Usernames $Users -Hostnames $Hosts }
+            $Known
         }
-    }
-    if ($Name) {
-        [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
-            param($State)
-            if (-not $State.Seeded.Contains($Name)) {
-                Save-MapperLogPrivacyNewEntries -State $State
-                Add-MapperLogPrivacyFileText -State $State -Text ((ConvertTo-MapperLogPrivacyJsonLine @{ seeded = $Name }) + "`n")
-                [void]$State.Seeded.Add($Name)
+        if ($Done) { return $false }
+        $Seed = $null
+        if ($SnapshotPath -and (Test-Path -LiteralPath $SnapshotPath -PathType Leaf)) {
+            $Seed = Get-LogAnonSnapshotValues -Json ([System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $SnapshotPath), [System.Text.Encoding]::UTF8))
+        }
+        if ($Seed) {
+            # Every real /24 first, so no fake /24 handed out later is one the site really uses; then the
+            # switches (sw-NNNN in topology order), their configurations, and the rest in batches.
+            $Nodes = @(foreach ($N in $Seed.Topology) {
+                if ($null -eq $N) { continue }
+                [PSCustomObject]@{ Hostname = $N.Hostname; DeviceIP = $N.DeviceIP; Gateway = $N.Gateway; Vlans = $N.Vlans; StackMembers = $N.StackMembers; ChassisInventory = $N.ChassisInventory }
+            })
+            $Configs = @(foreach ($N in $Seed.Topology) { if ($null -ne $N -and $N.Configuration) { [string]$N.Configuration } })
+            [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
+                param($State)
+                $State.Map.RealSubnets.UnionWith($Seed.Subnets)
+                Register-LogAnonymizerSeed -Map $State.Map -Topology $Nodes -Locations $LocationList -Usernames $Users -Hostnames $Hosts
+            })
+            # The configurations (descriptions, SNMP location, login users in set form) and the snapshot
+            # without its per-port arrays (scan errors, alarms, commit info) get every pass, about one
+            # sweep chunk per lock; the per-port arrays hold only fields, addresses and serials - $Seed.Values.
+            $Pieces = [System.Collections.Generic.List[string]]::new()
+            foreach ($C in $Configs) { $Pieces.Add($C) }
+            $Pruned = [string]$Seed.Pruned
+            $Pos = 0
+            while ($Pos -lt $Pruned.Length) {
+                # Cut between two objects ("},"), never inside a "key":"value" pair the JSON rules read.
+                $End = [Math]::Min($Pruned.Length, $Pos + $script:MapperLogPrivacySweepChunk)
+                if ($End -lt $Pruned.Length) {
+                    $Cut = $Pruned.IndexOf('},', $End, [System.StringComparison]::Ordinal)
+                    if ($Cut -lt 0) { $End = $Pruned.Length } else { $End = $Cut + 2 }
+                }
+                $Pieces.Add($Pruned.Substring($Pos, $End - $Pos))
+                $Pos = $End
             }
-        })
+            $RegOpt = @{ RegisterOnly = $true }
+            $At = 0
+            while ($At -lt $Pieces.Count) {
+                $Batch = [System.Collections.Generic.List[string]]::new()
+                $Size = 0
+                while ($At -lt $Pieces.Count -and ($Batch.Count -eq 0 -or $Size + $Pieces[$At].Length -le $script:MapperLogPrivacySweepChunk)) {
+                    $Batch.Add($Pieces[$At]); $Size += $Pieces[$At].Length; $At++
+                }
+                $Text = $Batch -join "`n"
+                [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script { param($State) [void](ConvertTo-AnonymizedText -Text $Text -Map $State.Map -Options $RegOpt) })
+            }
+            $Values = $Seed.Values
+            for ($At = 0; $At -lt $Values.Count; $At += $script:MapperLogPrivacySeedBatch) {
+                [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
+                    param($State)
+                    Register-LogAnonSnapshotValues -Map $State.Map -Values $Values -Start $At -Count $script:MapperLogPrivacySeedBatch -Known $State.Known
+                })
+            }
+        } else {
+            [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
+                param($State)
+                Register-LogAnonymizerSeed -Map $State.Map -Topology @() -Locations $LocationList -Usernames $Users -Hostnames $Hosts
+            })
+        }
+        if ($Name) {
+            [void](Invoke-MapperLogPrivacyLocked -Path $Path -Script {
+                param($State)
+                if (-not $State.Seeded.Contains($Name)) {
+                    Save-MapperLogPrivacyNewEntries -State $State
+                    Add-MapperLogPrivacyFileText -State $State -Text ((ConvertTo-MapperLogPrivacyJsonLine @{ seeded = $Name }) + "`n")
+                    [void]$State.Seeded.Add($Name)
+                }
+            })
+        }
+        return $true
+    } finally {
+        if ($SeedHeld) { try { $SeedMutex.ReleaseMutex() } catch {} }
+        $SeedMutex.Dispose()
     }
-    return $true
 }
 
 # The newest snapshot in -SnapshotDir, seeded unless it already was. Never throws.
@@ -434,6 +488,141 @@ function Update-MapperLogPrivacySeedFromNewest {
         if ($Newest) { $P = $Newest.FullName }
         return (Update-MapperLogPrivacySeed -SnapshotPath $P -Locations $Locations -Usernames $Usernames)
     } catch { return $false }
+}
+
+# ------------------------------------------------------------------------------------------------
+# The seed in the background, and its post-check
+# ------------------------------------------------------------------------------------------------
+
+# Starts Invoke-MapperLogPrivacyFill (the newest snapshot's seed) in a background runspace and returns at
+# once: on a large fleet the seed takes seconds, and neither startup nor the Save request that turned
+# the setting on waits for it. Before it returns, the map's state counts the seed as pending, so every
+# log line written from now on is noted for the post-check (ConvertTo-MapperPrivateText). One job at a
+# time; a second call while one runs does nothing.
+function Start-MapperLogPrivacyFillJob {
+    param([string]$SnapshotDir, $Locations, [string[]]$Usernames)
+    if ($script:MapperLogPrivacyFillJob) {
+        if (-not $script:MapperLogPrivacyFillJob.Handle.IsCompleted) { return }
+        try { $script:MapperLogPrivacyFillJob.PS.EndInvoke($script:MapperLogPrivacyFillJob.Handle) | Out-Null } catch {}
+        try { $script:MapperLogPrivacyFillJob.PS.Dispose() } catch {}
+        try { $script:MapperLogPrivacyFillJob.Runspace.Dispose() } catch {}
+        $script:MapperLogPrivacyFillJob = $null
+    }
+    $Path = Get-MapperLogPrivacyActivePath
+    if (-not $SnapshotDir -or -not $Path) { return }
+    [void](Invoke-MapperLogPrivacyLocked -Path $Path -StateOnly -Script { param($State) $State.FillPending++ })
+    # The lib is loaded by the job itself, not as a startup script: Open() would run that before returning.
+    $Runspace = [runspacefactory]::CreateRunspace([System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault())
+    $PS = [powershell]::Create().AddScript('param($Lib, $Path, $SnapshotDir, $Locations, $Usernames) . (Join-Path $Lib ''AgentExport.ps1''); Invoke-MapperLogPrivacyFill -Path $Path -SnapshotDir $SnapshotDir -Locations $Locations -Usernames $Usernames').
+        AddArgument($PSScriptRoot).AddArgument($Path).AddArgument($SnapshotDir).AddArgument($Locations).AddArgument(@($Usernames))
+    try {
+        $Runspace.Open()
+        $PS.Runspace = $Runspace
+        $Handle = $PS.BeginInvoke()
+    } catch {
+        $PS.Dispose()
+        $Runspace.Dispose()
+        [void](Invoke-MapperLogPrivacyLocked -Path $Path -StateOnly -Script { param($State) Complete-MapperLogPrivacyFill -State $State })
+        throw
+    }
+    $script:MapperLogPrivacyFillJob = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle }
+}
+
+# Under the lock: one pending seed is done. When none is left, returns the logs written meanwhile
+# (path -> offset) and forgets them; otherwise an empty list.
+function Complete-MapperLogPrivacyFill {
+    param([Parameter(Mandatory = $true)]$State)
+    $Out = @{}
+    if ($State.FillPending -gt 0) { $State.FillPending-- }
+    if ($State.FillPending -eq 0) {
+        foreach ($K in @($State.DirtyLogs.Keys)) { $Out[$K] = $State.DirtyLogs[$K] }
+        $State.DirtyLogs.Clear()
+    }
+    return $Out
+}
+
+# The background seed (Start-MapperLogPrivacyFillJob): seeds the newest snapshot, then re-anonymizes
+# what was logged while it ran (Invoke-MapperLogPrivacyTailSweep) - those lines were written with the
+# map as it was, which catches addresses, MACs, serials and every name registered before, but not yet
+# a name only this snapshot knows. Writes one summary line to Mapper_Debug.log. Never throws.
+function Invoke-MapperLogPrivacyFill {
+    param([Parameter(Mandatory = $true)][string]$Path, [string]$SnapshotDir, $Locations, [string[]]$Usernames)
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $New = $false
+    $Dirty = @{}
+    try {
+        $New = Update-MapperLogPrivacySeedFromNewest -SnapshotDir $SnapshotDir -Locations $Locations -Usernames $Usernames
+    } finally {
+        try { $Dirty = Invoke-MapperLogPrivacyLocked -Path $Path -StateOnly -Script { param($State) Complete-MapperLogPrivacyFill -State $State } } catch { $Dirty = @{} }
+    }
+    $Seconds = [Math]::Round($Clock.Elapsed.TotalSeconds, 1)
+    $Notes = [System.Collections.Generic.List[string]]::new()
+    foreach ($Log in @($Dirty.Keys)) {
+        $R = Invoke-MapperLogPrivacyTailSweep -LogPath $Log -From $Dirty[$Log] -Path $Path
+        if ($R.Findings -lt 0) { $Notes.Add("$([System.IO.Path]::GetFileName($Log)): not re-checked ($($R.Error))") }
+        elseif ($R.Findings -gt 0) { $Notes.Add("$([System.IO.Path]::GetFileName($Log)): $($R.Findings) possible leak(s)") }
+    }
+    if (-not $New -and $Dirty.Count -eq 0) { return }
+    $Line = "LOG PRIVACY: the newest snapshot's names were registered in the background ($Seconds s)"
+    if (-not $New) { $Line = "LOG PRIVACY: the newest snapshot's names were already registered ($Seconds s)" }
+    if ($Dirty.Count -gt 0) {
+        $Line += "; $($Dirty.Count) log(s) written meanwhile were re-anonymized with them"
+        if ($Notes.Count -eq 0) { $Line += ', leak check clean' } else { $Line += " - $($Notes -join '; '). Review those logs before sharing them" }
+    }
+    $Debug = Join-Path (Split-Path -Parent (Split-Path -Parent $Path)) 'Mapper_Debug.log'
+    Add-JunosLogText -Path $Debug -Lines @("[$(Get-JunosLogTimestamp)] $Line.")
+}
+
+# Re-anonymizes -LogPath from byte -From to its end with the map as it is now, then leak-checks that
+# part. Holds the log's mutex throughout, as Add-JunosLogText does while it anonymizes and writes, so
+# every line anonymized before the seed finished is already in the file and none is written in
+# between. A log that was started over since (shorter than -From) is done from its start.
+# Returns @{ Findings (-1: not done); Error }.
+function Invoke-MapperLogPrivacyTailSweep {
+    param([Parameter(Mandatory = $true)][string]$LogPath, [long]$From = 0, [string]$Path)
+    $Mutex = $null; $Acquired = $false
+    try {
+        $Mutex = New-Object System.Threading.Mutex($false, (Get-JunosLogMutexName -Path $LogPath))
+        try { $Acquired = $Mutex.WaitOne(10000) } catch [System.Threading.AbandonedMutexException] { $Acquired = $true }
+        if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return @{ Findings = 0; Error = $null } }
+        $Fs = [System.IO.FileStream]::new($LogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+        try {
+            if ($Fs.Length -lt $From) { $From = 0 }
+            $Buf = New-Object byte[] ([int]($Fs.Length - $From))
+            [void]$Fs.Seek($From, [System.IO.SeekOrigin]::Begin)
+            $Read = 0
+            while ($Read -lt $Buf.Length) { $N = $Fs.Read($Buf, $Read, $Buf.Length - $Read); if ($N -le 0) { break }; $Read += $N }
+            $Tail = (New-Object System.Text.UTF8Encoding($false)).GetString($Buf, 0, $Read)
+            $Safe = ConvertTo-MapperPrivateTextChunked -Text $Tail -Path $Path
+            if ($Safe -cne $Tail) {
+                $Bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Safe)
+                $Fs.SetLength($From)
+                [void]$Fs.Seek($From, [System.IO.SeekOrigin]::Begin)
+                $Fs.Write($Bytes, 0, $Bytes.Length)
+            }
+        } finally { $Fs.Dispose() }
+        $Leaks = Test-MapperPrivateText -Texts @{ ([System.IO.Path]::GetFileName($LogPath)) = $Safe } -Path $Path
+        return @{ Findings = [int]$Leaks.Total; Error = $null }
+    } catch {
+        return @{ Findings = -1; Error = [string]$_.Exception.Message }
+    } finally {
+        if ($Acquired) { try { $Mutex.ReleaseMutex() } catch {} }
+        if ($Mutex) { $Mutex.Dispose() }
+    }
+}
+
+# Waits (up to -TimeoutMs) until no seed of the map is pending in this process. Returns $true when none is.
+function Wait-MapperLogPrivacyFill {
+    param([string]$Path, [int]$TimeoutMs = 600000)
+    if (-not $Path) { $Path = Get-MapperLogPrivacyActivePath }
+    if (-not $Path) { return $true }
+    $State = Get-MapperLogPrivacyState -Path $Path
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($State.FillPending -gt 0) {
+        if ($Clock.ElapsedMilliseconds -ge $TimeoutMs) { return $false }
+        Start-Sleep -Milliseconds 100
+    }
+    return $true
 }
 
 function Read-MapperLogPrivacyText {

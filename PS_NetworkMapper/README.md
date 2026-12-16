@@ -494,8 +494,12 @@ file uses **one stable map per install**: the same switch, address or user gets 
 (`sw-0003`, `198.18.0.7`) in every file, every run and every process, so logs from different days still
 line up. A report is leak-checked before it is written and is not written at all if the check finds a
 real value (the console and the debug log say so). The map is filled from the newest snapshot when the
-setting is turned on, when a crawl starts and when it finishes; a crawl also re-checks its logs at the
-end, so anything written before a new switch's name was known is anonymized then.
+mapper starts and when the setting is turned on - in the background, so neither waits for a large
+fleet - and when a crawl starts and when it finishes. Lines logged while a background fill runs are
+anonymized with what the map already knows (addresses, MACs and serials are always caught by pattern)
+and re-anonymized and leak-checked as soon as the fill is done; a report waits for the fill. A crawl
+also re-checks its logs at the end, so anything written before a new switch's name was known is
+anonymized then.
 
 **The map** is `LogPseudonyms\LogPseudonyms.anon-map.jsonl` in the mapper folder (append-only, one
 entry per line). It is created readable by your Windows account only, is git-ignored, is never listed

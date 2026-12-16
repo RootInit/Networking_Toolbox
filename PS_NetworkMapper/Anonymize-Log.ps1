@@ -441,7 +441,7 @@ function Protect-AgentConfigText {
 }
 
 # ================================================================================================
-# From lib/LogAnonymizer.ps1 (109 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
+# From lib/LogAnonymizer.ps1 (111 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
 # ================================================================================================
 
 $script:LogAnonState = $null
@@ -657,8 +657,12 @@ function Test-LogAnonLiteralOk {
     return $true
 }
 
+$script:LogAnonJsonEscapeNeededRx = [regex]::new('[\x00-\x1f"\\]', 'CultureInvariant')
+
 function ConvertTo-LogAnonJsonEscaped {
     param([string]$Value)
+    # Most values need no escaping: returned as they are, without the per-character loop.
+    if (-not $script:LogAnonJsonEscapeNeededRx.IsMatch($Value)) { return $Value }
     $Sb = [System.Text.StringBuilder]::new()
     foreach ($C in $Value.ToCharArray()) {
         switch ($C) {
@@ -1552,6 +1556,15 @@ function Register-LogAnonymizerSeed {
     # A snapshot is noise in the replacement counts of the export itself.
     $Map.Counts.Clear()
 }
+
+# Seeding a long-lived map from a big snapshot ("Anonymize logs", lib\LogPrivacy.ps1). Running every
+# replacement pass over the whole snapshot JSON calls a PowerShell evaluator once per MAC, IP and
+# field occurrence (about 45 s for 120 switches). Here each pattern is one native scan, every
+# distinct value is kept once, and only those are registered (Register-LogAnonSnapshotValues).
+# A switch's own fields (host name first, so switches get sw-NNNN in topology order, IP, serials,
+# VLANs, configuration) come from a parse of the snapshot with its bulky per-port arrays cut out.
+# Both compiled (several times faster on a snapshot), on first use: every runspace loads this file.
+$script:LogAnonSnapshotRx = $null
 
 # Scans anonymized output for anything that should not be there: a real value the map knows (every
 # value that was promised to be replaced in free text), an IPv4/IPv6/MAC-shaped string that is neither

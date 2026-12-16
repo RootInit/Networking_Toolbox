@@ -1496,39 +1496,9 @@ function Invoke-SaveConfigAction {
     }
 }
 
-# Applies "Anonymize logs" live after a save. Turned on: the newest snapshot's names are registered first
-# (once per snapshot), so the very next log line already loses them. Never throws: the save succeeded.
-# Registers the newest snapshot's names with the pseudonym map in a background runspace: on a large
-# fleet that takes tens of seconds, and the Save request that turned the setting on must not wait for
-# it. Writers meanwhile anonymize with what is already registered (addresses, MACs and serials are
-# caught by pattern regardless); the map's own lock keeps the two apart. One job at a time.
-function Start-MapperLogPrivacySeedJob {
-    param([string]$SnapshotDir, $Locations, [string[]]$Usernames)
-    if ($script:MapperLogPrivacySeedJob) {
-        if (-not $script:MapperLogPrivacySeedJob.Handle.IsCompleted) { return }
-        try { $script:MapperLogPrivacySeedJob.PS.EndInvoke($script:MapperLogPrivacySeedJob.Handle) | Out-Null } catch {}
-        try { $script:MapperLogPrivacySeedJob.PS.Dispose() } catch {}
-        try { $script:MapperLogPrivacySeedJob.Runspace.Dispose() } catch {}
-        $script:MapperLogPrivacySeedJob = $null
-    }
-    if (-not $SnapshotDir) { return }
-    $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    $InitialState.StartupScripts.Add((Join-Path $PSScriptRoot "AgentExport.ps1")) | Out-Null
-    $Runspace = [runspacefactory]::CreateRunspace($InitialState)
-    $PS = [powershell]::Create().AddCommand("Update-MapperLogPrivacySeedFromNewest").
-        AddParameter("SnapshotDir", $SnapshotDir).AddParameter("Locations", $Locations).AddParameter("Usernames", @($Usernames))
-    try {
-        $Runspace.Open()
-        $PS.Runspace = $Runspace
-        $Handle = $PS.BeginInvoke()
-    } catch {
-        $PS.Dispose()
-        $Runspace.Dispose()
-        throw
-    }
-    $script:MapperLogPrivacySeedJob = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle }
-}
-
+# Applies "Anonymize logs" live after a save. Turned on: the newest snapshot's names are registered in
+# the background (Start-MapperLogPrivacyFillJob, lib\LogPrivacy.ps1), so the Save request does not wait
+# for a large fleet; what is logged meanwhile is re-anonymized once they are. Never throws: the save succeeded.
 function Set-MapperServerLogPrivacy {
     param([bool]$Enabled, [string]$ConfigPath, $Locations)
     try {
@@ -1537,7 +1507,7 @@ function Set-MapperServerLogPrivacy {
         $null = Set-MapperLogPrivacy -ProjectRoot $Root -Enabled $Enabled
         if ($Enabled -and -not $Was) {
             Write-Host "`n[Settings] Anonymize logs is on: logs and AI reports are written anonymized from now on. The key is in $(Join-Path $Root 'LogPseudonyms') - never share it." -ForegroundColor DarkGray
-            Start-MapperLogPrivacySeedJob -SnapshotDir $script:MapperConsoleSnapshotDir -Locations $Locations -Usernames @($script:JunosUsername)
+            Start-MapperLogPrivacyFillJob -SnapshotDir $script:MapperConsoleSnapshotDir -Locations $Locations -Usernames @($script:JunosUsername)
         } elseif ($Was -and -not $Enabled) {
             Write-Host "`n[Settings] Anonymize logs is off: logs are written in full again." -ForegroundColor DarkGray
         }

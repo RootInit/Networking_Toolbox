@@ -148,14 +148,6 @@ function Add-JunosLogText {
         [int]$TimeoutMilliseconds = 5000
     )
     if ([string]::IsNullOrEmpty($Path) -or $null -eq $Lines -or $Lines.Count -eq 0) { return }
-    # "Anonymize logs" (lib\LogPrivacy.ps1): the lines are anonymized before anything reaches the file,
-    # and withheld when they cannot be.
-    if ([System.Environment]::GetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP')) {
-        try {
-            if (Get-Command -Name ConvertTo-MapperPrivateLogLines -ErrorAction SilentlyContinue) { $Lines = ConvertTo-MapperPrivateLogLines -Lines $Lines }
-            else { $Lines = @("[$(Get-JunosLogTimestamp)] [$($Lines.Count) log line(s) withheld: Anonymize logs is on and lib\LogPrivacy.ps1 is not loaded]") }
-        } catch { $Lines = @("[$(Get-JunosLogTimestamp)] [$($Lines.Count) log line(s) withheld: Anonymize logs is on and they could not be anonymized]") }
-    }
     $FullPath = $Path
     try {
         if (-not [System.IO.Path]::IsPathRooted($Path)) {
@@ -172,18 +164,32 @@ function Add-JunosLogText {
         }
         # Written even on a mutex timeout: a line that might collide beats a line certainly dropped.
         $Mode = [System.IO.FileMode]::Append
-        $AllLines = @($Lines)
+        $Offset = [long]0
+        $Notice = $null
         if ($Overwrite) {
             $Mode = [System.IO.FileMode]::Create
-        } elseif ($MaxBytes -gt 0) {
+        } else {
             try {
                 $Info = New-Object System.IO.FileInfo($FullPath)
-                if ($Info.Exists -and $Info.Length -gt $MaxBytes) {
+                if ($Info.Exists) { $Offset = $Info.Length }
+                if ($MaxBytes -gt 0 -and $Info.Exists -and $Info.Length -gt $MaxBytes) {
                     $Mode = [System.IO.FileMode]::Create
-                    if ($TruncateNotice) { $AllLines = @($TruncateNotice) + $AllLines }
+                    $Offset = 0
+                    if ($TruncateNotice) { $Notice = $TruncateNotice }
                 }
             } catch {}
         }
+        # "Anonymize logs" (lib\LogPrivacy.ps1): the lines are anonymized before anything reaches the
+        # file, and withheld when they cannot be. Under the log's mutex, so the post-check of a seed that
+        # runs in the background (Invoke-MapperLogPrivacyTailSweep, which holds it too) never misses a line.
+        if ([System.Environment]::GetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP')) {
+            try {
+                if (Get-Command -Name ConvertTo-MapperPrivateLogLines -ErrorAction SilentlyContinue) { $Lines = ConvertTo-MapperPrivateLogLines -Lines $Lines -Path $FullPath -Offset $Offset }
+                else { $Lines = @("[$(Get-JunosLogTimestamp)] [$($Lines.Count) log line(s) withheld: Anonymize logs is on and lib\LogPrivacy.ps1 is not loaded]") }
+            } catch { $Lines = @("[$(Get-JunosLogTimestamp)] [$($Lines.Count) log line(s) withheld: Anonymize logs is on and they could not be anonymized]") }
+        }
+        $AllLines = @($Lines)
+        if ($Notice) { $AllLines = @($Notice) + $AllLines }
         $Text = ($AllLines -join [Environment]::NewLine) + [Environment]::NewLine
         $Bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)
         # Retried briefly: an editor, a tail or antivirus can still hold the file for a moment.
