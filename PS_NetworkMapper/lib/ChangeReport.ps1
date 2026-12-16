@@ -260,7 +260,15 @@ function Get-MapperEnvironmentThresholds {
         try {
             $Cfg = Join-Path (Split-Path -Parent $SnapshotDir) 'Configuration.json'
             if (Test-Path -LiteralPath $Cfg -PathType Leaf) {
-                $Parsed = (Get-Content -LiteralPath $Cfg -Raw -Encoding UTF8) | ConvertFrom-Json
+                # Shared read (ReadWrite, Delete), as the web server reads it: a plain Get-Content holds
+                # the file against the server's atomic replace on Windows, and a settings save that runs
+                # at that moment finds no file for a moment.
+                $Fs = [System.IO.FileStream]::new($Cfg, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+                try {
+                    $Rd = New-Object System.IO.StreamReader($Fs, [System.Text.Encoding]::UTF8, $true)
+                    try { $Text = $Rd.ReadToEnd() } finally { $Rd.Dispose() }
+                } finally { $Fs.Dispose() }
+                $Parsed = $Text | ConvertFrom-Json
                 if ($null -ne $Parsed) { $Settings = $Parsed.settings }
             }
         } catch { $Settings = $null }
