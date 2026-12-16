@@ -879,6 +879,9 @@ function Invoke-SaveConfigAction {
     try { $Parsed = $Body | ConvertFrom-Json } catch {}
     # Presence check, not truthiness: an empty array is falsy, and `devices: []` is legitimate.
     if (-not $Parsed -or $null -eq $Parsed.devices) {
+        $Declared = -1
+        try { if ($Request) { $Declared = [long]$Request.ContentLength64 } } catch {}
+        Write-MapperDebugLog "SAVE-CONFIG REFUSED: the body was not settings JSON ($([System.Text.Encoding]::UTF8.GetByteCount([string]$Body)) bytes received, Content-Length $Declared)"
         Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "The settings sent by the viewer were not understood (expected JSON with a 'devices' list). Reload the viewer and try again." }
         return
     }

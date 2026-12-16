@@ -6808,12 +6808,16 @@ try {
             (Test-MapperPasswordHash -Password 'same-password-here' -Record $H1) -and -not (Test-MapperPasswordHash -Password 'same-password-herE' -Record $H1) -and
             -not (Test-MapperPasswordHash -Password '' -Record $H2) -and -not (Test-MapperPasswordHash -Password 'x' -Record $null)
     }
-    Test-Case "accounts: PBKDF2 matches the RFC 7914 test vector (P=passwd, S=salt, c=1 is refused; c=1000 is stable)" {
-        $Threw = $false
-        try { $null = Get-MapperPbkdf2 -Password 'passwd' -Salt ([System.Text.Encoding]::ASCII.GetBytes('salt')) -Iterations 1 } catch { $Threw = $true }
-        $A = Get-MapperPbkdf2 -Password 'passwd' -Salt ([System.Text.Encoding]::ASCII.GetBytes('salt')) -Iterations 1000 -Length 32
-        $B = Get-MapperPbkdf2 -Password 'passwd' -Salt ([System.Text.Encoding]::ASCII.GetBytes('salt')) -Iterations 1000 -Length 32
-        $Threw -and $A.Length -eq 32 -and (Test-MapperBytesEqual $A $B)
+    Test-Case "accounts: PBKDF2-SHA256 matches the published PBKDF2-HMAC-SHA256 vector (c=4096, 40 bytes) on both runtimes; c<1000 and salts under 8 bytes are refused" {
+        $Threw1 = $false; $Threw2 = $false
+        try { $null = Get-MapperPbkdf2 -Password 'passwd' -Salt ([System.Text.Encoding]::ASCII.GetBytes('saltsalt')) -Iterations 1 } catch { $Threw1 = $true }
+        try { $null = Get-MapperPbkdf2 -Password 'passwd' -Salt ([System.Text.Encoding]::ASCII.GetBytes('salt')) -Iterations 1000 } catch { $Threw2 = "$_" -match '8 bytes' }
+        # PBKDF2-HMAC-SHA256("passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 40)
+        $V = Get-MapperPbkdf2 -Password 'passwordPASSWORDpassword' -Salt ([System.Text.Encoding]::ASCII.GetBytes('saltSALTsaltSALTsaltSALTsaltSALTsalt')) -Iterations 4096 -Length 40
+        $Hex = (@($V | ForEach-Object { $_.ToString('x2') })) -join ''
+        $Ok = $Threw1 -and $Threw2 -and $Hex -eq '348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9'
+        if (-not $Ok) { Write-Host "       vector: $Hex" -ForegroundColor Yellow }
+        $Ok
     }
     Test-Case "accounts: Accounts.json holds hashes only (no password, no ISE password in clear), is owner-only, and reloads" {
         $Text = [System.IO.File]::ReadAllText($LgAccounts)
@@ -6822,6 +6826,13 @@ try {
         if (-not (Test-MapperIsWindows)) {
             $M = [System.IO.File].GetMethod('GetUnixFileMode', [type[]]@([string]))
             if ($M) { $OwnerOnly = ([int][System.IO.File]::GetUnixFileMode($LgAccounts)) -eq 384 }
+        } else {
+            # Inheritance cut and a single rule for the current user (Windows PowerShell and pwsh alike).
+            $Acl = Get-Acl -LiteralPath $LgAccounts
+            $Rules = @($Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+            $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $OwnerOnly = $Acl.AreAccessRulesProtected -and $Rules.Count -eq 1 -and $Rules[0].IdentityReference -eq $Me
+            if (-not $OwnerOnly) { Write-Host "       Accounts.json ACL: protected=$($Acl.AreAccessRulesProtected) rules=$(@($Rules | ForEach-Object { $_.IdentityReference.Value }) -join ',')" -ForegroundColor Yellow }
         }
         -not $Text.Contains($LgAlicePw) -and -not $Text.Contains($LgBobPw) -and $Text -match 'pbkdf2-sha256' -and $OwnerOnly -and
             @($Store.accounts).Count -eq 3 -and $Store.accounts[0].username -eq 'alice' -and $Store.accounts[0].admin -eq $true -and $Store.security.idleMinutes -eq 30 -and $Store.security.absoluteHours -eq 12
@@ -6839,7 +6850,7 @@ try {
     }
     Test-Case "accounts: an admin-created account gets a 16-character temporary password and must change it" {
         $R = New-MapperAccount -Username 'dave' -Iterations 1000 -Actor 'alice'
-        $R.TempPassword.Length -eq 16 -and $R.TempPassword -notmatch '[0O1lI]' -and $R.Account.mustChangePassword -eq $true -and $R.Account.createdBy -eq 'alice'
+        $R.TempPassword.Length -eq 16 -and $R.TempPassword -cnotmatch '[0O1lIo]' -and $R.Account.mustChangePassword -eq $true -and $R.Account.createdBy -eq 'alice'
     }
 
     # ---- sign-in

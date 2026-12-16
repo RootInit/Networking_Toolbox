@@ -213,7 +213,13 @@ Start-MapperWebServer -VisualizerRoot (Join-Path $Proj 'web-src') -SingleFileVis
             }
             return @{ Status = 429; Text = $null; Headers = $null; Length = 0 }
         }
-        $Login = Invoke-Req -Method 'POST' -Path '/api/login' -Body (@{ username = $User; password = $Password } | ConvertTo-Json -Compress) -NoSession
+        # Twenty sign-ins at once from one address: the server lets a few through at a time (the rest
+        # get 429 with Retry-After) and each one is a full PBKDF2, slow on Windows PowerShell 5.1, so
+        # keep asking - as a person would - for up to a minute.
+        $LoginUntil = [DateTime]::UtcNow.AddSeconds(60)
+        do {
+            $Login = Invoke-Req -Method 'POST' -Path '/api/login' -Body (@{ username = $User; password = $Password } | ConvertTo-Json -Compress) -NoSession
+        } while ($Login.Status -eq 429 -and [DateTime]::UtcNow -lt $LoginUntil)
         if ($Login.Status -ne 200 -or [string]$Login.Headers['Set-Cookie'] -notmatch 'psnm_session_\d+=([0-9a-f]{64})') {
             $Stats.Errors.Add("sign-in failed: $($Login.Status)")
             return $Stats
@@ -255,7 +261,10 @@ Start-MapperWebServer -VisualizerRoot (Join-Path $Proj 'web-src') -SingleFileVis
                         $P = Invoke-Req -Method 'POST' -Path '/api/save-config' -Body ($Doc | ConvertTo-Json -Depth 10 -Compress) -Headers @{ 'If-Match' = [string]$G.Headers['ETag'] }
                         if ($P.Status -eq 200) { $Stats.Saves++; $Stats.LastSaved = $Counter; break }
                         if ($P.Status -eq 409) { $Stats.Conflicts++; Start-Sleep -Milliseconds (Get-Random -Minimum 5 -Maximum 60); continue }
-                        $Stats.Errors.Add("save answered $($P.Status)")
+                        $Why = ''
+                        try { $Why = [string]($P.Text | ConvertFrom-Json).error } catch { $Why = [string]$P.Text }
+                        if ($Why.Length -gt 200) { $Why = $Why.Substring(0, 200) }
+                        $Stats.Errors.Add("save answered $($P.Status) ($Why; sent $([System.Text.Encoding]::UTF8.GetByteCount(($Doc | ConvertTo-Json -Depth 10 -Compress))) bytes)")
                         break
                     }
                 }
@@ -345,7 +354,14 @@ Start-MapperWebServer -VisualizerRoot (Join-Path $Proj 'web-src') -SingleFileVis
     if ($Saves -eq 0) { $Problems.Add('no settings save succeeded') }
     $SaveAnswers = @($Rows | Where-Object { $_.Name -eq 'POST /api/save-config' })
     $Result.checks.savesAppliedOr409 = (@($SaveAnswers | Where-Object { @(200, 409) -notcontains $_.Status }).Count -eq 0)
-    if (-not $Result.checks.savesAppliedOr409) { $Problems.Add('a settings save answered something other than 200 or 409') }
+    if (-not $Result.checks.savesAppliedOr409) {
+        $Problems.Add('a settings save answered something other than 200 or 409')
+        # What the server saw (its own debug log line for a refused save).
+        try {
+            $Dbg = @(Get-Content -LiteralPath (Join-Path $Root 'Mapper_Debug.log') -ErrorAction Stop | Where-Object { $_ -match 'SAVE-CONFIG' } | Select-Object -Last 3)
+            foreach ($D in $Dbg) { $Problems.Add("server: $D") }
+        } catch {}
+    }
 
     $Acc = $null
     try { $Acc = Get-Content -LiteralPath $AccountsPath -Raw | ConvertFrom-Json } catch { $Problems.Add("Accounts.json is not valid JSON: $_") }

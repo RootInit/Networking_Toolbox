@@ -167,17 +167,19 @@ function Protect-MapperSecretFile {
 function Get-MapperPbkdf2 {
     param([AllowEmptyString()][string]$Password, [Parameter(Mandatory = $true)][byte[]]$Salt, [Parameter(Mandatory = $true)][int]$Iterations, [int]$Length = 32)
     if ($Iterations -lt 1000) { throw "PBKDF2 needs at least 1000 iterations (got $Iterations)." }
+    # .NET Framework refuses salts under 8 bytes; refuse them everywhere so both runtimes agree.
+    if ($Salt.Length -lt 8) { throw "PBKDF2 needs a salt of at least 8 bytes (got $($Salt.Length))." }
     $Pw = [System.Text.Encoding]::UTF8.GetBytes([string]$Password)
     try {
         $Static = [System.Security.Cryptography.Rfc2898DeriveBytes].GetMethod('Pbkdf2', [type[]]@([byte[]], [byte[]], [int], [System.Security.Cryptography.HashAlgorithmName], [int]))
         if ($Static) {
             return , ([byte[]][System.Security.Cryptography.Rfc2898DeriveBytes]::Pbkdf2($Pw, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256, $Length))
         }
-        try {
-            $D = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Pw, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
-        } catch {
+        $Ctor = [System.Security.Cryptography.Rfc2898DeriveBytes].GetConstructor([type[]]@([byte[]], [byte[]], [int], [System.Security.Cryptography.HashAlgorithmName]))
+        if (-not $Ctor) {
             throw 'Password hashing needs .NET Framework 4.7.2 or later (PBKDF2 with SHA-256). Install it (Windows 10 1803 / Server 2019 have it built in), or run the mapper in PowerShell 7.'
         }
+        $D = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Pw, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
         try { return , ([byte[]]$D.GetBytes($Length)) } finally { $D.Dispose() }
     } finally {
         [Array]::Clear($Pw, 0, $Pw.Length)

@@ -13,7 +13,12 @@ function Protect-JunosSensitiveFileAcl {
         $Acl.SetAccessRuleProtection($true, $false)
         $Rule = New-Object System.Security.AccessControl.FileSystemAccessRule($CurrentUser, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)
         $Acl.AddAccessRule($Rule)
-        [System.IO.File]::SetAccessControl($Path, $Acl)
+        # .NET Framework (5.1) has File.SetAccessControl; .NET (pwsh 7) has it as an extension method.
+        if ([System.IO.File].GetMethod('SetAccessControl', [type[]]@([string], [System.Security.AccessControl.FileSecurity]))) {
+            [System.IO.File]::SetAccessControl($Path, $Acl)
+        } else {
+            [System.IO.FileSystemAclExtensions]::SetAccessControl((New-Object System.IO.FileInfo($Path)), $Acl)
+        }
     } catch {
         Write-Warning "ACL hardening failed for file '$Path': $_"
     }
