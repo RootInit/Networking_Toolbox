@@ -1210,6 +1210,38 @@ Test-Case "the retryable statuses exclude AuthFailed and Aborted" {
     ($List -notmatch 'AuthFailed') -and ($List -notmatch 'Aborted')
 }
 
+# --- abort keeps an in-flight retry's first-attempt data
+$AbortStashDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_abortstash_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $AbortStashDir -Force | Out-Null
+try {
+    $AbortStashWorker = Join-Path $AbortStashDir 'AbortStashWorker.ps1'
+    Set-Content -LiteralPath $AbortStashWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
+$AttemptDir = Join-Path $PSScriptRoot 'attempts'
+if (-not (Test-Path $AttemptDir)) { New-Item -ItemType Directory -Path $AttemptDir -Force | Out-Null }
+$Attempt = @(Get-ChildItem -LiteralPath $AttemptDir -Filter "$TargetIP`_*" -ErrorAction SilentlyContinue).Count + 1
+New-Item -ItemType File -Path (Join-Path $AttemptDir "$TargetIP`_$Attempt") -Force | Out-Null
+$Base = @{ DeviceIP = $TargetIP; Hostname = "sw-$TargetIP"; Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @(); ScanStatus = "Ok"; ScanError = $null }
+switch -Regex ($TargetIP) {
+    '10\.5\.0\.1$'     { $Base.Neighbors = @(2,3,4,5 | ForEach-Object { @{ ManagementIP = "10.5.0.$_" } }) }
+    '10\.5\.0\.2$'     {
+        if ($Attempt -eq 1) { $Base.ScanStatus = "Partial"; $Base.ScanError = "ended early"; $Base.Hostname = "sw-partial" }
+        else { [System.Threading.Thread]::Sleep(20000) }
+    }
+    '10\.5\.0\.[345]$' { [System.Threading.Thread]::Sleep(2500); $Base.ScanStatus = "AuthFailed"; $Base.ScanError = "bad creds" }
+}
+return @{ Node = $Base; Logs = @() }
+'@
+    $AbortStashResult = Invoke-FleetCrawl -StartIP '10.5.0.1' -AllowedScopes @('10.5.0.') -MaxConcurrent 5 `
+        -WorkerPath $AbortStashWorker -Username 'u' -Password 'p' -SnapshotDir $AbortStashDir -ProgressTable @{} 3>$null 6>$null
+    Test-Case "abort: a retry still running when the crawl aborts keeps its first attempt's Partial data, not an empty Aborted placeholder" {
+        $Nodes = @($AbortStashResult.Topology | Where-Object { $_.DeviceIP -eq '10.5.0.2' })
+        $AbortStashResult.Aborted -and $Nodes.Count -eq 1 -and $Nodes[0].ScanStatus -eq 'Partial' -and $Nodes[0].Hostname -eq 'sw-partial'
+    }
+} finally {
+    Remove-Item -LiteralPath $AbortStashDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "`n--- 10. Resolve-PathForDotNetIo (FileHelpers.ps1) ---" -ForegroundColor Cyan
 
 # [Environment]::CurrentDirectory isn't kept in step with $PWD, so a relative path lands elsewhere.
@@ -2245,6 +2277,49 @@ Test-Case "C2: an entry missing either half is skipped rather than mapping to no
         [PSCustomObject]@{ MAC = "00:00:5e:00:53:04"; IP = $null; Interface = "irb.10"; Flags = $null }
         [PSCustomObject]@{ MAC = $null; IP = "10.12.0.8"; Interface = "irb.10"; Flags = $null }) }
     (Get-FleetArpMap -Topology @($Dev)).MacToIp.Count -eq 0
+}
+
+# --- client IP backfill does not depend on when the periodic writes happened
+$BackfillDir = Join-Path ([System.IO.Path]::GetTempPath()) "pnm_backfill_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $BackfillDir -Force | Out-Null
+try {
+    $BackfillWorker = Join-Path $BackfillDir 'BackfillWorker.ps1'
+    Set-Content -LiteralPath $BackfillWorker -Encoding utf8 -Value @'
+param([string]$TargetIP, [string]$Username, [string]$Password, [switch]$Log, [string]$DebugLogPath)
+$Base = @{ DeviceIP = $TargetIP; Hostname = "sw-$TargetIP"; Neighbors = @(); Clients = @(); ArpEntries = @(); Interfaces = @(); ScanStatus = "Ok"; ScanError = $null }
+$Mac = '00:00:5e:00:53:0a'
+switch -Regex ($TargetIP) {
+    '10\.6\.0\.1$' { $Base.Neighbors = @(2,3 | ForEach-Object { @{ ManagementIP = "10.6.0.$_" } }) }
+    '10\.6\.0\.2$' {
+        $Base.Clients = @([PSCustomObject]@{ MAC = $Mac; IP = 'Unknown'; Port = 'ge-0/0/1' })
+        $Base.ArpEntries = @([PSCustomObject]@{ MAC = '00:00:5e:00:53:0b'; IP = '10.1.1.1'; Interface = 'irb.10'; Flags = $null })
+    }
+    '10\.6\.0\.3$' {
+        $Base.Neighbors = @(@{ ManagementIP = '10.6.0.4' })
+        $Base.ArpEntries = @([PSCustomObject]@{ MAC = $Mac; IP = '10.10.0.9'; Interface = 'irb.10'; Flags = $null }
+            [PSCustomObject]@{ MAC = '00:00:5e:00:53:0b'; IP = '10.1.1.2'; Interface = 'irb.10'; Flags = $null })
+    }
+    # Finishes after the first periodic write (at least 5 s into the crawl) with the lower address.
+    '10\.6\.0\.4$' {
+        [System.Threading.Thread]::Sleep(7000)
+        $Base.ArpEntries = @([PSCustomObject]@{ MAC = $Mac; IP = '10.9.0.9'; Interface = 'irb.20'; Flags = $null })
+    }
+}
+return @{ Node = $Base; Logs = @() }
+'@
+    $BackfillLog = Join-Path $BackfillDir 'crawl.log'
+    $BackfillResult = Invoke-FleetCrawl -StartIP '10.6.0.1' -AllowedScopes @('10.6.0.') -MaxConcurrent 4 `
+        -WorkerPath $BackfillWorker -Username 'u' -Password 'p' -SnapshotDir $BackfillDir -ProgressTable @{} -DebugLogPath $BackfillLog 3>$null 6>$null
+    Test-Case "C2: a client backfilled by a periodic write takes the final answer when a later device's ARP table changes it" {
+        $OnDisk = Get-Content -LiteralPath $BackfillResult.OutputFile -Raw | ConvertFrom-Json
+        $Client = @(@($OnDisk.Topology | Where-Object { $_.DeviceIP -eq '10.6.0.2' })[0].Clients)[0]
+        $Client.IP -eq '10.9.0.9'
+    }
+    Test-Case "C2: an ambiguous MAC is reported once per crawl, not again on every periodic write" {
+        @(Get-Content -LiteralPath $BackfillLog | Where-Object { $_ -match 'AMBIGUOUS ARP' }).Count -eq 1
+    }
+} finally {
+    Remove-Item -LiteralPath $BackfillDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # C4. Clients[].VLAN_Tag was a string or "Unknown"; Vlans[].Tag was an int or $null. A consumer
@@ -6841,6 +6916,12 @@ Test-Case "change report: a comment-only difference (## Last commit) is not a co
     $A = New-CrSnap '1' @((New-CrNode '10.52.0.1' 'x' -Config "## Last commit: 2026-01-01`nset system host-name x"))
     $B = New-CrSnap '2' @((New-CrNode '10.52.0.1' 'x' -Config "## Last commit: 2026-02-02`nset system host-name x"))
     @((New-MapperChangeReport -Previous $A -Current $B).configChanges).Count -eq 0
+}
+Test-Case "change report: lines that differ only in case are a config change, counted and sectioned" {
+    $A = New-CrSnap '1' @((New-CrNode '10.52.0.2' 'x' -Config "set interfaces ge-0/0/1 description Printer`nset system host-name x"))
+    $B = New-CrSnap '2' @((New-CrNode '10.52.0.2' 'x' -Config "set interfaces ge-0/0/1 description printer`nset system host-name x"))
+    $C = @((New-MapperChangeReport -Previous $A -Current $B).configChanges)
+    $C.Count -eq 1 -and $C[0].linesAdded -eq 1 -and $C[0].linesRemoved -eq 1 -and @($C[0].sections).Count -eq 1 -and $C[0].sections[0].section -eq 'interfaces'
 }
 Test-Case "change report: a Junos version change is listed (and is a change, not a problem)" {
     @($CrReport.versionChanges).Count -eq 1 -and $CrReport.versionChanges[0].before -eq '21.4R3' -and $CrReport.versionChanges[0].now -eq '22.4R3' -and

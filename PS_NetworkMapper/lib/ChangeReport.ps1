@@ -35,7 +35,7 @@ function Get-MapperCrKnown {
     param($Value)
     if ($null -eq $Value) { return $null }
     $S = ([string]$Value).Trim()
-    if ($S -eq '' -or $S -eq 'Unknown' -or $S -eq 'Unparsed' -or $S -eq 'None' -or $S -eq 'none') { return $null }
+    if ($S -eq '' -or $S -eq 'Unknown' -or $S -eq 'Unparsed' -or $S -eq 'None') { return $null }
     return $S
 }
 
@@ -89,8 +89,7 @@ function Get-MapperCrUplinkPorts {
     }
     foreach ($I in @(ConvertTo-MapperCrList $Node.Interfaces)) {
         $P = [string]$I.Port
-        if ($P -match '^ae\d+$') { [void]$Set.Add($P) }
-        if ((Get-MapperCrKnown $I.Bundle) -and [string]$I.Bundle -match '^ae\d+$') { [void]$Set.Add($P) }
+        if ($P -match '^ae\d+$' -or [string]$I.Bundle -match '^ae\d+$') { [void]$Set.Add($P) }
     }
     return , $Set
 }
@@ -110,8 +109,13 @@ function Get-MapperCrErrDisabled {
     param($Iface)
     if ($null -eq $Iface) { return $null }
     foreach ($F in @('BpduError', 'LoopDetectPduError', 'EthernetSwitchingError')) {
-        $V = Get-MapperCrKnown $Iface.$F
-        if ($V) { return "$F=$V" }
+        $Raw = $Iface.$F
+        if ($null -eq $Raw) { continue }
+        # Get-MapperCrKnown's rule inline: this runs for every port of every device, and Junos prints
+        # "None" for each of these on a healthy port.
+        $V = ([string]$Raw).Trim()
+        if ($V -eq '' -or $V -eq 'Unknown' -or $V -eq 'Unparsed' -or $V -eq 'None') { continue }
+        return "$F=$V"
     }
     return $null
 }
@@ -132,7 +136,8 @@ function Get-MapperCrPortState {
 # start with '#' (timestamps, "## Last commit") are ignored so they never read as a change.
 function Get-MapperCrConfigDigest {
     param([string]$Text)
-    $Lines = @{}
+    # Ordinal: configuration text is case-sensitive, and a hashtable would fold "Foo" and "foo" into one line.
+    $Lines = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     $Norm = [System.Text.StringBuilder]::new()
     foreach ($Raw in ($Text -split "`n")) {
         $L = $Raw.Trim()
@@ -157,6 +162,7 @@ function Get-MapperCrConfigSection {
 
 function Compare-MapperCrConfig {
     param([string]$Before, [string]$After)
+    if ([string]::Equals($Before, $After, [StringComparison]::Ordinal)) { return $null }
     $A = Get-MapperCrConfigDigest $Before
     $B = Get-MapperCrConfigDigest $After
     if ($A.Hash -eq $B.Hash) { return $null }
@@ -339,6 +345,13 @@ function New-MapperChangeReport {
 
         # ---- per device, for devices scanned Ok both times (otherwise every field reads as a change)
         $StpRoots = @{}
+        # Interface maps by IP, built once per snapshot side: the link pass below reads them per reporter.
+        $OldIfMaps = @{}; $NewIfMaps = @{}
+        $IfMapOf = {
+            param($Cache, $Index, $Ip)
+            if (-not $Cache.ContainsKey($Ip)) { $Cache[$Ip] = Get-MapperCrInterfaceMap $Index.ByIp[$Ip] }
+            return $Cache[$Ip]
+        }
         $DownPorts = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($Ip in $New.Order) {
             if (-not $Old.ByIp.ContainsKey($Ip)) { continue }
@@ -347,8 +360,8 @@ function New-MapperChangeReport {
             $Name = $New.NameByIp[$Ip]
 
             # interfaces
-            $OMap = Get-MapperCrInterfaceMap $O
-            $NMap = Get-MapperCrInterfaceMap $N
+            $OMap = & $IfMapOf $OldIfMaps $Old $Ip
+            $NMap = & $IfMapOf $NewIfMaps $New $Ip
             $Uplinks = Get-MapperCrUplinkPorts $O
             foreach ($P in (Get-MapperCrUplinkPorts $N)) { [void]$Uplinks.Add($P) }
             foreach ($P in @($NMap.Keys | Sort-Object)) {
@@ -458,8 +471,8 @@ function New-MapperChangeReport {
             foreach ($Ip in $L.Reporters) {
                 if (-not $Old.ByIp.ContainsKey($Ip)) { continue }
                 $Port = $L.LocalPorts[$Ip]
-                $OS = Get-MapperCrPortState ((Get-MapperCrInterfaceMap $Old.ByIp[$Ip])[$Port])
-                $NS = Get-MapperCrPortState ((Get-MapperCrInterfaceMap $New.ByIp[$Ip])[$Port])
+                $OS = Get-MapperCrPortState ((& $IfMapOf $OldIfMaps $Old $Ip)[$Port])
+                $NS = Get-MapperCrPortState ((& $IfMapOf $NewIfMaps $New $Ip)[$Port])
                 if ($OS -and $NS -and $OS -ne $NS) {
                     $LinksChanged.Add([ordered]@{ a = $L.A; aPort = $L.APort; b = $L.B; bPort = $L.BPort; seenBy = $New.NameByIp[$Ip]; port = $Port; before = $OS; now = $NS })
                     break
@@ -478,7 +491,7 @@ function New-MapperChangeReport {
             $Covered = $false
             foreach ($Ip in $L.Reporters) {
                 $Port = $L.LocalPorts[$Ip]
-                $S = Get-MapperCrPortState ((Get-MapperCrInterfaceMap $New.ByIp[$Ip])[$Port])
+                $S = Get-MapperCrPortState ((& $IfMapOf $NewIfMaps $New $Ip)[$Port])
                 if ($S) { $PortNow += "$($New.NameByIp[$Ip]) $Port $S" }
                 if ($DownPorts.Contains("$Ip|$Port")) { $Covered = $true }
             }

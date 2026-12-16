@@ -49,16 +49,10 @@ function Stop-JunosOrphanProcessesLocal {
     }
 }
 
-# C2. The fleet-wide MAC -> IP map the client backfill reads.
-#
-# Two defects this replaces. The map was built last-write-wins over the topology list, which is in job
-# COMPLETION order, so a MAC held by two devices' ARP tables resolved to a different address on every
-# run of the same network. And a permanent entry on a bme interface is the switch's own internal VC
-# control-plane address, not an endpoint's - three of the four ARP entries in a real capture are
-# exactly those, so they were most of what the map contained.
-#
-# At file scope rather than inside Invoke-FleetCrawl so the order-independence can actually be tested:
-# the bug was invisible to any test that fed the devices in one order.
+# The fleet-wide MAC -> IP map the client backfill reads. Independent of the order the devices
+# finished in: a MAC with two addresses takes the lowest and is reported, rather than whichever
+# device's ARP table was read last. A permanent entry on a bme interface is the switch's own internal
+# virtual-chassis control-plane address, not an endpoint's, so those are left out.
 function Get-FleetArpMap {
     param($Topology)
 
@@ -75,26 +69,35 @@ function Get-FleetArpMap {
     }
 
     $MacToIp = @{}
-    $Ambiguous = @()
-    # A MAC that genuinely holds two addresses is ambiguous, not a coin toss: the lowest wins so the
-    # answer is stable between runs, and the count is reported rather than hidden.
-    foreach ($Mac in ($Candidates.Keys | Sort-Object)) {
+    $Ambiguous = [System.Collections.Generic.List[string]]::new()
+    foreach ($Mac in $Candidates.Keys) {
+        $Set = $Candidates[$Mac]
+        if ($Set.Count -eq 1) { foreach ($Address in $Set) { $MacToIp[$Mac] = $Address }; continue }
         # Sorted as addresses, not as text: "10.9.0.1" sorts after "10.10.0.1" as a string.
-        $Addresses = @($Candidates[$Mac] | Sort-Object { [version]$_ })
-        if ($Addresses.Count -gt 1) { $Ambiguous += "$Mac -> $($Addresses -join ', ')" }
+        $Addresses = @($Set | Sort-Object { [version]$_ })
+        $Ambiguous.Add("$Mac -> $($Addresses -join ', ')")
         $MacToIp[$Mac] = $Addresses[0]
     }
-    return @{ MacToIp = $MacToIp; Ambiguous = $Ambiguous }
+    return @{ MacToIp = $MacToIp; Ambiguous = [string[]]@($Ambiguous | Sort-Object) }
 }
 
-# Whether a worker script declares a parameter. Test fakes may not, and binding an
-# unknown parameter fails the whole job.
-function Test-JunosWorkerTakesParameter {
-    param([string]$WorkerPath, [string]$Name)
-    try {
-        $Cmd = Get-Command -Name $WorkerPath -ErrorAction Stop
-        return [bool]($Cmd.Parameters -and $Cmd.Parameters.ContainsKey($Name))
-    } catch { return $false }
+# Fills each client whose own switch had no ARP entry for it from the fleet-wide map. The crawl runs
+# this before every periodic write, and a device that finishes later can change the address a MAC
+# resolves to, so a client filled by an earlier pass (-Backfilled, "<DeviceIP>|<MAC>") is filled
+# again rather than keeping whatever the first pass saw.
+function Update-FleetClientIp {
+    param($Topology, [hashtable]$MacToIp, [System.Collections.Generic.HashSet[string]]$Backfilled)
+    foreach ($Device in $Topology) {
+        foreach ($Client in $Device.Clients) {
+            $Mac = [string]$Client.MAC
+            if (-not $Mac -or -not $MacToIp.ContainsKey($Mac)) { continue }
+            $Key = "$($Device.DeviceIP)|$Mac"
+            if ($Client.IP -eq 'Unknown' -or $Backfilled.Contains($Key)) {
+                $Client.IP = $MacToIp[$Mac]
+                [void]$Backfilled.Add($Key)
+            }
+        }
+    }
 }
 
 # The crawl mode, from the switches and the previous snapshot (Get-JunosPoeHintTable):
@@ -339,20 +342,16 @@ function Invoke-FleetCrawl {
     }
 
     # A client's ARP entry often lives on the L3 gateway, so backfill from a fleet-wide MAC->IP map.
+    # -Report (the last write only) says which MACs were ambiguous, once per crawl.
+    $BackfilledClients = New-Object System.Collections.Generic.HashSet[string]
     function Update-ClientIpCorrelationLocal {
-        param([System.Collections.Generic.List[object]]$Topology)
+        param([System.Collections.Generic.List[object]]$Topology, [switch]$Report)
         $Map = Get-FleetArpMap -Topology $Topology
-        if ($Map.Ambiguous.Count -gt 0) {
+        if ($Report -and $Map.Ambiguous.Count -gt 0) {
             Write-Host "[!] $($Map.Ambiguous.Count) MAC address(es) map to more than one IP in the switches' ARP tables; the lowest IP is shown for those clients (e.g. $($Map.Ambiguous[0])). The full list is in the debug log (AMBIGUOUS ARP)." -ForegroundColor Yellow
             Write-DebugLogLocal "AMBIGUOUS ARP: $($Map.Ambiguous -join '; ')"
         }
-        foreach ($Device in $Topology) {
-            foreach ($Client in $Device.Clients) {
-                if ($Client.IP -eq "Unknown" -and $Map.MacToIp.ContainsKey($Client.MAC)) {
-                    $Client.IP = $Map.MacToIp[$Client.MAC]
-                }
-            }
-        }
+        Update-FleetClientIp -Topology $Topology -MacToIp $Map.MacToIp -Backfilled $BackfilledClients
     }
 
     $ScanDateTime = Get-Date
@@ -804,8 +803,9 @@ function Invoke-FleetCrawl {
                         $PendingDisposal.Add([PSCustomObject]@{ PS = $LiveJob.PS; Async = $StopHandle })
                     } catch { try { $LiveJob.PS.Dispose() } catch {} }
                     # Killed mid-flight these devices are already in $Visited, so without a node they vanish.
-                    $TopologyList.Add((New-PlaceholderNodeLocal -IP $LiveJob.IP -Status "Aborted" `
-                        -ScanErrorText "Not scanned: the crawl stopped (repeated login failures on other switches) while this switch was still being scanned."))
+                    # A retry in flight keeps its first attempt's data when there is any.
+                    Add-FinalNodeLocal -IP $LiveJob.IP -Status "Aborted" -NoDiscovery `
+                        -ScanErrorText "Not scanned: the crawl stopped (repeated login failures on other switches) while this switch was still being scanned."
                     $PendingWrites++
                     # Same -2s margin as the step-3 cleanup above - see comment there.
                     Stop-JunosOrphanProcessesLocal -TargetIP $LiveJob.IP -SinceTime $LiveJob.StartTime.AddSeconds(-2) -DebugLogPath $DebugLogPath
@@ -866,7 +866,7 @@ function Invoke-FleetCrawl {
         # A failure here must not stop the crawl reporting completion - the caller still gets the list.
         try {
             if ($PendingWrites -gt 0) {
-                Update-ClientIpCorrelationLocal -Topology $TopologyList
+                Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
                 Write-TopologyOutputLocal -Topology $TopologyList -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
                 Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
             }
@@ -914,7 +914,7 @@ function Invoke-FleetCrawl {
         Write-Host "`n[!] The crawl stopped on an internal error: $_ (details in the debug log)" -ForegroundColor Red
         try {
             if ($TopologyList.Count -gt 0) {
-                Update-ClientIpCorrelationLocal -Topology $TopologyList
+                Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
                 Write-TopologyOutputLocal -Topology $TopologyList -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
                 Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
                 Write-Host "[!] The $($TopologyList.Count) device(s) scanned before the error were saved to $OutputFile." -ForegroundColor Yellow

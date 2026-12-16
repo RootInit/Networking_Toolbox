@@ -59,19 +59,35 @@ function Get-MapperSnapshotList {
     return @($Rows | Sort-Object -Property @{ Expression = 'Stamp'; Descending = $true }, @{ Expression = { $_.File.LastWriteTimeUtc }; Descending = $true })
 }
 
-function Get-MapperQcField {
-    param($Object, [string]$Name)
-    return (Get-JunosPoeHintField $Object $Name)
+# Several fields of one parsed-JSON record at once, as a hashtable (a missing field reads $null). One
+# call per record rather than one per field: the copy and the merge run it for every port in the fleet.
+function Get-MapperQcFields {
+    param($Object, [string[]]$Names)
+    $Out = @{}
+    if ($Object -is [System.Collections.Generic.IDictionary[string, object]]) {
+        foreach ($Name in $Names) { $V = $null; [void]$Object.TryGetValue($Name, [ref]$V); $Out[$Name] = $V }
+    } elseif ($Object -is [System.Collections.IDictionary]) {
+        foreach ($Name in $Names) { $Out[$Name] = $Object[$Name] }
+    } elseif ($null -ne $Object) {
+        foreach ($Name in $Names) { $P = $Object.PSObject.Properties[$Name]; if ($P) { $Out[$Name] = $P.Value } else { $Out[$Name] = $null } }
+    } else {
+        foreach ($Name in $Names) { $Out[$Name] = $null }
+    }
+    return $Out
 }
 
-# Sets one field on a parsed-JSON node of any shape (Hashtable, Dictionary[string,object] from 5.1's
-# JavaScriptSerializer, PSCustomObject).
+# Sets fields on a parsed-JSON node of any shape (Hashtable, Dictionary[string,object] from 5.1's
+# JavaScriptSerializer, PSCustomObject): one field, or every entry of -Values.
 function Set-MapperQcField {
-    param($Object, [string]$Name, $Value)
+    param($Object, [string]$Name, $Value, [hashtable]$Values)
     if ($null -eq $Object) { return }
-    if ($Object -is [System.Collections.IDictionary]) { $Object[$Name] = $Value; return }
-    $Prop = $Object.PSObject.Properties[$Name]
-    if ($Prop) { $Prop.Value = $Value } else { $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
+    if (-not $Values) { $Values = @{ $Name = $Value } }
+    $IsDict = $Object -is [System.Collections.IDictionary]
+    foreach ($K in $Values.Keys) {
+        if ($IsDict) { $Object[$K] = $Values[$K]; continue }
+        $Prop = $Object.PSObject.Properties[$K]
+        if ($Prop) { $Prop.Value = $Values[$K] } else { $Object | Add-Member -NotePropertyName $K -NotePropertyValue $Values[$K] -Force }
+    }
 }
 
 # The items of a list field (array, JSON array, or one object on its own), nulls left out. Emits them
@@ -104,13 +120,13 @@ function Read-MapperQuickBaseSnapshot {
             $Passed.Add("$($Row.File.Name) (unreadable: $($_.Exception.Message))")
             continue
         }
-        $Info = Get-MapperQcField $Parsed 'CrawlInfo'
-        $Topology = @(ConvertTo-MapperQcList (Get-MapperQcField $Parsed 'Topology'))
-        if ($null -eq $Info -or $null -eq (Get-MapperQcField $Info 'TotalSeconds') -or $Topology.Count -eq 0) {
+        $Info = Get-JunosPoeHintField $Parsed 'CrawlInfo'
+        $Topology = @(ConvertTo-MapperQcList (Get-JunosPoeHintField $Parsed 'Topology'))
+        if ($null -eq $Info -or $null -eq (Get-JunosPoeHintField $Info 'TotalSeconds') -or $Topology.Count -eq 0) {
             $Passed.Add("$($Row.File.Name) (not finished: a crawl still running, or one that stopped before its last write)")
             continue
         }
-        return @{ Path = $Row.File.FullName; Name = $Row.File.Name; Topology = $Topology; ScanTimestamp = (Get-MapperQcField $Parsed 'ScanTimestamp')
+        return @{ Path = $Row.File.FullName; Name = $Row.File.Name; Topology = $Topology; ScanTimestamp = (Get-JunosPoeHintField $Parsed 'ScanTimestamp')
                   CrawlInfo = $Info; Passed = $Passed.ToArray(); Error = $null }
     }
     $Why = 'there is no snapshot yet - run a crawl first (Scan Network, or Start-NetworkMapper.ps1 -SwitchIP <switch>)'
@@ -178,10 +194,10 @@ function ConvertTo-MapperQcMac {
 # counts). A record with neither to compare matches on the port alone.
 function Test-MapperQuickNeighborPresent {
     param($Neighbor, $BriefRows)
-    $Port = ([string](Get-MapperQcField $Neighbor 'LocalPort')) -replace '\.\d+$', ''
+    $Port = ([string](Get-JunosPoeHintField $Neighbor 'LocalPort')) -replace '\.\d+$', ''
     if (-not $Port -or $Port -eq 'Unknown') { return $true }
-    $Mac = ConvertTo-MapperQcMac ([string](Get-MapperQcField $Neighbor 'MacAddress'))
-    $Name = [string](Get-MapperQcField $Neighbor 'Hostname')
+    $Mac = ConvertTo-MapperQcMac ([string](Get-JunosPoeHintField $Neighbor 'MacAddress'))
+    $Name = [string](Get-JunosPoeHintField $Neighbor 'Hostname')
     if ($Name -eq 'Unknown') { $Name = '' }
     $Short = $Name.Split('.')[0].ToLowerInvariant()
     foreach ($Row in @($BriefRows)) {
@@ -209,23 +225,27 @@ function Merge-MapperQuickNode {
         $QIfs = @{}
         foreach ($I in @($Quick.Interfaces)) { if ($null -ne $I -and $I.Port) { $QIfs[[string]$I.Port] = $I } }
         $Out = [System.Collections.Generic.List[object]]::new()
+        $OutPorts = [System.Collections.Generic.List[string]]::new()
         $Seen = New-Object 'System.Collections.Generic.HashSet[string]'
-        foreach ($B in (ConvertTo-MapperQcList (Get-MapperQcField $Base 'Interfaces'))) {
-            $P = [string](Get-MapperQcField $B 'Port')
+        foreach ($B in (ConvertTo-MapperQcList (Get-JunosPoeHintField $Base 'Interfaces'))) {
+            $P = [string]$B.Port
             if (-not $QIfs.ContainsKey($P)) { continue }
             $Q = $QIfs[$P]
             [void]$Seen.Add($P)
-            Set-MapperQcField $B 'Admin' $Q.Admin
-            Set-MapperQcField $B 'Link' $Q.Link
+            $Fields = @{ Admin = $Q.Admin; Link = $Q.Link }
             if ($StpOk) {
-                Set-MapperQcField $B 'STP' $Q.STP
-                Set-MapperQcField $B 'StpDetail' $Q.StpDetail
-                if ($Q.BpduError -eq 'Detected') { Set-MapperQcField $B 'BpduError' 'Detected' }
+                $Fields.STP = $Q.STP
+                $Fields.StpDetail = $Q.StpDetail
+                if ($Q.BpduError -eq 'Detected') { $Fields.BpduError = 'Detected' }
             }
-            $Out.Add($B)
+            Set-MapperQcField $B -Values $Fields
+            $Out.Add($B); $OutPorts.Add($P)
         }
-        foreach ($P in @($QIfs.Keys)) { if (-not $Seen.Contains($P)) { $Out.Add($QIfs[$P]) } }
-        Set-MapperQcField $Base 'Interfaces' @($Out | Sort-Object -Property @{ Expression = { [string](Get-MapperQcField $_ 'Port') } })
+        foreach ($P in @($QIfs.Keys)) { if (-not $Seen.Contains($P)) { $Out.Add($QIfs[$P]); $OutPorts.Add($P) } }
+        # By port, compared as Sort-Object compares strings (current culture, ignoring case), as the crawl orders them.
+        $Sorted = $Out.ToArray()
+        [System.Array]::Sort($OutPorts.ToArray(), $Sorted, [System.StringComparer]::Create([System.Globalization.CultureInfo]::CurrentCulture, $true))
+        Set-MapperQcField $Base 'Interfaces' $Sorted
     }
 
     if (Test-MapperQcSectionOk $Quick 'ALARMS') { Set-MapperQcField $Base 'Alarms' @($Quick.Alarms | Where-Object { $null -ne $_ }) }
@@ -236,19 +256,19 @@ function Merge-MapperQuickNode {
     $QMembers = @($Quick.StackMembers | Where-Object { $null -ne $_ })
     if ((Test-MapperQcSectionOk $Quick 'VIRTUAL_CHASSIS') -and $QMembers.Count -gt 0) {
         $BaseByFpc = @{}
-        foreach ($M in (ConvertTo-MapperQcList (Get-MapperQcField $Base 'StackMembers'))) {
-            $F = [string](Get-MapperQcField $M 'FPC')
+        foreach ($M in (ConvertTo-MapperQcList (Get-JunosPoeHintField $Base 'StackMembers'))) {
+            $F = [string](Get-JunosPoeHintField $M 'FPC')
             if ($F -and -not $BaseByFpc.ContainsKey($F)) { $BaseByFpc[$F] = $M }
         }
         $New = foreach ($Q in $QMembers) {
             $Old = $null
             if ($BaseByFpc.ContainsKey([string]$Q.FPC)) { $Old = $BaseByFpc[[string]$Q.FPC] }
-            $SameBox = ($null -ne $Old) -and (-not $Q.Serial -or [string]$Q.Serial -eq [string](Get-MapperQcField $Old 'Serial'))
+            $SameBox = ($null -ne $Old) -and (-not $Q.Serial -or [string]$Q.Serial -eq [string](Get-JunosPoeHintField $Old 'Serial'))
             $Model = $Q.Model; $Serial = $Q.Serial; $Version = $null
             if ($SameBox) {
-                if (-not $Model) { $Model = Get-MapperQcField $Old 'Model' }
-                if (-not $Serial) { $Serial = Get-MapperQcField $Old 'Serial' }
-                $Version = Get-MapperQcField $Old 'JunosVersion'
+                if (-not $Model) { $Model = Get-JunosPoeHintField $Old 'Model' }
+                if (-not $Serial) { $Serial = Get-JunosPoeHintField $Old 'Serial' }
+                $Version = Get-JunosPoeHintField $Old 'JunosVersion'
             }
             [ordered]@{
                 FPC = $Q.FPC; Model = $Model; Serial = $Serial; Role = $Q.Role; Status = $Q.Status
@@ -262,7 +282,7 @@ function Merge-MapperQuickNode {
     # them; one that is gone is dropped. A new neighbour waits for the next crawl, which reads it in full.
     if (Test-MapperQcSectionOk $Quick 'LLDP_BRIEF') {
         $Rows = @($Quick.LldpBrief | Where-Object { $null -ne $_ })
-        $Keep = @(ConvertTo-MapperQcList (Get-MapperQcField $Base 'Neighbors') | Where-Object { Test-MapperQuickNeighborPresent -Neighbor $_ -BriefRows $Rows })
+        $Keep = @(ConvertTo-MapperQcList (Get-JunosPoeHintField $Base 'Neighbors') | Where-Object { Test-MapperQuickNeighborPresent -Neighbor $_ -BriefRows $Rows })
         Set-MapperQcField $Base 'Neighbors' $Keep
     }
     return $Base
@@ -275,13 +295,11 @@ function New-MapperQuickCompareCopy {
     param($Topology)
     $Out = foreach ($N in @($Topology)) {
         if ($null -eq $N) { continue }
-        $Ifs = foreach ($I in (ConvertTo-MapperQcList (Get-MapperQcField $N 'Interfaces'))) {
-            $C = @{}
-            foreach ($F in @('Port', 'Admin', 'Link', 'STP', 'Bundle', 'BpduError', 'LoopDetectPduError', 'EthernetSwitchingError')) { $C[$F] = Get-MapperQcField $I $F }
-            $C
+        $Ifs = foreach ($I in (ConvertTo-MapperQcList (Get-JunosPoeHintField $N 'Interfaces'))) {
+            Get-MapperQcFields $I @('Port', 'Admin', 'Link', 'STP', 'Bundle', 'BpduError', 'LoopDetectPduError', 'EthernetSwitchingError')
         }
-        $Copy = @{ Interfaces = @($Ifs) }
-        foreach ($F in @('DeviceIP', 'Hostname', 'ScanStatus', 'QuickCheckStatus', 'QuickCheckError', 'Neighbors', 'Alarms', 'StackMembers', 'StpBridge')) { $Copy[$F] = Get-MapperQcField $N $F }
+        $Copy = Get-MapperQcFields $N @('DeviceIP', 'Hostname', 'ScanStatus', 'QuickCheckStatus', 'QuickCheckError', 'Neighbors', 'Alarms', 'StackMembers', 'StpBridge')
+        $Copy.Interfaces = @($Ifs)
         $Copy
     }
     return , @($Out)
@@ -374,11 +392,11 @@ function Invoke-FleetQuickCheck {
     $Targets = [System.Collections.Generic.List[string]]::new()
     $ByIp = @{}
     foreach ($N in $Base.Topology) {
-        $Ip = [string](Get-MapperQcField $N 'DeviceIP')
+        $Ip = [string](Get-JunosPoeHintField $N 'DeviceIP')
         if (-not $Ip -or $ByIp.ContainsKey($Ip)) { continue }
         $ByIp[$Ip] = $N
         foreach ($F in @('QuickCheckedAt', 'QuickCheckStatus', 'QuickCheckError', 'QuickCheckSeconds')) { Set-MapperQcField $N $F $null }
-        if ([string](Get-MapperQcField $N 'ScanStatus') -ne 'Ok') {
+        if ([string](Get-JunosPoeHintField $N 'ScanStatus') -ne 'Ok') {
             Set-MapperQcField $N 'QuickCheckStatus' 'NotChecked'
             Set-MapperQcField $N 'QuickCheckError' 'Not checked: the last crawl did not scan this device Ok.'
             continue
@@ -520,35 +538,35 @@ function Invoke-FleetQuickCheck {
         }
         $Failed++
         $Reason = [string]$D.Error
-        if (-not $Reason) { $Reason = (Get-JunosScanStatusHelp -Status ([string](Get-MapperQcField $N 'QuickCheckStatus'))).Summary }
+        if (-not $Reason) { $Reason = (Get-JunosScanStatusHelp -Status ([string](Get-JunosPoeHintField $N 'QuickCheckStatus'))).Summary }
         Set-MapperQcField $N 'QuickCheckError' $Reason
         $Who = $Ip
-        $H = [string](Get-MapperQcField $N 'Hostname')
+        $H = [string](Get-JunosPoeHintField $N 'Hostname')
         if ($H -and $H -ne 'Unknown') { $Who = "$Ip $H" }
         $Short = (($Reason -replace '\s*\[exit=[^\]]*\]\s*', ' ') -replace '\s+', ' ').Trim()
         if ($Short.Length -gt 100) { $Short = $Short.Substring(0, 97) + '...' }
-        $FailedList.Add(@{ Who = $Who; Status = [string](Get-MapperQcField $N 'QuickCheckStatus'); Reason = $Short })
-        Write-QcLog "QUICK FAILED: $Who $(Get-MapperQcField $N 'QuickCheckStatus') - $Reason"
+        $FailedList.Add(@{ Who = $Who; Status = [string](Get-JunosPoeHintField $N 'QuickCheckStatus'); Reason = $Short })
+        Write-QcLog "QUICK FAILED: $Who $(Get-JunosPoeHintField $N 'QuickCheckStatus') - $Reason"
     }
     $Result.FailedDevices = $FailedList.ToArray()
 
     $BaseInfo = $Base.CrawlInfo
-    $BaseMode = [string](Get-MapperQcField $BaseInfo 'Mode')
+    $BaseMode = [string](Get-JunosPoeHintField $BaseInfo 'Mode')
     $DetailsFrom = $Base.ScanTimestamp
     $DetailsMode = $BaseMode
     if ($BaseMode -eq 'quick') {
-        $DetailsFrom = Get-MapperQcField $BaseInfo 'DetailsFrom'
-        $DetailsMode = Get-MapperQcField $BaseInfo 'DetailsMode'
+        $DetailsFrom = Get-JunosPoeHintField $BaseInfo 'DetailsFrom'
+        $DetailsMode = Get-JunosPoeHintField $BaseInfo 'DetailsMode'
     }
     if ($DetailsFrom -is [datetime]) { $DetailsFrom = $DetailsFrom.ToString('o', $Ci) }
-    $LastFull = Get-MapperQcField $BaseInfo 'LastFullAt'
+    $LastFull = Get-JunosPoeHintField $BaseInfo 'LastFullAt'
     if ($LastFull -is [datetime]) { $LastFull = $LastFull.ToString('o', $Ci) }
     $Topology = @($Base.Topology)
     # Names from the base, section timings from this check (never the crawl's).
     $Timed = foreach ($Ip in $Targets) {
         $Sec = $null
         if ($Done.ContainsKey($Ip) -and $null -ne $Done[$Ip].Node) { $Sec = $Done[$Ip].Node.SectionSeconds }
-        @{ DeviceIP = $Ip; Hostname = [string](Get-MapperQcField $ByIp[$Ip] 'Hostname'); SectionSeconds = $Sec }
+        @{ DeviceIP = $Ip; Hostname = [string](Get-JunosPoeHintField $ByIp[$Ip] 'Hostname'); SectionSeconds = $Sec }
     }
     $Slowest = Get-FleetSlowestDevices -Topology @($Timed) -DeviceSeconds $DeviceSeconds -Count 5
     $Result.CrawlInfo = [ordered]@{

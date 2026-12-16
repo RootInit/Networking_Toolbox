@@ -103,8 +103,7 @@ function Remove-JunosAskPass {
 # ------------------------------------------------------------------------------------------------
 # Shared log append. Mapper_Debug.log and the crawl log have several writers at once - the web
 # server's accept loop, the crawl orchestrator and its orphan reaper, and every worker process - and
-# Out-File -Append takes an exclusive handle, so an unserialised writer silently lost its line (the
-# worker alone used the mutex; the orchestrator's RETRY/TIMEOUT/CLEANUP lines were the casualties).
+# Out-File -Append takes an exclusive handle, so an unserialised writer silently loses its line.
 # Every writer goes through Add-JunosLogText, which serialises on one named mutex per log file.
 # ------------------------------------------------------------------------------------------------
 

@@ -30,8 +30,7 @@ function New-JunosList {
     return ,([System.Collections.Generic.List[object]]::new())
 }
 
-# Replaces every List value of a hashtable with an object[] in place, for the per-port dictionaries
-# whose values used to be built with `+=`.
+# Replaces every List value of a hashtable with an object[] in place, for the per-port dictionaries.
 function ConvertTo-JunosArrayValues {
     param([hashtable]$Table)
     if ($null -eq $Table) { return }
@@ -263,8 +262,8 @@ function ConvertFrom-JunosVlanExtensive {
             continue
         }
         # ELS opens the stanza with the name and prints the tag on its own line further down.
-        # Some releases print "State: Active" on the same line as the name; anchoring the name to end
-        # of line there matched no stanza at all, and every VLAN on the device was dropped.
+        # Some releases print "State: Active" on the same line as the name, so the name is not anchored
+        # to the end of the line.
         if ($Line -match '(?i)^\s*VLAN Name\s*:\s*(?<name>\S+)(?:\s+State\s*:.*)?\s*$') {
             $Current = [PSCustomObject]@{
                 RoutingInstance = $PendingInstance
@@ -499,8 +498,7 @@ function ConvertFrom-JunosInterfaceExtensive {
 
     foreach ($Block in ($Text -split '(?=Physical interface:)')) {
         # A port disabled in configuration prints "Administratively down" in the admin position, not
-        # "Disabled". Without it the whole block was skipped, and every disabled port lost its MTU,
-        # MAC address, counters and error tables.
+        # "Disabled".
         if ($Block -notmatch "^Physical interface:\s*(?<port>$Script:JunosPhysPortPattern)\s*,\s*(?<admin>Enabled|Disabled|Administratively down)\s*,\s*Physical link is\s*(?<link>\S+)") { continue }
         $Detail = [ordered]@{
             Port               = (ConvertTo-JunosPhysicalPort -Port $Matches.port)
@@ -527,9 +525,8 @@ function ConvertFrom-JunosInterfaceExtensive {
             ActiveAlarms       = $null
             ActiveDefects      = $null
             # R10. Counter baselines and the one-way-link / L2-error signals. The four *Error fields
-            # print on EVERY port's Link-level line and none was parsed; between them they supply
-            # most of the "why is this port blocking" answer section 4.3 was going to spend a whole
-            # extra command on.
+            # print on every port's Link-level line and between them answer most of "why is this
+            # port blocking".
             StatisticsLastCleared  = $null
             InputPackets           = $null
             OutputPackets          = $null
@@ -653,11 +650,10 @@ function Get-JunosSectionErrors {
 
     .DESCRIPTION
     Section 3.5's second open question, answered without needing to know the exact string a given
-    chassis prints. `SectionsCaptured` records a key when its output is non-whitespace, so three
-    different things used to look alike: the section arrived, the command was refused (an error IS
-    output, so the key was recorded and the parse then found nothing), and the session was cut off
-    before the command ran. The caller now records which commands were ATTEMPTED - the echoed prompt
-    proves that much - and this says which of them answered with an error instead of data.
+    chassis prints. `SectionsCaptured` records a key when its output is non-whitespace, so on its own
+    it cannot tell apart: the section arrived, the command was refused (an error IS output), and the
+    session was cut off before the command ran. The caller records which commands were ATTEMPTED - the
+    echoed prompt proves that much - and this says which of them answered with an error instead of data.
 
     A feature-absent command on a chassis without that feature (PoE on a non-PoE model) lands here, so
     the engine can report "the command was refused" rather than "the capture stopped early" on a switch
@@ -772,9 +768,9 @@ function ConvertFrom-JunosMacTable {
         # this platform, so counting fields from the left mis-assigns everything after it.
         #
         # The flags token is a WORD, not one to three letters: ELS/EVPN combine letters ("DL", "DR",
-        # "DLR") and pre-ELS prints a type word ("Learned", "Static", "Persistent"); the old bound
-        # silently dropped every such row. The interface must start a token - "All-members" on a
-        # pre-ELS flood row would otherwise yield a phantom "members" interface.
+        # "DLR") and pre-ELS prints a type word ("Learned", "Static", "Persistent"). The interface must
+        # start a token - "All-members" on a pre-ELS flood row would otherwise yield a phantom
+        # "members" interface.
         if ($Line -notmatch ('(?i)^\s*(?<vlan>\S+)\s+(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\s+(?<flags>[A-Za-z][A-Za-z,]*)\s+(?<age>\S+)\s+(?:.*?\s)?(?<iface>' + $Script:JunosAnyPortPattern + ')')) { continue }
         $Rows.Add([PSCustomObject]@{
             RoutingInstance = $Instance
@@ -1018,9 +1014,8 @@ function ConvertFrom-JunosStpBridge {
 
 # R7. The whole PoE row, keyed by physical port.
 #
-# Admin status was captured and thrown away, which left "administratively disabled" and "enabled but
-# nothing drawing power" both reading as OFF - a distinction that decides whether a dead access point
-# is a config error or a dead access point. Max power and Priority matter when a budget is
+# Admin status tells "administratively disabled" from "enabled but nothing drawing power", which both
+# read as OFF - the difference between a config error and a dead access point. Max power and Priority matter when a budget is
 # oversubscribed; Pair/Mode says whether the port is 2-pair or 4-pair.
 function ConvertFrom-JunosPoeInterface {
     param([string]$Text)
@@ -1214,9 +1209,16 @@ function Get-JunosPoeHintField {
     param($Object, [string]$Name)
     if ($null -eq $Object) { return $null }
     if ($Object -is [System.Collections.IDictionary]) {
+        # A Hashtable's indexer reads $null for a missing key; the snapshot readers run this per port.
+        if ($Object -is [System.Collections.Hashtable]) { return $Object[$Name] }
+        if ($Object -is [System.Collections.Generic.IDictionary[string, object]]) {
+            $Value = $null
+            if ($Object.TryGetValue($Name, [ref]$Value)) { return $Value }
+            return $null
+        }
         # Not .Contains(): Dictionary[string,object] (what 5.1's JavaScriptSerializer returns) only
-        # has IDictionary.Contains as an explicit interface member, which PowerShell cannot call, so
-        # it threw and the whole snapshot read as "no hints". OrderedDictionary has no ContainsKey.
+        # has IDictionary.Contains as an explicit interface member, which PowerShell cannot call.
+        # OrderedDictionary has no ContainsKey.
         $Has = $false
         if ($null -ne $Object.PSObject.Methods['ContainsKey']) { $Has = $Object.ContainsKey($Name) } else { $Has = $Object.Contains($Name) }
         if ($Has) { return $Object[$Name] }
@@ -1743,10 +1745,8 @@ function Get-JunosScanFailureClass {
 # resolvable and the switch clock may differ from the scan host's, so keeping both sides of every
 # comparison switch-relative is what makes the offset cancel.
 #
-# Shared by every caller rather than copied. The y unit precedes w and was missing from the first
-# copy, which made the longest-running ports - and, once port-last-used-spec.md P1 reads uptimes the
-# same way, the longest-running devices - the ones reported as unreadable. A second copy is how that
-# comes back.
+# Shared by every caller rather than copied: a copy without the y unit reports the longest-running
+# ports and devices as unreadable.
 function ConvertFrom-JunosRelativeDuration {
     param([string]$Text)
 
@@ -1833,12 +1833,10 @@ function ConvertFrom-JunosSystemUptime {
 }
 
 # ===================================================================================================
-# Whole-capture parse. Everything below used to live inline in Get-JunosNodeData.ps1, between the ssh
-# session returning and the node being handed back, which made the composed parse - section split,
-# master-RE scoping, uplink exclusion, the Clients join, the truncation verdict - untestable: only the
-# per-section parsers above could be fed canned text. The worker now calls ConvertFrom-JunosCapture
-# with the raw stream and nothing else, so a synthetic capture exercises exactly the code a real
-# session does. The worker dot-sources this file next to itself, in every runspace and job it runs in.
+# Whole-capture parse: section split, master-RE scoping, uplink exclusion, the Clients join and the
+# truncation verdict. The worker calls ConvertFrom-JunosCapture with the raw stream and nothing else,
+# so a synthetic capture exercises exactly the code a real session does. The worker dot-sources this
+# file next to itself, in every runspace and job it runs in.
 # ===================================================================================================
 
 # Every section key the batch asks for, in batch order (Get-JunosBatchPlan). A key missing from
@@ -2083,9 +2081,9 @@ function Split-JunosCaptureSections {
 
     foreach ($Sec in $Sections) {
         # A virtual chassis prints "{master:0}" on its own line above every prompt. The split consumes
-        # the prompt line only, so that marker was left as the last line of the PREVIOUS section: a
-        # stray chassis-hardware item, a "captured" section for a command that printed nothing, and a
-        # configuration that differed whenever mastership moved.
+        # the prompt line only, so the marker is removed from the end of the PREVIOUS section: left
+        # there it is a stray chassis-hardware item, a "captured" section for a command that printed
+        # nothing, and a configuration that differs whenever mastership moves.
         $Sec = $Sec -replace '\r?\n\{[^{}\r\n]+\}\s*\z', "`n"
         if ($Sec -match '^(?i)version\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VERSION"] = $Matches.content }
         elseif ($Sec -match '^(?i)virtual-chassis\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["VIRTUAL_CHASSIS"] = $Matches.content }
@@ -2098,9 +2096,8 @@ function Split-JunosCaptureSections {
         elseif ($Sec -match '^(?i)spanning-tree bridge\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["STP_BRIDGE"] = $Matches.content }
         # "poe" alone, not "poe interface": a switch with no PoE hardware rejects the word "poe" as soon
         # as the space after it arrives, so the echo stops at "show poe" (the rest is redrawn on a fresh
-        # prompt line or swallowed). Requiring "poe interface" missed that echo, and every non-PoE switch
-        # was reported as "SSH session ended early ... missing: POE" on its first crawl. When the
-        # redraw produces a second POE section, both are kept so the refusal is still seen.
+        # prompt line or swallowed). When the redraw produces a second POE section, both are kept so
+        # the refusal is still seen.
         elseif ($Sec -match '^(?i)poe\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') {
             if ($DataDict.ContainsKey("POE")) { $DataDict["POE"] = [string]$DataDict["POE"] + "`n" + $Matches.content } else { $DataDict["POE"] = $Matches.content }
         }
@@ -2127,8 +2124,7 @@ function Split-JunosCaptureSections {
 #
 # A session that dies mid-batch - connection reset, ssh exit 255, a routing-engine switchover dropping
 # the CLI - reports nothing: the stream just stops, and the truncated text parses without complaint.
-# Before this, only a timeout was flagged, so every other early exit was recorded as a clean "Ok" scan
-# with whole sections silently missing. Three signals, any one sufficient:
+# Three signals, any one sufficient:
 #   - the worker killed the session on its own timeout;
 #   - a section the batch asked for was never echoed back (absent from SectionsAttempted);
 #   - every section was echoed but the closing "quit" was not AND ssh exited non-zero - the stream was
@@ -2176,9 +2172,6 @@ function Get-JunosCaptureTruncation {
     return $null
 }
 
-# The device's whole node, from the raw captured text. Fills -NodeData in place (the worker passes its
-# own, so a parser exception part-way through still leaves every field read before it) and returns it.
-# Messages the worker would have logged are appended to -LogMessages, which the worker flushes.
 # Per-member Junos versions from 'show version': a virtual chassis answers with one "fpcN:" block per
 # member. Returns a hashtable FPC id (string) -> version string; empty when the output has no fpc blocks
 # (a standalone switch on some releases) or a block names no version. "Junos: x" is the modern line;
@@ -2201,6 +2194,9 @@ function ConvertFrom-JunosMemberVersions {
     return $Out
 }
 
+# The device's whole node, from the raw captured text. Fills -NodeData in place (the worker passes its
+# own, so a parser exception part-way through still leaves every field read before it) and returns it.
+# Messages the worker would have logged are appended to -LogMessages, which the worker flushes.
 function ConvertFrom-JunosCapture {
     param(
         [AllowNull()][string]$RawOutput,
@@ -2229,9 +2225,9 @@ function ConvertFrom-JunosCapture {
 
     $DataDict = Split-JunosCaptureSections -RawOutput $RawOutput
 
-    # R15, extended. A key is ATTEMPTED once its echoed command line was seen, whatever it printed - so
-    # a command that answered with nothing at all (a feature-absent chassis on some releases) is no
-    # longer indistinguishable from a session that was cut off before reaching it.
+    # R15. A key is ATTEMPTED once its echoed command line was seen, whatever it printed - so a command
+    # that answered with nothing at all (a feature-absent chassis on some releases) is told apart from
+    # a session that was cut off before reaching it.
     $NodeData.SectionsAttempted = @($DataDict.Keys | Sort-Object | ForEach-Object { [string]$_ })
     $NodeData.SectionErrors = Get-JunosSectionErrors -DataDict $DataDict
     $NodeData.CommitInfo = ConvertFrom-JunosSystemCommit -Text $DataDict["COMMIT"]
@@ -2269,9 +2265,7 @@ function ConvertFrom-JunosCapture {
     if (-not [string]::IsNullOrWhiteSpace($DataDict["CONFIG"])) { $NodeData.Configuration = $DataDict["CONFIG"].Trim() }
 
     # R11. The member rows in full, including the Status column that says whether a configured member
-    # is actually present, and the wrapped Neighbor List rows. The previous inline loop matched
-    # "^<digits>" after trimming, which a continuation row also satisfies - it was saved only by the
-    # serial check rejecting them, so a second VCP link was silently unrepresentable.
+    # is actually present, and the wrapped Neighbor List rows.
     $ParsedStack = $false
     # Each member's own Junos version (the viewer's vc-mixed-firmware rule compares them); $null when its
     # fpc block is missing or names no version - never borrowed from the master.
@@ -2649,9 +2643,9 @@ function ConvertFrom-JunosCapture {
     if ($NeighborList.Count -gt 0) { $NodeData.Neighbors = @($NodeData.Neighbors) + $NeighborList.ToArray() }
 
     # ONE parse of the VLANS section, whichever command produced it. "show vlans" prints a table and
-    # "show vlans extensive" prints one stanza per VLAN (section 4.3), so the name->tag index the whole
-    # Clients[].VLAN_Tag join depends on can no longer be read off the table's columns - it is built
-    # from the parsed objects instead, which also means the join and Vlans[] cannot disagree about a tag.
+    # "show vlans extensive" prints one stanza per VLAN (section 4.3), so the name->tag index the
+    # Clients[].VLAN_Tag join depends on is built from the parsed objects, and the join and Vlans[]
+    # cannot disagree about a tag.
     # $VlanDict is keyed "<instance>|<name>" where an instance is printed; $VlanNameTagIndex is the
     # name-only fallback, nulled the moment two instances disagree about one name.
     $NodeData.Vlans = @(ConvertFrom-JunosVlanTable -Text $DataDict["VLANS"])
@@ -2706,14 +2700,12 @@ function ConvertFrom-JunosCapture {
     $InterconnectPortPattern = "^(?:vcp|bme|reth|me|vme)"
 
     # R3. The untouched row set. Clients below is built from these SAME rows rather than from a second
-    # regex over the raw text: the old second regex accepted single-letter flags only, so every ELS/EVPN
-    # "DL"/"DR" row and every pre-ELS "Learned" row was dropped, and its interface class lacked ":", so a
-    # breakout port ("xe-0/0/48:1") was truncated, missed the uplink exclusion, and leaked trunk MACs in
-    # as phantom clients.
+    # regex over the raw text, so ELS/EVPN "DL"/"DR" rows, pre-ELS "Learned" rows and breakout ports
+    # ("xe-0/0/48:1") reach the client list and the uplink exclusion alike.
     $NodeData.MacTable = @(ConvertFrom-JunosMacTable -Text $DataDict["MAC_TABLE"])
 
     # The interface families a client can sit behind - the parser also yields irb/vlan/lo rows, which
-    # were never client candidates. vcp/bme/reth/me/vme are admitted here and excluded below, as before.
+    # are not client candidates. vcp/bme/reth/me/vme are admitted here and excluded below.
     $ClientPortPattern = '^(?:ge|xe|et|ae|mge|vcp|bme|reth|me|vme)[\w\-/:.]+$'
 
     # A MAC can appear on both an access port and an uplink. Keyed by MAC the last sighting wins, so an
@@ -2723,8 +2715,8 @@ function ConvertFrom-JunosCapture {
         if ([string]$MacRow.Interface -notmatch $ClientPortPattern) { continue }
         $VlanName = $MacRow.VlanName
         $CurrentMacInstance = $MacRow.RoutingInstance
-        # C4. $null, not "Unknown": Vlans[].Tag uses $null for a VLAN with no 802.1Q tag, and a
-        # consumer joining the two had to know which of the pair it was holding.
+        # C4. $null, not "Unknown": Vlans[].Tag uses $null for a VLAN with no 802.1Q tag, and the two
+        # join.
         $VlanTag = $null
         if ($CurrentMacInstance -and $VlanDict.ContainsKey("$CurrentMacInstance|$VlanName")) {
             $VlanTag = $VlanDict["$CurrentMacInstance|$VlanName"]

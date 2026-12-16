@@ -123,12 +123,17 @@ function Get-JunosPoeHintForDevice {
     return Resolve-JunosPoeHint -Previous $Record -LldpDescriptions @($Descs.ToArray())
 }
 
-# Whether a worker script declares -PoeHint. Test fakes do not, and binding an unknown parameter
+# Whether a worker script declares a parameter. Test fakes may not, and binding an unknown parameter
 # fails the whole job.
-function Test-JunosWorkerTakesPoeHint {
-    param([string]$WorkerPath)
+function Test-JunosWorkerTakesParameter {
+    param([string]$WorkerPath, [string]$Name)
     try {
         $Cmd = Get-Command -Name $WorkerPath -ErrorAction Stop
-        return [bool]($Cmd.Parameters -and $Cmd.Parameters.ContainsKey('PoeHint'))
+        return [bool]($Cmd.Parameters -and $Cmd.Parameters.ContainsKey($Name))
     } catch { return $false }
+}
+
+function Test-JunosWorkerTakesPoeHint {
+    param([string]$WorkerPath)
+    return Test-JunosWorkerTakesParameter -WorkerPath $WorkerPath -Name 'PoeHint'
 }
