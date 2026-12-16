@@ -9161,7 +9161,11 @@ try {
         $LtMaps = Join-Path $LtRoot 'Network_Maps'
         New-Item -ItemType Directory -Path $LtMaps -Force | Out-Null
         try {
-            & node (Join-Path (Join-Path (Join-Path $ProjectRoot 'web-src') 'tools') 'generate-fixture.mjs') --devices 350 --snapshots 1 --out $LtMaps 2>&1 | Out-Null
+            # The generator reports on stderr, which Windows PowerShell 5.1 turns into a terminating error under 'Stop'.
+            $LtEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & node (Join-Path (Join-Path (Join-Path $ProjectRoot 'web-src') 'tools') 'generate-fixture.mjs') --devices 350 --snapshots 1 --out $LtMaps 2>&1 | Out-Null }
+            finally { $ErrorActionPreference = $LtEap }
             $LtSnap = @(Get-AgentSnapshotFiles -SnapshotDir $LtMaps) | Select-Object -First 1
             # The first switch's host name; an FQDN is registered by its first label (the domain gets its own token).
             $LtFirst = [regex]::Match([System.IO.File]::ReadAllText($LtSnap.FullName), '"Hostname"\s*:\s*"([^".]+)').Groups[1].Value
