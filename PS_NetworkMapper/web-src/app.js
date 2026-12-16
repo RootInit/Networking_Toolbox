@@ -94,6 +94,7 @@ function clampSidePanelWidth(width) {
 }
 
 window.startSidePanelResize = function(e) {
+    if (document.body.classList.contains('side-collapsed')) return;
     if (e.isPrimary === false) return;
     e.preventDefault();
     var panel = document.getElementById('side-panel');
@@ -128,6 +129,7 @@ window.startSidePanelResize = function(e) {
 
 // Arrow-key alternative to dragging #side-panel-handle.
 window.sidePanelHandleKeydown = function(e) {
+    if (document.body.classList.contains('side-collapsed')) return;
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
     e.preventDefault();
     var panel = document.getElementById('side-panel');
@@ -203,6 +205,45 @@ window.toolDividerKeydown = function(e) {
     } catch (err) {}
 })();
 
+// Collapsing the side panel gives the Diagram/Map the whole window. Remembered per browser; opening any
+// sidebar tab (search, settings, a link from elsewhere) brings the panel back first.
+function afterSidePanelToggle() {
+    if (typeof window.resizeDiagram === 'function') window.resizeDiagram();
+    if (activeCenterView === 'map' && window.leafletMap) window.leafletMap.invalidateSize();
+}
+window.isSidePanelCollapsed = function() {
+    return document.body.classList.contains('side-collapsed');
+};
+window.setSidePanelCollapsed = function(collapsed) {
+    collapsed = !!collapsed;
+    document.body.classList.toggle('side-collapsed', collapsed);
+    var btn = document.getElementById('side-panel-toggle');
+    if (btn) {
+        btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        btn.setAttribute('aria-label', collapsed ? 'Show side panel' : 'Hide side panel');
+        btn.title = (collapsed ? 'Show side panel' : 'Hide side panel') + ' (press [ )';
+        btn.textContent = collapsed ? '\u203A' : '\u2039';
+    }
+    try { localStorage.setItem('sidePanelCollapsed', collapsed ? '1' : '0'); } catch (err) {}
+    afterSidePanelToggle();
+};
+window.toggleSidePanel = function() {
+    window.setSidePanelCollapsed(!window.isSidePanelCollapsed());
+};
+// "[" toggles, as long as the user is not typing somewhere or inside the terminal.
+document.addEventListener('keydown', function(e) {
+    if (e.key !== '[' || e.ctrlKey || e.metaKey || e.altKey) return;
+    var t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || (t.closest && t.closest('.xterm')))) return;
+    e.preventDefault();
+    window.toggleSidePanel();
+});
+(function restoreSidePanelCollapsed() {
+    var collapsed = false;
+    try { collapsed = localStorage.getItem('sidePanelCollapsed') === '1'; } catch (err) {}
+    if (collapsed) window.setSidePanelCollapsed(true);
+})();
+
 // Leaflet doesn't self-observe resizes, so every size change must call invalidateSize(). Debounced.
 var windowResizeDebounce = null;
 window.addEventListener('resize', function() {
@@ -221,6 +262,7 @@ window.addEventListener('resize', function() {
 // Hidden panes stay in the DOM, so getElementById reads elsewhere work whichever tab is active.
 window.switchSidebarTab = async function(tabId) {
     var cameFrom = activeSidebarTab;
+    if (window.isSidePanelCollapsed()) window.setSidePanelCollapsed(false);
     document.querySelectorAll('.sidebar-tab-content').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('#tool-tabs .tab').forEach(el => { el.classList.remove('active'); el.setAttribute('aria-selected', 'false'); });
     document.getElementById(tabId).classList.add('active');

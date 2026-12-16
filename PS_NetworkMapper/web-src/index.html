@@ -153,6 +153,14 @@
         #diagram-nav svg { filter: drop-shadow(0 3px 10px rgba(0,0,0,0.55)); }
 
         /* 24px to meet the touch-target minimum, but transparent unless hovered or dragging. */
+        /* Collapsible side panel: the handle stays as a thin strip carrying the toggle button. */
+        body.side-collapsed #side-panel { display: none; }
+        body.side-collapsed #side-panel-handle { cursor: default; flex-basis: 18px; width: 18px; background: var(--panel-bg); border-right: 1px solid var(--border); }
+        body.side-collapsed #side-panel-handle:hover { background: var(--panel-bg); opacity: 1; }
+        #side-panel-handle { position: relative; }
+        #side-panel-toggle { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); width: 18px; height: 40px; margin: 0; padding: 0; border-radius: 4px; border: 1px solid var(--border); background: var(--panel-bg); color: var(--text-muted); font-size: 16px; line-height: 1; cursor: pointer; z-index: 12; }
+        #side-panel-toggle:hover { color: var(--text); background: var(--hover-neutral-bg); }
+        #side-panel-toggle:focus-visible { outline: 2px solid var(--accent-text, var(--accent)); outline-offset: 2px; }
         #side-panel-handle { flex: 0 0 24px; width: 24px; cursor: col-resize; background: transparent; z-index: 11; touch-action: none; }
         #side-panel-handle:hover, #side-panel-handle.dragging { background: var(--accent); opacity: 0.4; }
         body.resizing-side-panel { cursor: col-resize; user-select: none; }
@@ -1618,7 +1626,7 @@
         </div>
     </div>
 
-    <div id="side-panel-handle" onpointerdown="window.startSidePanelResize(event)" title="Drag to resize" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize side panel" onkeydown="window.sidePanelHandleKeydown(event)"></div>
+    <div id="side-panel-handle" onpointerdown="window.startSidePanelResize(event)" title="Drag to resize" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize side panel" onkeydown="window.sidePanelHandleKeydown(event)"><button id="side-panel-toggle" type="button" aria-controls="side-panel" aria-expanded="true" aria-label="Hide side panel" title="Hide side panel (press [ )" onpointerdown="event.stopPropagation()" onclick="window.toggleSidePanel()">&#8249;</button></div>
 
     <div id="center-panel" class="view-diagram">
         <div id="center-view-toggle" class="tabs" style="flex:0 0 auto;">

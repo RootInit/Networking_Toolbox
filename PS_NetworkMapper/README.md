@@ -1081,6 +1081,10 @@ Both views have an **Export** button in the bottom-right corner. Files are made 
 - **Diagram:** PNG of the current view or the whole diagram (2x, with a title strip); SVG of the whole diagram; an editable draw.io file (open at app.diagrams.net or the draw.io desktop app; Visio users can export VSDX from there); CSV of every link.
 - **Map:** PNG of the current view including the OpenStreetMap tiles (saved without tiles, and saying so, if the tiles can't be copied); GeoJSON of placed devices and links for QGIS, ArcGIS and other GIS tools.
 
+### Hiding the side panel
+
+The small arrow on the side panel's edge (or the `[` key, when you are not typing) hides the panel so the Diagram or Map gets the whole window; press it again to bring it back. The choice is remembered per browser. Opening Search or Settings brings the panel back on its own.
+
 ---
 
 ## How the crawl works
@@ -1463,7 +1467,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (879 tests)
+node --test test/*.test.mjs                                   # the JS test suite (883 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
