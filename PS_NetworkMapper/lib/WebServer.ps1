@@ -627,12 +627,13 @@ function Start-MapperQuickCheck {
     return @{ Status = 202; Body = @{ status = 'started'; quick = $true; jobId = $JobId; startedBy = $Owner.By; startedAt = $Owner.At } }
 }
 
-# One console line per finished quick check (the accept loop): at one every few minutes, the full
-# end-of-crawl box would bury the console.
+# One console line per quick check that found something (the accept loop). A clean one prints nothing:
+# at one every few minutes, "all OK" lines would bury the ones that matter (the viewer shows the time
+# of the last check either way).
 function Write-MapperQuickCheckDoneLine {
     param([object[]]$Lines)
     $First = @($Lines | Where-Object { $null -ne $_ -and $null -ne $_.Text -and $_.Text -notmatch '^=+$' } | Select-Object -First 1)
-    if ($First.Count -gt 0) { Write-Host "`r[Quick check $((Get-Date).ToString('HH:mm'))] $($First[0].Text)" -ForegroundColor $First[0].Color }
+    if ($First.Count -gt 0 -and $First[0].Color -ne 'Green') { Write-Host "`r[Quick check $((Get-Date).ToString('HH:mm'))] $($First[0].Text)" -ForegroundColor $First[0].Color }
 }
 
 # Collects a finished crawl job once: its outcome (what /api/scan-network/status reports) and its
@@ -1936,7 +1937,7 @@ function Start-MapperWebServer {
                             Write-MapperQuickCheckDoneLine $DoneLines
                         } elseif ($DoneLines.Count -gt 0) {
                             Write-Host "`r[Scan] Finished.                                                  "
-                            foreach ($DoneLine in $DoneLines) { if ($null -ne $DoneLine.Text) { Write-Host $DoneLine.Text -ForegroundColor $DoneLine.Color } }
+                            foreach ($DoneLine in $DoneLines) { if ($null -ne $DoneLine.Text -and -not $DoneLine.DebugOnly) { Write-Host $DoneLine.Text -ForegroundColor $DoneLine.Color } }
                         } else {
                             Write-Host "`r[Scan] Finished - $($Progress.Visited) device(s) visited. Details: Network_Maps\ScanNetwork_Debug.log            " -ForegroundColor Green
                         }

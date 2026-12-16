@@ -1278,6 +1278,9 @@ Details worth knowing:
   password should not lock the account out on 350 switches.
 - **Snapshots are keyed by serial**, not IP, so history and diffing survive renumbering.
 
+During a crawl the console shows one progress line and a line for each switch that fails or comes back
+`Partial`; successful switches, retries and other routine detail go only to `Mapper_Debug.log`
+(`SCANNED OK:`, `RETRY:`, `CRAWL START:`). A quick check prints a line only when it finds something.
 When the crawl ends, the console prints a summary: the counts per status, each device that needs
 attention (IP, hostname, status, one-line reason), what to do for each status, where the snapshot and
 `Mapper_Debug.log` went, and how to open the viewer. The same lines go into the debug log as
@@ -1317,7 +1320,8 @@ by default, **full** (everything fetched, still started from the previous snapsh
 or automatically when the last full crawl is more than 24 hours old, and **cold** (LLDP from
 `-SwitchIP` only, everything fetched) with `-ColdStart` or when there is no previous snapshot.
 Web-triggered and `-Unattended` crawls follow the same rules. The snapshot's `CrawlInfo` records the
-mode, total time and the five slowest switches, which the end-of-crawl summary also prints. Every
+mode, total time and the five slowest switches, which the end-of-crawl summary writes to the debug log
+(`CRAWL SUMMARY: Slowest devices:`). Every
 switch records per-section timings (`SectionSeconds`). `-MaxConcurrent` now defaults to 50.
 
 ### Chassis environment
@@ -1657,6 +1661,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1295 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1298 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

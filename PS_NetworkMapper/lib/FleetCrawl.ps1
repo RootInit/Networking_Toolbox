@@ -158,6 +158,8 @@ function Get-FleetCrawlSummary {
 
     $Lines = [System.Collections.Generic.List[object]]::new()
     $Add = { param($Text, $Color) $Lines.Add(@{ Text = [string]$Text; Color = $(if ($Color) { $Color } else { 'White' }) }) }
+    # Lines for the debug log only (crawl mode, slowest devices): useful when tuning, noise on the console.
+    $AddDebug = { param($Text) $Lines.Add(@{ Text = [string]$Text; Color = 'White'; DebugOnly = $true }) }
     $Nodes = @($Topology | Where-Object { $null -ne $_ })
     $Counts = [ordered]@{}
     foreach ($N in $Nodes) {
@@ -207,21 +209,20 @@ function Get-FleetCrawlSummary {
         & $Add "  Each device's exact error is in the viewer (click the device) and in the debug log." 'White'
     }
     if ($CrawlInfo) {
-        & $Add '' 'White'
         $ModeText = "Crawl mode: $($CrawlInfo.Mode)"
         if ($CrawlInfo.Reason) { $ModeText = "$ModeText ($($CrawlInfo.Reason))" }
-        & $Add $ModeText 'White'
+        & $AddDebug $ModeText
         if ([int]$CrawlInfo.SeededFromPrevious -gt 0 -or [int]$CrawlInfo.ConfigsReused -gt 0) {
-            & $Add "  $([int]$CrawlInfo.SeededFromPrevious) device(s) queued from the previous snapshot; $([int]$CrawlInfo.ConfigsReused) configuration(s) unchanged and reused." 'White'
+            & $AddDebug "  $([int]$CrawlInfo.SeededFromPrevious) device(s) queued from the previous snapshot; $([int]$CrawlInfo.ConfigsReused) configuration(s) unchanged and reused."
         }
         $Slow = @($CrawlInfo.SlowestDevices | Where-Object { $null -ne $_ })
         if ($Slow.Count -gt 0) {
-            & $Add "Slowest devices:" 'White'
+            & $AddDebug "Slowest devices:"
             foreach ($D in $Slow) {
                 $Who = [string]$D.DeviceIP
                 if ($D.Hostname -and [string]$D.Hostname -ne 'Unknown') { $Who = "$Who $($D.Hostname)" }
                 $Part = if ($D.SlowestSection) { " (slowest section $($D.SlowestSection) $($D.SlowestSectionSeconds)s)" } else { '' }
-                & $Add ("  {0,-30} {1,6}s{2}" -f $Who, $D.Seconds, $Part) 'White'
+                & $AddDebug ("  {0,-30} {1,6}s{2}" -f $Who, $D.Seconds, $Part)
             }
         }
     }
@@ -331,8 +332,7 @@ function Invoke-FleetCrawl {
         param([System.Collections.Generic.List[object]]$Topology, [switch]$Report)
         $Map = Get-FleetArpMap -Topology $Topology
         if ($Report -and $Map.Ambiguous.Count -gt 0) {
-            Write-Host "[!] $($Map.Ambiguous.Count) MAC address(es) map to more than one IP in the switches' ARP tables; the lowest IP is shown for those clients (e.g. $($Map.Ambiguous[0])). The full list is in the debug log (AMBIGUOUS ARP)." -ForegroundColor Yellow
-            Write-DebugLogLocal "AMBIGUOUS ARP: $($Map.Ambiguous -join '; ')"
+            Write-DebugLogLocal "AMBIGUOUS ARP: $($Map.Ambiguous.Count) MAC address(es) map to more than one IP (the lowest IP is shown): $($Map.Ambiguous -join '; ')"
         }
         Update-FleetClientIp -Topology $Topology -MacToIp $Map.MacToIp -Backfilled $BackfilledClients
     }
@@ -545,10 +545,10 @@ function Invoke-FleetCrawl {
     }
 
     try {
-        Write-Host "`nCrawling from $StartIP (up to $MaxConcurrent switches at a time; only addresses inside the Allowed Scopes are followed)." -ForegroundColor Cyan
-        $SeedText = if ($CrawlInfo.SeededFromPrevious -gt 0) { "; $($CrawlInfo.SeededFromPrevious) known device(s) queued from the previous snapshot" } else { '' }
-        Write-Host "Crawl mode: $($CrawlMode.Mode) ($($CrawlMode.Reason))$SeedText." -ForegroundColor DarkGray
-        Write-Host "Press Ctrl+C to stop early - devices already scanned stay in the snapshot.`n" -ForegroundColor DarkGray
+        # The console gets two lines; the details (concurrency, why this mode) go to the debug log.
+        $SeedText = if ($CrawlInfo.SeededFromPrevious -gt 0) { ", $($CrawlInfo.SeededFromPrevious) known device(s) queued" } else { '' }
+        Write-Host "`nCrawling from $StartIP ($($CrawlMode.Mode)$SeedText). Ctrl+C stops early; scanned devices are kept." -ForegroundColor Cyan
+        Write-DebugLogLocal "CRAWL START: from $StartIP, up to $MaxConcurrent at a time, mode $($CrawlMode.Mode) ($($CrawlMode.Reason))$SeedText."
 
         # Inside the try so a failure here still reaches the catch and the finally reaps the .tmp.
         Write-TopologyOutputLocal -Topology @() -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
@@ -633,7 +633,7 @@ function Invoke-FleetCrawl {
                     Write-DebugLogLocal "ORCHESTRATOR TIMEOUT: Abandoning hung thread for $($Job.IP) after $($JobAbandonSeconds)s"
 
                     if (Request-JobRetryLocal -IP $Job.IP -Status "Timeout") {
-                        Write-Host "`n[~] $($Job.IP): no result after $($JobAbandonSeconds) s - gave up on this attempt; it will be tried once more." -ForegroundColor Yellow
+                        Write-DebugLogLocal "RETRY: $($Job.IP): no result after $($JobAbandonSeconds) s - gave up on this attempt; it will be tried once more."
                     } else {
                         Write-Host "`n[!] $($Job.IP): Timeout - no result after $($JobAbandonSeconds) s, so it was given up on. Recorded as Timeout." -ForegroundColor Red
                         Add-FinalNodeLocal -IP $Job.IP -Status "Timeout" `
@@ -675,7 +675,7 @@ function Invoke-FleetCrawl {
                             if (Request-JobRetryLocal -IP $Job.IP -Status $Node.ScanStatus) {
                                 # The enclosing try's finally adds $Job to $JobsToRemove.
                                 $LastFailedNode[$Job.IP] = $Node
-                                Write-Host "`n[~] $($Job.IP): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary). It will be tried once more." -ForegroundColor Yellow
+                                Write-DebugLogLocal "RETRY: $($Job.IP): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary). It will be tried once more."
                                 continue
                             }
 
@@ -692,7 +692,9 @@ function Invoke-FleetCrawl {
 
                             $NodeName = if ($Node.Hostname -and [string]$Node.Hostname -ne 'Unknown') { "$($Node.Hostname) ($($Job.IP))" } else { [string]$Job.IP }
                             if ($Node.ScanStatus -eq 'Ok') {
-                                Write-Host "`n[+] $($NodeName): $(@($Node.Neighbors).Count) LLDP neighbour(s), $(@($Node.Clients).Count) client(s)" -ForegroundColor Green
+                                # Successes stay off the console (a 350-switch crawl would print 350 lines); the
+                                # progress line counts them and the summary lists only what needs attention.
+                                Write-DebugLogLocal "SCANNED OK: $($NodeName): $(@($Node.Neighbors).Count) LLDP neighbour(s), $(@($Node.Clients).Count) client(s)"
                             } elseif ($Node.ScanStatus -eq 'Partial') {
                                 Write-Host "`n[!] $($NodeName): Partial - $((Get-JunosScanStatusHelp -Status 'Partial').Summary)." -ForegroundColor Yellow
                             } else {
@@ -719,7 +721,7 @@ function Invoke-FleetCrawl {
                             Write-DebugLogLocal "ORCHESTRATOR WARNING: $($Job.IP) produced no result (worker returned nothing)."
 
                             if (Request-JobRetryLocal -IP $Job.IP -Status "Error") {
-                                Write-Host "`n[~] $($Job.IP): the scan stopped without reporting a result (internal error, details in the debug log). It will be tried once more." -ForegroundColor Yellow
+                                Write-DebugLogLocal "RETRY: $($Job.IP): the scan stopped without reporting a result (internal error, details in the debug log). It will be tried once more."
                             } else {
                                 Write-Host "`n[!] $($Job.IP): Error - the scan stopped without reporting a result (internal error). See the WORKER ERROR STREAM lines for this IP in the debug log." -ForegroundColor Red
                                 Add-FinalNodeLocal -IP $Job.IP -Status "Error" `
@@ -731,7 +733,7 @@ function Invoke-FleetCrawl {
                         Write-DebugLogLocal "ORCHESTRATOR ERROR parsing result from $($Job.IP): $_"
 
                         if (Request-JobRetryLocal -IP $Job.IP -Status "Error") {
-                            Write-Host "`n[~] $($Job.IP): the scan result could not be processed (internal error: $_). It will be tried once more." -ForegroundColor Yellow
+                            Write-DebugLogLocal "RETRY: $($Job.IP): the scan result could not be processed (internal error: $_). It will be tried once more."
                         } else {
                             Write-Host "`n[!] $($Job.IP): Error - the scan result could not be processed (internal error: $_)." -ForegroundColor Red
                             Add-FinalNodeLocal -IP $Job.IP -Status "Error" `
@@ -864,7 +866,7 @@ function Invoke-FleetCrawl {
             $SummaryLines = @(@{ Text = "Crawl finished: $($Visited.Count) device(s). Snapshot saved: $OutputFile"; Color = 'White' })
         }
         Write-Host "`n"
-        foreach ($SummaryLine in $SummaryLines) { Write-Host $SummaryLine.Text -ForegroundColor $SummaryLine.Color }
+        foreach ($SummaryLine in $SummaryLines) { if (-not $SummaryLine.DebugOnly) { Write-Host $SummaryLine.Text -ForegroundColor $SummaryLine.Color } }
         foreach ($SummaryLine in $SummaryLines) { if ($SummaryLine.Text) { Write-DebugLogLocal "CRAWL SUMMARY: $($SummaryLine.Text)" } }
 
         # Never allowed to fail the scan: the snapshot is already on disk, the context is a convenience.
@@ -872,7 +874,7 @@ function Invoke-FleetCrawl {
             try {
                 if (-not (Get-Command -Name Write-AgentContextFile -ErrorAction SilentlyContinue)) { throw "lib\AgentExport.ps1 is not loaded" }
                 $null = Write-AgentContextFile -Topology $TopologyList -SnapshotFile $OutputFile -ScanTimestamp $ScanTimestampIso -Locations $AgentContextLocations -Path $AgentContextPath -SnapshotDir $SnapshotDir
-                Write-Host "AI agent context updated: $AgentContextPath" -ForegroundColor White
+                Write-DebugLogLocal "AGENT CONTEXT UPDATED: $AgentContextPath"
             } catch {
                 Write-DebugLogLocal "AGENT CONTEXT WRITE FAILED (scan unaffected): $_"
                 Write-Warning "AgentContext.md was not updated ($_). The snapshot is fine; type 'context' at the server console to retry."

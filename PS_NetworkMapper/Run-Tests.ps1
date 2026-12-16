@@ -8144,6 +8144,24 @@ return @{ Node = $Node; Logs = @() }
         ($WarmSummary -match '^Crawl mode: warm').Count -eq 1 -and $Idx -gt 0 -and $WarmSummary[$Idx + 1] -match '10\.32\.0\.1 h10\.32\.0\.1\s+\d+(\.\d)?s \(slowest section INTERFACES_EXT 1\.5s\)' -and
             @($WarmSummary[($Idx + 1)..($Idx + 5)] | Where-Object { $_ -match '^\s+10\.32\.0\.' }).Count -eq 5
     }
+    Test-Case "the console gets only what matters: crawl mode and slowest devices are debug-log-only summary lines" {
+        $All = @(Get-FleetCrawlSummary -Topology $WarmCrawl.Topology -OutputFile 'x.json' -Aborted $false -Elapsed ([TimeSpan]::FromSeconds(7)) -CrawlInfo $WarmCrawl.CrawlInfo | ForEach-Object { $_ })
+        $Console = @($All | Where-Object { -not $_.DebugOnly } | ForEach-Object { $_.Text })
+        $DebugOnly = @($All | Where-Object { $_.DebugOnly } | ForEach-Object { $_.Text })
+        -not ($Console -match 'Crawl mode|Slowest devices|slowest section') -and ($DebugOnly -match '^Crawl mode: warm').Count -eq 1 -and
+            ($DebugOnly -contains 'Slowest devices:') -and ($Console -match '^Snapshot saved:').Count -eq 1
+    }
+    Test-Case "the crawler prints no line per successful switch and no retry lines (they go to the debug log)" {
+        $Src = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'lib\FleetCrawl.ps1') -Raw
+        $Src -notmatch 'Write-Host[^\r\n]*LLDP neighbour\(s\), ' -and $Src -notmatch 'Write-Host[^\r\n]*tried once more' -and $Src -match 'SCANNED OK:' -and $Src -match 'RETRY:'
+    }
+    Test-Case "a clean quick check prints nothing; one that found something prints one line" {
+        $QcSrc = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'lib\WebServer.ps1') -Raw), '(?s)function Write-MapperQuickCheckDoneLine \{.*?\n\}').Value
+        . ([scriptblock]::Create($QcSrc))
+        $Clean = @(Write-MapperQuickCheckDoneLine @(@{ Text = '====='; Color = 'Cyan' }, @{ Text = 'Crawl complete: all 3 device(s) scanned successfully.'; Color = 'Green' }) 6>&1)
+        $Found = @(Write-MapperQuickCheckDoneLine @(@{ Text = '====='; Color = 'Cyan' }, @{ Text = 'Crawl complete: 3 device(s), 1 need attention.'; Color = 'Yellow' }) 6>&1)
+        $Clean.Count -eq 0 -and $Found.Count -eq 1 -and "$($Found[0])" -match '\[Quick check \d\d:\d\d\] Crawl complete: 3 device\(s\), 1 need attention\.'
+    }
 
     # -ColdStart: the seed and LLDP only - and the previous snapshot (now the warm crawl's) is ignored.
     Reset-WarmTicks

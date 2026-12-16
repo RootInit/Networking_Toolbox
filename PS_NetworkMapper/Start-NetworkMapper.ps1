@@ -96,9 +96,7 @@ $ConnectScriptPath = Join-Path $ScriptDir "lib\Connect-Switch.ps1"
 $VisualizerRoot = Join-Path $ScriptDir "web-src"
 # Scoped to this one path - never widen to $ScriptDir, which would expose lib/'s *.ps1 and logs.
 $SingleFileVisualizerPath = Join-Path $ScriptDir "lib\Network_Visualizer.html"
-if (Test-Path -LiteralPath $SingleFileVisualizerPath -PathType Leaf) {
-    Write-Host "Viewer: using the single-file build at $SingleFileVisualizerPath" -ForegroundColor DarkGray
-} else {
+if (-not (Test-Path -LiteralPath $SingleFileVisualizerPath -PathType Leaf)) {
     $SingleFileVisualizerPath = $null
 }
 $ConfigPath = Join-Path $ScriptDir "Configuration.json"
@@ -201,7 +199,6 @@ $AgentContextFile = $null
 if ($AgentContext -or $AgentContextPath) {
     $AgentContextFile = if ($AgentContextPath) { $AgentContextPath } else { Join-Path $ScriptDir "AgentContext.md" }
     if (-not [System.IO.Path]::IsPathRooted($AgentContextFile)) { $AgentContextFile = Join-Path (Get-Location).Path $AgentContextFile }
-    Write-Host "AgentContext.md (for an AI assistant) will be updated after each scan: $AgentContextFile" -ForegroundColor DarkGray
 }
 # Location entries only (never credentials) - the context's location column.
 $AgentContextLocations = @()
@@ -279,7 +276,6 @@ if (-not $JunosUsername -or -not $JunosPassword) {
     throw "Cannot crawl: no Juniper login is saved. Run .\Start-NetworkMapper.ps1 without -SwitchIP, enter the username and password in the viewer's Settings tab and save, then run the crawl again (or start it from the viewer)."
 }
 
-Write-Host "Starting a crawl from $SwitchIP..." -ForegroundColor Cyan
 if ($Log) { Write-Host "-Log: each switch's raw CLI output is saved to $(Join-Path $ScriptDir 'RawDumps') (configuration text redacted)." -ForegroundColor Yellow }
 
 . (Join-Path $ScriptDir "lib\FleetCrawl.ps1")
