@@ -20,7 +20,7 @@ const S = loadPanel();
 // ---------------------------------------------------------------------------------------------------
 // Markup: sections, nav, search, bar
 
-const SECTIONS = ['access', 'health', 'compliance', 'schedule', 'privacy', 'display', 'about'];
+const SECTIONS = ['account', 'users', 'access', 'health', 'compliance', 'schedule', 'privacy', 'display', 'about'];
 
 test('every section has a nav tab, a labelled tabpanel and a heading, in the same order', () => {
     let last = -1;
@@ -28,7 +28,7 @@ test('every section has a nav tab, a labelled tabpanel and a heading, in the sam
         const tab = html.indexOf(`id="settings-nav-${name}" data-section="${name}" aria-controls="settings-section-${name}"`);
         assert.ok(tab > last, name + ' tab in order');
         last = tab;
-        assert.match(html, new RegExp(`<section id="settings-section-${name}" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-${name}" data-section="${name}">\\s*<h3 class="settings-section-title">`), name);
+        assert.match(html, new RegExp(`<section id="settings-section-${name}" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-${name}" data-section="${name}"( hidden)?>\\s*<h3 class="settings-section-title">`), name);
         assert.ok(S.SECTION_LABELS[name], name + ' has a label');
     }
     assert.match(html, /id="settings-nav" class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="Settings sections"/);
@@ -63,7 +63,9 @@ test('every setting row has a label tied to its control or an accessible name on
 
 test('the act-at-once blocks (Windows tasks, Logs list) are marked apart from Save and say so', () => {
     const blocks = [...html.matchAll(/<div class="settings-immediate" data-settings-immediate="1">/g)];
-    assert.equal(blocks.length, 2);
+    assert.equal(blocks.length, 4);
+    assert.ok(blocks.some(b => b.index < html.indexOf('id="account-panel"') && html.indexOf('id="account-panel"') - b.index < 200), 'My account acts at once');
+    assert.ok(blocks.some(b => b.index < html.indexOf('id="users-panel"') && html.indexOf('id="users-panel"') - b.index < 200), 'Users acts at once');
     const tasks = html.indexOf('id="schedule-tasks-panel"');
     const logs = html.indexOf('id="logs-panel"');
     assert.ok(blocks.some(b => b.index < tasks && tasks - b.index < 900), 'tasks list inside an immediate block');

@@ -93,11 +93,13 @@ cd PS_NetworkMapper
 .\Start-NetworkMapper.ps1 -SwitchIP 192.0.2.1
 ```
 
-At startup the console offers to set a password for the web viewer (blank skips it), then opens the
-viewer through a one-time launch link (`http://localhost:8787/?psnm_launch=...`, also printed in the
-console; it changes every start, so reopen it from there after a restart). A browser that did not
-open the link - a second browser, a bookmark, a tab left from an earlier run - gets a **sign-in page**
-instead: type the web viewer password you set at startup (see [Signing in to the viewer](#signing-in-to-the-viewer)). Two things go
+The viewer has **named accounts**. On the very first start the console asks you to create the first
+admin (a username and a password of at least 12 characters); after that it asks which account the
+console is signed in as, and opens the viewer through a one-time launch link
+(`http://localhost:8787/?psnm_launch=...`, also printed in the console; it changes every start) that
+signs this computer's browser in as that account. Any other browser gets a **sign-in page** - username
+and password (see [Signing in to the viewer](#signing-in-to-the-viewer)). To let colleagues use it
+from their own computers, see [Remote access over HTTPS](#remote-access-over-https). Two things go
 in the **Settings** tab before your first crawl, and both are then saved to `Configuration.json` for next time:
 
 1. **Your Juniper login.** Yours, not a shared one; see [accountability](#you-supply-your-own-credentials--there-is-no-shared-account).
@@ -119,11 +121,17 @@ Requirements: Windows PowerShell 5.1 or PowerShell 7+, and OpenSSH's
 | `-ColdStart` | off | Crawl from `-SwitchIP` over LLDP only, ignoring the previous snapshot: no device is queued from it and every configuration is fetched. See [Faster recrawls](#faster-recrawls). |
 | `-FullCrawl` | off | Fetch everything from every device this crawl (no configuration reuse), still starting from the previous snapshot's devices. One crawl a day is full automatically. |
 | `-Log` | off | Save raw device payloads to `.\RawDumps\` for debugging (configs are redacted from these). |
-| `-WebPort` | `8787` | Local port for the viewer/API server (bound to localhost only). |
+| `-WebPort` | `8787` (`8443` with `-Remote`) | Port for the viewer/API server: `http://localhost` only, or HTTPS on the network with `-Remote`. |
+| `-Remote` | off | Serve the viewer to other computers over HTTPS (Windows only; run `Enable-MapperRemoteAccess.ps1` once as administrator first). See [Remote access over HTTPS](#remote-access-over-https). |
+| `-BindAddress` | every interface | With `-Remote`: the one local address to serve on. |
+| `-AllowedClients` | anyone | With `-Remote`: addresses / CIDR ranges that may connect (`10.20.0.0/16,192.0.2.7`); every other connection is dropped unanswered. This computer always may. |
+| `-HostName` | *(none)* | With `-Remote`: extra DNS names browsers use for this computer; added to the generated certificate and to the names the server answers to. |
+| `-CertificatePath` | *(generated)* | With `-Remote`: a `.pfx` to serve (its password is asked once, or read DPAPI-protected from `<file>.pass`). |
+| `-CertificateThumbprint` | *(generated)* | With `-Remote`: a certificate already in `LocalMachine\My` or `CurrentUser\My`. Neither: a self-signed one is made (see below). |
+| `-AddAdmin <name>` | *(none)* | Create an admin account (asks for its password), then exit - for a computer where the startup prompt cannot run, or when every admin is locked out. |
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
 | `-AgentContext` | off | After each successful crawl (CLI or web-triggered), also write `AgentContext.md` for an AI assistant (see below). |
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
-| `-WebPassword` | *(none)* | A `SecureString` password for the viewer's sign-in page, for scripted starts: `-WebPassword (Read-Host -AsSecureString)`. Without it the console asks for one at startup (blank = launch link only). At least 8 characters. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
 | `-Unattended` | off | With `-SwitchIP`: crawl without prompts or the web server, write the snapshot, a change report and a run summary, and exit with 0 / 1 / 2 — see [Unattended and scheduled crawls](#unattended-and-scheduled-crawls). |
 | `-QuickCheck` | off | With `-Unattended` (no `-SwitchIP` needed): a [quick check](#quick-checks-between-crawls) instead of a crawl - status only, one SSH login per switch already in the newest snapshot. |
@@ -347,25 +355,110 @@ go through the same secret redaction as `diag`. Every commit carries the `psnm <
 
 ### Signing in to the viewer
 
-The printed launch link (`http://localhost:8787/?psnm_launch=...`) signs a browser in without a
-password, exactly as before. A browser without it gets a small sign-in page at `/` (and `/login`); the
-right password sets the same session cookie the link sets and opens the viewer. When this tab's
-session ends (the mapper restarted), the banner in the viewer has a **Sign in again** link.
+Everyone signs in with their **own mapper account**: a username and a password (12+ characters).
+Accounts live in `Accounts.json` next to the script (readable by your Windows account only, never
+committed). There is no shared password and no anonymous access - this computer's browser too needs an
+account; the launch link just signs it in as the account the console chose.
 
-Which password:
+- **The first admin** is created at the console on the first start (or with `-AddAdmin <name>`).
+- **More accounts**: Settings > **Users & sign-in** (admins), or at the console:
+  `users`, `user add <name> [-Admin]`, `user disable|enable|reset|unlock <name>`. A new or reset account
+  gets a **temporary password**, shown once; its owner must choose their own at first sign-in.
+- **Settings > My account**: change your web password (your other sessions are signed out), and save
+  your **ISE login** (see below).
+- **Roles**: one role, *admin*, which only gates account management and the sign-in settings. Every
+  signed-in user can view, crawl and change mapper settings; switch configuration changes stay
+  console-only (`-EnableChanges`).
+- **Sessions** end after 30 minutes without use and after 12 hours at most (admins can change both in
+  Users & sign-in), when you sign out, when an admin signs you out or turns the account off, and when
+  the mapper stops. Background polls do not count as use. A tab whose session ended shows a banner
+  with **Sign in again**.
 
-- the console asks *"Set a password for the web viewer (blank = launch link only)"* at startup (only
-  when there is a keyboard; a redirected or `-NonInteractive` start skips it);
-- `-WebPassword <SecureString>` sets it instead, for scripted starts.
+#### The ISE login (for the in-browser terminal)
 
-With no password set, the sign-in page says password sign-in is off and points at the printed link.
-The sign-in is guarded like the rest of the server: loopback peers and a `localhost` Host header only,
-a same-origin check (`Origin`/`Referer` must be this server, so another site cannot sign you in), a
-16 KB body cap, a constant-time compare, and after 5 wrong passwords in a row sign-in pauses for 30 s,
-doubling with each further miss (up to 15 minutes). Every miss is logged as
-`WEB LOGIN FAILED from <addr>`; the password itself never reaches a log (it is on the same scrub list
-as the other passwords). The page is never cached and cannot be framed. `-DisableApiToken` (no session
-token at all) is unchanged: there is nothing to sign in to.
+My account stores your own TACACS+/RADIUS switch username and password, so the in-browser terminal
+logs in to switches **as you**: ISE authorizes each command and its accounting names you. The
+password is encrypted (AES-256-CBC + HMAC-SHA256, encrypt-then-MAC) with a key derived from your
+**web password** (PBKDF2-SHA256, its own salt). The key exists only in the memory of your signed-in
+session and is wiped at sign-out or expiry, so nobody - an admin, a copy of `Accounts.json`, or the
+mapper itself between your sessions - can read it. Consequences: changing your web password
+re-encrypts it; an admin **reset clears it** (it cannot be recovered without your old password); and a
+session opened from the console launch link cannot unlock it (sign in with your password). **Test
+login** runs one read-only `show version` against a switch inside the Allowed Scopes.
+
+#### Audit log
+
+`Audit.log` (next to the script, listed in Settings > Logs) gets one line per sign-in, failed sign-in,
+sign-out, account change, settings save (and refused stale save), security-settings change, crawl or
+quick check started, schedule change, scheduled-task action and terminal session - with the time,
+the account and the client address. Passwords, ISE credentials, keys and session tokens never reach
+it (or any other log).
+
+### Remote access over HTTPS
+
+By default the viewer answers only `http://localhost` on this computer. To let colleagues open it from
+their own computers (Windows only):
+
+1. **Once, as administrator**, reserve the port and bind the certificate (http.sys) and open the
+   firewall - preview with `-WhatIf` first:
+
+   ```powershell
+   .\Enable-MapperRemoteAccess.ps1 -Port 8443 -AllowedClients 10.20.0.0/16 -WhatIf
+   .\Enable-MapperRemoteAccess.ps1 -Port 8443 -AllowedClients 10.20.0.0/16
+   ```
+
+   It makes a self-signed certificate if you give none (`-CertificatePath x.pfx` or
+   `-CertificateThumbprint ...` to use your own), imports it into `LocalMachine\My`, adds
+   `netsh http add urlacl url=https://+:8443/ user=<you>`, `netsh http add sslcert` for `0.0.0.0:8443`
+   and `[::]:8443` (or the one `-BindAddress`), and an inbound firewall rule limited to
+   `-AllowedClients`. It prints each `Changed:` / `Unchanged:` item, is safe to run again, and
+   `-Remove` takes it all away. `-NoFirewall` leaves the firewall alone.
+2. **Start the mapper** as yourself (no admin): `.\Start-NetworkMapper.ps1 -Remote -AllowedClients 10.20.0.0/16`.
+   It prints the URLs and the certificate's **SHA-256 fingerprint** - give that to your colleagues so
+   they can check it when the browser warns about the self-signed certificate (or deploy your own
+   certificate from your PKI and pass its thumbprint).
+
+When something is missing (no urlacl, no sslcert binding, a different certificate bound to the port)
+the mapper refuses to start and prints the exact command that fixes it. It never serves plain HTTP to
+another computer, and `-Remote` without a usable certificate does not start.
+
+**The generated certificate**: RSA 3072, SHA-256, server authentication only, valid about two years,
+with this computer's name, its FQDN, `-HostName` names, `localhost` and every served address as SANs.
+It is saved as `Certificates\NetworkMapper_https.pfx` (owner-only ACL); its random PFX password is
+kept DPAPI-protected (current user) in `NetworkMapper_https.pfx.pass`. Making it needs .NET Framework
+4.7.2+ (any Windows 10/11) or PowerShell 7. The mapper warns at startup when it expires within
+30 days; delete the `.pfx` (a new one is made at the next start) and run `Enable-MapperRemoteAccess.ps1`
+again to bind it.
+
+**What changes with `-Remote`**: cookies are `__Host-` prefixed, `Secure; HttpOnly; SameSite=Strict`;
+HSTS is sent; the launch link works only from this computer; the Host header must be one of this
+computer's names or addresses (DNS-rebinding guard); every API call must come from the viewer's own
+origin; and connections from outside `-AllowedClients` are dropped. Linux/macOS (pwsh) cannot serve
+HTTPS this way, so `-Remote` there stops with an explanation; use it on Windows.
+
+### Many users at once
+
+The server answers requests on 12 threads in parallel. One user's slow request (a 190 MB snapshot
+download, a log page) does not hold up anyone else; each session may have 6 requests in flight
+(more are told to retry in a moment, which the viewer does by itself), with caps on sessions per user
+and overall, request-body and response sizes, and a 30-second deadline per read or write so a stalled
+client cannot pin a thread.
+
+- **One crawl at a time, for everyone.** If someone (or the schedule) is already crawling, Scan
+  Network says *"A crawl from 10.1.1.5 started by bob from 10.20.1.7 at 14:05 is already running"*
+  and shows that crawl's progress instead; every open viewer follows it and loads its result. Quick
+  checks share the same slot.
+- **Settings saves never overwrite each other.** Each viewer remembers which version of
+  `Configuration.json` it loaded; a save made from an older version is refused with *"Settings were
+  changed by bob at 14:05 - reload"* and a **Reload settings** button. A viewer with nothing edited
+  picks up someone else's save by itself within 15 seconds.
+- **Snapshots stream** from disk (gzip when the browser accepts it) with an ETag, so ten people
+  opening the same 190 MB snapshot do not multiply the server's memory, and a reload of an unchanged
+  one is a `304`.
+
+`tools\Invoke-WebLoadTest.ps1 -Users 50` runs a real server on loopback with that many simulated
+users hitting every endpoint and checks for errors, corrupt JSON, lost settings saves and memory
+growth; `Run-Tests.ps1` runs a short version of it.
 
 ### Terminal
 
@@ -1113,10 +1206,11 @@ isn't SSH to a switch you named is the Map tab's tile fetch from `tile.openstree
 
 ## Security and accountability
 
-**Threat model.** One operator, their own workstation, a fleet they are already authorized on. The
-tool's job is to make sure that *their* credential is the one used, that the files holding it are
-readable by their Windows account only, and that the crawl cannot wander outside the network they
-intended.
+**Threat model.** A small team of operators, the mapper running on one workstation, a fleet they are
+already authorized on. The tool's job is to make sure that each person signs in as themselves, that
+*their* switch credential is the one used for their terminal sessions, that the files holding
+credentials are readable by the mapper's Windows account only, and that the crawl cannot wander
+outside the network they intended.
 
 ### You supply your own credentials — there is no shared account
 
@@ -1165,7 +1259,7 @@ one file - so both are treated like a password file:
   `Configuration.json` verbatim so the Settings tab can show the saved login; it is
   `Cache-Control: no-store` and same-origin gated like every API call. Saving settings goes the other
   way: the browser posts the configuration *to the local server*, which writes it. Neither the switch
-  password nor the web viewer password is ever written to a log.
+  password nor any web account password is ever written to a log.
 
 ### Credential handling in flight
 
@@ -1183,9 +1277,10 @@ previously killed run left behind, age-gated at 4 hours so a concurrent session'
 | Scope entries validated as dotted IPv4 prefixes with in-range octets | On save, in the browser and again server-side — a typo'd prefix would otherwise silently fence nothing |
 | Username validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$` | At save time *and* again at the single `ssh.exe` argument builder every caller funnels through |
 | Target IP validated as four 0–255 octets | Same choke point — closes command injection even for values that bypassed the save-time check |
-| Web server answers loopback peers only, with a `localhost` Host header | Checked per request: on Windows the `localhost` prefix alone still listens on every interface |
-| Per-launch session token on every API call | The launch link swaps it for an `HttpOnly; SameSite=Strict` cookie; keeps other local accounts out |
-| Password sign-in (`/login`) for a browser without the link | Same cookie; constant-time compare, same-origin POST only, 16 KB body cap, lockout after 5 misses (doubling, max 15 min), misses logged without the password |
+| Web server answers loopback peers only, with a `localhost` Host header - unless `-Remote` | With `-Remote`: HTTPS only, `-AllowedClients` (others dropped), Host must be one of this computer's names |
+| Named accounts, every request needs a signed-in session | Passwords as PBKDF2-SHA256 (310,000 iterations, per-user salt); session cookie `HttpOnly; SameSite=Strict` (+`Secure`, `__Host-` remotely); only a SHA-256 of each token is kept; a new session at every sign-in |
+| Sign-in lockout | Per account (5 misses) and per address (10), 30 s doubling to 15 min, plus a fleet-wide cap on failed sign-ins per minute; one account being paused never blocks another; a browser that signed in before keeps signing in during an attack on its account |
+| Every state-changing request is attributed | `Audit.log` names the account and address; no secret is ever logged |
 | Request bodies capped (1 MB; 8 MB for save-config) | Refused with 413 before they are read |
 | Same-origin check on every API call, failing closed when `Origin` and `Referer` are both absent | Guards against DNS rebinding and drive-by requests from other pages |
 | Static file serving scoped to the visualizer path alone | `lib/*.ps1` and the debug logs are never served; snapshots come only from the path-confined `/api/snapshot` |
@@ -1211,12 +1306,18 @@ without a config-management system.
   isn't SSH to a switch you named, and the tile requests disclose roughly where your fleet is to a
   third party. Everything else — Leaflet, vis-network, the OUI database — is vendored locally. Stay off
   the Map tab, or point `web-src/map.js`'s `L.tileLayer` at an internal tile server and rebuild.
-- The local web server's credentials are the per-launch session token and the startup password (the
-  sign-in page trades the password for the token). It answers loopback only,
-  checks origins and needs the token, but anything running as your user can read the token from the
-  console or the browser, and the server holds switch credentials in memory. It is safe only while the
-  person at the keyboard and the process owner are the same person. Stop it when you're done.
-- **No TLS on localhost.** Traffic between your browser and the server is plaintext loopback.
+- **The mapper's Windows account is trusted.** Anything running as that account can read
+  `Configuration.json`, the snapshots and `Accounts.json`, and the server process holds the shared
+  crawl login (and, while someone is signed in, their ISE key) in memory. Run it under an account only
+  its operators use.
+- **No TLS on localhost.** Without `-Remote`, traffic between the browser and the server is plaintext
+  loopback. With `-Remote` it is HTTPS; a self-signed certificate is only as good as your colleagues'
+  check of its fingerprint.
+- **One role.** Every signed-in user sees every snapshot (configurations included) and can change the
+  mapper's settings, including the shared crawl login; *admin* only gates accounts and sign-in settings.
+- **Not tested at scale on real Windows yet**: the HTTPS path (http.sys, netsh bindings, certificates)
+  is exercised by the tests against fakes and, on Windows CI, a short loopback HTTPS load test - try it
+  on your network before relying on it.
 - **The switch password lives in browser memory** once the Settings tab has loaded the configuration,
   and in the PowerShell process for the life of the session.
 - **`StrictHostKeyChecking=no`, and host keys are not stored.** This suits frequently-reimaged internal
@@ -1227,8 +1328,7 @@ without a config-management system.
   defense in depth, not a guarantee. The snapshots and `Configuration.json` are not encrypted.
 - **Unattended secrets are only as safe as the Windows account that owns them.** DPAPI stops other
   accounts and a copied disk, not code running as that account; see [Secrets](#secrets).
-- **There is no RBAC in the viewer.** Anyone who can open the snapshot and knows the password sees
-  everything in it.
+- **There is no per-snapshot access control.** Anyone with a mapper account sees every snapshot.
 
 ---
 

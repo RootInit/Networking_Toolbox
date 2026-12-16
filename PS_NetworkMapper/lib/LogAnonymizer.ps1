@@ -1647,7 +1647,7 @@ function Get-LogAnonInputFiles {
 
 # The log files the mapper writes, for the web viewer's Logs panel (lib\WebServer.ps1 /api/logs) and
 # for naming one log to the console's `anonymize` (anonymize ScanNetwork_Debug.log). Only these fixed
-# places are looked in: Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log,
+# places are looked in: Mapper_Debug.log, Audit.log, Network_Maps\ScanNetwork_Debug.log,
 # Network_Maps\QuickCheck_Debug.log (lib\QuickCheck.ps1), RawDumps\ and
 # Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log), AgentDumps\
 # (diag dumps), and the reports in Network_Maps: ChangeReport_<time>.md (lib\ChangeReport.ps1) and
@@ -1669,6 +1669,8 @@ function Get-MapperLogCatalog {
     if (-not $DumpDir) { $DumpDir = Join-Path $Root 'AgentDumps' }
     $Sources = @(
         @{ File = (Resolve-AgentUserPath $DebugLogPath); Name = 'Mapper_Debug.log'; Kind = 'mapper-debug' }
+        # Who signed in to the web viewer and what they changed (lib\WebAuth.ps1). Never holds a secret.
+        @{ File = (Join-Path $Root 'Audit.log'); Name = 'Audit.log'; Kind = 'audit' }
         @{ File = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'ScanNetwork_Debug.log'); Name = 'Network_Maps/ScanNetwork_Debug.log'; Kind = 'scan-debug' }
         @{ File = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'QuickCheck_Debug.log'); Name = 'Network_Maps/QuickCheck_Debug.log'; Kind = 'quick-debug' }
         @{ Dir = (Join-Path $Root 'RawDumps'); Prefix = 'RawDumps'; Kind = 'raw-dump' }

@@ -9,18 +9,8 @@
 # Invoke-FleetCrawl checks for Write-AgentContextFile before using it.
 try { . (Join-Path $PSScriptRoot "AgentExport.ps1") } catch { Write-Warning "lib\AgentExport.ps1 could not be loaded, so AgentContext.md will not be written after scans (the scan itself is unaffected): $_" }
 
-# The single scope fence, also called from WebServer.ps1 so a manually-entered entry-point IP gets
-# the same rules. Not a bare prefix match: "10.1" must not match "10.19.5.5".
-function Test-IpInAllowedScopes {
-    param([string]$IP, [string[]]$AllowedScopes)
-
-    if ([string]::IsNullOrEmpty($IP)) { return $false }
-    foreach ($Scope in $AllowedScopes) {
-        $ScopeTrimmed = $Scope.TrimEnd('.')
-        if ($IP -eq $ScopeTrimmed -or $IP.StartsWith("$ScopeTrimmed.")) { return $true }
-    }
-    return $false
-}
+# Test-IpInAllowedScopes (the crawl-scope fence) lives in SshHelpers.ps1, loaded above, so the web
+# server's request threads have it without loading the crawl.
 
 # A worker's ssh.exe is an OS-level grandchild that $PS.Stop()/.Dispose() know nothing about, so
 # abandoning a hung job leaks a live session. Candidates match on command line plus creation time.

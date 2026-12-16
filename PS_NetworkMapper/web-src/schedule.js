@@ -278,10 +278,33 @@
     // Returns {follow, seen}: follow = hand over to scan-network.js's poll, which loads the snapshot.
     function pickUpAction(prevSeen, status, loadedNames, pollActive) {
         var key = newestOutput(status);
-        if (status && status.scanRunningScheduled) return { follow: !pollActive, seen: prevSeen === undefined ? null : prevSeen };
+        // Any crawl or quick check the server is running - scheduled, or started by another user - is
+        // followed, so every open viewer shows its progress and loads its result.
+        if (status && (status.scanRunningScheduled || status.scanRunning)) return { follow: !pollActive, seen: prevSeen === undefined ? null : prevSeen };
         if (prevSeen === undefined) return { follow: false, seen: key };
         if (key && key !== prevSeen && !pollActive && (loadedNames || []).indexOf(key) === -1) return { follow: true, seen: key };
         return { follow: false, seen: key || prevSeen };
+    }
+
+    // Who is running the crawl the server reports, in words ("A crawl started by bob at 10:22"), or ''.
+    function describeRunningScan(status, nowMs) {
+        if (!status || !status.scanRunning) return '';
+        var what = status.quickRunning ? 'A quick check' : (status.scanStartIp ? 'A crawl from ' + status.scanStartIp : 'A crawl');
+        var who = status.scanStartedBy ? ' started by ' + status.scanStartedBy : (status.scanRunningScheduled ? ' started by the schedule' : '');
+        var ms = parseMs(status.scanStartedAt);
+        var when = ms === null ? '' : ' (' + formatWhen(ms, nowMs) + ')';
+        return what + who + when;
+    }
+
+    // ---- settings saved by someone else
+    // prevVersion: the Configuration.json version this tab last saw (undefined before the first look).
+    // Returns {action, version}: 'none'; 'reload' (nothing edited here: take the new settings quietly);
+    // 'notice' (unsaved edits here: say who changed what, and let the user choose).
+    function configChangeAction(prevVersion, status, dirty, mine) {
+        var v = status ? status.configVersion : undefined;
+        if (v === undefined || v === null) return { action: 'none', version: prevVersion };
+        if (prevVersion === undefined || v === prevVersion || v === mine) return { action: 'none', version: v };
+        return { action: dirty ? 'notice' : 'reload', version: v };
     }
 
     // ---- Windows task form
@@ -462,7 +485,7 @@
     }
 
     // ---- wiring (browser only)
-    var state = { seen: undefined, timer: null, lastStatus: null, lastTasks: null };
+    var state = { seen: undefined, timer: null, lastStatus: null, lastTasks: null, configVersion: undefined };
 
     function loadedNames() {
         try { return (typeof loadedSnapshots !== 'undefined' ? loadedSnapshots : []).map(function (s) { return s.sourceFile; }); } catch (e) { return []; }
@@ -475,7 +498,9 @@
     async function refreshStatus() {
         if (window.isFileOrigin) return null;
         var resp;
-        try { resp = await fetch('/api/schedule', { cache: 'no-store' }); } catch (e) { return null; }
+        var init = { cache: 'no-store' };
+        if (typeof window.backgroundFetchInit === 'function') init = window.backgroundFetchInit(init);
+        try { resp = await fetch('/api/schedule', init); } catch (e) { return null; }
         if (!resp.ok) return null;
         var status;
         try { status = await resp.json(); } catch (e) { return null; }
@@ -485,11 +510,28 @@
         var act = pickUpAction(state.seen, status, loadedNames(), pollActive);
         state.seen = act.seen;
         if (act.follow && typeof window.followRunningScan === 'function') {
-            if (status.quickRunning) window.setStatus('A quick check is running - the updated status will load here when it finishes.', 'orange');
-            else if (status.scanRunningScheduled) window.setStatus('A scheduled crawl is running - its result will load here when it finishes.', 'orange');
+            var who = describeRunningScan(status, Date.now());
+            if (status.quickRunning) window.setStatus((who || 'A quick check') + ' is running - the updated status will load here when it finishes.', 'orange');
+            else if (status.scanRunning) window.setStatus((who || 'A crawl') + ' is running - its result will load here when it finishes.', 'orange');
             window.followRunningScan();
         }
+        followConfigVersion(status);
         return status;
+    }
+
+    // Another user saved the settings: a tab with nothing edited takes them at once; one with unsaved
+    // edits keeps them and shows the conflict banner (map.js), so nothing is lost either way.
+    function followConfigVersion(status) {
+        var dirty = !!(window.PsnmSettings && typeof window.PsnmSettings.isDirty === 'function' && window.PsnmSettings.isDirty());
+        if (typeof window.hasPendingConfigEdits === 'function' && window.hasPendingConfigEdits()) dirty = true;
+        var mine = typeof window.getConfigVersion === 'function' ? window.getConfigVersion() : undefined;
+        var c = configChangeAction(state.configVersion, status, dirty, mine);
+        state.configVersion = c.version;
+        if (c.action === 'reload' && typeof window.reloadConfigurationFromServer === 'function') {
+            window.reloadConfigurationFromServer({ quiet: true, changedBy: status.configChangedBy, changedAt: status.configChangedAt });
+        } else if (c.action === 'notice' && typeof window.showConfigConflict === 'function') {
+            window.showConfigConflict({ changedBy: status.configChangedBy, changedAt: status.configChangedAt, live: true });
+        }
     }
 
     function tasksStatus(text, color) { setLine(byId('schedule-tasks-status'), text, color); }
@@ -596,7 +638,7 @@
         formatWhen: formatWhen, formatDuration: formatDuration, describeNextRun: describeNextRun,
         describeLastRun: describeLastRun, describeSkip: describeSkip, modeText: modeText,
         describeNextQuick: describeNextQuick, describeLastQuick: describeLastQuick, newestOutput: newestOutput,
-        pickUpAction: pickUpAction, validateTaskForm: validateTaskForm, taskMeta: taskMeta,
+        pickUpAction: pickUpAction, describeRunningScan: describeRunningScan, configChangeAction: configChangeAction, validateTaskForm: validateTaskForm, taskMeta: taskMeta,
         renderStatus: renderStatus, renderTasks: renderTasks, refreshStatus: refreshStatus, refreshTasks: refreshTasks,
         suggestedIp: suggestedIp, init: init, _state: state,
     };

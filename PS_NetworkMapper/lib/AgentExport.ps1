@@ -2969,6 +2969,12 @@ function Get-AgentConsoleCommandSpecs {
         }
         # The parsers against one real switch, read-only (lib\FieldCheck.ps1). 'fieldcheck <ip>'.
         fieldcheck = [ordered]@{ IP = @{ Type = 'string' } }
+        # Web viewer accounts (lib\WebAuth.ps1): 'users' lists them; 'user add|disable|enable|reset|unlock <name>'.
+        users     = [ordered]@{}
+        user      = [ordered]@{
+            Action = @{ Type = 'set'; Values = @('add', 'disable', 'enable', 'reset', 'unlock') }; Name = @{ Type = 'string' }
+            Admin = @{ Type = 'switch' }; DisplayName = @{ Type = 'string' }
+        }
         help      = [ordered]@{}
     }
 }
@@ -3082,6 +3088,22 @@ function ConvertFrom-AgentConsoleLineCore {
             $Out.Parameters['IP'] = [string]$R.Value
             $I++; continue
         }
+        if ($Name -eq 'user' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
+            # 'user add alice': the first bare word is the action, the second the account name.
+            $R = ConvertFrom-AgentConsoleValueAst $E
+            if ($R.Error) { $Out.Error = $R.Error; return $Out }
+            if ($R.IsList) { $Out.Error = "user takes one account at a time (got '$($E.Extent.Text)')."; return $Out }
+            $Word = [string]$R.Value
+            if (-not $Out.Parameters.ContainsKey('Action')) {
+                $Match = $null
+                foreach ($A in $Spec['Action'].Values) { if ($A -eq $Word) { $Match = $A } }
+                if (-not $Match) { $Out.Error = "user: '$Word' is not an action. Use: user add|disable|enable|reset|unlock <name>"; return $Out }
+                $Out.Parameters['Action'] = $Match
+            } elseif (-not $Out.Parameters.ContainsKey('Name')) {
+                $Out.Parameters['Name'] = $Word
+            } else { $Out.Error = "user: unexpected '$Word' (one action and one account name)."; return $Out }
+            $I++; continue
+        }
         if ($Name -eq 'anonymize' -and -not ($E -is [System.Management.Automation.Language.CommandParameterAst])) {
             # 'anonymize ScanNetwork_Debug.log': a bare value names a log to convert, like -Path.
             $R = ConvertFrom-AgentConsoleValueAst $E
@@ -3188,7 +3210,9 @@ Share logs safely:
   fieldcheck <ip>                 Check the parsers against one real switch (read-only show commands) and write
                                   a report, plus an anonymized copy to give an AI assistant.
 
-More detail: help diag | help compare | help change | help anonymize | help fieldcheck | help all
+Web viewer accounts:  users (list)  |  user add <name> [-Admin]  |  user disable|enable|reset|unlock <name>
+
+More detail: help diag | help compare | help change | help anonymize | help fieldcheck | help users | help all
 Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).
 Nothing typed here runs as PowerShell.
 '@
@@ -3272,6 +3296,22 @@ fieldcheck <ip>
   1 findings, 2 login or configuration error).
   Example:  fieldcheck 10.20.0.5
 '@
+    $Users = @'
+users
+  Lists the web viewer accounts: display name, last sign-in, open sessions, and flags (admin, turned
+  off, must change password, ISE login set, locked out after failed sign-ins).
+user add <name> [-Admin] [-DisplayName '<full name>']
+  Creates an account and prints a temporary password once; the person chooses their own at first
+  sign-in. -Admin lets them manage accounts and the sign-in settings (Settings > Users in the viewer).
+user disable <name> | user enable <name>
+  Turns an account off (its sessions are signed out at once) or on again.
+user reset <name>
+  Sets a new temporary password, signs the account out everywhere and clears its stored ISE login
+  (that was encrypted with the old password, so it cannot be kept).
+user unlock <name>
+  Forgets the failed sign-ins that paused the account.
+Passwords are never logged; every change is written to Audit.log.
+'@
     $T = ([string]$Topic).Trim().ToLowerInvariant()
     switch -Regex ($T) {
         '^$' { return $Overview }
@@ -3282,11 +3322,12 @@ fieldcheck <ip>
         '^(change|changes|plan|discard|apply)$' { return (Get-JunosChangeHelp) + $ChangeExamples }
         '^anonymi[sz]e$' { return $Anonymize }
         '^(fieldcheck|field-check)$' { return $FieldCheck }
+        '^(users?|accounts?)$' { return $Users }
         '^all$' {
             return ($Overview, '', ((Get-AgentCliReference) -replace '\r', '') + $DiagExamples, $Context, $Snapshots, $Compare,
-                ((Get-JunosChangeHelp) + $ChangeExamples), $Anonymize, $FieldCheck) -join "`n"
+                ((Get-JunosChangeHelp) + $ChangeExamples), $Anonymize, $FieldCheck, $Users) -join "`n"
         }
-        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, compare, change, anonymize, fieldcheck, all.`n`n$Overview" }
+        default { return "No help topic '$Topic'. Topics: diag, context, snapshots, compare, change, anonymize, fieldcheck, users, all.`n`n$Overview" }
     }
 }
 
@@ -3386,6 +3427,13 @@ function Invoke-AgentConsoleCommand {
             $A = Invoke-LogAnonymizerConsoleCommand -Parameters $P -Session $Session
             $Res.Anonymize = $A
             if (-not $A.Ok) { throw $A.Error }
+            $Res.Ok = $true
+            return $Res
+        }
+        if ($Parsed.Command -in @('users', 'user')) {
+            if (-not (Get-Command -Name Invoke-MapperUserConsoleCommand -ErrorAction SilentlyContinue)) { throw 'Account commands work in the running mapper console only (lib\WebAuth.ps1 is not loaded).' }
+            $U = Invoke-MapperUserConsoleCommand -Command $Parsed.Command -Parameters $P
+            if (-not $U.Ok) { throw $U.Error }
             $Res.Ok = $true
             return $Res
         }

@@ -12,8 +12,30 @@ param (
     # Fetch everything from every device this crawl (one crawl a day is full automatically).
     [switch]$FullCrawl,
 
-    # Bound to localhost only - see WebServer.ps1's header comment.
-    [int]$WebPort = 8787,
+    # The viewer's port: 8787 on this computer only (http://localhost), 8443 with -Remote (HTTPS).
+    [ValidateRange(1, 65535)]
+    [int]$WebPort,
+
+    # Lets other computers open the viewer over HTTPS (Windows only). Run Enable-MapperRemoteAccess.ps1
+    # once, as administrator, first; the mapper itself never needs admin. See README "Remote access".
+    [switch]$Remote,
+    # With -Remote: the one local address to serve on (default: every interface).
+    [string]$BindAddress,
+    # With -Remote: only these addresses / CIDR ranges may connect (others are dropped), e.g.
+    # -AllowedClients 10.20.0.0/16,192.0.2.7. This computer always may.
+    [string[]]$AllowedClients,
+    # With -Remote: extra names browsers use for this computer (a DNS alias); added to the certificate
+    # the mapper makes and to the names the server answers to.
+    [string[]]$HostName,
+    # With -Remote: the HTTPS certificate - a .pfx (its password is asked, or read from <file>.pass
+    # when the mapper made it), or the thumbprint of one in LocalMachine\My or CurrentUser\My.
+    # Neither: the mapper makes a self-signed one (Certificates\NetworkMapper_https.pfx).
+    [string]$CertificatePath,
+    [string]$CertificateThumbprint,
+
+    # Creates an admin account with this username (asks for its password), then exits. Use it for the
+    # first admin on a computer where the startup prompt cannot run, or when every admin is locked out.
+    [string]$AddAdmin,
 
     # After every crawl (this one and web-triggered ones) write AgentContext.md: the fleet summary
     # and command docs an AI agent reads to build a `diag ...` line for the operator to type into
@@ -30,12 +52,6 @@ param (
     # typed "yes"; config lines use commit confirmed; every change is logged to ChangeLog\changes.jsonl.
     # Console only - there is no HTTP route for changes.
     [switch]$EnableChanges,
-
-    # The password the viewer's sign-in page (/login) accepts, for a browser that did not open the
-    # printed launch link. A SecureString: (Read-Host -AsSecureString) or a vault, never plain text on
-    # the command line. Without it the console asks for one at startup (blank = sign-in off, the
-    # launch link only).
-    [securestring]$WebPassword,
 
     # Scheduled use: crawl from -SwitchIP without any prompt and without the web server, write the
     # snapshot, a change report against the previous snapshot (Network_Maps\ChangeReport_<time>.md /
@@ -89,6 +105,20 @@ $ConfigPath = Join-Path $ScriptDir "Configuration.json"
 . (Join-Path $ScriptDir "lib\WebServer.ps1")
 $DebugLog = Join-Path $ScriptDir "Mapper_Debug.log"
 $SnapshotDir = Join-Path $ScriptDir "Network_Maps"
+# Web viewer accounts (git-ignored, readable by this account only) and the audit log next to them.
+$AccountsPath = Join-Path $ScriptDir "Accounts.json"
+$AuditLogPath = Join-Path $ScriptDir "Audit.log"
+if (-not $PSBoundParameters.ContainsKey('WebPort')) { $WebPort = $(if ($Remote) { 8443 } else { 8787 }) }
+
+# -AddAdmin: one admin account, then exit (no server, no crawl).
+if ($PSBoundParameters.ContainsKey('AddAdmin')) {
+    if (-not (Test-MapperConsoleCanPrompt)) { Write-Host "-AddAdmin asks for the password, so it needs an interactive PowerShell window." -ForegroundColor Red; exit 2 }
+    $null = Initialize-MapperWebState -Port $WebPort -AccountsPath $AccountsPath -AuditLogPath $AuditLogPath
+    $AddAdminResult = Invoke-MapperConsoleAdminSetup -Username $AddAdmin
+    if (-not $AddAdminResult.Ok) { Write-Host $AddAdminResult.Error -ForegroundColor Red; exit 2 }
+    Clear-MapperKey $AddAdminResult.IseKey
+    exit 0
+}
 if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
 
 # Both before any prompt: -Unattended must never wait for a keyboard, and -SaveUnattendedSecret asks
@@ -177,32 +207,49 @@ if ($AgentContext -or $AgentContextPath) {
 $AgentContextLocations = @()
 if ($ConfigParsed -and $ConfigParsed.devices) { $AgentContextLocations = @($ConfigParsed.devices) }
 
-# The viewer's sign-in password (lib\WebServer.ps1 /login): -WebPassword when given, else one chosen
-# now at the console. Blank keeps sign-in off: only the printed launch link works.
-# Kept out of every log like the other passwords (Start-MapperWebServer adds it to the scrub list).
-$WebLoginPassword = $null
-$WebLoginMinLength = 8
-if ($WebPassword) {
-    $WebLoginPassword = ConvertFrom-SecurePassword -SecureString $WebPassword
-    if ($WebLoginPassword.Length -lt $WebLoginMinLength) { throw "-WebPassword is too short: use at least $WebLoginMinLength characters." }
-} else {
-    # Only with a keyboard: a redirected or -NonInteractive start (a scheduled task, a test) keeps
-    # sign-in off instead of failing on the prompt.
-    $CanPrompt = $false
-    try { $CanPrompt = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^-NonI') } catch { $CanPrompt = $false }
-    if ($CanPrompt) {
-        Write-Host ""
-        Write-Host "The web viewer opens with the link printed below. A password also lets another browser, or a tab left from an earlier run, sign in." -ForegroundColor Cyan
-        do {
-            $Again = $false
-            $WebLoginPassword = ConvertFrom-SecurePassword -SecureString (Read-Host -Prompt "Set a password for the web viewer (blank = launch link only)" -AsSecureString)
-            if ($WebLoginPassword -and $WebLoginPassword.Length -lt $WebLoginMinLength) {
-                Write-Host "Use at least $WebLoginMinLength characters, or leave it blank." -ForegroundColor Red
-                $Again = $true
-            }
-        } while ($Again)
-        if (-not $WebLoginPassword) { $WebLoginPassword = $null }
+# -Remote: HTTPS needs Windows, a certificate, and the one-time admin set-up. Checked before any
+# prompt or crawl.
+$RemoteCertificate = $null
+if ($Remote) {
+    $RemoteProblem = Get-MapperRemotePlatformProblem
+    if ($RemoteProblem) { Write-Host $RemoteProblem -ForegroundColor Red; exit 2 }
+    try { $null = ConvertTo-MapperCidrList -Text $AllowedClients } catch { Write-Host "-AllowedClients: $_" -ForegroundColor Red; exit 2 }
+    $RemoteNames = Get-MapperRemoteHostNames -BindAddress $BindAddress -ExtraNames $HostName
+    $RemoteIps = @($RemoteNames | Where-Object { ConvertTo-MapperIpAddress $_ }) + @('127.0.0.1')
+    $RemoteDns = @($RemoteNames | Where-Object { -not (ConvertTo-MapperIpAddress $_) }) + @('localhost')
+    try {
+        $RemoteCertificate = Get-MapperServerCertificate -MapperRoot $ScriptDir -CertificatePath $CertificatePath -CertificateThumbprint $CertificateThumbprint -DnsNames $RemoteDns -IpAddresses $RemoteIps `
+            -PasswordPrompt { param($Path) Read-Host -Prompt "Password of $Path" -AsSecureString }
+    } catch { Write-Host "Remote access needs a certificate: $_" -ForegroundColor Red; exit 2 }
+    if ($RemoteCertificate.Generated) { Write-Host "Made a self-signed HTTPS certificate for this computer: $($RemoteCertificate.PfxPath)" -ForegroundColor Cyan }
+    $RemoteCheck = Test-MapperRemotePrerequisites -Port $WebPort -BindAddress $BindAddress -Thumbprint $RemoteCertificate.Thumbprint -AllowedClients $AllowedClients -PfxPath $RemoteCertificate.PfxPath -CertificateThumbprint $CertificateThumbprint -Elevated:(Test-MapperElevated)
+    if (-not $RemoteCheck.Ok) {
+        Write-Host "Remote access is not set up on this computer yet:" -ForegroundColor Red
+        foreach ($P in $RemoteCheck.Problems) { Write-Host "  - $P" -ForegroundColor Red }
+        Write-Host "Run this once in an elevated PowerShell (Run as administrator) in this folder, then start the mapper again:" -ForegroundColor Yellow
+        Write-Host "    $($RemoteCheck.Commands[0])" -ForegroundColor White
+        Write-Host "It runs these (and adds a firewall rule):" -ForegroundColor DarkGray
+        foreach ($C in ($RemoteCheck.Commands | Select-Object -Skip 1)) { Write-Host "    $C" -ForegroundColor DarkGray }
+        exit 2
     }
+}
+
+# The web viewer's accounts (lib\WebAuth.ps1): loaded now so the console can create the first admin,
+# and choose which account the printed launch link signs in as, before a long crawl starts.
+$null = Initialize-MapperWebState -Port $WebPort -Remote:$Remote -AccountsPath $AccountsPath -AuditLogPath $AuditLogPath
+$CanPrompt = Test-MapperConsoleCanPrompt
+if ((Get-MapperAccountCount) -eq 0) {
+    if (-not $CanPrompt) {
+        Write-Host "No web viewer accounts exist yet, and this window cannot ask for one. Run once in an interactive PowerShell window: .\Start-NetworkMapper.ps1 -AddAdmin <your name>" -ForegroundColor Red
+        exit 2
+    }
+    $FirstAdmin = Invoke-MapperConsoleAdminSetup -First
+    if (-not $FirstAdmin.Ok) { Write-Host $FirstAdmin.Error -ForegroundColor Red; exit 2 }
+    Set-MapperLaunchGrant -Username $FirstAdmin.Account.username -IseKey $FirstAdmin.IseKey
+} elseif ($CanPrompt -and -not $NoBrowser) {
+    Write-Host ""
+    $LaunchAccount = Read-MapperConsoleLaunchAccount
+    if ($LaunchAccount) { Set-MapperLaunchGrant -Username $LaunchAccount.Account.username -IseKey $LaunchAccount.IseKey }
 }
 
 # Console, dump and change-log options for Start-MapperWebServer.
@@ -212,7 +259,13 @@ $WebServerExtraArgs = @{
     AgentConsoleContextPath = $(if ($AgentContextFile) { $AgentContextFile } else { Join-Path $ScriptDir "AgentContext.md" })
     EnableChanges           = [bool]$EnableChanges
     ChangeLogDir            = (Join-Path $ScriptDir "ChangeLog")
-    WebLoginPassword        = $WebLoginPassword
+    AccountsPath            = $AccountsPath
+    AuditLogPath            = $AuditLogPath
+    Remote                  = [bool]$Remote
+    BindAddress             = $BindAddress
+    AllowedClients          = $AllowedClients
+    HostName                = $HostName
+    RemoteCertificate       = $RemoteCertificate
 }
 
 # Proceeds regardless of credentials - browsing snapshots needs none, and the rest fail cleanly.

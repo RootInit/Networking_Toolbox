@@ -11,7 +11,7 @@
     'use strict';
 
     var SECTION_LABELS = {
-        access: 'Switch login & scope', health: 'Health thresholds', compliance: 'Compliance',
+        account: 'My account', users: 'Users & sign-in', access: 'Switch login & scope', health: 'Health thresholds', compliance: 'Compliance',
         schedule: 'Scheduled crawls & quick checks', privacy: 'Logs & privacy', display: 'Diagram layout', about: 'About',
     };
 
@@ -112,7 +112,8 @@
     function toArray(list) { return Array.prototype.slice.call(list || []); }
     function isOpen() { return !!(root && root.classList.contains('active')); }
     function sections() { return root ? toArray(root.querySelectorAll('.settings-section')) : []; }
-    function navItems() { return root ? toArray(root.querySelectorAll('.settings-nav-item')) : []; }
+    // A hidden tab (Users & sign-in for someone who is not an admin) is skipped by the arrow keys.
+    function navItems() { return root ? toArray(root.querySelectorAll('.settings-nav-item')).filter(function (i) { return !i.hidden; }) : []; }
 
     // The saved form controls of one section: not the search box, not an act-at-once block.
     function controlsOf(section) {

@@ -61,11 +61,11 @@ test('a refused call reports the server\'s own error text, and the status code o
 test('a 403 for the launch token raises the session-ended banner and returns its sentence', () => {
   reset();
   const text = w.apiErrorText({ status: 403 }, { error: TOKEN_ERROR, reason: TOKEN_ERROR });
-  assert.equal(text, "This tab's session ended - sign in again, or reopen the viewer from the link printed in the PS_NetworkMapper console.");
+  assert.equal(text, "You are signed out - this tab's session ended (signed out, timed out, or ended by an admin). Sign in again to keep working.");
   const banner = byId.get('session-ended-banner');
   assert.ok(banner, 'the banner is in the page');
   assert.equal(banner.attributes.role, 'alert');
-  assert.match(banner.innerHTML, /This tab&#39;s session ended - sign in again, or reopen the viewer from the link printed in the PS_NetworkMapper console\./);
+  assert.match(banner.innerHTML, /You are signed out - this tab&#39;s session ended \(signed out, timed out, or ended by an admin\)\. Sign in again to keep working\./);
   // The banner points at the sign-in page the server serves to a tab without a session.
   assert.match(banner.innerHTML, /<a class="session-ended-signin" href="\/login">Sign in again<\/a>/);
   // The server's sentence is kept underneath for whoever wants the detail.
@@ -133,4 +133,44 @@ test('the viewer\'s API call sites report the server text instead of a bare HTTP
   }
   // The banner has a style in the page, not only an id.
   assert.match(read('index.html'), /#session-ended-banner \{/);
+});
+
+test('a 401 from a session that was signed out or timed out raises the same banner', () => {
+  reset();
+  assert.equal(w.apiErrorText({ status: 401 }, { error: 'You are signed out. Sign in again.', reason: 'signed-out' }), w.SESSION_ENDED_MESSAGE);
+  assert.ok(byId.get('session-ended-banner'));
+  reset();
+  assert.equal(w.apiErrorText({ status: 401 }, { error: 'Your session ended (idle for 30 minutes). Sign in again.', reason: 'expired' }), w.SESSION_ENDED_MESSAGE);
+  assert.match(byId.get('session-ended-banner').innerHTML, /idle for 30 minutes/);
+});
+
+const withHeaders = (status, obj, headers) => new Response(JSON.stringify(obj), { status, headers: Object.assign({ 'Content-Type': 'application/json' }, headers) });
+
+test('a 429 the server marked as retryable is sent again, then the answer goes to the caller', async () => {
+  reset();
+  let n = 0;
+  nextResponse = () => (++n < 3 ? withHeaders(429, { error: 'busy' }, { 'Retry-After': '0.01', 'X-PSNM-Retry': '1' }) : json(200, { ok: true }));
+  const resp = await w.fetch('/api/config', { method: 'POST', body: '{"a":1}' });
+  assert.equal(resp.status, 200);
+  assert.equal(nativeCalls.length, 3);
+  assert.equal(nativeCalls[2].init.body, '{"a":1}');
+});
+
+test('a 429 without the retry mark, or after three tries, is the caller\'s to report', async () => {
+  reset();
+  nextResponse = () => withHeaders(429, { error: 'Too many sign-ins' }, { 'Retry-After': '0.01' });
+  assert.equal((await w.fetch('/api/login', { method: 'POST', body: '{}' })).status, 429);
+  assert.equal(nativeCalls.length, 1);
+  reset();
+  nextResponse = () => withHeaders(429, { error: 'busy' }, { 'Retry-After': '0.01', 'X-PSNM-Retry': '1' });
+  assert.equal((await w.fetch('/api/snapshots')).status, 429);
+  assert.equal(nativeCalls.length, 1 + w.API_RETRY_LIMIT);
+});
+
+test('background polls carry the header that keeps them from counting as activity', () => {
+  const init = w.backgroundFetchInit({ cache: 'no-store', headers: { Accept: 'application/json' } });
+  assert.equal(init.cache, 'no-store');
+  assert.equal(init.headers['X-PSNM-Background'], '1');
+  assert.equal(init.headers.Accept, 'application/json');
+  assert.equal(w.backgroundFetchInit().headers['X-PSNM-Background'], '1');
 });

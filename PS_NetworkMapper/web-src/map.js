@@ -6,6 +6,12 @@ var mapConfigEntries = [];      // Configuration.json's devices[], or [] if none
 var loadedCredentials = null;   // Configuration.json's credentials ({username, password}), or null
 var loadedSettings = {};        // Configuration.json's settings (partial or empty) - merge over defaults at read time
 var mapConfigLoaded = false;    // true once a GET /api/config attempt (success OR "no file yet") has completed
+// The Configuration.json version (the server's ETag) the loaded copy came from. A save sends it back as
+// If-Match: the server refuses the save (409) when someone else saved in between, so neither save is lost.
+var configVersion = null;
+function readConfigVersion(resp) {
+    try { return (resp && resp.headers && typeof resp.headers.get === 'function') ? resp.headers.get('ETag') : null; } catch (e) { return null; }
+}
 // In-flight promise, so simultaneous callers share one fetch.
 var configLoadPromise = null;
 var silentLoadInFlight = false; // true while the in-flight load is the silent startup preload
@@ -110,6 +116,7 @@ window.loadMapConfiguration = async function(opts) {
         mapConfigEntries = [];
         loadedCredentials = null;
         loadedSettings = {};
+        configVersion = readConfigVersion(resp);
         mapConfigLoaded = true;
         note('');
         return;
@@ -138,8 +145,87 @@ window.loadMapConfiguration = async function(opts) {
     mapConfigEntries = parsedConfig.devices || [];
     loadedCredentials = parsedConfig.credentials || null;
     loadedSettings = parsedConfig.settings || {};
+    configVersion = readConfigVersion(resp);
     mapConfigLoaded = true;
     note('');
+};
+
+window.getConfigVersion = function() { return configVersion; };
+window.hasPendingConfigEdits = function() { return pendingConfigEdits.size > 0; };
+
+// "bob at 14:05" from a 409 body or the schedule poll; just the name, or '' when unknown.
+window.describeConfigChange = function(changedBy, changedAt) {
+    if (!changedBy) return '';
+    var ms = Date.parse(changedAt || '');
+    if (!Number.isFinite(ms)) return String(changedBy);
+    var d = new Date(ms);
+    return String(changedBy) + ' at ' + (d.getHours() < 10 ? '0' : '') + d.getHours() + ':' + (d.getMinutes() < 10 ? '0' : '') + d.getMinutes();
+};
+
+// The banner for a save refused because the settings changed underneath it (409), or for a change
+// another user saved while this tab has unsaved edits. Reload takes the saved settings; the edits made
+// here are then gone, which the banner says. Text only (textContent): names come from the server.
+window.showConfigConflict = function(info) {
+    if (typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return null;
+    var who = window.describeConfigChange(info && info.changedBy, info && info.changedAt);
+    var text = info && info.message ? String(info.message)
+        : (who ? 'Settings were changed by ' + who + ' - reload.' : 'Settings were changed since you loaded them - reload.');
+    if (info && info.live) text = who ? 'Settings were changed by ' + who + ' while you have unsaved changes here.' : 'Settings were changed elsewhere while you have unsaved changes here.';
+    var el = document.getElementById('config-conflict-banner');
+    if (!el) {
+        el = document.createElement('div');
+        el.setAttribute('id', 'config-conflict-banner');
+        el.setAttribute('role', 'alert');
+        var msg = document.createElement('span');
+        msg.className = 'config-conflict-text';
+        el.appendChild(msg);
+        var hint = document.createElement('span');
+        hint.className = 'config-conflict-hint';
+        el.appendChild(hint);
+        var reload = document.createElement('button');
+        reload.setAttribute('type', 'button');
+        reload.setAttribute('id', 'config-conflict-reload');
+        reload.textContent = 'Reload settings';
+        reload.addEventListener('click', function () { return window.reloadConfigurationFromServer({}); });
+        el.appendChild(reload);
+        var dismiss = document.createElement('button');
+        dismiss.setAttribute('type', 'button');
+        dismiss.className = 'config-conflict-dismiss';
+        dismiss.textContent = 'Keep my changes for now';
+        dismiss.addEventListener('click', function () { window.hideConfigConflict(); });
+        el.appendChild(dismiss);
+        (document.body || document.documentElement).appendChild(el);
+    }
+    el.querySelector('.config-conflict-text').textContent = text;
+    el.querySelector('.config-conflict-hint').textContent = ' Reload shows their settings; what you changed here and did not save is discarded (unsaved map locations are kept).';
+    el.style.display = '';
+    return el;
+};
+
+window.hideConfigConflict = function() {
+    var el = typeof document !== 'undefined' && document && document.getElementById ? document.getElementById('config-conflict-banner') : null;
+    if (el) el.style.display = 'none';
+};
+
+// Loads Configuration.json again and refills every form from it. `opts.quiet`: another user's save
+// arriving while nothing is edited here - no banner, one line in the Settings bar.
+window.reloadConfigurationFromServer = async function(opts) {
+    var o = opts || {};
+    mapConfigLoaded = false;
+    await window.loadMapConfiguration({ silent: !!o.quiet });
+    if (!mapConfigLoaded) return false;
+    if (typeof window.populateSettingsInputs === 'function') window.populateSettingsInputs();
+    if (window.PsnmSettings && typeof window.PsnmSettings.markClean === 'function') window.PsnmSettings.markClean();
+    window.hideConfigConflict();
+    if (typeof window.renderMapMarkers === 'function') window.renderMapMarkers();
+    var statusEl = document.getElementById('settings-status');
+    if (statusEl) {
+        var who = window.describeConfigChange(o.changedBy, o.changedAt);
+        statusEl.textContent = o.quiet ? (who ? 'Settings were updated by ' + who + ' and are shown here.' : 'Settings were updated elsewhere and are shown here.')
+            : 'The saved settings are loaded again.';
+        statusEl.style.color = '';
+    }
+    return true;
 };
 
 window.getLoadedCredentials = function() {
@@ -1272,11 +1358,20 @@ window.saveConfiguration = async function() {
     try {
         resp = await fetch('/api/save-config', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            // The version this tab loaded: the server applies the save only if nobody saved since.
+            headers: { 'Content-Type': 'application/json', 'If-Match': configVersion || '"empty"' },
             body: JSON.stringify({ devices: devices, credentials: loadedCredentials, settings: loadedSettings }),
         });
     } catch (fetchErr) {
         window.showMapStatus('Could not reach the server to save (' + fetchErr.message + '). Click Save Configuration to retry.');
+        return false;
+    }
+    if (resp.status === 409 || resp.status === 428) {
+        // Someone else saved first (or this tab never knew the version): nothing was written.
+        var conflict = await resp.json().catch(function () { return {}; });
+        var text = window.apiErrorText(resp, conflict);
+        window.showConfigConflict({ changedBy: conflict.changedBy, changedAt: conflict.changedAt, message: text });
+        window.showMapStatus(text);
         return false;
     }
     if (!resp.ok) {
@@ -1284,6 +1379,9 @@ window.saveConfiguration = async function() {
         window.showMapStatus('Save failed: ' + await window.readApiError(resp));
         return false;
     }
+    var saved = readConfigVersion(resp);
+    if (saved) configVersion = saved;
+    window.hideConfigConflict();
     mapConfigEntries = devices;
     computeSaveKeysToClear(includedKeys, includedEditsSnapshot, pendingConfigEdits).forEach(function (key) {
         pendingConfigEdits.delete(key);

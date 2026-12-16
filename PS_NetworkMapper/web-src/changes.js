@@ -686,7 +686,10 @@
     // ---- Network ------------------------------------------------------------------------------
 
     async function fetchJson(url) {
-        var resp = await fetch(url, { cache: 'no-store' });
+        var init = { cache: 'no-store' };
+        // The 15 s new-report poll is not activity: it must not keep an idle session signed in.
+        if (/latest-stamp/.test(url) && typeof window.backgroundFetchInit === 'function') init = window.backgroundFetchInit(init);
+        var resp = await fetch(url, init);
         if (!resp.ok) {
             var err = new Error(typeof window.readApiError === 'function' ? await window.readApiError(resp) : 'HTTP ' + resp.status);
             err.status = resp.status;

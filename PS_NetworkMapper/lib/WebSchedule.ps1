@@ -306,6 +306,17 @@ function Get-MapperScheduleStatus {
         quickRunning = [bool]($Running -and $Job.Kind -eq 'quick')
         serverTime = (ConvertTo-MapperIsoTime $Now)
         limits = $script:MapperInProcessScheduleLimits
+        # Who runs the crawl or quick check (another user's shows in every viewer), the settings
+        # version and the newest snapshot: what every open viewer polls every 15 s to stay current.
+        scanJobId = $(if ($Running) { $Job.JobId } else { $null })
+        scanStartedBy = $(if ($Running) { $Job.StartedBy } else { $null })
+        scanStartedFrom = $(if ($Running) { $Job.StartedFrom } else { $null })
+        scanStartedAt = $(if ($Running) { $Job.StartedAt } else { $null })
+        scanStartIp = $(if ($Running) { $Job.StartIP } else { $null })
+        configVersion = $(if ($script:MapperShared -and $script:MapperShared.ConfigState) { $script:MapperShared.ConfigState.Version } else { $null })
+        configChangedBy = $(if ($script:MapperShared -and $script:MapperShared.ConfigState) { $script:MapperShared.ConfigState.ChangedBy } else { $null })
+        configChangedAt = $(if ($script:MapperShared -and $script:MapperShared.ConfigState) { $script:MapperShared.ConfigState.ChangedAt } else { $null })
+        newestSnapshot = $(if ($script:MapperScanSettings -and $script:MapperScanSettings.SnapshotDir -and (Get-Command -Name Get-MapperNewestSnapshot -ErrorAction SilentlyContinue)) { Get-MapperNewestSnapshot -SnapshotDir $script:MapperScanSettings.SnapshotDir } else { $null })
     }
 }
 
@@ -488,14 +499,7 @@ function Invoke-MapperTaskAction {
     return @{ Status = 200; Body = @{ status = 'done'; action = $Action; name = $Name } }
 }
 
-# A JSON request body: the Content-Type must say so (a cross-site HTML form cannot send one).
-function Test-MapperJsonRequest {
-    param($Request)
-    $Type = $null
-    try { $Type = [string]$Request.ContentType } catch {}
-    if ([string]::IsNullOrEmpty($Type)) { try { $Type = [string]$Request.Headers['Content-Type'] } catch {} }
-    return ($Type -match '^\s*application/json\s*(;|$)')
-}
+# Test-MapperJsonRequest is in WebCore.ps1 (the request threads use it too).
 
 # Answers the /api/schedule routes; $false for any other path. The request gate has already checked
 # loopback, Host, the session token and the declared body size.
@@ -534,8 +538,10 @@ function Invoke-MapperScheduleRoute {
         $R = Get-MapperTasksResponse
     } elseif ($Path -eq '/api/schedule/tasks') {
         $R = Invoke-MapperTaskCreate -Parsed $Parsed
+        if (Get-Command -Name Write-MapperActorAudit -ErrorAction SilentlyContinue) { Write-MapperActorAudit -Event 'schedule.task.create' -Target ([string]$R.Body.name) -Detail @{ status = $R.Status } }
     } else {
         $R = Invoke-MapperTaskAction -Parsed $Parsed
+        if (Get-Command -Name Write-MapperActorAudit -ErrorAction SilentlyContinue) { Write-MapperActorAudit -Event ('schedule.task.' + [string]$Parsed.action) -Target ([string]$Parsed.name) -Detail @{ status = $R.Status } }
     }
     Send-WebJson -Response $Response -StatusCode $R.Status -Object $R.Body
     return $true

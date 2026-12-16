@@ -90,7 +90,7 @@ window.requestFailureText = function(err) {
 // cookie. Reloading the page shows the sign-in page (WebServer.ps1 /login), or the link the console
 // prints opens a fresh session - so it gets a banner of its own, with a sign-in link, rather than a
 // status line that the next poll overwrites.
-window.SESSION_ENDED_MESSAGE = "This tab's session ended - sign in again, or reopen the viewer from the link printed in the PS_NetworkMapper console.";
+window.SESSION_ENDED_MESSAGE = "You are signed out - this tab's session ended (signed out, timed out, or ended by an admin). Sign in again to keep working.";
 window.SIGN_IN_PATH = '/login';
 
 // True for the token refusal, read from the server's own words ("Session token missing or stale ...
@@ -153,6 +153,35 @@ window.showSessionEndedBanner = function(serverText) {
     return el;
 };
 
+// How long to wait before sending a refused request again, or null to hand the response to the caller.
+// Only a 429 the server marked as retryable (X-PSNM-Retry: the request was never started), at most
+// three times, and only when the body can be sent again (a string or nothing, not a stream).
+window.API_RETRY_LIMIT = 3;
+window.apiRetryDelayMs = function(resp, attempt, init) {
+    if (!resp || resp.status !== 429 || !resp.headers || typeof resp.headers.get !== 'function') return null;
+    if (resp.headers.get('X-PSNM-Retry') !== '1') return null;
+    if (attempt >= window.API_RETRY_LIMIT) return null;
+    var body = init && init.body;
+    if (body !== undefined && body !== null && typeof body !== 'string') return null;
+    var secs = parseFloat(resp.headers.get('Retry-After'));
+    if (!(secs > 0)) secs = 1;
+    return Math.min(secs, 5) * 1000 + Math.floor(Math.random() * 250) * (attempt + 1);
+};
+
+// A poll the user did not ask for (status, schedule, change feed): marked so the server does not count
+// it as activity, which would keep an idle session alive forever.
+window.backgroundFetchInit = function(init) {
+    var out = {};
+    var src = init || {};
+    Object.keys(src).forEach(function(k) { out[k] = src[k]; });
+    var headers = {};
+    var h = src.headers || {};
+    Object.keys(h).forEach(function(k) { headers[k] = h[k]; });
+    headers['X-PSNM-Background'] = '1';
+    out.headers = headers;
+    return out;
+};
+
 // Every /api/ call goes through here, including the polls and best-effort loads that drop a failed
 // response without reading it (the snapshot autoload, the session password, a status poll's 403).
 // A 403 is inspected on a clone, so the caller's own read of the body is untouched.
@@ -164,14 +193,25 @@ window.showSessionEndedBanner = function(serverText) {
         return /^(?:https?:\/\/[^/]+)?\/api\//i.test(String(url));
     };
     var watched = function(input, init) {
-        return nativeFetch.call(window, input, init).then(function(resp) {
-            if (resp && (resp.status === 403 || resp.status === 401) && isApi(input) && typeof resp.clone === 'function') {
-                try {
-                    resp.clone().text().then(function(text) { window.apiErrorText(resp, text); }, function() {});
-                } catch (e) { /* a body that cannot be cloned is left to the caller */ }
-            }
-            return resp;
-        });
+        var attempt = 0;
+        var once = function() {
+            return nativeFetch.call(window, input, init).then(function(resp) {
+                // The server's per-session request cap (several tabs, or a slow link) answers 429 with
+                // X-PSNM-Retry before doing any work, so the same request is safe to send again shortly.
+                var retryWait = window.apiRetryDelayMs(resp, attempt, init);
+                if (retryWait !== null && isApi(input)) {
+                    attempt++;
+                    return new Promise(function(resolve) { setTimeout(resolve, retryWait); }).then(once);
+                }
+                if (resp && (resp.status === 403 || resp.status === 401) && isApi(input) && typeof resp.clone === 'function') {
+                    try {
+                        resp.clone().text().then(function(text) { window.apiErrorText(resp, text); }, function() {});
+                    } catch (e) { /* a body that cannot be cloned is left to the caller */ }
+                }
+                return resp;
+            });
+        };
+        return once();
     };
     watched.psnmWatched = true;
     window.fetch = watched;

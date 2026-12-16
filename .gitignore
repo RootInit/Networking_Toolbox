@@ -71,3 +71,11 @@ PS_NetworkMapper/Network_Maps/ChangeReport_*.json
 PS_NetworkMapper/**/TerminalLog/
 PS_NetworkMapper/**/Terminal_known_hosts
 PS_NetworkMapper/**/TerminalSettings.json
+
+# Web viewer accounts (password hashes, encrypted ISE logins) and the HTTPS certificate with its
+# DPAPI-protected PFX password. Never committed.
+PS_NetworkMapper/**/Accounts.json
+PS_NetworkMapper/**/Accounts.json.*
+PS_NetworkMapper/Certificates/
+*.pfx
+*.pfx.pass

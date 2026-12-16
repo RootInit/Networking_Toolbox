@@ -120,7 +120,7 @@ function pollRunningScan() {
         }
         if (status.status === 'idle') { finish(noScanText, "red"); return; }
         if (status.status === 'running') {
-            if (btn) btn.textContent = status.quick ? 'Quick check running...' : 'Scanning (' + status.visited + ' found)...';
+            if (btn) btn.textContent = (status.quick ? 'Quick check running' : 'Scanning (' + status.visited + ' found)') + (status.startedBy && status.startedBy !== window.currentUserName ? ' - ' + status.startedBy : '') + '...';
             scanNetworkPollTimer = setTimeout(runPoll, 2000);
             return;
         }
@@ -214,9 +214,25 @@ window.resumeScanIfInProgress = async function() {
 
     var btn = document.getElementById('scanNetworkBtn');
     if (btn) btn.textContent = 'Scanning (' + status.visited + ' found)...';
-    window.setStatus("A scan is already running - showing its progress here.", "orange");
+    window.setStatus(window.scanBusyText(status), "orange");
     pollRunningScan();
     return true;
+};
+
+// The status line for a crawl someone else already started: the server's own sentence from a 409
+// ("A crawl from 10.1.1.5 started by bob from 10.20.1.7 at 14:05 is already running. ..."), or one
+// built from a status body's startedBy / startedAt, or the plain wording when neither says who.
+window.scanBusyText = function(body) {
+    var b = body || {};
+    if (typeof b.error === 'string' && /already running/i.test(b.error)) return b.error;
+    if (b.startedBy) {
+        var when = '';
+        var ms = Date.parse(b.startedAt || '');
+        if (Number.isFinite(ms)) { var d = new Date(ms); when = ' at ' + (d.getHours() < 10 ? '0' : '') + d.getHours() + ':' + (d.getMinutes() < 10 ? '0' : '') + d.getMinutes(); }
+        var from = b.startedFrom && b.startedBy !== 'the schedule' ? ' from ' + b.startedFrom : '';
+        return (b.quick ? 'A quick check' : 'A crawl') + ' started by ' + b.startedBy + from + when + ' is already running - showing its progress here.';
+    }
+    return "A scan is already running - showing its progress here.";
 };
 
 window.startNetworkScan = async function() {
@@ -277,8 +293,9 @@ window.startNetworkScan = async function() {
             if (loadBtn) loadBtn.disabled = false;
             if (loadFolderBtn) loadFolderBtn.disabled = false;
             if (resp.status === 409) {
-                // Already running server-side (another tab, or this tab's retry) - reattach.
-                window.setStatus("A scan is already running - showing its progress here.", "orange");
+                // One crawl at a time for everyone: the server names who started the one running
+                // (another user, the schedule, or this tab's retry) - follow that job here.
+                window.setStatus(window.scanBusyText(result), "orange");
                 pollRunningScan();
             } else {
                 window.setStatus("Could not start the scan from " + startIp + ": " + window.apiErrorText(resp, result), "red");

@@ -185,6 +185,6 @@ test('viewer source: the quick-check form fields exist, the badge gets CrawlInfo
   assert.match(app, /crawlInfo: crawlInfo, topology: data\.Topology/);
   assert.match(app, /window\.trimQuickSnapshots\(kept\.concat\(newSnapshots\), 3\)/);
   const scan = fs.readFileSync(new URL('../scan-network.js', import.meta.url), 'utf8');
-  assert.match(scan, /status\.quick \? 'Quick check running\.\.\.'/);
+  assert.match(scan, /status\.quick \? 'Quick check running'/);
   assert.match(scan, /Quick check done - /);
 });

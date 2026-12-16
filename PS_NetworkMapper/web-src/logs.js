@@ -10,6 +10,7 @@
 
     var KIND_LABELS = {
         'mapper-debug': 'Mapper debug log',
+        'audit': 'Audit log (sign-ins and changes)',
         'scan-debug': 'Scan (crawl) debug log',
         'quick-debug': 'Quick check log',
         'raw-dump': 'Raw switch output (-Log)',

@@ -333,3 +333,17 @@ function Get-JunosScanStatusHelp {
     $Shown = $(if ($Key) { $Key } else { '(none)' })
     return @{ Status = $Shown; Summary = 'scan status not recognised'; NextStep = "Look up this device's IP in Mapper_Debug.log." }
 }
+
+# The single scope fence, also called from the web server so a manually-entered entry-point IP gets
+# the same rules. Not a bare prefix match: "10.1" must not match "10.19.5.5".
+function Test-IpInAllowedScopes {
+    param([string]$IP, [string[]]$AllowedScopes)
+
+    if ([string]::IsNullOrEmpty($IP)) { return $false }
+    foreach ($Scope in $AllowedScopes) {
+        $ScopeTrimmed = $Scope.TrimEnd('.')
+        if ($IP -eq $ScopeTrimmed -or $IP.StartsWith("$ScopeTrimmed.")) { return $true }
+    }
+    return $false
+}
+
