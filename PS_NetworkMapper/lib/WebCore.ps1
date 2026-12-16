@@ -583,20 +583,27 @@ function Get-MapperConfigVersion {
 
 function Read-MapperConfigBytes {
     param([string]$ConfigPath)
-    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { return $null }
-    # Atomic replace (Set-FileContentAtomic) can briefly hold the file: retry a few times.
+    # Atomic replace (Set-FileContentAtomic) can briefly hold the file, and on Windows can briefly
+    # leave no file under the name while a save swaps it in (a request thread reads while the main
+    # thread saves): retry a few times. Missing on every try is "nothing saved yet".
     for ($i = 0; $i -lt 5; $i++) {
-        try {
-            $Fs = [System.IO.FileStream]::new($ConfigPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+        $Missing = $false
+        if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+            $Missing = $true
+        } else {
             try {
-                $Ms = [System.IO.MemoryStream]::new()
-                $Fs.CopyTo($Ms)
-                return , $Ms.ToArray()
-            } finally { $Fs.Dispose() }
-        } catch [System.IO.FileNotFoundException] { return $null } catch {
-            if ($i -eq 4) { throw }
-            Start-Sleep -Milliseconds 40
+                $Fs = [System.IO.FileStream]::new($ConfigPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+                try {
+                    $Ms = [System.IO.MemoryStream]::new()
+                    $Fs.CopyTo($Ms)
+                    return , $Ms.ToArray()
+                } finally { $Fs.Dispose() }
+            } catch [System.IO.FileNotFoundException] { $Missing = $true } catch {
+                if ($i -eq 4) { throw }
+            }
         }
+        if ($Missing -and $i -eq 4) { return $null }
+        Start-Sleep -Milliseconds 25
     }
 }
 
