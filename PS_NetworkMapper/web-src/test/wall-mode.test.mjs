@@ -15,7 +15,8 @@ const clone = (x) => structuredClone(x);
 test('KPIs: switches up/total, alarms, error-disabled ports, links down, wired clients and PoE watts', () => {
   const topo = clone(blastByName('blast-single-uplink').snapshot.Topology);
   let k = W.computeKpis(topo);
-  assert.deepEqual(k, { switchesTotal: 4, switchesUp: 4, alarms: 0, errDisabled: 0, linksDown: 0, clients: 7, poeWatts: Math.round(6.1 + 14.2 + 4.9) });
+  const pick = (o, keys) => Object.fromEntries(keys.map(x => [x, o[x]]));
+  assert.deepEqual(pick(k, ['switchesTotal', 'switchesUp', 'alarms', 'errDisabled', 'linksDown', 'clients', 'poeWatts']), { switchesTotal: 4, switchesUp: 4, alarms: 0, errDisabled: 0, linksDown: 0, clients: 7, poeWatts: Math.round(6.1 + 14.2 + 4.9) });
   topo[3].ScanStatus = 'Unreachable';
   topo[1].Alarms = [{ Class: 'Major', Description: 'PEM 1 Not OK' }, { Class: 'Minor', Description: 'Rescue configuration is not set' }];
   topo[2].Interfaces.find(r => r.Port === 'ge-0/0/1').BpduError = 'Detected';
@@ -187,9 +188,54 @@ test('URL: ?wall=1 enters wall mode; ?cycle= is clamped to 10 s .. 1 h; 0 or jun
   assert.equal(W.clampCycleSeconds(0), 0);
 });
 
-test('the tiles: seven numbered tiles, the bad ones flagged when non-zero', () => {
-  assert.deepEqual(W.TILES.map(t => t.id), ['switches', 'alarms', 'errdisabled', 'linksdown', 'clients', 'poe', 'changes']);
-  const k = { switchesTotal: 10, switchesUp: 9, alarms: 0, errDisabled: 3, linksDown: 0, clients: 1, poeWatts: 1, changesHour: 2 };
+test('the tiles: eight numbered tiles, the bad ones flagged when non-zero', () => {
+  assert.deepEqual(W.TILES.map(t => t.id), ['switches', 'alarms', 'errdisabled', 'linksdown', 'clients', 'poe', 'environment', 'changes']);
+  const k = { switchesTotal: 10, switchesUp: 9, alarms: 0, errDisabled: 3, linksDown: 0, clients: 1, poeWatts: 1, envProblems: 0, changesHour: 2 };
   const flagged = W.TILES.filter(t => t.alarm && t.alarm(k)).map(t => t.id);
   assert.deepEqual(flagged, ['switches', 'errdisabled']);
+});
+
+// ---- Environment tile
+
+const envRow = (Class, Item, Status, extra) => Object.assign({ Class, Item, Status, Member: '0' }, extra || {});
+const envSwitch = (ip, rows) => ({ DeviceIP: ip, Hostname: 'sw-' + ip, ScanStatus: 'OK', StackMembers: [{ FPC: 0, Model: 'ex4300-48p', Status: 'Prsnt' }], Environment: rows });
+
+test('environment tile: failed fans, failed or removed supplies and hot sensors, with the hottest sensor', () => {
+  const prev = [envSwitch('10.0.0.2', [envRow('Power', 'FPC 0 Power Supply 1', 'OK')])];
+  const topo = [
+    envSwitch('10.0.0.1', [
+      envRow('Temp', 'FPC 0 CPU', 'OK', { TemperatureC: 88 }),
+      envRow('Temp', 'FPC 0 Intake Air Sensor', 'OK', { TemperatureC: 31 }),
+      envRow('Fans', 'FPC 0 Fan Tray 0 Fan 0', 'Failed'),
+    ]),
+    envSwitch('10.0.0.2', [envRow('Power', 'FPC 0 Power Supply 1', 'Absent'), envRow('Temp', 'FPC 0 CPU', 'OK', { TemperatureC: 50 })]),
+    { DeviceIP: '10.0.0.3', ScanStatus: 'OK' },
+  ];
+  const k = W.computeKpis(topo, { previous: prev });
+  assert.equal(k.envWithData, 2);
+  assert.equal(k.envFans, 1);
+  assert.equal(k.envPsus, 1, 'a supply present before and absent now counts as removed');
+  assert.equal(k.envHot, 1);
+  assert.equal(k.envCritical, 1);
+  assert.equal(k.envProblems, 3);
+  assert.deepEqual([k.envHottest.c, k.envHottest.device], [88, 'sw-10.0.0.1']);
+  assert.equal(W.environmentDetail(k), '1 fan \u00B7 1 PSU \u00B7 1 hot');
+  assert.ok(W.TILES.find(t => t.id === 'environment').alarm(k));
+  assert.match(W.environmentTooltip(k), /Hottest: 88 \u00B0C, FPC 0 CPU on sw-10\.0\.0\.1/);
+
+  // Without the previous snapshot an absent supply is not reported; thresholds come from settings.
+  const k2 = W.computeKpis(topo, { settings: { envChipWarnC: 90, envChipCriticalC: 95 } });
+  assert.equal(k2.envPsus, 0);
+  assert.equal(k2.envHot, 0);
+  assert.equal(k2.envProblems, 1);
+});
+
+test('environment tile: all OK shows the hottest sensor; no data at all is "not reported yet", not zero', () => {
+  const ok = W.computeKpis([envSwitch('10.0.0.1', [envRow('Temp', 'FPC 0 CPU', 'OK', { TemperatureC: 47.4 })])]);
+  assert.equal(ok.envProblems, 0);
+  assert.equal(W.environmentDetail(ok), 'all OK \u00B7 max 47 \u00B0C');
+  const none = W.computeKpis([{ DeviceIP: '10.0.0.9', ScanStatus: 'OK' }]);
+  assert.equal(none.envProblems, null);
+  assert.equal(W.environmentDetail(none), 'not reported yet');
+  assert.equal(W.TILES.find(t => t.id === 'environment').alarm(none), false);
 });

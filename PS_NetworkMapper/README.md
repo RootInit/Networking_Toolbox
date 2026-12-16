@@ -1182,9 +1182,12 @@ has a **Redundancy badges** layer (off by default) that marks each rack the same
 
 **Wall mode** (top right, or open the viewer with `?wall=1`; `&cycle=60` tours the buildings every 60 s)
 turns the viewer into a full-screen status board for a NOC screen: the map with KPI tiles across the top
-(switches up / total, open alarms, err-disabled ports, links down, wired clients, PoE in use, changes in
+(switches up / total, open alarms, err-disabled ports, links down, wired clients, PoE in use, environment, changes in
 the last hour, time since the last update), each with an arrow against the previous snapshot, and a
-ticker of the newest changes along the bottom. Text is large and high-contrast and scales with the
+ticker of the newest changes along the bottom. The environment tile counts failed fans, failed or
+removed power supplies and sensors over their warning threshold (the same thresholds as the rules and
+the drawer's Environment tab); its second line says which, or "all OK" with the hottest reading, and its
+tooltip names the hottest sensor and switch. Text is large and high-contrast and scales with the
 screen (1080p to 4K). It keeps the screen awake (Screen Wake Lock, with a fallback), hides the cursor
 when the mouse is idle, and honours *reduce motion* (no ticker scrolling or fly-to animations).
 
@@ -1638,7 +1641,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (993 tests)
+node --test test/*.test.mjs                                   # the JS test suite (995 tests)
 ```
 
 `--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`

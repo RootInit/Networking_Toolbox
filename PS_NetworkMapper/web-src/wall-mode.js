@@ -18,6 +18,7 @@
     var isNode = typeof module !== 'undefined' && module.exports;
     var L2 = isNode ? require('./l2-graph.js') : (typeof window !== 'undefined' ? window.L2Graph : null);
     var BR = isNode ? require('./blast-radius.js') : (typeof window !== 'undefined' ? window.BlastRadius : null);
+    function envLib() { return isNode ? require('./environment.js') : (typeof window !== 'undefined' ? window.PsnmEnvironment : null); }
 
     var HEARTBEAT_MS = 15000;
     var CYCLE_CHOICES = [0, 20, 30, 60, 120, 300];
@@ -67,7 +68,52 @@
             } catch (err) { k.linksDown = null; }
         }
         k.poeWatts = BR ? Math.round(BR.poeWattsInUse(devices)) : null;
+        environmentKpis(k, devices, o);
         return k;
+    }
+
+    // The environment tile, read through environment.js so it agrees with the rules, the drawer and the
+    // map layer: failed fans, failed (or removed) power supplies, sensors at warning or critical, and the
+    // hottest sensor. o.settings: the loaded settings (thresholds); o.previous: the snapshot before (a
+    // supply counts as removed only if it was there before). envProblems is null when no switch reported.
+    function environmentKpis(k, devices, o) {
+        var E = envLib();
+        k.envProblems = null; k.envFans = 0; k.envPsus = 0; k.envHot = 0; k.envCritical = 0; k.envHottest = null; k.envWithData = 0;
+        if (!E) return;
+        var thresholds = E.thresholdsFrom(o.settings || null);
+        var prevByIp = {};
+        asList(o.previous).forEach(function (d) { if (d && d.DeviceIP) prevByIp[d.DeviceIP] = d; });
+        devices.forEach(function (d) {
+            var s = E.summarize(d, thresholds);
+            if (!s.rows) return;
+            k.envWithData++;
+            k.envFans += s.failedFans.length;
+            k.envPsus += E.psuFindings(d, prevByIp[d.DeviceIP] || null).length;
+            s.hotSensors.forEach(function (t) { k.envHot++; if (t.level === 'critical') k.envCritical++; });
+            if (s.hottest && (k.envHottest === null || s.hottest.c > k.envHottest.c)) {
+                k.envHottest = { c: s.hottest.c, item: s.hottest.item, level: s.hottest.level, device: d.Hostname && d.Hostname !== 'Unknown' ? String(d.Hostname) : String(d.DeviceIP) };
+            }
+        });
+        if (k.envWithData) k.envProblems = k.envFans + k.envPsus + k.envHot;
+    }
+
+    // The environment tile's second line: what the problems are, or the hottest sensor when there are none.
+    // Short on purpose (a tile is narrow); the hottest sensor's switch and name go in the tooltip.
+    function environmentDetail(k) {
+        if (!k || k.envProblems === null || k.envProblems === undefined) return 'not reported yet';
+        var parts = [];
+        if (k.envFans) parts.push(k.envFans + (k.envFans === 1 ? ' fan' : ' fans'));
+        if (k.envPsus) parts.push(k.envPsus + ' PSU');
+        if (k.envHot) parts.push(k.envHot + ' hot');
+        if (parts.length) return parts.join(' \u00B7 ');
+        return k.envHottest && isFinite(k.envHottest.c) ? 'all OK \u00B7 max ' + Math.round(k.envHottest.c) + ' \u00B0C' : 'all OK';
+    }
+    function environmentTooltip(k) {
+        if (!k || k.envProblems === null || k.envProblems === undefined) return 'No switch has reported "show chassis environment" yet.';
+        var lines = [k.envFans + ' failed fan(s), ' + k.envPsus + ' failed or removed power supply(ies), ' + k.envHot + ' sensor(s) over the warning threshold'
+            + (k.envCritical ? ' (' + k.envCritical + ' critical)' : '') + ', across ' + k.envWithData + ' switch(es) reporting.'];
+        if (k.envHottest && isFinite(k.envHottest.c)) lines.push('Hottest: ' + Math.round(k.envHottest.c) + ' \u00B0C, ' + k.envHottest.item + ' on ' + k.envHottest.device + '.');
+        return lines.join('\n');
     }
 
     // What changed, from changes.js's state: every item of every report in the last hour.
@@ -110,6 +156,7 @@
         { id: 'linksdown', label: 'Links down', better: 'down', value: function (k) { return k.linksDown; }, alarm: function (k) { return k.linksDown > 0; } },
         { id: 'clients', label: 'Wired clients', better: null, value: function (k) { return k.clients; } },
         { id: 'poe', label: 'PoE in use', better: null, value: function (k) { return k.poeWatts; } },
+        { id: 'environment', label: 'Environment', better: 'down', value: function (k) { return k.envProblems; }, alarm: function (k) { return k.envProblems > 0; } },
         { id: 'changes', label: 'Changes (1 h)', better: 'down', value: function (k) { return k.changesHour; } },
     ];
 
@@ -252,7 +299,7 @@
     }
 
     var Pure = {
-        computeKpis: computeKpis, changesInLastHour: changesInLastHour, tickerItems: tickerItems, trend: trend, TILES: TILES,
+        computeKpis: computeKpis, environmentDetail: environmentDetail, environmentTooltip: environmentTooltip, changesInLastHour: changesInLastHour, tickerItems: tickerItems, trend: trend, TILES: TILES,
         formatNumber: formatNumber, formatWatts: formatWatts, ageText: ageText, intervalText: intervalText,
         expectedIntervalMs: expectedIntervalMs, lastUpdate: lastUpdate, staleState: staleState,
         buildCycleStops: buildCycleStops, nextStopIndex: nextStopIndex, clampCycleSeconds: clampCycleSeconds, cyclePosition: cyclePosition,
@@ -297,7 +344,7 @@
             'body.psnm-wall.psnm-wall-idle,body.psnm-wall.psnm-wall-idle *{cursor:none!important}',
             '.wall-root{position:fixed;inset:0;z-index:5000;pointer-events:none;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;color:#f3f6fa}',
             '.wall-root > *{pointer-events:auto}',
-            '.wall-strip{position:absolute;left:0;right:0;top:0;height:var(--wall-top);box-sizing:border-box;display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:calc(var(--u)*0.9);padding:calc(var(--u)*1.1);background:#07090c;border-bottom:calc(var(--u)*0.25) solid #1d2430}',
+            '.wall-strip{position:absolute;left:0;right:0;top:0;height:var(--wall-top);box-sizing:border-box;display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:calc(var(--u)*0.9);padding:calc(var(--u)*1.1);background:#07090c;border-bottom:calc(var(--u)*0.25) solid #1d2430}',
             '.wall-tile{position:relative;display:flex;flex-direction:column;justify-content:space-between;min-width:0;padding:calc(var(--u)*1.1) calc(var(--u)*1.4);background:#121821;border:1px solid #263040;border-top:calc(var(--u)*0.6) solid #3a4658;border-radius:calc(var(--u)*0.9);overflow:hidden}',
             '.wall-tile .wall-label{font-size:calc(var(--u)*1.6);font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#b4c0cf;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
             '.wall-tile .wall-value{font-size:calc(var(--u)*5.6);font-weight:800;line-height:1;color:#fff;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;letter-spacing:-.01em}',
@@ -343,7 +390,7 @@
             '.wall-panel .wall-exit{background:#7a1d24;border-color:#a3323a}',
             '.wall-panel label{display:flex;flex-direction:column;gap:4px;color:#b4c0cf}',
             '.wall-panel p{margin:0;color:#9fb0c6;font-size:calc(var(--u)*1.45)}',
-            '@media (max-aspect-ratio: 4/3){body.psnm-wall{--wall-top:calc(var(--u)*30)}.wall-strip{grid-template-columns:repeat(4,minmax(0,1fr))}}',
+            '@media (max-aspect-ratio: 4/3){body.psnm-wall{--wall-top:calc(var(--u)*30)}.wall-strip{grid-template-columns:repeat(5,minmax(0,1fr))}}',
         ].join('\n');
         var style = document.createElement('style');
         style.id = 'wall-styles';
@@ -464,9 +511,10 @@
         var snapKey = topo;
         if (state.kpiSnapshot !== snapKey) {
             var prevSnap = previousSnapshot();
-            if (prevSnap) state.prevKpis = computeKpis(prevSnap.topology, { allowedScopes: scopes });
+            var settings = typeof window.loadSettings === 'function' ? window.loadSettings() : null;
+            if (prevSnap) state.prevKpis = computeKpis(prevSnap.topology, { allowedScopes: scopes, settings: settings });
             else if (state.kpis && state.kpiSnapshot) state.prevKpis = state.kpis;
-            state.kpis = computeKpis(topo, { allowedScopes: scopes });
+            state.kpis = computeKpis(topo, { allowedScopes: scopes, settings: settings, previous: prevSnap ? prevSnap.topology : null });
             state.kpiSnapshot = snapKey;
         }
         var c = changesState();
@@ -503,6 +551,17 @@
             fitText(slot.value);
             var tr = trend(v, state.prevKpis ? t.value(state.prevKpis) : null, t.better);
             slot.trend.className = 'wall-trend ' + tr.tone;
+            if (t.id === 'environment') {
+                // Its second line says what the problems are; the trend arrow goes in the tooltip.
+                slot.trend.className = 'wall-trend ' + (k.envProblems > 0 ? 'bad' : 'neutral');
+                slot.trend.textContent = environmentDetail(k);
+                fitText(slot.trend);
+                slot.tile.title = environmentTooltip(k) + (tr.dir ? '\n' + (tr.dir === 'flat' ? 'No change' : ARROW[tr.dir] + ' ' + tr.text) + ' since the previous snapshot.' : '');
+                slot.trend.removeAttribute('aria-label');
+                slot.tile.classList.toggle('alarm', k.envProblems > 0);
+                slot.tile.classList.toggle('ok', k.envProblems === 0);
+                return;
+            }
             slot.trend.textContent = tr.dir ? ARROW[tr.dir] + ' ' + tr.text + (tr.dir === 'flat' ? '' : (t.id === 'changes' ? ' vs prior hour' : ' vs last')) : '';
             slot.trend.setAttribute('aria-label', tr.dir ? (tr.dir === 'flat' ? 'no change' : (tr.dir === 'up' ? 'up ' : 'down ') + Math.abs(tr.delta)) + ' since the previous snapshot' : '');
             var alarm = t.alarm ? t.alarm(k) : false;
