@@ -1545,7 +1545,7 @@
 
                     <section id="settings-section-display" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-display" data-section="display">
                         <h3 class="settings-section-title">Diagram &amp; map display</h3>
-                        <p class="settings-section-intro">The diagram previews these as you change them; Save keeps them, Cancel puts the saved values back. Map animations apply at once and are kept in this browser, like the Map's Layers panel.</p>
+                        <p class="settings-section-intro">The diagram previews these as you change them; Save keeps them, Cancel puts the saved values back. Map animations apply at once and are kept in this browser, like the Map's Layers panel. The hidden devices list below applies at once, for everyone.</p>
                         <div class="settings-immediate" data-settings-immediate="1">
                             <div class="settings-row" data-keywords="map animation animations motion flowing links pulse halo reduced">
                                 <div class="settings-label"><label for="setting-mapAnimations">Map animations</label> <span class="settings-badge">Applies immediately</span>
@@ -1572,6 +1572,14 @@
                             <div class="settings-label"><label for="minRadius">Minimum branch radius (px)</label></div>
                             <div class="settings-control"><input type="number" id="minRadius" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()"></div>
                         </div>
+                        <!-- map-hidden.js fills this: settings.hiddenDevices, saved the moment it changes. -->
+                        <div class="settings-immediate" data-settings-immediate="1">
+                            <div class="schedule-group-title">Hidden devices (map) <span class="settings-badge">Applies immediately</span></div>
+                            <p class="schedule-note">Devices left off the physical map for everyone: lab gear, decommissioned boxes. They are still crawled, quick-checked, diagnosed, searchable and shown in the Diagram and the tables (unless "Also hide in Diagram" is ticked). A device is kept by its serial number, so a new IP or name does not bring it back; a stack is always hidden whole. Rules hide every device whose hostname or model matches a glob (* and ?), or whose IP is in a range. Every change is saved at once and written to the audit log.</p>
+                            <div class="settings-row settings-row-wide" data-keywords="hidden hide unhide map lab decommissioned ghost rule glob cidr range serial">
+                                <div class="settings-control"><div id="hidden-devices-panel"></div></div>
+                            </div>
+                        </div>
                     </section>
 
                     <section id="settings-section-about" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-about" data-section="about">
@@ -1583,7 +1591,7 @@
                         </div>
                         <div class="settings-row" data-keywords="save cancel immediate reset defaults">
                             <div class="settings-label"><span class="settings-label-text">What Save covers</span>
-                                <p class="settings-help">Save writes every section at once; Cancel puts back what was last saved. Two blocks act on their own and say so: the Windows scheduled tasks list and the Logs list. Reset to defaults refills the health thresholds, diagram layout and compliance (no firmware targets, default checks) only - never the login, scopes or schedule - and still needs Save.</p></div>
+                                <p class="settings-help">Save writes every section at once; Cancel puts back what was last saved. Three blocks act on their own and say so: the Windows scheduled tasks list, the Logs list and the hidden devices list. Reset to defaults refills the health thresholds, diagram layout and compliance (no firmware targets, default checks) only - never the login, scopes or schedule - and still needs Save.</p></div>
                             <div class="settings-control"></div>
                         </div>
                         <div class="settings-row" data-keywords="keyboard shortcuts escape">
@@ -1623,6 +1631,8 @@
                 <button type="button" id="terminalBtn" onclick="window.openDeviceTerminal()" title="Open an SSH terminal to this device in this page (your own switch login; audited)">Open terminal</button>
                 <button type="button" id="printReportBtn" onclick="window.printDeviceReport()" title="Open a printable report for this device in a new tab">Print Report</button>
                 <button type="button" id="whatIfBtn" aria-haspopup="menu" onclick="window.BlastRadiusView && window.BlastRadiusView.openDeviceMenu(document.getElementById('drawer-title').innerText, this)" title="Blast radius: what loses connectivity if this switch, one of its members or one of its links fails">What if this fails?</button>
+                <!-- "Hide from map" / "Hidden from map" + Unhide (map-hidden.js) -->
+                <span id="drawer-map-hidden"></span>
                 <!-- Readout beside its own button: the shared #status-text is easy to miss here. -->
                 <span id="pingResult"></span>
             </div>
@@ -2097,6 +2107,7 @@
     <script src="link-util.js"></script>
     <script src="map-fx-model.js"></script>
     <script src="map-effects.js"></script>
+    <script src="map-hidden.js"></script>
     <script src="map.js"></script>
     <script src="replay-index.js"></script>
     <script src="replay-timeline.js"></script>

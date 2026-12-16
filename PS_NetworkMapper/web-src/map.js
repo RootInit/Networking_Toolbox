@@ -152,6 +152,8 @@ window.loadMapConfiguration = async function(opts) {
 };
 
 window.getConfigVersion = function() { return configVersion; };
+// A save made outside saveConfiguration (map-hidden.js) hands back the version it produced.
+window.setConfigVersion = function(v) { if (v) configVersion = v; };
 window.hasPendingConfigEdits = function() { return pendingConfigEdits.size > 0; };
 
 // "bob at 14:05" from a 409 body or the schedule poll; just the name, or '' when unknown.
@@ -589,6 +591,18 @@ function restyleMapEdges() {
     });
 }
 
+// ---- Hidden devices (map-hidden.js): the map side of window.MapHidden ----
+// A hidden device is left out of renderMapMarkers before anything is built from it, so racks, group
+// bubbles, links, labels, the focus, the replay and the exports never see it. Those with a location
+// are kept here for the ghosts that "Show hidden" draws.
+var mapHiddenPlaced = [];
+window.mapHiddenApi = {
+    map: function () { return leafletMap; },
+    rackOfIp: function (ip) { return mapMarkersByIp.get(String(ip)) || null; },
+    forEachRack: function (fn) { mapRackMarkers.forEach(fn); },
+    hiddenPlaced: function () { return mapHiddenPlaced; },
+};
+
 // ---- History replay hooks (replay.js): restyle the existing lines, find where a device is drawn ----
 window.mapReplayApi = {
     map: function () { return leafletMap; },
@@ -786,6 +800,7 @@ window.renderMapMarkers = function(opts) {
     var selectedVlan = vlanFilterEl ? vlanFilterEl.value : 'ALL';
     var vlanCacheByIp = window.TopologyGraph.computeVlanCache(globalTopologyData);
     var dimmedIps = new Set();
+    mapHiddenPlaced = [];
 
     classification.forEach(function (meta, ip) {
         var device = deviceByIpLocal.get(ip);
@@ -801,6 +816,7 @@ window.renderMapMarkers = function(opts) {
             console.warn('Skipping map location entry with invalid lat/lng for device ' + ip, entry);
             return;
         }
+        if (window.MapHidden && window.MapHidden.isHidden(device)) { mapHiddenPlaced.push({ ip: ip, lat: entry.lat, lng: entry.lng, device: device }); return; }
         placedByIp.set(ip, { lat: entry.lat, lng: entry.lng });
         entryByIp.set(ip, entry);
         if (selectedVlan !== 'ALL' && !(vlanCacheByIp.get(ip) || []).includes(selectedVlan.toString())) dimmedIps.add(ip);
@@ -846,6 +862,8 @@ window.renderMapMarkers = function(opts) {
         marker.on('mouseover', function () { hoveredRackKey = rack.key; applyMapFocus(); scheduleMapLabels(); });
         marker.on('mouseout', function () { if (hoveredRackKey === rack.key) { hoveredRackKey = null; applyMapFocus(); scheduleMapLabels(); } });
         marker.on('click', function (evt) {
+            // Shift+click picks racks for "Hide selected" (map-hidden.js) instead of opening one.
+            if (window.MapHidden && window.MapHidden.onRackClick(evt, rack)) return;
             var ip = rackUnitIpFromEvent(evt, rack);
             // A click rather than a drag after arming means the user changed their mind.
             var wasArmed = currentlyArmedMarker === marker;
@@ -967,6 +985,7 @@ window.renderMapMarkers = function(opts) {
     window.applyMapLayers();
     applyMapFocus();
     mapFx('render');
+    if (window.MapHidden) window.MapHidden.afterMapRender();
 };
 
 // ---- grouping nearby racks (map-cluster.js) ----
@@ -1101,6 +1120,7 @@ function applyClusters() {
         bubbles: keep.size, fanned: res.fanned.size };
     if (window.MapReplayView) window.MapReplayView.afterMapDraw();
     mapFx('clusters');
+    if (window.MapHidden) window.MapHidden.afterMapDraw();
 }
 
 function makeBubbleMarker(id, rackKeys, at, sig) {
@@ -1235,6 +1255,7 @@ function buildMarkerPopup(ip) {
         armMarkerForDrag(ip);
     });
     popupEl.appendChild(repositionLink);
+    if (window.MapHidden) window.MapHidden.decoratePopup(popupEl, ip);
     return popupEl;
 }
 
@@ -1481,6 +1502,7 @@ window.renderUnplacedDevicesList = function(classification, deviceByIpLocal, pla
     classification.forEach(function (meta, ip) {
         if (!meta.scanned) return;          // an unscanned neighbor has no chassis data to key by
         if (placedByIp.has(ip)) return;
+        if (window.MapHidden && window.MapHidden.isHidden(ip)) return;   // hidden from the map, so not "to place" either
         unplaced.push({ ip: ip, meta: meta, device: deviceByIpLocal.get(ip) });
     });
 

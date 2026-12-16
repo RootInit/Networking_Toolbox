@@ -171,6 +171,7 @@ window.performGlobalSearch = function() {
             terminal: { ip: m.deviceIp, name: device && device.Hostname ? device.Hostname : '' },
             // A switch-level hit (its IP, hostname, serial) in the snapshot on screen: blast-radius-view.js.
             whatIf: SEARCH_FIELD_TABS[m.field] !== 'tab-interfaces' && m.snapshotIndex === activeSnapshotIndex ? m.deviceIp : null,
+            mapHide: m.deviceIp,
         };
     });
 
@@ -225,6 +226,8 @@ window.renderResultsList = function(rows, opts) {
                 wb.onclick = function(ev) { ev.stopPropagation(); window.BlastRadiusView.openDeviceMenu(w, wb); };
                 el.querySelector('.sr-device').prepend(wb);
             }
+            // Global search only: "Hide from map", or "Hidden from map" with Unhide (map-hidden.js).
+            if (rows[idx].mapHide && window.MapHidden) window.MapHidden.decorateSearchResult(el, rows[idx].mapHide);
         });
     }
 
@@ -244,7 +247,9 @@ var goToSearchResultGeneration = 0;
 window.revealDeviceInActiveView = function(ip) {
     if (activeCenterView === 'map') {
         var revealed = window.revealDeviceOnMap(ip);
-        if (!revealed) window.showMapStatus('No location set for this device.');
+        if (!revealed) window.showMapStatus(window.MapHidden && window.MapHidden.isHidden(ip)
+            ? 'This device is hidden from the map. The "hidden" chip on the map draws it ghosted, to unhide it.'
+            : 'No location set for this device.');
         else window.showMapStatus('');
         return;
     }

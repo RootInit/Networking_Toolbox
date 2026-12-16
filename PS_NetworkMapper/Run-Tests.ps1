@@ -11270,6 +11270,125 @@ try {
     Remove-Item -LiteralPath $WdTemp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ---- settings.hiddenDevices: devices hidden from the viewer's map (web-src/map-hidden.js)
+Write-Host "`n--- Hidden devices (settings.hiddenDevices): validation, by/at stamping, audit ---" -ForegroundColor Cyan
+$HdTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_hidden_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $HdTemp -Force | Out-Null
+try {
+    $script:MapperShared = New-MapperSharedState -Port 8787
+    $script:MapperShared.AuditLogPath = Join-Path $HdTemp 'Audit.log'
+    $HdCfg = Join-Path $HdTemp 'Configuration.json'
+    function New-HdReq { param([hashtable]$H = @{}) [PSCustomObject]@{ Headers = $H; HttpMethod = 'POST' } }
+    function Get-HdVersion { $G = New-MockResponse; Invoke-GetConfigAction -Response $G -ConfigPath $HdCfg; return $G.Headers['ETag'] }
+    function Invoke-HdSave {
+        param([string]$Hidden, [string]$Version)
+        if (-not $Version) { $Version = Get-HdVersion }
+        $R = New-MockResponse
+        $Body = '{"devices":[],"credentials":null,"settings":{"cpuWarnPct":70,"hiddenDevices":' + $Hidden + '}}'
+        Invoke-SaveConfigAction -Response $R -ConfigPath $HdCfg -Body $Body -Request (New-HdReq @{ 'If-Match' = $Version })
+        $Text = [System.Text.Encoding]::UTF8.GetString($R.OutputStream.ToArray())
+        $J = $null
+        try { $J = $Text | ConvertFrom-Json } catch {}
+        return [PSCustomObject]@{ Status = $R.StatusCode; Body = $J; Text = $Text }
+    }
+    function Get-HdSaved { return @((Get-Content -LiteralPath $HdCfg -Raw | ConvertFrom-Json).settings.hiddenDevices) }
+    function Get-HdAudit { if (Test-Path -LiteralPath $script:MapperShared.AuditLogPath) { return @(Get-Content -LiteralPath $script:MapperShared.AuditLogPath) } return @() }
+
+    $script:MapperRequestSession = @{ Username = 'alice'; ClientIp = '10.20.3.4' }
+    $Hd1 = Invoke-HdSave -Hidden '[{"kind":"serial","value":"JN11AA22BB33","name":"uw-lab-sw1","note":"lab gear","by":"mallory","at":"2001-01-01T00:00:00Z","diagram":false},{"kind":"hostname","value":"lab-*","name":"","note":"","diagram":true},{"kind":"range","value":"10.4.9.0/24","note":"old floor"}]'
+    $Hd1Saved = Get-HdSaved
+    $Hd1Audit = Get-HdAudit
+    Test-Case "hidden devices: a valid list saves; the reply and the file carry it with by/at stamped by the server (the user signed in, now), not what the viewer sent" {
+        $E = $Hd1Saved | Where-Object { $_.kind -eq 'serial' }
+        $Hd1.Status -eq 200 -and $Hd1Saved.Count -eq 3 -and @($Hd1.Body.hiddenDevices).Count -eq 3 -and
+            $E.by -eq 'alice' -and (ConvertTo-MapperJsonText $E.at) -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$' -and (ConvertTo-MapperJsonText $E.at) -ne '2001-01-01T00:00:00Z' -and $E.name -eq 'uw-lab-sw1' -and $E.note -eq 'lab gear' -and
+            ($Hd1Saved | Where-Object { $_.kind -eq 'hostname' }).diagram -eq $true -and ($Hd1Saved | Where-Object { $_.kind -eq 'range' }).diagram -eq $false -and
+            ($Hd1Saved | Where-Object { $_.kind -eq 'range' }).name -eq ''
+    }
+    Test-Case "hidden devices audit: one 'map.hide' line per new entry naming the device (target=uw-lab-sw1, rule, note) or the rule, by alice from her address" {
+        $Line = $Hd1Audit | Where-Object { $_ -match 'event=map\.hide ' -and $_ -match 'target=uw-lab-sw1' }
+        @($Hd1Audit | Where-Object { $_ -match 'event=map\.hide ' }).Count -eq 3 -and @($Line).Count -eq 1 -and
+            $Line -match 'user=alice ip=10\.20\.3\.4' -and $Line -match 'rule="serial JN11AA22BB33"' -and $Line -match 'note="lab gear"' -and $Line -match 'diagram=no' -and
+            @($Hd1Audit | Where-Object { $_ -match 'event=map\.hide ' -and $_ -match 'target="hostname lab-\*"' -and $_ -match 'diagram=yes' }).Count -eq 1 -and
+            @($Hd1Audit | Where-Object { $_ -match 'event=settings\.saved' -and $_ -match 'hiddenDevices=3' }).Count -eq 1
+    }
+
+    $script:MapperRequestSession = @{ Username = 'bob'; ClientIp = '10.20.3.9' }
+    $Hd2 = Invoke-HdSave -Hidden '[{"kind":"serial","value":"JN11AA22BB33","name":"uw-lab-sw1","note":"decommissioned","by":"bob","at":"2030-01-01T00:00:00Z","diagram":false},{"kind":"hostname","value":"lab-*","name":"","note":"","by":"","at":"","diagram":true}]'
+    $Hd2Saved = Get-HdSaved
+    $Hd2Audit = Get-HdAudit | Select-Object -Skip $Hd1Audit.Count
+    Test-Case "hidden devices: a kept entry keeps who hid it and when (bob editing the note does not become its author); a dropped one is gone" {
+        $E = $Hd2Saved | Where-Object { $_.kind -eq 'serial' }
+        $Hd2.Status -eq 200 -and $Hd2Saved.Count -eq 2 -and $E.by -eq 'alice' -and $E.at -eq ($Hd1Saved | Where-Object { $_.kind -eq 'serial' }).at -and $E.note -eq 'decommissioned' -and
+            -not ($Hd2Saved | Where-Object { $_.kind -eq 'range' })
+    }
+    Test-Case "hidden devices audit: the unhide is 'map.unhide' naming the rule and who had hidden it; the note change is 'map.hide-edit' naming the device" {
+        @($Hd2Audit | Where-Object { $_ -match 'user=bob' -and $_ -match 'event=map\.unhide' -and $_ -match 'target="range 10\.4\.9\.0/24"' -and $_ -match 'hiddenBy=alice' }).Count -eq 1 -and
+            @($Hd2Audit | Where-Object { $_ -match 'event=map\.hide-edit' -and $_ -match 'target=uw-lab-sw1' -and $_ -match 'note=decommissioned' }).Count -eq 1 -and
+            @($Hd2Audit | Where-Object { $_ -match 'event=map\.hide ' }).Count -eq 0
+    }
+
+    $HdVer = Get-HdVersion
+    $HdBad = @(
+        @('{"kind":"serial","value":"x"}', 'must be a list'),
+        @('[{"kind":"mac","value":"aa:bb"}]', "kind 'mac'"),
+        @('[{"kind":"ip","value":"10.4.1.300"}]', 'not an IPv4 address'),
+        @('[{"kind":"hostname","value":"*"}]', 'would hide every device'),
+        @('[{"kind":"hostname","value":"lab sw;rm"}]', 'not allowed'),
+        @('[{"kind":"model","value":"EX<2300>"}]', 'not allowed'),
+        @('[{"kind":"range","value":"10.0.0.0/4"}]', 'wider than /8'),
+        @('[{"kind":"range","value":"10.4.9.40-10.4.9.10"}]', 'not an IPv4 range'),
+        @('[{"kind":"range","value":"10.4.9"}]', 'not an IPv4 range'),
+        @(('[{"kind":"serial","value":"JN1","note":"' + ('n' * 201) + '"}]'), 'longer than 200'),
+        @('[{"kind":"serial","value":"JN1","note":"a\u0007b"}]', 'control character'),
+        @('[{"kind":"serial","value":"JN1","diagram":"yes"}]', 'not true or false'),
+        @('[{"kind":"serial","value":"JN1","owner":"x"}]', "field the viewer does not write \('owner'\)"),
+        @('[{"kind":"serial","value":"JN1"},{"kind":"serial","value":"jn1"}]', "repeats serial"),
+        @('[{"kind":"serial","value":5}]', 'no text value')
+    )
+    $HdBadResults = @(foreach ($B in $HdBad) { $R = Invoke-HdSave -Hidden $B[0] -Version $HdVer; [PSCustomObject]@{ Ok = ($R.Status -eq 400 -and $R.Body.error -match '^Hidden devices: ' -and $R.Body.error -match $B[1] -and $R.Body.error -match 'Nothing was saved\.$'); Text = $R.Text } })
+    Test-Case "hidden devices: each malformed list is 400 'Hidden devices: <what is wrong>. Nothing was saved.' (not a list, unknown kind, bad IP, catch-all glob, bad characters, CIDR wider than /8, reversed range, long note, control character, non-boolean flag, unknown field, duplicate, non-text value)$(($HdBadResults | Where-Object { -not $_.Ok } | Select-Object -First 1 | ForEach-Object { ': ' + $_.Text }))" {
+        @($HdBadResults | Where-Object { -not $_.Ok }).Count -eq 0 -and (Get-HdSaved).Count -eq 2 -and (Get-HdVersion) -eq $HdVer
+    }
+    $HdMany = '[' + ((1..501 | ForEach-Object { '{"kind":"ip","value":"10.9.' + [math]::Floor($_ / 256) + '.' + ($_ % 256) + '"}' }) -join ',') + ']'
+    $HdManyR = Invoke-HdSave -Hidden $HdMany -Version $HdVer
+    Test-Case "hidden devices: more than 500 entries is refused with the hint to use a rule" {
+        $HdManyR.Status -eq 400 -and $HdManyR.Body.error -match 'at most 500' -and $HdManyR.Body.error -match 'Use a rule'
+    }
+    $HdStale = Invoke-HdSave -Hidden '[]' -Version '"0123456789abcdef01234567"'
+    Test-Case "hidden devices: a hide from a stale version is the normal 409 (the viewer re-fetches, re-applies and retries once); nothing is unhidden" {
+        $HdStale.Status -eq 409 -and $HdStale.Body.reason -eq 'conflict' -and (Get-HdSaved).Count -eq 2
+    }
+    $HdKeep = New-MockResponse
+    Invoke-SaveConfigAction -Response $HdKeep -ConfigPath $HdCfg -Body '{"devices":[],"settings":{"cpuWarnPct":70,"hiddenDevices":[{"kind":"ip","value":"10.4.1.7","name":"one"}]}}' -Request (New-HdReq @{ 'If-Match' = $HdVer })
+    $HdOne = Get-Content -LiteralPath $HdCfg -Raw
+    $HdOneReply = [System.Text.Encoding]::UTF8.GetString($HdKeep.OutputStream.ToArray())
+    Test-Case "hidden devices: a one-entry list stays a JSON list in the file and in the reply (no Windows PowerShell unrolling); the file stays ASCII-safe JSON" {
+        $HdKeep.StatusCode -eq 200 -and $HdOne -match '"hiddenDevices":\s*\[' -and $HdOneReply -match '"hiddenDevices":\[\{' -and
+            @(($HdOne | ConvertFrom-Json).settings.hiddenDevices).Count -eq 1
+    }
+    $HdEmpty = Invoke-HdSave -Hidden '[]'
+    Test-Case "hidden devices: an empty list saves as [] and unhides the last device, audited" {
+        $HdEmpty.Status -eq 200 -and (Get-Content -LiteralPath $HdCfg -Raw) -match '"hiddenDevices":\s*\[\s*\]' -and
+            @(Get-HdAudit | Where-Object { $_ -match 'event=map\.unhide' -and $_ -match 'target=one' }).Count -eq 1
+    }
+    $HdDated = Invoke-HdSave -Hidden '[{"kind":"serial","value":"JN77","name":"sw77","note":"2026-12-16T10:00:00Z"}]'
+    $HdDated2 = Invoke-HdSave -Hidden '[{"kind":"serial","value":"JN77","name":"sw77","note":"2026-12-16T10:00:00Z"}]'
+    Test-Case "hidden devices: who/when and a date-like note survive a second save unchanged on both shells (pwsh 7 reads ISO strings as dates)" {
+        $A = $HdDated.Body.hiddenDevices[0]; $B = $HdDated2.Body.hiddenDevices[0]
+        $HdDated.Status -eq 200 -and $HdDated2.Status -eq 200 -and (ConvertTo-MapperJsonText $B.at) -eq (ConvertTo-MapperJsonText $A.at) -and
+            (ConvertTo-MapperJsonText $B.note) -eq '2026-12-16T10:00:00Z' -and (Get-Content -LiteralPath $HdCfg -Raw) -match '"at":\s*"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"' -and
+            @(Get-HdAudit | Where-Object { $_ -match 'event=map\.hide-edit' -and $_ -match 'target=sw77' }).Count -eq 0
+    }
+    Test-Case "hidden devices: lib\WebServer.ps1 stays ASCII-only (Windows PowerShell 5.1 reads it in the ANSI code page)" {
+        $Bytes = [System.IO.File]::ReadAllBytes((Join-Path $LibDir 'WebServer.ps1'))
+        @($Bytes | Where-Object { $_ -gt 127 }).Count -eq 0
+    }
+} finally {
+    $script:MapperRequestSession = $null
+    Remove-Item -LiteralPath $HdTemp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # ---- the load test: a real server on loopback, many users at once (tools\Invoke-WebLoadTest.ps1)
 $LtResult = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_load_" + [guid]::NewGuid().ToString('N') + '.json')
 $LtEngine = (Get-Process -Id $PID).Path

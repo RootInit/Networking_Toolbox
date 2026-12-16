@@ -391,7 +391,8 @@ password then keyboard-interactive; nothing is run, and an unknown host key is n
 
 `Audit.log` (next to the script, listed in Settings > Logs) gets one line per sign-in, failed sign-in,
 sign-out, account change, settings save (and refused stale save), security-settings change, crawl or
-quick check started, schedule change, scheduled-task action and terminal session - with the time,
+quick check started, schedule change, scheduled-task action, map hide/unhide (`map.hide`, `map.unhide`,
+`map.hide-edit`, naming the device or rule) and terminal session - with the time,
 the account and the client address. Passwords, ISE credentials, keys and session tokens never reach
 it (or any other log).
 
@@ -764,14 +765,15 @@ the bottom:
 | Scheduled crawls & quick checks | The in-process schedule and quick checks, then the Windows scheduled tasks list. |
 | Logs & privacy | The Logs list: **View** (the log viewer, with its **Anonymize** button) and **Anonymized copy** for each log. |
 | Diagram layout | Grouping and spacing; the diagram previews them as you type. |
+| Diagram & map display | Map animations, and the [hidden devices](#hiding-devices-from-the-map) list (applies at once, for everyone). |
 | About | Where settings are stored, what Save covers, keyboard keys. |
 
 The bar shows *No unsaved changes*, or which sections have unsaved changes (they are also marked in the
 section list, and on the Settings tab once you close the page). **Save** writes every section at once
 (Ctrl+S); **Cancel** puts back what was last saved; **Reset to defaults** refills thresholds, layout
 and compliance and still needs Save. A refused save lists every problem in the bar and beside its
-field, and opens the section of the first one. Two blocks act on their own and are marked *Applies
-immediately*: the Windows scheduled tasks list and the Logs list. Arrow keys move between sections,
+field, and opens the section of the first one. Some blocks act on their own and are marked *Applies
+immediately*: the Windows scheduled tasks list, the Logs list and the hidden devices list. Arrow keys move between sections,
 Esc closes the page (unsaved changes are kept until you save or cancel them).
 
 ### Settings > Scheduled crawls
@@ -1065,6 +1067,39 @@ re-addressing a switch doesn't lose its location. Devices with no location set a
 work through.
 
 ![Geographic view with LLDP links drawn between pinned devices](docs/screenshots/geographic-map.png)
+
+#### Hiding devices from the map
+
+Lab gear, spares on a shelf or a test stack can be hidden from the **Map** only. A hidden device is still
+crawled, quick-checked, diagnosed, searchable and shown in the tables, and in the Diagram unless its
+entry says *Also hide in Diagram* (off by default).
+
+- **Hide from map** in the device side panel, in a rack's popup, in the Map's right-click menu and on a Search result. **Shift-click**
+  racks to pick several, then **Hide selected** (shift-drag stays Leaflet's zoom box, so there is no box
+  select). A stack is always hidden whole, never one member.
+- Every hide or unhide shows a toast with **Undo**, saves at once for everyone (the normal save, guarded
+  against a stale page: on a conflict the viewer reloads the list, re-applies the change and tries once
+  more) and is written to `Audit.log` naming the device.
+- Hidden devices and their links are not drawn, and clusters, halos, heatmaps, label decluttering and
+  replay leave them out. The **N hidden** chip (bottom left) toggles *Show hidden*: hidden racks are drawn
+  dim with a dashed outline, and their popup has **Unhide**.
+- Search results and the side panel show a *Hidden from map* tag with **Unhide**.
+- **Settings > Diagram & map display > Hidden devices** lists every entry (name, IP, rule, note, who hid
+  it and when) with **Unhide**, **Edit note** and *Also hide in Diagram*, and adds rules: a hostname glob
+  (`uw-oak-*`), a model glob (`EX2300*`, any stack member) or an IP range (`10.1.2.0/24` or
+  `10.1.2.10-10.1.2.40`), with a live count of what the rule would hide. A device hidden by a rule is
+  unhidden by removing the rule.
+
+Entries are kept in `settings.hiddenDevices` in `Configuration.json`. A single device is keyed by its
+**chassis serial** (the stack master's; any member's serial matches the stack), like map locations, so
+re-addressing, renaming or a VC master switchover keeps it hidden; the IP is used only for a device with
+no serial. The server checks every entry (kind, value, note length, at most 500 entries) and stamps who
+hid it and when.
+
+For map modules: `window.MapHidden.isHidden(device)` (a device record, `{ip}` or an IP string) and
+`window.MapHidden.filterDevices(list)` are the one test for "is this drawn on the map"; `hiddenBy(device)`
+names the entry, `hiddenIps()` and `diagramHiddenIps()` give sets. Code that reads `mapShown` already
+gets only visible devices.
 
 #### Live status on the map
 
@@ -1583,6 +1618,8 @@ plan — is the entire reason this exists.
   its per-log anonymized cache.
 - `lib/` — crawl engine, SSH/Junos helpers, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
+- `web-src/map-hidden.js` — [hiding devices from the map](#hiding-devices-from-the-map): rules, the
+  `MapHidden` helper, the chip, ghosts, toast, and the Settings list.
 - `web-src/map-effects.js`, `web-src/map-fx-model.js`, `web-src/link-util.js` — the map's
   [live status](#live-status-on-the-map): the canvas overlay, its reading of the snapshots (halos,
   heatmaps, flaps, sparklines) and the utilization and error-growth math.
@@ -1601,7 +1638,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (964 tests)
+node --test test/*.test.mjs                                   # the JS test suite (993 tests)
 ```
 
 `--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`
@@ -1617,6 +1654,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1283 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1295 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

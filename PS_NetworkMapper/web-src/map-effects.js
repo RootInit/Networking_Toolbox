@@ -187,6 +187,8 @@
         S.flaps = M.flapsByIp(C.countFlaps(entries, { top: 100000 }));
         var fresh = M.newFlapEvents(C.portEvents(entries), S.seenEvents, S.flaps);
         if (replay()) fresh = [];   // replay plays its own ripple per event at its time
+        // Devices hidden from the map (map-hidden.js) get no ripple: they have no rack to ripple on.
+        if (window.MapHidden) fresh = fresh.filter(function (ev) { return !window.MapHidden.isHidden(String(ev.ip)); });
         var t = now();
         fresh.forEach(function (ev, i) { S.ripples.set(String(ev.ip), t + Math.min(i, 20) * 120); });
         if (fresh.length) S.rippleUntil = t + Math.min(fresh.length, 20) * 120 + RIPPLE_MS;
@@ -296,6 +298,7 @@
         });
         var h = host();
         var lngOf = function (ip) { var m = h && h.markerOfIp(ip); return m ? m.getLatLng().lng : 0; };
+        if (window.MapHidden) updated = updated.filter(function (ip) { return !window.MapHidden.isHidden(ip); });   // not drawn, so no shimmer
         updated.sort(function (a, b) { return lngOf(a) - lngOf(b); });
         var span = Math.min(1600, updated.length * SHIMMER_STAGGER);
         updated.forEach(function (ip, i) { S.shimmerIps.set(ip, S.renderAt + (updated.length > 1 ? span * i / (updated.length - 1) : 0)); });

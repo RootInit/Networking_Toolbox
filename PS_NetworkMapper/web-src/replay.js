@@ -469,7 +469,8 @@
     }
 
     function paintFeed() {
-        var items = feedItems(ctl.index, ctl.T, FEED_SIZE);
+        // Devices hidden from the map (map-hidden.js) are left out of the feed as they are of the map.
+        var items = feedItems(ctl.index, ctl.T, FEED_SIZE * 2).filter(function (i) { return !(window.MapHidden && i.ip && window.MapHidden.isHidden(i.ip)); }).slice(0, FEED_SIZE);
         var sig = items.map(function (i) { return i.key; }).join('\n');
         if (sig === feedSig) return;
         feedSig = sig;

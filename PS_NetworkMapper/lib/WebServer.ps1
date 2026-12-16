@@ -868,6 +868,169 @@ function Get-MapperConfigConflictBody {
     return @{ error = $Msg; reason = 'conflict'; changedBy = $By; changedAt = $At; version = $CurrentVersion }
 }
 
+# ------------------------------------------------------------------------------------------------
+# settings.hiddenDevices: devices and rules hidden from the viewer's physical map (web-src/map-hidden.js),
+# one list shared by every user. Entry: kind (serial|ip|hostname|model|range), value, name (the device's
+# name when it was hidden), note, by, at, diagram ("Also hide in Diagram"). The server checks every
+# field, refuses anything else, and stamps by/at itself: a new entry gets the signed-in user and the
+# time, a kept entry keeps what it had. Each hide, unhide and edit is one audit line naming the device.
+# ------------------------------------------------------------------------------------------------
+$script:MapperHiddenKinds = @('serial', 'ip', 'hostname', 'model', 'range')
+$script:MapperHiddenFields = @('kind', 'value', 'name', 'note', 'by', 'at', 'diagram')
+$script:MapperHiddenMax = 500
+
+function ConvertTo-MapperIPv4Number {
+    param([string]$Text)
+    $M = [regex]::Match([string]$Text, '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\z')
+    if (-not $M.Success) { return $null }
+    [double]$N = 0
+    for ($I = 1; $I -le 4; $I++) {
+        $O = [int]$M.Groups[$I].Value
+        if ($O -gt 255) { return $null }
+        $N = $N * 256 + $O
+    }
+    return $N
+}
+
+# Text from ConvertFrom-Json: pwsh 7 turns ISO date strings into [datetime], Windows PowerShell does not.
+function ConvertTo-MapperJsonText {
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) }
+    if ($null -eq $Value) { return '' }
+    return [string]$Value
+}
+
+# What is wrong with a rule value, or $null when it is fine. Mirrors validateRule in map-hidden.js.
+function Get-MapperHiddenValueProblem {
+    param([string]$Kind, [string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return 'has no value' }
+    if ($Kind -ceq 'serial') {
+        if ($Value -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}\z') { return "serial '$Value' may only have letters, digits, '.', '_', '/' or '-' (at most 64 characters)" }
+    } elseif ($Kind -ceq 'ip') {
+        if ($null -eq (ConvertTo-MapperIPv4Number $Value)) { return "'$Value' is not an IPv4 address" }
+    } elseif ($Kind -ceq 'hostname' -or $Kind -ceq 'model') {
+        $Re = '^[A-Za-z0-9._*?-]{1,128}\z'
+        if ($Kind -ceq 'model') { $Re = '^[A-Za-z0-9._*?+/-]{1,64}\z' }
+        if ($Value -cnotmatch $Re) { return "$Kind glob '$Value' has a character that is not allowed" }
+        if ($Value -match '^[*?.]*\z') { return "$Kind glob '$Value' would hide every device" }
+    } elseif ($Kind -ceq 'range') {
+        $C = [regex]::Match($Value, '^([0-9.]+)/(\d{1,2})\z')
+        $D = [regex]::Match($Value, '^([0-9.]+)\s*-\s*([0-9.]+)\z')
+        if ($C.Success) {
+            $Bits = [int]$C.Groups[2].Value
+            if ($null -eq (ConvertTo-MapperIPv4Number $C.Groups[1].Value) -or $Bits -gt 32) { return "'$Value' is not an IPv4 CIDR" }
+            if ($Bits -lt 8) { return "CIDR '$Value' is wider than /8" }
+        } elseif ($D.Success) {
+            $Lo = ConvertTo-MapperIPv4Number $D.Groups[1].Value
+            $Hi = ConvertTo-MapperIPv4Number $D.Groups[2].Value
+            if ($null -eq $Lo -or $null -eq $Hi -or $Lo -gt $Hi) { return "'$Value' is not an IPv4 range (low-high)" }
+        } else {
+            return "'$Value' is not an IPv4 range (a CIDR such as 10.4.9.0/24, or 10.4.9.10-10.4.9.40)"
+        }
+    }
+    return $null
+}
+
+# The name an audit line gives an entry: the device's name, else its key; a rule by what it matches.
+function Get-MapperHiddenLabel {
+    param($Entry)
+    if (($Entry.kind -ceq 'serial' -or $Entry.kind -ceq 'ip') -and $Entry.name) { return [string]$Entry.name }
+    return ([string]$Entry.kind + ' ' + [string]$Entry.value)
+}
+
+# Checks settings.hiddenDevices and normalizes it against the saved list ($Old).
+# Returns @{ Ok; Error; Entries; Added; Removed; Edited }.
+function ConvertTo-MapperHiddenDevices {
+    param($Value, $Old, [string]$User, [string]$Now)
+    $R = @{ Ok = $false; Error = $null; Entries = @(); Added = @(); Removed = @(); Edited = @() }
+    $Items = @()
+    if ($null -ne $Value) {
+        if ($Value -isnot [System.Array]) { $R.Error = 'must be a list.'; return $R }
+        $Items = @($Value)
+    }
+    if ($Items.Count -gt $script:MapperHiddenMax) { $R.Error = "has $($Items.Count) entries; at most $($script:MapperHiddenMax) are kept. Use a rule (hostname, model or IP range) instead."; return $R }
+    $OldByKey = @{}
+    foreach ($O in @($Old)) {
+        if ($null -eq $O -or $null -eq $O.PSObject.Properties['kind'] -or $null -eq $O.PSObject.Properties['value']) { continue }
+        $OldByKey[([string]$O.kind + ':' + ([string]$O.value).ToLowerInvariant())] = $O
+    }
+    $Seen = @{}
+    $Out = [System.Collections.Generic.List[object]]::new()
+    $Added = [System.Collections.Generic.List[object]]::new()
+    $Edited = [System.Collections.Generic.List[object]]::new()
+    $N = 0
+    foreach ($E in $Items) {
+        $N++
+        $Where = "entry $N"
+        if ($null -eq $E -or $E -isnot [System.Management.Automation.PSCustomObject]) { $R.Error = "$Where is not an object."; return $R }
+        foreach ($P in $E.PSObject.Properties) {
+            if ($script:MapperHiddenFields -cnotcontains $P.Name) { $R.Error = "$Where has a field the viewer does not write ('$($P.Name)')."; return $R }
+        }
+        $Kind = [string]$E.kind
+        if ($script:MapperHiddenKinds -cnotcontains $Kind) { $R.Error = "$Where has kind '$Kind'; it must be serial, ip, hostname, model or range."; return $R }
+        if ($E.value -isnot [string]) { $R.Error = "$Where has no text value."; return $R }
+        $Val = $E.value.Trim()
+        $Problem = Get-MapperHiddenValueProblem -Kind $Kind -Value $Val
+        if ($Problem) { $R.Error = "$Where $Problem."; return $R }
+        $Texts = @{}
+        foreach ($F in @(@('name', 128), @('note', 200))) {
+            $T = ''
+            $Prop = $E.PSObject.Properties[$F[0]]
+            if ($null -ne $Prop -and $null -ne $Prop.Value) {
+                if ($Prop.Value -isnot [string] -and $Prop.Value -isnot [datetime]) { $R.Error = "$Where has a $($F[0]) that is not text."; return $R }
+                $T = (ConvertTo-MapperJsonText $Prop.Value).Trim()
+            }
+            if ($T.Length -gt $F[1]) { $R.Error = "$Where has a $($F[0]) longer than $($F[1]) characters."; return $R }
+            if ($T -match '[\x00-\x1F\x7F]') { $R.Error = "$Where has a control character in its $($F[0])."; return $R }
+            $Texts[$F[0]] = $T
+        }
+        $Diagram = $false
+        $DProp = $E.PSObject.Properties['diagram']
+        if ($null -ne $DProp -and $null -ne $DProp.Value) {
+            if ($DProp.Value -isnot [bool]) { $R.Error = "$Where has a diagram flag that is not true or false."; return $R }
+            $Diagram = [bool]$DProp.Value
+        }
+        $Key = $Kind + ':' + $Val.ToLowerInvariant()
+        if ($Seen.ContainsKey($Key)) { $R.Error = "$Where repeats $Kind '$Val'."; return $R }
+        $Seen[$Key] = $true
+        $Prev = $OldByKey[$Key]
+        $By = $User
+        $At = $Now
+        if ($null -ne $Prev) { $By = ConvertTo-MapperJsonText $Prev.by; $At = ConvertTo-MapperJsonText $Prev.at }
+        $Entry = [PSCustomObject][ordered]@{ kind = $Kind; value = $Val; name = $Texts['name']; note = $Texts['note']; by = $By; at = $At; diagram = $Diagram }
+        $Out.Add($Entry)
+        if ($null -eq $Prev) {
+            $Added.Add($Entry)
+        } elseif ((ConvertTo-MapperJsonText $Prev.note) -cne $Entry.note -or [bool]$Prev.diagram -ne $Entry.diagram) {
+            $Edited.Add(@{ Entry = $Entry; Prev = $Prev })
+        }
+    }
+    $Removed = @(foreach ($K in @($OldByKey.Keys)) { if (-not $Seen.ContainsKey($K)) { $OldByKey[$K] } })
+    $R.Ok = $true
+    $R.Entries = $Out.ToArray()
+    $R.Added = $Added.ToArray()
+    $R.Removed = $Removed
+    $R.Edited = $Edited.ToArray()
+    return $R
+}
+
+# One audit line per hide, unhide and edit, each naming the device (or the rule).
+function Write-MapperHiddenAudit {
+    param($Check)
+    foreach ($A in @($Check.Added)) {
+        Write-MapperActorAudit -Event 'map.hide' -Target (Get-MapperHiddenLabel $A) -Detail @{ rule = ([string]$A.kind + ' ' + [string]$A.value); note = [string]$A.note; diagram = $(if ($A.diagram) { 'yes' } else { 'no' }) }
+    }
+    foreach ($D in @($Check.Removed)) {
+        Write-MapperActorAudit -Event 'map.unhide' -Target (Get-MapperHiddenLabel $D) -Detail @{ rule = ([string]$D.kind + ' ' + [string]$D.value); hiddenBy = (ConvertTo-MapperJsonText $D.by) }
+    }
+    foreach ($X in @($Check.Edited)) {
+        $Det = @{ rule = ([string]$X.Entry.kind + ' ' + [string]$X.Entry.value) }
+        if ((ConvertTo-MapperJsonText $X.Prev.note) -cne $X.Entry.note) { $Det.note = [string]$X.Entry.note }
+        if ([bool]$X.Prev.diagram -ne $X.Entry.diagram) { $Det.diagram = $(if ($X.Entry.diagram) { 'yes' } else { 'no' }) }
+        Write-MapperActorAudit -Event 'map.hide-edit' -Target (Get-MapperHiddenLabel $X.Entry) -Detail $Det
+    }
+}
+
 # The browser sends the config JSON; it is written to Configuration.json, readable by this user only.
 # Optimistic concurrency: the request carries If-Match with the version (ETag) it loaded; a save
 # made against an older version gets 409 and changes nothing, so two people never overwrite each
@@ -932,6 +1095,32 @@ function Invoke-SaveConfigAction {
         if ($ScheduleField.Has) { $Parsed.settings.schedule = [PSCustomObject]$NewSchedule }
     }
 
+    # Devices hidden from the map (settings.hiddenDevices): checked against the saved list, by/at stamped.
+    $HiddenCheck = $null
+    $HiddenHas = $false
+    if ($null -ne $Parsed.settings) {
+        $HiddenField = Get-MapperScheduleField $Parsed.settings 'hiddenDevices'
+        $HiddenHas = $HiddenField.Has
+        $OldHidden = $null
+        try {
+            $OldBytes = Read-MapperConfigBytes -ConfigPath $ConfigPath
+            if ($null -ne $OldBytes) {
+                $OldText = [System.Text.Encoding]::UTF8.GetString($OldBytes)
+                if ($OldText.Length -gt 0 -and $OldText[0] -eq [char]0xFEFF) { $OldText = $OldText.Substring(1) }
+                $OldCfg = $OldText | ConvertFrom-Json
+                if ($null -ne $OldCfg -and $null -ne $OldCfg.settings) { $OldHidden = (Get-MapperScheduleField $OldCfg.settings 'hiddenDevices').Value }
+            }
+        } catch { $OldHidden = $null }
+        $HiddenActor = Get-MapperActor
+        $HiddenCheck = ConvertTo-MapperHiddenDevices -Value $HiddenField.Value -Old $OldHidden -User $HiddenActor.User -Now ([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture))
+        if (-not $HiddenCheck.Ok) {
+            Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Hidden devices: $($HiddenCheck.Error) Nothing was saved." }
+            return
+        }
+        # Assigned, not Add-Member'd: a PSObject-wrapped array is written as {value, Count} by Windows PowerShell.
+        if ($HiddenHas) { $Parsed.settings.hiddenDevices = [object[]]$HiddenCheck.Entries }
+    }
+
     $CurrentVersion = $null
     if ($null -ne $Request) {
         $CurrentVersion = Get-MapperConfigVersion -Bytes (Read-MapperConfigBytes -ConfigPath $ConfigPath)
@@ -990,9 +1179,13 @@ function Invoke-SaveConfigAction {
             switchLoginChanged = $(if ($OldUser -cne [string]$script:JunosUsername -or $OldPw -cne [string]$script:JunosPassword) { 'yes' } else { 'no' })
             scopesChanged = $(if ($OldScopes -ne (@($script:AllowedScopes) -join ',')) { 'yes' } else { 'no' }) }
         if ($null -ne $NewSchedule) { $Detail.schedule = (Get-MapperScheduleText $NewSchedule) }
+        if ($null -ne $HiddenCheck) { $Detail.hiddenDevices = @($HiddenCheck.Entries).Count }
         Write-MapperActorAudit -Event 'settings.saved' -Detail $Detail
+        if ($null -ne $HiddenCheck) { Write-MapperHiddenAudit -Check $HiddenCheck }
         $Response.Headers['ETag'] = $NewVersion
-        Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = "saved"; version = $NewVersion }
+        $Reply = @{ status = "saved"; version = $NewVersion }
+        if ($HiddenHas) { $Reply.hiddenDevices = [object[]]$HiddenCheck.Entries }
+        Send-WebJson -Response $Response -StatusCode 200 -Object $Reply
     } catch {
         if ($script:WebResponseStarted) {
             Write-MapperDebugLog "SAVE-CONFIG ABORTED [$ConfigPath] Client disconnected mid-response: $_"

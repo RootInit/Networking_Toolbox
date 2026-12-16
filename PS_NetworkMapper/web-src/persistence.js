@@ -115,6 +115,8 @@ window.populateSettingsInputs = function() {
     // Settings > Scheduled crawls (schedule.js). A missing settings.schedule means off; an empty start
     // switch is filled in from the diagram's root.
     if (window.PsnmSchedule) window.PsnmSchedule.populateScheduleForm(settings.schedule, null, window.PsnmSchedule.suggestedIp());
+    // Settings > Diagram & map display > Hidden devices (map-hidden.js) acts at once; it only repaints here.
+    if (window.MapHidden && typeof window.MapHidden.renderSettings === 'function') window.MapHidden.renderSettings();
 
     // Programmatic el.value doesn't fire the layout inputs' onchange, so re-layout is triggered by
     // hand - only on a real change, since this runs twice per tab-open.
@@ -201,6 +203,9 @@ window.saveSettingsPanel = async function() {
         return;
     }
     if (schedule.value !== undefined) settings.schedule = schedule.value;
+    // settings.hiddenDevices is saved on its own the moment a device is hidden (map-hidden.js), never
+    // from this form: carry the saved list over, since setLoadedSettings replaces the object.
+    if (Array.isArray(priorForSchedule.hiddenDevices)) settings.hiddenDevices = priorForSchedule.hiddenDevices;
 
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');

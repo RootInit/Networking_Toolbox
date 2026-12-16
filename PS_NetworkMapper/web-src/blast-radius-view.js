@@ -444,10 +444,12 @@
         return d && d.Hostname && d.Hostname !== 'Unknown' ? d.Hostname : String(ip);
     }
 
-    function openDeviceMenu(ip, anchor, at) {
+    // extra: more items after the failure options (the Map's right-click adds "Hide from map").
+    function openDeviceMenu(ip, anchor, at, extra) {
         var model = getModel();
         if (!model) return;
         var items = BR.failureOptionsForDevice(model, ip);
+        if (items.length && extra) items = items.concat(extra);
         if (!items.length) { if (window.setStatus) window.setStatus(deviceName(ip) + ' is not a switch in the loaded snapshot.', 'orange'); return; }
         var pos = at;
         if (!pos && anchor && anchor.getBoundingClientRect) { var r = anchor.getBoundingClientRect(); pos = { x: r.left, y: r.bottom + 4 }; }
@@ -591,6 +593,9 @@
     }
 
     // ---- the Map ----
+    function mapHideItems(ip) {
+        return window.MapHidden ? [{ label: 'Hide from map', action: function () { window.MapHidden.hide(ip); } }] : [];
+    }
     function markerIps(marker) {
         if (marker._bubble) return marker._bubble.ips || [];
         if (marker._rackState && marker._rackState.rack) return marker._rackState.rack.devices.map(function (d) { return String(d.ip); });
@@ -740,10 +745,10 @@
                 try { ip = window.rackUnitIpFromEvent({ originalEvent: e }, marker._rackState.rack); } catch (err) { ip = null; }
             }
             if (!ip && ips.length === 1) ip = ips[0];
-            if (ip) { openDeviceMenu(ip, null, { x: e.clientX, y: e.clientY }); return; }
+            if (ip) { openDeviceMenu(ip, null, { x: e.clientX, y: e.clientY }, mapHideItems(ip)); return; }
             // A bubble or a shared rack with no unit under the pointer: pick the device first.
             openMenu('What if this fails?', ips.length + ' devices here - choose one', ips.slice(0, 20).map(function (x) {
-                return { label: deviceName(x), action: function () { openDeviceMenu(x, null, { x: e.clientX, y: e.clientY }); } };
+                return { label: deviceName(x), action: function () { openDeviceMenu(x, null, { x: e.clientX, y: e.clientY }, mapHideItems(x)); } };
             }), { x: e.clientX, y: e.clientY });
         });
         map.on('zoomend', scheduleDecorate);

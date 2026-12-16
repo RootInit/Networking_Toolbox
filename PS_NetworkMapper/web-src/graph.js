@@ -761,6 +761,28 @@ window.buildSwitchMap = async function() {
         allNodeMeta.set(ip, meta);
     });
 
+    // Entries that say "Also hide in Diagram" (map-hidden.js): the device, its links, and a neighbour
+    // that was only there because of it, are left out of the Diagram as they are of the Map.
+    if (window.MapHidden) {
+        var diagramHidden = window.MapHidden.diagramHiddenIps(globalTopologyData);
+        if (diagramHidden.size) {
+            allEdges = allEdges.filter(function (e) { return !diagramHidden.has(String(e.from)) && !diagramHidden.has(String(e.to)); });
+            var linked = new Set();
+            allEdges.forEach(function (e) { linked.add(String(e.from)); linked.add(String(e.to)); });
+            nodeDegree = new Map();
+            allEdges.forEach(function (e) {
+                nodeDegree.set(String(e.from), (nodeDegree.get(String(e.from)) || 0) + 1);
+                nodeDegree.set(String(e.to), (nodeDegree.get(String(e.to)) || 0) + 1);
+            });
+            maxNodeDegree = Math.max.apply(null, [1].concat(Array.from(nodeDegree.values())));
+            Array.from(allNodeMeta.keys()).forEach(function (ip) {
+                var meta = allNodeMeta.get(ip);
+                if (diagramHidden.has(ip) || (!meta.scanned && !linked.has(ip))) allNodeMeta.delete(ip);
+            });
+        }
+        window.MapHidden.noteDiagramBuilt();
+    }
+
     linkDetails = window.TopologyStyle.computeLinkDetails(globalTopologyData);
     hoverNodeId = null; focusKey = ''; focusNodes = null; focusEdges = null; focusSingle = null;
 

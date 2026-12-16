@@ -603,6 +603,7 @@
         var entries = [];
         try { entries = typeof mapConfigEntries !== 'undefined' ? mapConfigEntries : []; } catch (e) { entries = []; }
         topo.forEach(function (d) {
+            if (window.MapHidden && window.MapHidden.isHidden(d)) return;   // not on the map, so no tour stop
             var loc = null;
             try { loc = window.ConfigResolve.resolveDeviceLocation(d, entries); } catch (e) { loc = null; }
             if (loc && isFinite(loc.lat) && isFinite(loc.lng)) pts.push({ building: loc.building, lat: loc.lat, lng: loc.lng });

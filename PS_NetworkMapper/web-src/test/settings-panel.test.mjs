@@ -61,11 +61,14 @@ test('every setting row has a label tied to its control or an accessible name on
     }
 });
 
-test('the act-at-once blocks (Windows tasks, Logs list, Map animations) are marked apart from Save and say so', () => {
+test('the act-at-once blocks (Windows tasks, Logs list, Map animations, hidden devices) are marked apart from Save and say so', () => {
     const blocks = [...html.matchAll(/<div class="settings-immediate" data-settings-immediate="1">/g)];
-    assert.equal(blocks.length, 5);
+    assert.equal(blocks.length, 6);
     const anim = html.indexOf('id="setting-mapAnimations"');
     assert.ok(blocks.some(b => b.index < anim && anim - b.index < 1200), 'Map animations act at once (they live with the Layers panel, in this browser)');
+    const hidden = html.indexOf('id="hidden-devices-panel"');
+    assert.ok(blocks.some(b => b.index < hidden && hidden - b.index < 1500), 'hidden devices list inside an immediate block');
+    assert.match(html, /Hidden devices \(map\) <span class="settings-badge">Applies immediately<\/span>/);
     assert.ok(blocks.some(b => b.index < html.indexOf('id="account-panel"') && html.indexOf('id="account-panel"') - b.index < 200), 'My account acts at once');
     assert.ok(blocks.some(b => b.index < html.indexOf('id="users-panel"') && html.indexOf('id="users-panel"') - b.index < 200), 'Users acts at once');
     const tasks = html.indexOf('id="schedule-tasks-panel"');

@@ -433,6 +433,8 @@ window.openRightDrawer = function(ip) {
     var panel = document.getElementById('device-drawer');
     var emptyNote = document.getElementById('device-empty');
     document.getElementById('drawer-title').innerText = ip;
+    // "Hide from map", or the "Hidden from map" tag with Unhide (map-hidden.js).
+    if (window.MapHidden) window.MapHidden.renderDrawer(String(ip));
     // Clear any stale "Reachable"/"No response" left from the previously open device.
     var pingResultEl = document.getElementById('pingResult');
     if (pingResultEl) { pingResultEl.textContent = ''; pingResultEl.className = ''; }
