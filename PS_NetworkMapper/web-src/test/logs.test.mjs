@@ -140,3 +140,14 @@ test('logs.js is part of the page and of the single-file build, and is never in 
   const src = fs.readFileSync(new URL('../logs.js', import.meta.url), 'utf8');
   assert.match(src, /if \(window\.isFileOrigin\) return null;/);
 });
+
+test('modified times use the same short format as the rest of the viewer', () => {
+  const realFormat = global.window.formatClockTime;
+  global.window.formatClockTime = (ms) => 'clock:' + ms;
+  try {
+    assert.equal(L.formatModified('2026-12-14T11:30:00Z'), 'clock:' + Date.parse('2026-12-14T11:30:00Z'));
+    assert.equal(L.formatModified('not a date'), '');
+  } finally {
+    global.window.formatClockTime = realFormat;
+  }
+});

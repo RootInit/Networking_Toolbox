@@ -1,9 +1,7 @@
-// The Settings page's "Logs" list (Logs & privacy section): lists the logs the mapper wrote (GET /api/logs, WebServer.ps1),
-// opens one in the log viewer (View, log-viewer.js: as written, or anonymized with its Anonymize button) and
-// downloads an anonymized copy of one (GET /api/logs/anonymized?name=...), made on the server by the
-// same engine as the console's `anonymize` command. Shown only when the page is served by the local
-// server and the server answers /api/logs - not on a page opened from disk. Self-contained: it starts itself, and hooks the Settings tab button to
-// refresh the list, so app.js needs no change.
+// Settings > Logs & privacy: the logs the mapper wrote (GET /api/logs). View opens one in the log
+// viewer (log-viewer.js); Anonymized copy downloads it anonymized (GET /api/logs/anonymized?name=...),
+// made on the server by the same engine as the console's `anonymize` command. Shown only when the
+// page is served by the running mapper, not on a page opened from disk.
 (function () {
     'use strict';
 
@@ -37,7 +35,8 @@
     function formatModified(iso) {
         var ms = typeof window.parseTimestampMs === 'function' ? window.parseTimestampMs(iso) : Date.parse(iso);
         if (ms === null || isNaN(ms)) return '';
-        try { return new Date(ms).toLocaleString(); } catch (e) { return String(iso); }
+        if (typeof window.formatClockTime === 'function') return window.formatClockTime(ms, Date.now());
+        return new Date(ms).toLocaleString();
     }
 
     // The file name from Content-Disposition (filename="x"), else one built from the log's name.
@@ -69,7 +68,7 @@
         var status = panel.querySelector('#logs-status');
         if (!status) return;
         status.textContent = text || '';
-        status.style.color = color === 'red' ? 'var(--danger-text, #b42318)' : (color === 'green' ? 'var(--success-text, #146c2e)' : '');
+        status.style.color = color === 'red' ? 'var(--danger-text)' : (color === 'green' ? 'var(--success-text)' : '');
     }
 
     // Builds the panel body for a list of {name,size,modified,kind,tooLarge}.
@@ -162,7 +161,10 @@
         panel.appendChild(el('p', { className: 'logs-note' }, NOTE + ' This list acts at once; it is not part of Save.'));
         var bar = el('div', { className: 'logs-bar' });
         var reload = el('button', { type: 'button', id: 'logs-refresh-btn' }, 'Refresh list');
-        reload.addEventListener('click', function () { setStatus(panel, ''); refresh(panel); });
+        reload.addEventListener('click', function () {
+            setStatus(panel, 'Refreshing the list...');
+            refresh(panel).then(function (ok) { if (ok) setStatus(panel, ''); });
+        });
         bar.appendChild(reload);
         panel.appendChild(bar);
         panel.appendChild(el('div', { id: 'logs-list' }));
@@ -183,7 +185,7 @@
 
     window.PsnmLogs = {
         init: init, refresh: refresh, render: render, formatSize: formatSize, kindLabel: kindLabel,
-        downloadName: downloadName, anonymizedUrl: anonymizedUrl, NOTE: NOTE,
+        formatModified: formatModified, downloadName: downloadName, anonymizedUrl: anonymizedUrl, NOTE: NOTE,
     };
 
     if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {

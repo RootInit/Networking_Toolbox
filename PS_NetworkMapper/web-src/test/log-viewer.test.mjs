@@ -329,6 +329,55 @@ test('a leak flagged by the server keeps Copy and Download off; an error is show
   V.close();
 });
 
+test('a long log draws only the rows in view, padded to its full height; a filter repaints that window', async () => {
+  const many = Array.from({ length: 50000 }, (_, i) => 'line ' + (i + 1) + (i % 1000 === 0 ? ' needle' : ''));
+  respond = fakeLog(many);
+  await V.open('big.log');
+  const st = V._state();
+  V.applyTail(st, { lines: many, firstLine: 1, start: 0, end: 1, fileSize: 1 });
+  const ui = V._ui();
+  ui.nums.click(); ui.nums.click();
+  assert.ok(ui.list.children.length <= 400, 'rows drawn: ' + ui.list.children.length);
+  const pad = parseInt(ui.list.style.paddingTop, 10) + parseInt(ui.list.style.paddingBottom, 10);
+  assert.equal(pad + ui.list.children.length * 18, 50000 * 18);
+  const t = Date.now();
+  ui.filter.value = 'needle'; ui.filter.fire('input');
+  assert.ok(Date.now() - t < 500);
+  assert.equal(ui.list.children.length, 50);
+  assert.equal(ui.list.style.paddingTop, '0px');
+  ui.filter.value = ''; ui.filter.fire('input');
+  ui.wrap.click();
+  assert.equal(ui.list.children.length, 50000, 'wrapped lines have no fixed height: all drawn');
+  assert.equal(ui.list.style.paddingTop, '');
+  ui.wrap.click();
+  V.close();
+});
+
+test('while the anonymized copy is made the banner says so (not "safe to share") and Copy is off; Close returns focus', async () => {
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const opener = makeElement('button');
+  let focused = null;
+  opener.focus = () => { focused = opener; };
+  global.document.activeElement = opener;
+  const realFetch = global.fetch;
+  global.fetch = async (url) => { await gate; return realFetch(url); };
+  respond = fakeLog(['x 10.1.1.1'], { anonymize: t => t.replace('10.1.1.1', '198.18.0.1') });
+  const p = V.open('Mapper_Debug.log', { anonymized: true });
+  const ui = V._ui();
+  assert.equal(ui.banner.getAttribute('data-tone'), 'busy');
+  assert.doesNotMatch(ui.banner.textContent, /safe to share/);
+  assert.equal(ui.copy.disabled, true);
+  release();
+  await p;
+  global.fetch = realFetch;
+  assert.equal(ui.banner.getAttribute('data-tone'), 'anon');
+  assert.equal(ui.copy.disabled, false);
+  V.close();
+  assert.equal(focused, opener);
+  global.document.activeElement = null;
+});
+
 test('log-viewer.js is in the page (before logs.js) and logs.js gives every log a View button', () => {
   const index = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.ok(index.indexOf('<script src="log-viewer.js"></script>') > 0);

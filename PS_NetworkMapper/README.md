@@ -565,7 +565,7 @@ the bottom:
 
 | Section | What is in it |
 |---|---|
-| Switch login & scope | Username, password, Allowed Scopes. Crawl speed and modes are start-up options (`-Concurrency`, `-ColdStart`, `-FullCrawl`), not settings. |
+| Switch login & scope | Username, password, Allowed Scopes. Crawl speed and modes are start-up options (`-MaxConcurrent`, `-ColdStart`, `-FullCrawl`), not settings. |
 | Health thresholds | RE CPU / memory warn and critical, crawl-age cutoffs, "recently rebooted", the port "in use" floor. |
 | Compliance | Firmware targets and the config baseline checks. |
 | Scheduled crawls & quick checks | The in-process schedule and quick checks, then the Windows scheduled tasks list. |

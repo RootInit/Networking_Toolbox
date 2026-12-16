@@ -155,6 +155,7 @@
     }
 
     // ---- time and result text
+    var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     function pad2(n) { return (n < 10 ? '0' : '') + n; }
     function dayStart(ms) { var d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); }
 
@@ -165,7 +166,7 @@
         if (days === 0) return 'today at ' + hhmm;
         if (days === 1) return 'tomorrow at ' + hhmm;
         if (days === -1) return 'yesterday at ' + hhmm;
-        return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' at ' + hhmm;
+        return d.getDate() + ' ' + MONTHS[d.getMonth()] + (d.getFullYear() !== new Date(nowMs).getFullYear() ? ' ' + d.getFullYear() : '') + ' at ' + hhmm;
     }
 
     function formatDuration(seconds) {
@@ -286,22 +287,22 @@
     // ---- Windows task form
     function validateTaskForm(form) {
         var seed = String(form.seed || '').trim();
-        if (!seed) return { error: 'Enter the switch to start from: an IPv4 address such as 10.1.1.5, or a host name.' };
+        if (!seed) return { field: 'seed', error: 'Enter the switch to start from: an IPv4 address such as 10.1.1.5, or a host name.' };
         var ipShaped = /^\d{1,3}(\.\d{1,3}){3}$/.test(seed);
         if (seed.length > 253 || (ipShaped ? !isIPv4(seed) : !HOSTNAME.test(seed))) {
-            return { error: "'" + seed + "' is not an IPv4 address or a host name. Use something like 10.1.1.5 or core-sw1.example.net." };
+            return { field: 'seed', error: "'" + seed + "' is not an IPv4 address or a host name. Use something like 10.1.1.5 or core-sw1.example.net." };
         }
-        if (form.kind !== 'daily' && form.kind !== 'hourly') return { error: 'Choose once a day or every few hours.' };
+        if (form.kind !== 'daily' && form.kind !== 'hourly') return { field: 'kind', error: 'Choose once a day or every few hours.' };
         var at = String(form.at || '').trim();
-        if (!HHMM.test(at)) return { error: 'Time: use 24-hour HH:mm, for example 02:30.' };
+        if (!HHMM.test(at)) return { field: 'at', error: 'Time: use 24-hour HH:mm, for example 02:30.' };
         var value = { seed: seed, kind: form.kind, at: at, crawlType: form.crawlType };
         if (form.kind === 'hourly') {
             var text = String(form.everyHours === undefined ? '' : form.everyHours).trim();
             var n = /^\d+$/.test(text) ? parseInt(text, 10) : NaN;
-            if (!(n >= 1 && n <= LIMITS.taskHoursMax)) return { error: 'Every how many hours: a whole number from 1 to ' + LIMITS.taskHoursMax + '. For once a day, choose once a day.' };
+            if (!(n >= 1 && n <= LIMITS.taskHoursMax)) return { field: 'hours', error: 'Every how many hours: a whole number from 1 to ' + LIMITS.taskHoursMax + '. For once a day, choose once a day.' };
             value.everyHours = n;
         }
-        if (form.crawlType !== 'normal' && form.crawlType !== 'full') return { error: 'Choose Normal or Full.' };
+        if (form.crawlType !== 'normal' && form.crawlType !== 'full') return { field: 'type', error: 'Choose Normal or Full.' };
         return { value: value };
     }
 
@@ -331,7 +332,7 @@
     function setLine(node, text, color) {
         if (!node) return;
         node.textContent = text || '';
-        node.style.color = color === 'red' ? 'var(--danger-text, #f28b82)' : (color === 'green' ? 'var(--ok-text, #81c995)' : '');
+        node.style.color = color === 'red' ? 'var(--danger-text)' : (color === 'green' ? 'var(--success-text)' : '');
     }
 
     function renderStatus(container, status, nowMs) {
@@ -385,15 +386,25 @@
         var tasks = Array.isArray(data.tasks) ? data.tasks : [];
         if (tasks.length === 0) list.appendChild(el('p', { className: 'schedule-empty' }, 'No mapper tasks yet.'));
         tasks.forEach(function (task) {
-            var row = el('div', { className: 'schedule-task' });
-            row.appendChild(el('div', { className: 'schedule-task-name', title: task.description || task.name }, task.name));
-            row.appendChild(el('div', { className: 'schedule-task-meta' }, taskMeta(task, nowMs).join(' - ')));
+            var row = el('div', { className: 'schedule-task', 'data-task': task.name });
+            var head = el('div', { className: 'schedule-task-head' });
+            var meta = taskMeta(task, nowMs);
+            var stateName = String(task.state || '');
+            var tone = stateName === 'Ready' ? 'on' : (stateName === 'Running' ? 'running' : (stateName === 'Disabled' ? 'off' : 'other'));
+            head.appendChild(el('span', { className: 'schedule-state schedule-state-' + tone }, meta[0]));
+            head.appendChild(el('span', { className: 'schedule-task-name', title: task.description || task.name }, task.name));
+            row.appendChild(head);
+            row.appendChild(el('div', { className: 'schedule-task-meta' }, meta.slice(1).join(' · ')));
             var bar = el('div', { className: 'schedule-task-actions' });
-            var disabled = String(task.state) === 'Disabled';
+            var disabled = stateName === 'Disabled';
+            var running = stateName === 'Running';
             var defs = [[disabled ? 'enable' : 'disable', disabled ? 'Turn on' : 'Turn off'], ['run', 'Run now'], ['delete', 'Delete']];
             defs.forEach(function (d) {
                 var b = el('button', { type: 'button', className: 'schedule-task-btn', 'data-action': d[0] }, d[1]);
                 if (d[0] === 'run' && disabled) { b.disabled = true; b.title = 'Turn the task on first.'; }
+                else if (d[0] === 'run' && running) { b.disabled = true; b.title = 'It is running now.'; }
+                else if (d[0] === 'run') b.title = 'Start this task now, outside its schedule.';
+                else if (d[0] === 'delete') b.title = 'Remove this task from Windows Task Scheduler (asks first).';
                 b.addEventListener('click', function () { if (handlers && handlers.onAction) handlers.onAction(task.name, d[0], b); });
                 bar.appendChild(b);
             });
@@ -404,18 +415,23 @@
 
         var form = el('div', { className: 'schedule-task-form' });
         form.appendChild(el('div', { className: 'schedule-form-title' }, 'Add a task'));
-        function field(labelText, input) {
+        function field(labelText, input, help) {
             var row = el('div', { className: 'settings-row' });
+            var labelBox = el('div', { className: 'settings-label' });
             var lab = el('label', { 'for': input.getAttribute('id') }, labelText);
-            row.appendChild(lab);
-            row.appendChild(input);
+            labelBox.appendChild(lab);
+            if (help) labelBox.appendChild(el('p', { className: 'settings-help' }, help));
+            var control = el('div', { className: 'settings-control' });
+            control.appendChild(input);
+            row.appendChild(labelBox);
+            row.appendChild(control);
             form.appendChild(row);
             row.labelEl = lab;
             return row;
         }
         var seed = el('input', { type: 'text', id: 'schedule-task-seed', placeholder: '10.1.1.5 or core-sw1', spellcheck: 'false', autocomplete: 'off' });
         if (handlers && handlers.suggestedIp) seed.value = handlers.suggestedIp;
-        field('Start from switch (IPv4 address or host name)', seed);
+        field('Start from switch', seed, 'An IPv4 address or a host name.');
         var kind = el('select', { id: 'schedule-task-kind' });
         kind.appendChild(el('option', { value: 'daily' }, 'Once a day'));
         kind.appendChild(el('option', { value: 'hourly' }, 'Every few hours'));
@@ -425,19 +441,20 @@
         var atRow = field('At (24-hour time)', at);
         var hours = el('input', { type: 'number', id: 'schedule-task-hours', min: '1', max: String(LIMITS.taskHoursMax), value: '4' });
         hours.value = '4';
-        var hoursRow = field('Every how many hours', hours);
+        var hoursRow = field('Every how many hours', hours, 'From 1 to ' + LIMITS.taskHoursMax + '.');
         hoursRow.style.display = 'none';
         kind.addEventListener('change', function () {
             hoursRow.style.display = kind.value === 'hourly' ? '' : 'none';
             atRow.labelEl.textContent = kind.value === 'hourly' ? 'Starting at (24-hour time)' : 'At (24-hour time)';
         });
         var type = el('select', { id: 'schedule-task-type' });
-        type.appendChild(el('option', { value: 'normal' }, 'Normal (faster, with a full crawl once a day)'));
+        type.appendChild(el('option', { value: 'normal' }, 'Normal (faster; full crawl daily)'));
         type.appendChild(el('option', { value: 'full' }, 'Full (collect everything every time)'));
         field('Type of crawl', type);
+        var inputs = { seed: seed, kind: kind, at: at, hours: hours, type: type };
         var add = el('button', { type: 'button', id: 'schedule-task-add' }, 'Add task');
         add.addEventListener('click', function () {
-            if (handlers && handlers.onCreate) handlers.onCreate({ seed: seed.value, kind: kind.value, at: at.value, everyHours: hours.value, crawlType: type.value }, add);
+            if (handlers && handlers.onCreate) handlers.onCreate({ seed: seed.value, kind: kind.value, at: at.value, everyHours: hours.value, crawlType: type.value }, add, inputs);
         });
         form.appendChild(add);
         panel.appendChild(form);
@@ -485,14 +502,28 @@
 
     var ACTION_DONE = { enable: 'Turned on', disable: 'Turned off', run: 'Started', delete: 'Deleted' };
 
+    // The list is drawn again after every action: the keyboard focus goes back to the same task's
+    // buttons, or to the status line when the task is gone.
+    function refocus(name) {
+        var panel = byId('schedule-tasks-panel');
+        if (!panel || !panel.querySelectorAll) return;
+        var row = Array.prototype.filter.call(panel.querySelectorAll('.schedule-task'), function (r) { return r.getAttribute('data-task') === name; })[0];
+        var target = row ? Array.prototype.filter.call(row.querySelectorAll('button'), function (b) { return !b.disabled; })[0] : null;
+        if (!target) { target = byId('schedule-tasks-status'); if (target) target.setAttribute('tabindex', '-1'); }
+        if (target && target.focus) target.focus();
+    }
+
     async function onAction(name, action, btn) {
-        if (action === 'delete' && typeof window.confirm === 'function' && !window.confirm('Delete the scheduled task "' + name + '"?')) return;
+        if (action === 'delete' && typeof window.confirm === 'function'
+            && !window.confirm('Delete the scheduled task "' + name + '"? Windows stops running it, and this cannot be undone.')) return;
+        var hadFocus = btn && document.activeElement === btn;
         if (btn) btn.disabled = true;
         try {
             var r = await postJson('/api/schedule/tasks/action', { name: name, action: action });
             await refreshTasks();
             if (!r.resp.ok) tasksStatus(window.apiErrorText(r.resp, r.data), 'red');
             else tasksStatus(ACTION_DONE[action] + ': ' + name + '.', 'green');
+            if (hadFocus) refocus(name);
         } catch (e) {
             tasksStatus('The task was not changed. ' + window.requestFailureText(e), 'red');
         } finally {
@@ -500,9 +531,15 @@
         }
     }
 
-    async function onCreate(form, btn) {
+    async function onCreate(form, btn, inputs) {
         var v = validateTaskForm(form);
-        if (v.error) { tasksStatus(v.error, 'red'); return; }
+        if (inputs) Object.keys(inputs).forEach(function (k) { inputs[k].removeAttribute('aria-invalid'); });
+        if (v.error) {
+            tasksStatus(v.error, 'red');
+            var bad = inputs && inputs[v.field];
+            if (bad) { bad.setAttribute('aria-invalid', 'true'); bad.setAttribute('aria-describedby', 'schedule-tasks-status'); if (bad.focus) bad.focus(); }
+            return;
+        }
         if (btn) btn.disabled = true;
         try {
             var r = await postJson('/api/schedule/tasks', v.value);

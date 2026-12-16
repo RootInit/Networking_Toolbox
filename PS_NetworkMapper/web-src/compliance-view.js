@@ -60,7 +60,7 @@
         closePopover();
         var m = models();
         if (!m) {
-            host.innerHTML = '<p class="diag-empty">No scan is loaded yet. Load a NetworkMap file to check its firmware and configuration against the policy in Settings.</p>';
+            host.innerHTML = '<p class="diag-empty">No snapshot is loaded yet. Load one from the Load File tab, or run a crawl, and this tab checks every switch against the firmware targets and config baseline in Settings.</p>';
             return;
         }
         var fw = m.fw, bl = m.bl;
@@ -70,11 +70,11 @@
                 + value + '</div><div class="stat-label">' + label + '</div></div>';
         };
         host.innerHTML = ''
-            + '<div class="fleet-stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 14px;">'
+            + '<div class="fleet-stats-grid cmp-cards">'
             + card(fw.devices.length, 'Switches checked', '', 'Switches in this scan that answered.')
             + card(fw.counts['on-target'] || 0, 'On target', '', 'Running exactly the target release set for their model.')
             + card(fw.counts['below-minimum'] || 0, 'Below minimum', 'critical', 'Running a release older than the minimum set for their model.')
-            + card(fw.mixedVc, 'Mixed VC firmware', 'warn', 'Virtual chassis whose members report different Junos versions.')
+            + card(fw.mixedVc, 'Stacks with mixed firmware', 'warn', 'Stacks (virtual chassis) whose members report different Junos versions.')
             + card(failingDevices, 'Failing a baseline check', 'warn', 'Switches with at least one failed config baseline check.')
             + '</div>'
             + firmwareSectionHtml(fw)
@@ -108,15 +108,15 @@
             }).map(function (s) {
                 return statusPill(s, row.devices.find(function (d) { return d.status === s; })) + ' <b>' + row.statusCounts[s] + '</b>';
             }).join(' ');
-            var mixed = row.mixedVc ? ' <span class="cmp-pill cmp-st-warn" title="Virtual chassis with members on different versions">' + row.mixedVc + ' mixed VC</span>' : '';
+            var mixed = row.mixedVc ? ' <span class="cmp-pill cmp-st-warn" title="Stacks (virtual chassis) with members on different versions">' + row.mixedVc + ' mixed stack' + (row.mixedVc === 1 ? '' : 's') + '</span>' : '';
             var main = '<tr class="cmp-fw-row">'
                 + '<td><button type="button" class="cmp-expand" aria-expanded="' + open + '" onclick="window.complianceToggleModel(' + esc(JSON.stringify(row.model)) + ')">'
                 + (open ? '&#9662;' : '&#9656;') + ' <code>' + esc(row.model) + '</code></button></td>'
                 + '<td>' + row.deviceCount + '</td><td>' + versions + '</td>'
-                + '<td>' + (row.targets.length ? row.targets.map(function (t) { return '<code>' + esc(t) + '</code>'; }).join('<br>') : '<span class="diag-dim">none set</span>') + '</td>'
+                + '<td>' + (row.targets.length ? row.targets.map(function (t) { return '<code>' + esc(t) + '</code>'; }).join('<br>') : '<span class="diag-dim cmp-nowrap">none set</span>') + '</td>'
                 + '<td>' + statuses + mixed + '</td></tr>';
             if (!open) return main;
-            return main + '<tr class="cmp-fw-detail"><td colspan="5"><table class="diag-table cmp-subtable"><thead><tr><th>Switch</th><th>Junos version</th><th>Status</th><th>Virtual chassis</th></tr></thead><tbody>'
+            return main + '<tr class="cmp-fw-detail"><td colspan="5"><table class="diag-table cmp-subtable"><thead><tr><th>Switch</th><th>Junos version</th><th>Status</th><th>Stack</th></tr></thead><tbody>'
                 + row.devices.map(function (d) {
                     var vc = !d.vc.applies ? '<span class="diag-dim">standalone</span>'
                         : d.vc.mixed ? '<span class="cmp-pill cmp-st-warn">Mixed: ' + esc(d.vc.versions.join(', ')) + '</span>'
@@ -129,9 +129,10 @@
         return '<div class="cmp-head"><h4 class="diag-subhead" style="margin:0;">Firmware</h4>'
             + '<button type="button" class="cmp-btn" onclick="window.exportComplianceFirmwareCsv()">Export CSV</button></div>'
             + (fw.targetCount ? '<p class="diag-note">Each switch&#39;s model is matched to the most specific firmware target in Settings. Click a model to list its switches; click a switch to open it.</p>'
-                : '<p class="diag-callout">No firmware targets are set, so every switch shows &quot;No target set&quot;. Add targets under Settings &rarr; Firmware targets (for example ex2300-* &rarr; 23.4R2-S3).</p>')
-            + '<table class="diag-table cmp-table" id="compliance-firmware-table"><thead><tr>' + head + '</tr></thead><tbody>'
-            + (body || '<tr><td colspan="5" class="diag-dim">No switches in this scan.</td></tr>') + '</tbody></table>';
+                : '<div class="diag-callout cmp-callout"><span>No firmware targets are set yet, so every switch shows &quot;No target set&quot;. Add one per model (for example ex2300-* &rarr; 23.4R2-S3) in Settings &rarr; Compliance.</span>'
+                    + '<button type="button" class="cmp-btn" onclick="window.complianceOpenSettings()">Set firmware targets</button></div>')
+            + '<div class="cmp-scroll"><table class="diag-table cmp-table" id="compliance-firmware-table"><thead><tr>' + head + '</tr></thead><tbody>'
+            + (body || '<tr><td colspan="5" class="diag-dim">No switches in this scan.</td></tr>') + '</tbody></table></div>';
     }
 
     window.complianceSortFirmware = function (key) {
@@ -154,9 +155,13 @@
         var head = '<div class="cmp-head"><h4 class="diag-subhead" style="margin:0;">Config baseline</h4>'
             + '<label class="cmp-filter"><input type="checkbox"' + (onlyFailing ? ' checked' : '') + ' onchange="window.complianceOnlyFailing(this.checked)"> Only switches with a failed check</label>'
             + '<button type="button" class="cmp-btn" onclick="window.exportComplianceBaselineCsv()">Export CSV</button></div>';
-        if (!bl.checks.length) return head + '<p class="diag-callout">Every baseline check is switched off in Settings &rarr; Config baseline.</p>';
+        if (!bl.checks.length) return head + '<div class="diag-callout cmp-callout"><span>Every baseline check is switched off in Settings &rarr; Compliance.</span>'
+            + '<button type="button" class="cmp-btn" onclick="window.complianceOpenSettings()">Choose checks</button></div>';
         var legend = '<p class="diag-note">Each check reads the switch&#39;s captured configuration (&quot;show configuration | display set&quot;). Click a cell to see the lines behind it. '
-            + Object.keys(CELL).map(function (k) { return '<span class="cmp-cell ' + CELL[k].cls + ' cmp-legend">' + CELL[k].sym + '</span> ' + esc(C().BASELINE_STATUS_LABEL[k]); }).join(' &nbsp; ')
+            + Object.keys(CELL).map(function (k) {
+                return '<span class="cmp-cell ' + CELL[k].cls + (k === 'fail' ? ' cmp-sev-warning' : '') + ' cmp-legend">' + CELL[k].sym + '</span> ' + esc(C().BASELINE_STATUS_LABEL[k])
+                    + (k === 'fail' ? ' (amber for an Info check)' : '');
+            }).join(' &nbsp; ')
             + '</p>';
         var rows = onlyFailing ? bl.rows.filter(function (r) { return r.failCount > 0; }) : bl.rows;
         var thead = '<thead><tr><th class="cmp-devcol">Switch</th>' + bl.checks.map(function (c) {
@@ -166,7 +171,7 @@
             var t = bl.totals[c.id];
             return '<th><span class="cmp-count-fail" title="Failed">' + t.fail + ' fail</span> &middot; <span title="Passed">' + t.pass + ' pass</span>'
                 + (t.na ? ' &middot; <span class="diag-dim" title="Not applicable">' + t.na + ' n/a</span>' : '')
-                + (t.unknown + t.noconfig ? ' &middot; <span class="diag-dim" title="Can\'t tell or no config captured">' + (t.unknown + t.noconfig) + ' ?</span>' : '')
+                + (t.unknown + t.noconfig ? ' &middot; <span class="diag-dim" title="Can\'t tell, or no configuration captured">' + (t.unknown + t.noconfig) + ' can&#39;t tell</span>' : '')
                 + '</th>';
         }).join('') + '</tr></thead>';
         var tbody = rows.map(function (r) {
@@ -179,7 +184,7 @@
                     + ' data-ip="' + esc(r.deviceIp) + '" data-check="' + esc(c.id) + '" onclick="window.complianceShowEvidence(this)">' + cell.sym + '</button></td>';
             }).join('') + '</tr>';
         }).join('');
-        return head + legend + '<div class="cmp-matrix-wrap"><table class="diag-table cmp-matrix" id="compliance-baseline-matrix">' + thead + '<tbody>'
+        return head + legend + '<div class="cmp-scroll"><table class="diag-table cmp-matrix" id="compliance-baseline-matrix">' + thead + '<tbody>'
             + (tbody || '<tr><td colspan="' + (bl.checks.length + 1) + '" class="diag-dim">No switch fails a check.</td></tr>') + '</tbody></table></div>';
     }
 
@@ -187,11 +192,24 @@
 
     // ---- Evidence popover ----
 
-    function closePopover() {
+    var popoverOpener = null;
+
+    // Focus goes back to the cell that opened it, unless the click that closed it went elsewhere.
+    function closePopover(restoreFocus) {
         var el = document.getElementById('cmp-popover');
-        if (el) el.remove();
+        if (!el) return;
+        var hadFocus = el.contains(document.activeElement);
+        el.remove();
+        var opener = popoverOpener;
+        popoverOpener = null;
+        if ((restoreFocus || hadFocus) && opener && opener.isConnected && opener.focus) opener.focus();
     }
-    window.complianceClosePopover = closePopover;
+    window.complianceClosePopover = function () { closePopover(true); };
+
+    window.complianceOpenSettings = function () {
+        if (typeof window.switchSidebarTab === 'function') window.switchSidebarTab('sidebar-tab-settings');
+        if (window.PsnmSettings) window.PsnmSettings.selectSection('compliance', true);
+    };
 
     window.complianceShowEvidence = function (button) {
         var m = models();
@@ -202,7 +220,8 @@
         var check = C().CHECKS_BY_ID.get(checkId);
         if (!row || !check) return;
         var res = row.results[checkId];
-        closePopover();
+        closePopover(false);
+        popoverOpener = button;
         var pop = document.createElement('div');
         pop.id = 'cmp-popover';
         pop.setAttribute('role', 'dialog');
@@ -214,7 +233,7 @@
                     : '<ul>' + items.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>') + '</div>';
         };
         var cell = CELL[res.status] || CELL.unknown;
-        pop.innerHTML = '<div class="cmp-pop-head"><span class="cmp-cell ' + cell.cls + ' cmp-legend">' + cell.sym + '</span> <b>' + esc(check.title) + '</b>'
+        pop.innerHTML = '<div class="cmp-pop-head"><span class="cmp-cell ' + cell.cls + (res.status === 'fail' ? ' cmp-sev-' + esc(check.severity) : '') + ' cmp-legend">' + cell.sym + '</span> <b>' + esc(check.title) + '</b>'
             + '<button type="button" class="cmp-pop-close" aria-label="Close" onclick="window.complianceClosePopover()">&times;</button></div>'
             + '<div class="cmp-pop-dev">' + deviceLink(row.deviceIp, row.hostname, 'tab-config') + ' &middot; ' + esc(C().BASELINE_STATUS_LABEL[res.status]) + '</div>'
             + (res.problem ? '<p class="cmp-pop-text">' + esc(name(row) + ' ' + res.problem + '.') + '</p>' : '')
@@ -236,10 +255,10 @@
         if (closeBtn) closeBtn.focus();
     };
 
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePopover(); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && document.getElementById('cmp-popover')) closePopover(true); });
     document.addEventListener('mousedown', function (e) {
         var pop = document.getElementById('cmp-popover');
-        if (pop && !pop.contains(e.target) && !(e.target.closest && e.target.closest('.cmp-cell'))) closePopover();
+        if (pop && !pop.contains(e.target) && !(e.target.closest && e.target.closest('.cmp-cell'))) closePopover(false);
     });
 
     // ---- CSV ----
@@ -267,7 +286,7 @@
             + '<td><input type="text" class="cmp-in-pattern" spellcheck="false" placeholder="ex2300-*" aria-label="Model pattern" value="' + esc(r.pattern || '') + '" oninput="window.ComplianceEditor.check(this)"></td>'
             + '<td><input type="text" class="cmp-in-target" spellcheck="false" placeholder="23.4R2-S3" aria-label="Target Junos version" value="' + esc(r.target || '') + '" oninput="window.ComplianceEditor.check(this)"></td>'
             + '<td><input type="text" class="cmp-in-minimum" spellcheck="false" placeholder="optional" aria-label="Minimum Junos version" value="' + esc(r.minimum || '') + '" oninput="window.ComplianceEditor.check(this)"></td>'
-            + '<td><button type="button" class="cmp-row-del" aria-label="Remove this target" title="Remove" onclick="this.closest(\'tr\').remove()">&times;</button></td></tr>';
+            + '<td><button type="button" class="cmp-row-del" aria-label="Remove this target" title="Remove this target (Cancel brings it back until you save)" onclick="this.closest(\'tr\').remove()">&times;</button></td></tr>';
     }
 
     function paramValue(entry, param) { return (entry && entry[param.key] ? entry[param.key] : []).join('\n'); }

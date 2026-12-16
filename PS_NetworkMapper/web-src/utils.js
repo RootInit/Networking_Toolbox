@@ -257,12 +257,12 @@ window.isQuickCheckInfo = function(crawlInfo) {
 
 var MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 function pad2Time(n) { return (n < 10 ? '0' : '') + n; }
-// "12:05" for a time today, "Dec 14 11:30" for another day (local time).
+// "12:05" for a time today, "14 Dec 11:30" for another day (local time), as the Change history writes it.
 window.formatClockTime = function(ms, nowMs) {
     var d = new Date(ms), now = new Date(nowMs);
     var hhmm = pad2Time(d.getHours()) + ':' + pad2Time(d.getMinutes());
     var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-    return sameDay ? hhmm : MONTH_SHORT[d.getMonth()] + ' ' + d.getDate() + ' ' + hhmm;
+    return sameDay ? hhmm : d.getDate() + ' ' + MONTH_SHORT[d.getMonth()] + ' ' + hhmm;
 };
 
 // The badge text for a quick-check snapshot: "Status updated 12:05 (quick check, 3 minutes ago) -
@@ -272,6 +272,18 @@ window.quickCheckAgeText = function(scanMs, nowMs, crawlInfo) {
     var detailsMs = window.parseTimestampMs(crawlInfo && crawlInfo.DetailsFrom);
     if (detailsMs !== null) text += ' - full details from ' + window.formatClockTime(detailsMs, nowMs);
     return text;
+};
+
+// "Crawled 05:05 (4 minutes ago)", or "Crawled 14 Dec 05:05 (2 days ago)".
+window.crawlAgeText = function(scanMs, nowMs) {
+    return 'Crawled ' + window.formatClockTime(scanMs, nowMs) + ' (' + window.formatAge(Math.max(0, nowMs - scanMs)) + ')';
+};
+
+// The badge's tooltip: what its colour means, since the colour alone says it.
+window.crawlAgeTitle = function(freshness, settings) {
+    var word = freshness === 'fresh' ? 'Recent' : (freshness === 'stale' ? 'Getting old' : 'Out of date');
+    return word + ': green while under ' + settings.crawlAgeFreshMin + ' min old, amber until ' + settings.crawlAgeStaleMin
+        + ' min, then red (Settings > Health thresholds).';
 };
 
 // The loaded snapshots after a new one joins them, without letting quick checks pile up: a page left
@@ -314,7 +326,8 @@ window.renderCrawlAge = function(scanTimestampIso, crawlInfo) {
         badge.className = 'crawl-age ' + freshness;
         badge.textContent = window.isQuickCheckInfo(crawlInfo)
             ? window.quickCheckAgeText(scanDate.getTime(), Date.now(), crawlInfo)
-            : `Captured ${scanDate.toLocaleString('en-US')} (${window.formatAge(ageMs)})`;
+            : window.crawlAgeText(scanDate.getTime(), Date.now());
+        badge.title = window.crawlAgeTitle(freshness, settings);
         badge.style.display = 'block';
     }
     update();

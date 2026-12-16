@@ -69,6 +69,14 @@
         return 'cmp-baseline-editor';
     }
 
+    // The message as shown beside its field, where the section it belongs to goes without saying.
+    function fieldMessage(message) {
+        var text = String(message || '');
+        // "Scheduled crawls: Start from switch: ..." sits under the field already labelled "Start from switch".
+        if (/^Scheduled crawls: /.test(text)) text = text.replace(/^Scheduled crawls: /, '').replace(/^[A-Z][A-Za-z ()-]*: /, '');
+        return text.charAt(0).toUpperCase() + text.slice(1);
+    }
+
     // controls: [{key, type, value, checked}] -> a stable string; equal strings mean "nothing changed".
     function serializeControls(controls) {
         return JSON.stringify((controls || []).map(function (c) {
@@ -259,7 +267,7 @@
             var row = topRow(field);
             if (!row) return;
             var msg = errorElementFor(row);
-            msg.textContent = (msg.textContent ? msg.textContent + ' ' : '') + e.message;
+            msg.textContent = (msg.textContent ? msg.textContent + ' ' : '') + fieldMessage(e.message);
             msg.hidden = false;
             row.classList.add('settings-row-error');
             if (/^(INPUT|SELECT|TEXTAREA)$/.test(field.tagName)) {
@@ -435,7 +443,7 @@
 
     window.PsnmSettings = {
         SECTION_LABELS: SECTION_LABELS,
-        matchQuery: matchQuery, filterUnits: filterUnits, nextNavIndex: nextNavIndex, fieldForError: fieldForError,
+        matchQuery: matchQuery, filterUnits: filterUnits, nextNavIndex: nextNavIndex, fieldForError: fieldForError, fieldMessage: fieldMessage,
         serializeControls: serializeControls, describeState: describeState,
         init: init, markClean: markClean, isDirty: isDirty, dirtySections: dirtySections, update: update,
         showErrors: showErrors, clearErrors: clearErrors, selectSection: selectSection, applySearch: applySearch,

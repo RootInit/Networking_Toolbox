@@ -226,33 +226,38 @@
         #logs-panel .logs-anon-btn, #logs-panel .logs-view-btn { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; white-space: nowrap; }
         #logs-panel .logs-view-btn { background: var(--hover-neutral-bg); color: var(--text); }
         /* log-viewer.js: one log in a dark monospace pane over the page; always dark, whatever the theme. */
-        .lv-root { position: fixed; inset: 3vh 3vw; z-index: 2500; display: flex; flex-direction: column; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 8px; box-shadow: 0 0 0 100vmax rgba(0,0,0,0.55), 0 10px 40px rgba(0,0,0,0.6); font-size: 0.8rem; color-scheme: dark; }
-        .lv-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #30363d; }
-        .lv-title { flex: 1; min-width: 0; font-family: Consolas, 'Cascadia Mono', Menlo, monospace; font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .lv-root button { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; background: #21262d; color: #c9d1d9; border: 1px solid #363b42; border-radius: 4px; cursor: pointer; white-space: nowrap; }
-        .lv-root button:hover:not(:disabled) { background: #30363d; }
-        .lv-root button:disabled { opacity: 0.45; cursor: not-allowed; }
-        .lv-root button[aria-pressed="true"] { background: #1f6feb; border-color: #388bfd; color: #ffffff; }
-        .lv-root .lv-anon[aria-pressed="true"] { background: #238636; border-color: #2ea043; }
-        .lv-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #30363d; }
-        .lv-filter { flex: 1 1 200px; min-width: 140px; margin: 0; padding: 4px 8px; font-size: 0.78rem; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; font-family: Consolas, 'Cascadia Mono', Menlo, monospace; }
-        .lv-check { display: inline-flex; align-items: center; gap: 4px; font-size: 0.75rem; color: #8b949e; }
-        .lv-check input { width: auto; margin: 0; }
-        .lv-banner { padding: 7px 12px; font-weight: bold; border-bottom: 1px solid #30363d; }
-        .lv-banner[data-tone="anon"] { background: #12301c; color: #56d364; }
-        .lv-banner[data-tone="real"] { background: #2b2111; color: #e3b341; }
-        .lv-banner[data-tone="leak"] { background: #3c1618; color: #ff7b72; }
-        .lv-status { padding: 4px 12px; font-size: 0.72rem; color: #8b949e; border-bottom: 1px solid #21262d; }
-        .lv-status[data-tone="error"] { color: #ff7b72; font-weight: bold; }
-        .lv-pane { flex: 1; min-height: 0; overflow: auto; padding: 4px 0 10px; outline: none; }
+        /* The log viewer (log-viewer.js): the app's dark palette, with a monospace pane for the lines. */
+        .lv-root { position: fixed; inset: 3vh 3vw; z-index: 2500; display: flex; flex-direction: column; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 0 0 100vmax rgba(0,0,0,0.6), 0 10px 40px rgba(0,0,0,0.6); font-size: 0.8rem; color-scheme: dark; }
+        .lv-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel-bg); border-radius: 8px 8px 0 0; }
+        .lv-title { flex: 1; min-width: 0; font-family: Consolas, 'Cascadia Mono', Menlo, monospace; font-weight: bold; color: var(--heading); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .lv-root button { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; background: var(--hover-neutral-bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; white-space: nowrap; }
+        .lv-root button:hover:not(:disabled) { background: var(--border); }
+        .lv-root button:disabled { color: var(--text-dim); cursor: not-allowed; opacity: 0.7; }
+        .lv-root button[aria-pressed="true"] { background: var(--hover-accent-bg); border-color: var(--info-text); color: var(--info-text); }
+        .lv-root .lv-anon[aria-pressed="true"] { background: var(--success-bg); border-color: var(--success-text); color: var(--success-text); }
+        .lv-root :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+        .lv-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel-bg); }
+        .lv-filter { flex: 1 1 200px; min-width: 140px; margin: 0; padding: 4px 8px; font-size: 0.78rem; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font-family: Consolas, 'Cascadia Mono', Menlo, monospace; }
+        .lv-check { display: inline-flex; align-items: center; gap: 4px; font-size: 0.75rem; color: var(--text-muted); }
+        .lv-check input { width: auto; margin: 0; accent-color: var(--accent); }
+        .lv-banner { padding: 7px 12px; font-weight: bold; border-bottom: 1px solid var(--border); }
+        .lv-banner[data-tone="anon"] { background: var(--success-bg); color: var(--success-text); }
+        .lv-banner[data-tone="real"] { background: var(--warn-bg); color: var(--warn-text); }
+        .lv-banner[data-tone="leak"] { background: var(--danger-bg); color: var(--danger-text); }
+        .lv-banner[data-tone="busy"] { background: var(--subtle-bg); color: var(--text-muted); }
+        .lv-status { padding: 4px 12px; font-size: 0.75rem; color: var(--text-muted); border-bottom: 1px solid var(--border); }
+        .lv-status[data-tone="error"] { color: var(--danger-text); font-weight: bold; }
+        .lv-pane { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 4px 0 10px; }
+        .lv-pane:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
         .lv-earlier { display: block; margin: 4px 12px 6px !important; }
-        .lv-lines { font-family: Consolas, 'Cascadia Mono', Menlo, monospace; font-size: 0.78rem; line-height: 1.45; white-space: pre; min-width: max-content; }
-        .lv-lines.lv-wrap { white-space: pre-wrap; word-break: break-all; min-width: 0; }
+        .lv-lines { font-family: Consolas, 'Cascadia Mono', Menlo, monospace; font-size: 0.78rem; line-height: 1.45; white-space: pre; box-sizing: border-box; }
+        .lv-lines:not(.lv-wrap) .lv-line { height: 18px; line-height: 18px; overflow: hidden; }
+        .lv-lines.lv-wrap { white-space: pre-wrap; word-break: break-all; }
         .lv-line { display: flex; padding: 0 12px 0 0; }
-        .lv-line:hover { background: #161b22; }
-        .lv-num { flex: 0 0 auto; min-width: 5.5em; padding: 0 10px 0 6px; text-align: right; color: #6e7681; user-select: none; }
+        .lv-line:hover { background: var(--subtle-bg); }
+        .lv-num { flex: 0 0 auto; min-width: 5.5em; padding: 0 10px 0 6px; text-align: right; color: var(--text-dim); user-select: none; }
         .lv-text { flex: 1 1 auto; min-width: 0; }
-        .lv-hit { background: #9e6a03; color: #ffffff; border-radius: 2px; }
+        .lv-hit { background: #8a5d00; color: #ffffff; border-radius: 2px; }
         #logs-panel #logs-status { font-size: 0.8rem; font-weight: bold; margin: 8px 0 0; }
 
         /* Multi-snapshot analysis, inline in the Analysis centre view rather than an overlay.
@@ -313,7 +318,7 @@
         .diag-link { color: var(--accent); text-decoration: none; cursor: pointer; }
         .diag-link:hover { text-decoration: underline; }
         /* Change history (changes.js): a timeline of change reports, the flap list and the drawer section. */
-        .chg-controls { flex-wrap: wrap; }
+        .chg-controls { flex-wrap: wrap; row-gap: 8px; }
         .chg-controls input[type=search] { width: 200px; margin: 0; }
         .chg-live { color: var(--text-dim); font-size: 0.78rem; margin-left: auto; }
         .chg-live-error { color: var(--danger-text); }
@@ -321,17 +326,19 @@
         .chg-entry { border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 4px; margin: 6px 0; background: var(--panel-bg); }
         .chg-entry.chg-has-error { border-left-color: var(--danger-text); background: var(--danger-bg); }
         .chg-entry.chg-fresh { box-shadow: 0 0 0 1px var(--accent); }
-        .chg-head { display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; cursor: pointer; font-size: 0.82rem; }
+        .chg-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 7px 10px; cursor: pointer; font-size: 0.82rem; }
         .chg-head:hover { background: var(--hover-neutral-bg); }
+        .chg-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+        .chg-flap-hint { font-size: 0.78rem; margin: 0 0 12px; }
         .chg-time { font-family: monospace; color: var(--text-muted); flex: 0 0 auto; }
         .chg-mode { flex: 0 0 auto; font-size: 0.68rem; font-weight: bold; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--text-muted); }
         .chg-mode-crawl { color: var(--info-text); border-color: var(--info-text); }
         .chg-chips { display: inline-flex; gap: 4px; flex: 0 0 auto; }
         .chg-chip { font-size: 0.68rem; font-weight: bold; padding: 1px 6px; border-radius: 3px; }
-        .chg-chip.chg-error { background: #e5534b; color: #fff; }
+        .chg-chip.chg-error { background: var(--danger-bg); color: var(--danger-text); box-shadow: inset 0 0 0 1px var(--danger-border); }
         .chg-chip.chg-warning { background: var(--warn-bg); color: var(--warn-text); }
         .chg-chip.chg-info { background: var(--subtle-bg); color: var(--text-muted); }
-        .chg-headline { flex: 1 1 auto; min-width: 0; }
+        .chg-headline { flex: 1 1 14em; min-width: 0; }
         .chg-new { font-size: 0.66rem; font-weight: bold; color: var(--accent); text-transform: uppercase; }
         .chg-items { list-style: none; margin: 0; padding: 4px 10px 8px 10px; font-size: 0.8rem; }
         .chg-item { display: flex; gap: 8px; padding: 3px 0; border-top: 1px solid var(--border); }
@@ -341,11 +348,12 @@
         .chg-sev-warning .chg-dot { color: var(--warn-text); }
         .chg-sev-info .chg-dot { color: var(--info-text); }
         .chg-hint, .chg-dim { color: var(--text-dim); }
+        p.chg-dim { font-size: 0.8rem; margin: 6px 0; }
         .chg-flaps { list-style: none; margin: 0 0 8px; padding: 0; font-size: 0.8rem; }
         .chg-flap { display: flex; gap: 10px; padding: 5px 0; border-top: 1px solid var(--border); }
         .chg-flap-count { flex: 0 0 28px; text-align: center; font-weight: bold; color: var(--warn-text); background: var(--warn-bg); border-radius: 3px; height: 1.4em; }
-        .chg-unread { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 0.66rem; line-height: 16px; text-align: center; }
-        .chg-unread.has-error { background: #e5534b; }
+        .chg-unread { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 5px; border-radius: 999px; background: #1f6feb; color: #fff; font-size: 0.66rem; line-height: 16px; text-align: center; }
+        .chg-unread.has-error { background: #c93c37; }
         .chg-drawer { padding: 0 20px 16px; }
         .chg-drawer .chg-items { padding: 0; }
         .chg-drawer .chg-item { gap: 6px; }
@@ -516,7 +524,7 @@
         .settings-field-error { grid-column: 1 / -1; margin: 2px 0 0; font-size: 0.8rem; font-weight: bold; color: var(--danger-text); }
         .settings-row.settings-row-error { background: linear-gradient(90deg, var(--danger-bg), transparent 70%); padding-left: 10px; margin-left: -10px; border-radius: 4px; }
         .settings-immediate { margin-top: 18px; padding: 12px 14px 2px; border: 1px dashed var(--border); border-radius: 6px; background: var(--panel-bg); }
-        .settings-badge { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 9px; font-size: 0.68rem; font-weight: bold; vertical-align: middle; background: var(--hover-accent-bg); color: var(--accent); text-transform: none; letter-spacing: 0; }
+        .settings-badge { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 9px; font-size: 0.68rem; font-weight: bold; vertical-align: middle; background: var(--hover-accent-bg); color: var(--info-text); text-transform: none; letter-spacing: 0; }
         /* The Save/Cancel bar: always visible, states clean / unsaved / errors. */
         .settings-actions { display: flex; align-items: center; gap: 10px; padding: 10px 24px; background: var(--panel-bg); border-top: 1px solid var(--border); }
         .settings-actions[data-state="dirty"] { box-shadow: inset 0 3px 0 var(--warn-text); }
@@ -526,9 +534,7 @@
         #settings-reset-btn, #settings-cancel-btn { background: var(--hover-neutral-bg); color: var(--text); }
         #settings-reset-btn:hover, #settings-cancel-btn:hover { background: var(--border); }
         #settings-cancel-btn:disabled, #settings-save-btn:disabled { background: var(--hover-neutral-bg); color: var(--text-dim); cursor: default; }
-        /* Inner forms that keep the simple stacked label-above-control layout. */
-        .schedule-task-form .settings-row { display: block; padding: 0; border: 0; margin-bottom: 12px; }
-        .schedule-task-form .settings-row label { display: block; font-size: 0.78rem; font-weight: bold; color: var(--text-muted); margin-bottom: 5px; }
+        .schedule-task-form .settings-row { padding: 10px 0; }
         .settings-immediate > .settings-row { border-top: 0; padding-top: 4px; }
         .settings-subhead { font-size: 0.7rem; font-weight: bold; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; margin: 18px 0 10px; }
         .settings-subhead:first-child { margin-top: 0; }
@@ -559,7 +565,13 @@
         .schedule-warning { background: var(--warn-bg); color: var(--warn-text); border-left: 3px solid var(--warn-text); padding: 8px 10px; margin: 0 0 10px; font-size: 0.78rem; border-radius: 3px; }
         .schedule-code { display: block; font-family: monospace; font-size: 0.74rem; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 3px; padding: 5px 7px; margin: 6px 0 10px; overflow-wrap: anywhere; user-select: all; }
         .schedule-task { border-bottom: 1px solid var(--border); padding: 7px 0; }
-        .schedule-task-name { font-size: 0.8rem; font-family: monospace; color: var(--text); overflow-wrap: anywhere; }
+        .schedule-task-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+        .schedule-task-name { font-size: 0.8rem; font-family: monospace; color: var(--text); overflow-wrap: anywhere; min-width: 0; }
+        .schedule-state { flex: 0 0 auto; font-size: 0.68rem; font-weight: bold; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-muted); background: var(--hover-neutral-bg); }
+        .schedule-state-on { color: var(--success-text); background: var(--success-bg); border-color: var(--success-text); }
+        .schedule-state-running { color: var(--info-text); background: var(--hover-accent-bg); border-color: var(--info-text); }
+        .schedule-task-actions button:hover:not(:disabled) { background: var(--border); }
+        .schedule-task-actions button:disabled { color: var(--text-dim); cursor: not-allowed; opacity: 0.7; }
         .schedule-task-meta { font-size: 0.72rem; color: var(--text-dim); margin: 2px 0 5px; }
         .schedule-task-actions { display: flex; gap: 6px; }
         .schedule-task-actions button { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; background: var(--hover-neutral-bg); color: var(--text); }
@@ -972,6 +984,13 @@
         .diag-port-finding .diag-port-rule:hover { text-decoration: underline; }
         .diag-port-finding .diag-port-evidence { display: block; color: var(--text-muted); font-size: 0.74rem; word-break: break-word; }
         /* ===== Compliance tab and its Settings editors (compliance-view.js). Dark-theme variables only. ===== */
+        /* The firmware table's sticky header meets the tab bar: no top padding for rows to show through. */
+        #analysis-tab-compliance { padding-top: 0; }
+        #compliance-content { padding-top: 16px; }
+        .cmp-cards { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin-bottom: 14px; }
+        .cmp-nowrap, .cmp-expand code, .cmp-table td code { white-space: nowrap; }
+        .cmp-callout { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .cmp-callout span { flex: 1 1 280px; }
         .cmp-head { display: flex; align-items: center; gap: 12px; margin: 0 0 8px; flex-wrap: wrap; }
         .cmp-head .diag-subhead { flex: 1; }
         .cmp-btn { width: auto; margin: 0; padding: 4px 10px; font-size: 0.75rem; }
@@ -981,7 +1000,8 @@
         .cmp-sort { background: none; color: var(--heading); font-weight: bold; padding: 2px 0; margin: 0; width: auto; font-size: 0.78rem; }
         .cmp-sort:hover { text-decoration: underline; background: none; }
         .cmp-expand { background: none; color: var(--text); padding: 0; margin: 0; width: auto; font-weight: normal; font-size: 0.8rem; text-align: left; }
-        .cmp-expand:hover { background: none; color: var(--accent); }
+        .cmp-expand:hover { background: none; color: var(--heading); }
+        .cmp-sort:focus-visible, .cmp-expand:focus-visible, .cmp-row-del:focus-visible, .cmp-add-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
         .cmp-fw-row td { border-top: 1px solid var(--border); padding: 6px 6px; }
         .cmp-fw-detail > td { background: var(--subtle-bg); padding: 4px 10px 8px 26px; }
         .cmp-subtable { font-size: 0.76rem; }
@@ -992,7 +1012,7 @@
         .cmp-st-warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-text); }
         .cmp-st-crit { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
         .cmp-st-neutral { background: var(--hover-neutral-bg); color: var(--text-muted); border-color: var(--border); }
-        .cmp-matrix-wrap { overflow: auto; max-height: 70vh; border: 1px solid var(--border); border-radius: 6px; }
+        .cmp-scroll { overflow: auto; max-height: 70vh; border: 1px solid var(--border); border-radius: 6px; }
         .cmp-matrix { border-collapse: collapse; }
         .cmp-matrix thead th { position: sticky; top: 0; background: var(--panel-bg); z-index: 1; font-size: 0.72rem; vertical-align: bottom; padding: 6px; border-bottom: 1px solid var(--border); }
         .cmp-matrix thead tr.cmp-counts th { top: 52px; font-weight: normal; color: var(--text-muted); white-space: nowrap; }
@@ -1134,7 +1154,7 @@
                         <p class="settings-section-intro">The account the mapper logs in to your Juniper switches with, and the fence that keeps a crawl on your own network.</p>
                         <div class="settings-row">
                             <div class="settings-label"><label for="setting-junosUsername">Username</label>
-                                <p class="settings-help">Optional - required for Crawl, Rescan and Launch SSH Session.</p></div>
+                                <p class="settings-help">Your own Juniper login. Needed to crawl, run quick checks, rescan a switch and open an SSH session.</p></div>
                             <div class="settings-control"><input type="text" id="setting-junosUsername" autocomplete="username"></div>
                         </div>
                         <div class="settings-row">
@@ -1149,7 +1169,7 @@
                         </div>
                         <div class="settings-row settings-row-info" data-keywords="concurrency parallel threads workers crawl mode cold full">
                             <div class="settings-label"><span class="settings-label-text">Crawl speed and mode</span>
-                                <p class="settings-help">How many switches are crawled at once, and cold or full crawls, are chosen when you start the mapper (for example -Concurrency 8, -ColdStart, -FullCrawl) - see the README. They are not settings here.</p></div>
+                                <p class="settings-help">How many switches are crawled at once, and cold or full crawls, are chosen when you start the mapper (for example -MaxConcurrent 8, -ColdStart, -FullCrawl) - see the README. They are not settings here.</p></div>
                             <div class="settings-control"></div>
                         </div>
                     </section>
@@ -1169,7 +1189,7 @@
                         </div>
                         <div class="settings-row" data-keywords="age stale fresh old snapshot">
                             <div class="settings-label"><span class="settings-label-text">Crawl-age fresh / stale cutoff (minutes)</span>
-                                <p class="settings-help">How old the loaded snapshot may be before its badge reads ageing, then stale.</p></div>
+                                <p class="settings-help">How old the loaded snapshot may be before its badge under Load File turns amber, then red.</p></div>
                             <div class="settings-control settings-pair"><input type="number" id="setting-crawlAgeFreshMin" min="0" aria-label="Crawl-age fresh cutoff (minutes)"><input type="number" id="setting-crawlAgeStaleMin" min="0" aria-label="Crawl-age stale cutoff (minutes)"></div>
                         </div>
                         <div class="settings-row" data-keywords="reboot uptime restart">
@@ -1240,13 +1260,13 @@
                             <div class="settings-row" data-keywords="schedule normal full warm cold">
                                 <div class="settings-label"><label for="schedule-crawlType">Type of crawl</label></div>
                                 <div class="settings-control"><select id="schedule-crawlType">
-                                    <option value="normal">Normal (faster, with a full crawl once a day)</option>
+                                    <option value="normal">Normal (faster; full crawl daily)</option>
                                     <option value="full">Full (collect everything every time)</option>
                                 </select></div>
                             </div>
                             <div class="settings-row schedule-quick-toggle" data-keywords="quick check status ports alarms">
                                 <div class="settings-label"><label for="schedule-quickCheck">Quick check between crawls</label>
-                                    <p class="settings-help">A quick check logs in to each switch the last crawl reached and reads only port, alarm, virtual-chassis, spanning-tree and neighbor status - usually well under a minute. Everything else stays as the last crawl found it. Each check is one login per switch, so your login server (RADIUS/TACACS+) logs one per switch every time. It never runs while a crawl is running.</p></div>
+                                    <p class="settings-help">A quick check logs in to each switch the last crawl reached and reads only port, alarm, stack member, spanning-tree and neighbor status - usually well under a minute. Everything else stays as the last crawl found it. Each check is one login per switch, so your login server (RADIUS/TACACS+) logs one per switch every time. It never runs while a crawl is running.</p></div>
                                 <div class="settings-control settings-check"><input type="checkbox" id="schedule-quickCheck"></div>
                             </div>
                             <div class="settings-row" data-keywords="quick check interval minutes">
@@ -1308,7 +1328,7 @@
                         </div>
                         <div class="settings-row" data-keywords="save cancel immediate reset defaults">
                             <div class="settings-label"><span class="settings-label-text">What Save covers</span>
-                                <p class="settings-help">Save writes every section at once; Cancel puts back what was last saved. Two blocks act on their own and say so: the Windows scheduled tasks list and the Logs list. Reset to defaults refills the health thresholds, diagram layout and compliance (no firmware targets, default checks) only - never the login, scopes, schedule or privacy choice - and still needs Save.</p></div>
+                                <p class="settings-help">Save writes every section at once; Cancel puts back what was last saved. Two blocks act on their own and say so: the Windows scheduled tasks list and the Logs list. Reset to defaults refills the health thresholds, diagram layout and compliance (no firmware targets, default checks) only - never the login, scopes or schedule - and still needs Save.</p></div>
                             <div class="settings-control"></div>
                         </div>
                         <div class="settings-row" data-keywords="keyboard shortcuts escape">
@@ -1636,7 +1656,7 @@
             <div class="layers-scroll">
             <fieldset class="layers-sec"><legend>Devices</legend>
                 <label class="layer-row"><input type="checkbox" data-layer="dev.switch"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.6" y="3.6" width="28.8" height="8.8" rx="1.6" fill="#1d232b" stroke="#56606e"/><rect x="1.4" y="4.6" width="1.6" height="6.8" fill="#3fb37f"/><rect x="4" y="5" width="23.5" height="6" fill="#343b47"/><rect x="9" y="7.3" width="11" height="1.4" fill="#0b0e12"/><circle cx="25.6" cy="8" r="1.2" fill="#97C2FC"/></svg><span class="layer-name">Switch</span><span class="layer-count" data-count="dev.switch"></span></label>
-                <label class="layer-row"><input type="checkbox" data-layer="dev.stack"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.6" y="0.6" width="28.8" height="14.8" rx="1.6" fill="#1d232b" stroke="#56606e"/><rect x="1.4" y="1.6" width="1.6" height="12.8" fill="#3fb37f"/><rect x="4" y="1.8" width="23.5" height="3.6" fill="#343b47"/><rect x="4" y="6.2" width="23.5" height="3.6" fill="#343b47"/><rect x="4" y="10.6" width="23.5" height="3.6" fill="#343b47"/><circle cx="25.6" cy="3.6" r="1" fill="#97C2FC"/><circle cx="25.6" cy="8" r="1" fill="#97C2FC"/><circle cx="25.6" cy="12.4" r="1" fill="#97C2FC"/><text x="21" y="5" font-size="3.6" font-weight="700" fill="#d9b860">M</text><text x="21" y="9.4" font-size="3.6" font-weight="700" fill="#d9b860">B</text></svg><span class="layer-name">Virtual chassis</span><span class="layer-count" data-count="dev.stack"></span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="dev.stack"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.6" y="0.6" width="28.8" height="14.8" rx="1.6" fill="#1d232b" stroke="#56606e"/><rect x="1.4" y="1.6" width="1.6" height="12.8" fill="#3fb37f"/><rect x="4" y="1.8" width="23.5" height="3.6" fill="#343b47"/><rect x="4" y="6.2" width="23.5" height="3.6" fill="#343b47"/><rect x="4" y="10.6" width="23.5" height="3.6" fill="#343b47"/><circle cx="25.6" cy="3.6" r="1" fill="#97C2FC"/><circle cx="25.6" cy="8" r="1" fill="#97C2FC"/><circle cx="25.6" cy="12.4" r="1" fill="#97C2FC"/><text x="21" y="5" font-size="3.6" font-weight="700" fill="#d9b860">M</text><text x="21" y="9.4" font-size="3.6" font-weight="700" fill="#d9b860">B</text></svg><span class="layer-name" title="A virtual chassis: several switches managed as one">Stack</span><span class="layer-count" data-count="dev.stack"></span></label>
                 <label class="layer-row"><input type="checkbox" data-layer="dev.unscanned"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.6" y="3.6" width="28.8" height="8.8" rx="1.6" fill="#171b21" stroke="#4a5261" stroke-dasharray="3 2"/><rect x="1.4" y="4.6" width="1.6" height="6.8" fill="#5b6573"/><rect x="4.5" y="5.5" width="22.5" height="5" fill="#1d2229" stroke="#5b6573" stroke-width="0.8" stroke-dasharray="1.5 1.2"/><text x="15.7" y="10" text-anchor="middle" font-size="5" font-weight="700" fill="#8d97a4">?</text></svg><span class="layer-name">Unscanned</span><span class="layer-count" data-count="dev.unscanned"></span></label>
                 <label class="layer-row"><input type="checkbox" data-layer="dev.other"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.6" y="3.6" width="28.8" height="8.8" rx="1.6" fill="#171b21" stroke="#4a5261" stroke-dasharray="3 2"/><rect x="1.4" y="4.6" width="1.6" height="6.8" fill="#5b6573"/><rect x="4.5" y="5.5" width="22.5" height="5" fill="#1d2229" stroke="#5b6573" stroke-width="0.8" stroke-dasharray="1.5 1.2"/><circle cx="15.7" cy="8" r="1.9" fill="none" stroke="#8d97a4" stroke-width="0.8"/><circle cx="15.7" cy="8" r="0.7" fill="#8d97a4"/></svg><span class="layer-name">Other vendor</span><span class="layer-count" data-count="dev.other"></span></label>
                 <label class="layer-row"><input type="checkbox" data-layer="dev.cluster"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="0.6" y="3.6" width="28.8" height="8.8" rx="1.6" fill="#2a2617" stroke="#d9b34e" stroke-dasharray="3 2"/><rect x="4" y="5" width="23.5" height="6" fill="#3a341f" stroke="#d9b34e" stroke-width="0.6"/><text x="15.7" y="10.2" text-anchor="middle" font-size="5.5" font-weight="700" fill="#e8cf8a">+N</text></svg><span class="layer-name">Collapsed group</span><span class="layer-count" data-count="dev.cluster"></span></label>

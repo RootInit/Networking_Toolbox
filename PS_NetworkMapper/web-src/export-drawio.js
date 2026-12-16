@@ -89,7 +89,7 @@
         if (entry.kind === 'cluster') return entry.name + ' collapsed in the diagram';
         var lines = [entryName(entry) + ' (' + entry.ip + ')'];
         lines.push('Status: ' + DM.healthStyle(entry.health).label);
-        if (entry.units && entry.units.length > 1) lines.push('Virtual chassis, ' + entry.units.length + ' members');
+        if (entry.units && entry.units.length > 1) lines.push('Stack (virtual chassis), ' + entry.units.length + ' members');
         var model = (entry.units || []).map(function (u) { return u.model; }).filter(Boolean)[0];
         if (model) lines.push('Model: ' + model);
         if (entry.kind === 'unscanned' || entry.kind === 'other') lines.push('Not scanned (seen as a neighbour)');

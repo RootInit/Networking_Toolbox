@@ -48,12 +48,12 @@ test('badge: a quick-check snapshot says when the status was updated and how old
   assert.equal(W.quickCheckAgeText(local(12, 5), now, info), 'Status updated 12:05 (quick check, 3 minutes ago) - full details from 11:30');
   // Details from another day carry the date.
   const older = { Mode: 'quick', DetailsFrom: new Date(local(23, 45, 14)).toISOString() };
-  assert.equal(W.quickCheckAgeText(local(12, 5), now, older), 'Status updated 12:05 (quick check, 3 minutes ago) - full details from Dec 14 23:45');
+  assert.equal(W.quickCheckAgeText(local(12, 5), now, older), 'Status updated 12:05 (quick check, 3 minutes ago) - full details from 14 Dec 23:45');
   // No usable DetailsFrom: the second half is left out rather than guessed.
   assert.equal(W.quickCheckAgeText(local(12, 8), now, { Mode: 'quick' }), 'Status updated 12:08 (quick check, just now)');
 });
 
-test('badge: renderCrawlAge uses the quick wording only for a quick snapshot; a crawl keeps "Captured ..."', () => {
+test('badge: renderCrawlAge uses the quick wording only for a quick snapshot; a crawl reads "Crawled ..." in the same time format', () => {
   const badge = makeElement('div');
   elements['crawl-age-badge'] = badge;
   const realSetInterval = global.setInterval;
@@ -66,7 +66,7 @@ test('badge: renderCrawlAge uses the quick wording only for a quick snapshot; a 
     Date.now = () => now;
     const ts = new Date(now - 2 * 60000).toISOString();
     W.renderCrawlAge(ts, { Mode: 'quick', DetailsFrom: new Date(now - 50 * 60000).toISOString() });
-    assert.equal(badge.textContent, 'Status updated Dec 15 23:59 (quick check, 2 minutes ago) - full details from Dec 15 23:11');
+    assert.equal(badge.textContent, 'Status updated 15 Dec 23:59 (quick check, 2 minutes ago) - full details from 15 Dec 23:11');
     assert.equal(badge.className, 'crawl-age fresh');
     // Same day: times only.
     Date.now = () => local(12, 8, 16);
@@ -74,9 +74,10 @@ test('badge: renderCrawlAge uses the quick wording only for a quick snapshot; a 
     assert.equal(badge.textContent, 'Status updated 12:06 (quick check, 2 minutes ago) - full details from 11:18');
     Date.now = () => now;
     W.renderCrawlAge(ts, { Mode: 'warm', TotalSeconds: 100 });
-    assert.match(badge.textContent, /^Captured .* \(2 minutes ago\)$/);
+    assert.equal(badge.textContent, 'Crawled 15 Dec 23:59 (2 minutes ago)');
+    assert.match(badge.title, /^Recent: green while under 60 min old, amber until 1440 min, then red/);
     W.renderCrawlAge(ts);
-    assert.match(badge.textContent, /^Captured /);
+    assert.match(badge.textContent, /^Crawled /);
     // Text only: a hostile value in CrawlInfo cannot become markup (the badge is set through textContent).
     W.renderCrawlAge(ts, { Mode: 'quick', DetailsFrom: '<img src=x onerror=alert(1)>' });
     assert.doesNotMatch(badge.textContent, /<img/);

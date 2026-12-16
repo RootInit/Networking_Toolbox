@@ -403,12 +403,18 @@
         document.addEventListener('mousedown', function (ev) { if (!menu.hidden && !root.contains(ev.target)) setOpen(false); });
         root.addEventListener('keydown', function (ev) {
             if (ev.key === 'Escape' && !menu.hidden) { setOpen(false); pill.focus({ preventScroll: true }); return; }
-            if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && !menu.hidden) {
-                var items = Array.prototype.slice.call(menu.querySelectorAll('[data-export]'));
-                var i = items.indexOf(document.activeElement);
-                items[(i + (ev.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
-                ev.preventDefault();
-            }
+            if (menu.hidden) return;
+            var items = Array.prototype.slice.call(menu.querySelectorAll('[data-export]'));
+            var i = items.indexOf(document.activeElement);
+            var next = ev.key === 'ArrowDown' ? (i + 1) % items.length : ev.key === 'ArrowUp' ? (i + items.length - 1) % items.length
+                : ev.key === 'Home' ? 0 : ev.key === 'End' ? items.length - 1 : -1;
+            if (next === -1) return;
+            items[next].focus();
+            ev.preventDefault();
+        });
+        // Tabbing out of an open menu closes it, as a click elsewhere does.
+        root.addEventListener('focusout', function (ev) {
+            if (!menu.hidden && ev.relatedTarget && !root.contains(ev.relatedTarget)) setOpen(false);
         });
         menu.addEventListener('click', function (ev) {
             var item = ev.target.closest('[data-export]');

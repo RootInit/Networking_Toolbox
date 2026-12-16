@@ -14,6 +14,11 @@
     var MAX_LINES = 50000;
     var FOLLOW_MS = 3000;
     var MAX_FOLLOW_CHAIN = 5;
+    // Unwrapped lines are a fixed height (index.html .lv-line), so only the rows in view (and a margin
+    // around them) are in the page: 50,000 lines scroll and filter as fast as 50.
+    var ROW_PX = 18;
+    var OVERSCAN = 60;
+    var MIN_WINDOW_ROWS = 200;
 
     var ANON_BANNER = 'Showing anonymized copy - safe to share';
     var REAL_BANNER = 'Showing the log as written - it holds real host names, addresses and users. Turn on Anonymize before you share it.';
@@ -198,7 +203,8 @@
         return parts.join(' - ');
     }
 
-    function bannerText(state) {
+    function bannerText(state, loading) {
+        if (state.anonymized && loading) return { text: 'Making the anonymized copy - nothing is shown until it is ready.', tone: 'busy' };
         if (!state.anonymized) return { text: REAL_BANNER, tone: 'real' };
         if (state.leaks > 0) {
             return { text: 'Anonymized copy - but its leak check flagged ' + state.leaks + ' value(s) that may be real. Review it before you share it; Copy and Download are off.', tone: 'leak' };
@@ -218,6 +224,9 @@
     var seq = 0;
     var timer = null;
     var busy = false;
+    var loadingTail = false;
+    var view = { shown: [], first: -1, last: -1 };
+    var opener = null;
 
     function el(tag, attrs, text) {
         var node = document.createElement(tag);
@@ -252,8 +261,10 @@
         var wrap = el('button', { type: 'button', className: 'lv-toggle', 'aria-pressed': 'false' }, 'Wrap');
         var nums = el('button', { type: 'button', className: 'lv-toggle', 'aria-pressed': 'true' }, 'Line numbers');
         var follow = el('button', { type: 'button', className: 'lv-toggle', 'aria-pressed': 'false', title: 'Check for new lines every ' + (FOLLOW_MS / 1000) + ' s' }, 'Follow');
-        var copy = el('button', { type: 'button', className: 'lv-act', title: 'Copy the lines shown' }, 'Copy');
-        var dl = el('button', { type: 'button', className: 'lv-act', title: 'Download the lines shown' }, 'Download what I\'m viewing');
+        var copy = el('button', { type: 'button', className: 'lv-act', title: 'Copy the lines shown (with the filter applied)' }, 'Copy');
+        var dl = el('button', { type: 'button', className: 'lv-act', title: 'Download the lines shown (with the filter applied) as a text file' }, 'Download what I\'m viewing');
+        wrap.setAttribute('title', 'Wrap long lines instead of scrolling sideways');
+        nums.setAttribute('title', 'Show or hide line numbers');
         [anon, filter, onlyLabel, wrap, nums, follow, copy, dl].forEach(function (n) { bar.appendChild(n); });
         var banner = el('div', { className: 'lv-banner', role: 'status', 'aria-live': 'polite' });
         var status = el('div', { className: 'lv-status', 'aria-live': 'polite' });
@@ -274,7 +285,12 @@
         copy.addEventListener('click', function () { copyShown(); });
         dl.addEventListener('click', function () { downloadShown(); });
         earlier.addEventListener('click', function () { loadEarlier(); });
-        root.addEventListener('keydown', function (e) { if (e && e.key === 'Escape') closeViewer(); });
+        pane.addEventListener('scroll', function () { paintWindow(false); });
+        root.addEventListener('keydown', function (e) {
+            if (!e) return;
+            if (e.key === 'Escape') { if (e.stopPropagation) e.stopPropagation(); closeViewer(); return; }
+            if (e.key === 'Tab') trapTab(e);
+        });
 
         document.body.appendChild(root);
         return { root: root, title: title, anon: anon, filter: filter, only: only, wrap: wrap, nums: nums, follow: follow, copy: copy, dl: dl, banner: banner, status: status, earlier: earlier, pane: pane, list: list };
@@ -299,6 +315,46 @@
         return row;
     }
 
+    // aria-modal: Tab and Shift+Tab stay inside the viewer.
+    function trapTab(e) {
+        if (!ui || !ui.root.querySelectorAll) return;
+        var f = Array.prototype.filter.call(ui.root.querySelectorAll('button, input, [tabindex]'), function (n) {
+            return !n.disabled && n.tabIndex >= 0 && n.offsetParent !== null;
+        });
+        if (!f.length) return;
+        var first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+
+    // The rows in view, padded above and below to the height of the lines that are not drawn.
+    // Wrapped lines have no fixed height, so then every line is drawn.
+    function paintWindow(force) {
+        if (!ui || !state) return;
+        var shown = view.shown;
+        var n = shown.length;
+        var first = 0, last = n;
+        if (!opts.wrap) {
+            var top = Math.max(0, (ui.pane.scrollTop || 0) - (ui.list.offsetTop || 0));
+            var height = ui.pane.clientHeight || MIN_WINDOW_ROWS * ROW_PX;
+            first = Math.max(0, Math.floor(top / ROW_PX) - OVERSCAN);
+            last = Math.min(n, Math.ceil((top + height) / ROW_PX) + OVERSCAN);
+        }
+        if (!force && first === view.first && last === view.last) return;
+        view.first = first;
+        view.last = last;
+        ui.list.textContent = '';
+        for (var i = first; i < last; i++) ui.list.appendChild(lineNode(shown[i], opts.filter));
+        ui.list.style.paddingTop = opts.wrap ? '' : (first * ROW_PX) + 'px';
+        ui.list.style.paddingBottom = opts.wrap ? '' : ((n - last) * ROW_PX) + 'px';
+    }
+
+    function longestLine(lines) {
+        var max = 0;
+        for (var i = 0; i < lines.length; i++) if (lines[i].text.length > max) max = lines[i].text.length;
+        return max;
+    }
+
     function render(keepBottom) {
         if (!ui || !state) return;
         var pane = ui.pane;
@@ -311,19 +367,22 @@
         setPressed(ui.nums, opts.numbers);
         setPressed(ui.follow, opts.follow);
         if (ui.list.classList) ui.list.classList.toggle('lv-wrap', opts.wrap);
-        var b = bannerText(state);
+        var b = bannerText(state, loadingTail && !state.lines.length);
         ui.banner.textContent = b.text;
         ui.banner.setAttribute('data-tone', b.tone);
-        var blocked = state.anonymized && state.leaks > 0;
+        var blocked = (state.anonymized && state.leaks > 0) || (loadingTail && !state.lines.length);
         ui.copy.disabled = blocked;
         ui.dl.disabled = blocked;
         var shown = visibleLines(state, opts.filter, opts.onlyMatching);
-        ui.status.textContent = statusText(state, opts.filter ? visibleLines(state, opts.filter, true).length : shown.length, opts.filter);
-        ui.status.setAttribute('data-tone', '');
+        if (!(loadingTail && !state.lines.length)) {
+            ui.status.textContent = statusText(state, opts.filter ? visibleLines(state, opts.filter, true).length : shown.length, opts.filter);
+            ui.status.setAttribute('data-tone', '');
+        }
         ui.earlier.style.display = state.hasEarlier ? '' : 'none';
-        ui.list.textContent = '';
-        shown.forEach(function (l) { ui.list.appendChild(lineNode(l, opts.filter)); });
-        if (atBottom) pane.scrollTop = pane.scrollHeight;
+        ui.list.style.minWidth = opts.wrap ? '' : 'calc(' + longestLine(shown) + 'ch + ' + (opts.numbers ? '8em' : '2em') + ')';
+        view.shown = shown;
+        paintWindow(true);
+        if (atBottom) { pane.scrollTop = pane.scrollHeight; paintWindow(false); }
     }
 
     function note(text, isError) {
@@ -344,18 +403,24 @@
     async function loadTail() {
         var my = ++seq;
         busy = true;
+        loadingTail = true;
         note(state.anonymized ? 'Anonymizing ' + state.name + ' - the first time can take a while on a large log or fleet ...' : 'Reading ' + state.name + ' ...');
         try {
             var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES }));
             if (my !== seq || !state) return false;
+            loadingTail = false;
             applyTail(state, page);
             render(true);
             return true;
         } catch (e) {
-            if (my === seq) note('Could not ' + (state.anonymized ? 'anonymize ' : 'read ') + state.name + ': ' + (e && e.message ? e.message : e), true);
+            if (my === seq) {
+                loadingTail = false;
+                render(false);
+                note('Could not ' + (state.anonymized ? 'anonymize ' : 'read ') + state.name + ': ' + (e && e.message ? e.message : e), true);
+            }
             return false;
         } finally {
-            if (my === seq) busy = false;
+            if (my === seq) { busy = false; loadingTail = false; }
         }
     }
 
@@ -372,6 +437,7 @@
             applyEarlier(state, page);
             render(false);
             pane.scrollTop = pane.scrollHeight - before;
+            paintWindow(false);
         } catch (e) {
             if (my === seq) note('Could not load earlier lines: ' + (e && e.message ? e.message : e), true);
         } finally {
@@ -418,6 +484,7 @@
         busy = false;
         var name = state.name;
         state = newState(name, on);
+        loadingTail = true;
         render(true);
         return loadTail();
     }
@@ -452,11 +519,13 @@
     function open(name, options) {
         if (!name) return null;
         if (!ui) ui = build();
+        if (!state) opener = (typeof document !== 'undefined' && document.activeElement) || null;
         if (timer) { clearInterval(timer); timer = null; }
         opts.follow = false;
         seq++;
         busy = false;
         state = newState(name, options && options.anonymized);
+        loadingTail = true;
         ui.root.style.display = '';
         render(true);
         if (ui.pane.focus) ui.pane.focus();
@@ -469,7 +538,12 @@
         seq++;
         busy = false;
         state = null;
+        loadingTail = false;
+        view = { shown: [], first: -1, last: -1 };
         if (ui) { ui.root.style.display = 'none'; ui.list.textContent = ''; }
+        var back = opener;
+        opener = null;
+        if (back && back.focus && back.isConnected !== false) back.focus();
     }
 
     window.PsnmLogViewer = {

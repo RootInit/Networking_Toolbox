@@ -200,7 +200,8 @@
     }
 
     // The ports that went down and came back most often across the loaded reports, most first:
-    // [{ ip, device, port, downs, ups, transitions, firstMs, lastMs, uplink }].
+    // [{ ip, device, port, downs, ups, transitions, firstMs, lastMs, uplink }]. A port has to have
+    // gone both ways: one that is reported down again and again never came back, which is not a flap.
     function countFlaps(entries, opts) {
         var min = (opts && opts.min) || FLAP_MIN_TRANSITIONS;
         var top = (opts && opts.top) || FLAP_TOP;
@@ -215,23 +216,24 @@
             if (ev.device) f.device = ev.device;
         });
         return Object.keys(byPort).map(function (k) { return byPort[k]; })
-            .filter(function (f) { return f.transitions >= min; })
+            .filter(function (f) { return f.transitions >= min && f.downs > 0 && f.ups > 0; })
             .sort(function (a, b) { return b.transitions - a.transitions || b.lastMs - a.lastMs || (a.device + a.port < b.device + b.port ? -1 : 1); })
             .slice(0, top);
     }
 
     function times(n) { return n === 1 ? 'once' : (n === 2 ? 'twice' : n + ' times'); }
 
-    function flapText(f, nowMs) {
-        var what = (f.uplink ? 'Uplink ' : 'Port ') + f.port + ' went down ' + times(f.downs) + ' and came back ' + times(f.ups);
+    // "went down twice and came back twice between 14:05 and 14:50." - the port is named beside it.
+    function flapSummary(f, nowMs) {
         var span = f.firstMs === f.lastMs ? ' at ' + whenText(f.firstMs, nowMs) : ' between ' + whenText(f.firstMs, nowMs) + ' and ' + whenText(f.lastMs, nowMs);
-        return what + span + '.';
+        return 'went down ' + times(f.downs) + ' and came back ' + times(f.ups) + span + '.';
     }
-    function flapHint(f) {
-        return f.uplink
-            ? 'Check the cabling and the optics, and the switch at the other end.'
-            : 'Check the cabling, or the device on the other end (it may be rebooting, power-cycling or failing to negotiate the link).';
+    function flapText(f, nowMs) {
+        return (f.uplink ? 'Uplink ' : 'Port ') + f.port + ' ' + flapSummary(f, nowMs);
     }
+    var FLAP_HINT_UPLINK = 'Check the cabling and the optics, and the switch at the other end.';
+    var FLAP_HINT_PORT = 'Check the cabling, or the device on the other end (it may be rebooting, power-cycling or failing to negotiate the link).';
+    function flapHint(f) { return f.uplink ? FLAP_HINT_UPLINK : FLAP_HINT_PORT; }
 
     // The drawer's "Recent changes" for one device, newest first: a port that went down and came back
     // is one line ("Port ge-0/0/12 went down 14:05, came back 14:20"). [{ ms, severity, port, text }].
@@ -297,7 +299,7 @@
     var Pure = {
         timeMs: timeMs, dayKey: dayKey, dayLabel: dayLabel, whenText: whenText, sortRows: sortRows, mergeRows: mergeRows,
         groupByDay: groupByDay, itemsOf: itemsOf, filterEntry: filterEntry, portEvents: portEvents, countFlaps: countFlaps,
-        flapText: flapText, flapHint: flapHint, deviceRecentChanges: deviceRecentChanges, unreadState: unreadState, newestTime: newestTime,
+        flapText: flapText, flapSummary: flapSummary, flapHint: flapHint, deviceRecentChanges: deviceRecentChanges, unreadState: unreadState, newestTime: newestTime,
         POLL_MS: POLL_MS, SEEN_KEY: SEEN_KEY,
     };
 
@@ -306,8 +308,8 @@
     // ---- State --------------------------------------------------------------------------------
 
     var state = {
-        available: false, rows: [], reports: {}, latestName: null, timer: null, fetching: false,
-        filters: { severity: 'all', mode: 'all', device: '' }, open: {}, fresh: {}, lastChecked: null, error: '',
+        available: false, rows: [], reports: {}, latestName: null, timer: null, fetching: false, loading: false,
+        filters: { severity: 'all', mode: 'all', device: '' }, open: {}, fresh: {}, lastChecked: null, error: '', ui: null,
     };
 
     function storageGet(k) { try { return window.localStorage ? window.localStorage.getItem(k) : null; } catch (e) { return null; } }
@@ -319,6 +321,11 @@
 
     function nowMs() { return Date.now(); }
 
+    // Rows whose report is still to be fetched (an unreadable one never will be).
+    function pendingCount() {
+        return state.rows.filter(function (r) { return !state.reports[r.name] && r.readable !== false; }).length;
+    }
+
     // ---- DOM helpers --------------------------------------------------------------------------
 
     function el(tag, className, text) {
@@ -328,6 +335,7 @@
         return node;
     }
     function byId(id) { return document.getElementById(id); }
+    function clear(node) { node.textContent = ''; }
 
     // A device (and port) link that opens the drawer there, the way the Diagnostics tab's links do.
     function deviceLink(item) {
@@ -371,9 +379,10 @@
         return found;
     }
 
+    function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
     function sevChip(kind, n) {
-        var chip = el('span', 'chg-chip chg-' + kind, n + ' ' + (kind === 'error' ? (n === 1 ? 'error' : 'errors') : kind === 'warning' ? (n === 1 ? 'warning' : 'warnings') : 'info'));
-        return chip;
+        var label = kind === 'error' ? plural(n, 'error', 'errors') : kind === 'warning' ? plural(n, 'warning', 'warnings') : n + ' info';
+        return el('span', 'chg-chip chg-' + kind, label);
     }
 
     // ---- Unread badge -------------------------------------------------------------------------
@@ -412,11 +421,9 @@
 
     // ---- Timeline -----------------------------------------------------------------------------
 
-    function renderItems(host, items) {
+    function itemsList(items) {
         var ul = el('ul', 'chg-items');
-        if (!items.length) {
-            ul.appendChild(el('li', 'chg-item chg-dim', 'Nothing in this report matches the filters.'));
-        }
+        if (!items.length) ul.appendChild(el('li', 'chg-item chg-dim', 'Nothing in this report matches the filters.'));
         items.slice().sort(function (a, b) { return SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]; }).forEach(function (i) {
             var li = el('li', 'chg-item chg-sev-' + i.severity);
             li.appendChild(el('span', 'chg-dot', i.severity === 'change' ? 'Change' : (FindingText && FindingText.SEVERITY_LABEL[i.severity]) || i.severity));
@@ -428,16 +435,38 @@
             li.appendChild(body);
             ul.appendChild(li);
         });
-        host.appendChild(ul);
+        return ul;
     }
 
-    function renderEntry(host, row, items, unreadSeen) {
+    // The expanded part of an entry: its items, or why there are none yet.
+    function entryBody(row) {
+        var report = state.reports[row.name];
+        if (report) return itemsList(filterEntry(row, report, state.filters) || []);
+        return el('div', 'chg-dim chg-items', row.readable === false ? 'This report could not be read.' : 'Loading this report...');
+    }
+
+    // Opening or closing an entry repaints that entry only, so the keyboard focus stays on its header.
+    function setEntryOpen(box, head, row, open) {
+        state.open[row.name] = open;
+        head.setAttribute('aria-expanded', String(open));
+        if (box.bodyNode) { box.removeChild(box.bodyNode); box.bodyNode = null; }
+        if (open) box.bodyNode = box.appendChild(entryBody(row));
+        if (open && !state.reports[row.name] && row.readable !== false) {
+            loadOne(row).then(function () {
+                if (state.open[row.name] && box.bodyNode) { box.removeChild(box.bodyNode); box.bodyNode = box.appendChild(entryBody(row)); }
+            });
+        }
+    }
+
+    function renderEntry(host, row, unreadSeen) {
         var c = row.counts || {};
         var box = el('div', 'chg-entry' + (c.error > 0 ? ' chg-has-error' : '') + (state.fresh[row.name] ? ' chg-fresh' : ''));
+        box.bodyNode = null;
         var head = el('div', 'chg-head');
         head.setAttribute('tabindex', '0');
         head.setAttribute('role', 'button');
-        head.setAttribute('aria-expanded', String(!!state.open[row.name]));
+        head.setAttribute('aria-expanded', 'false');
+        head.setAttribute('data-name', row.name);
         var ms = timeMs(row.time);
         head.appendChild(el('span', 'chg-time', ms === null ? '' : clockText(ms)));
         head.appendChild(el('span', 'chg-mode chg-mode-' + (row.mode === 'quick' ? 'quick' : 'crawl'), row.mode === 'quick' ? 'Quick check' : 'Crawl'));
@@ -448,45 +477,66 @@
         head.appendChild(chips);
         head.appendChild(el('span', 'chg-headline', row.headline || ''));
         if (unreadSeen !== null && ms !== null && ms > unreadSeen) head.appendChild(el('span', 'chg-new', 'New'));
-        function toggle() {
-            state.open[row.name] = !state.open[row.name];
-            render();
-        }
+        function toggle() { setEntryOpen(box, head, row, !state.open[row.name]); }
         head.addEventListener('click', toggle);
         head.addEventListener('keydown', function (ev) { if (ev && (ev.key === 'Enter' || ev.key === ' ')) { if (ev.preventDefault) ev.preventDefault(); toggle(); } });
         box.appendChild(head);
-        if (state.open[row.name]) {
-            if (!state.reports[row.name]) box.appendChild(el('div', 'chg-dim chg-items', row.readable === false ? 'This report could not be read.' : 'Loading...'));
-            else renderItems(box, items || []);
-        }
         host.appendChild(box);
+        if (state.open[row.name]) setEntryOpen(box, head, row, true);
     }
 
     function renderFlaps(host) {
+        clear(host);
         var flaps = countFlaps(entries());
         host.appendChild(el('h4', 'diag-subhead', 'Ports going up and down'));
-        host.appendChild(el('p', 'diag-note', 'Counted from the loaded change reports: each crawl and quick check sees a port at that moment only, '
+        host.appendChild(el('p', 'diag-note', 'Ports that went down and came back more than once in the loaded change reports. Each crawl and quick check sees a port at one moment only, '
             + 'so a port that drops and recovers between two checks is not counted.'));
         if (!flaps.length) {
-            host.appendChild(el('p', 'chg-dim chg-flap-none', 'No port went down and came back more than once in the loaded reports.'));
+            host.appendChild(el('p', 'chg-dim chg-flap-none', state.loading && pendingCount()
+                ? 'Counting as the change reports load...'
+                : 'No port went down and came back more than once in the loaded reports.'));
             return;
         }
         var ul = el('ul', 'chg-flaps');
         var now = nowMs();
+        var kinds = {};
         flaps.forEach(function (f) {
+            kinds[f.uplink ? 'uplink' : 'port'] = true;
             var li = el('li', 'chg-flap');
-            li.appendChild(el('span', 'chg-flap-count', String(f.transitions)));
+            li.setAttribute('title', flapHint(f));
+            var count = el('span', 'chg-flap-count', String(f.transitions));
+            count.setAttribute('title', f.transitions + ' changes of state');
+            li.appendChild(count);
             var body = el('span', 'chg-item-body');
             body.appendChild(deviceLink(f));
             body.appendChild(document.createTextNode(' '));
+            body.appendChild(el('span', 'chg-dim', f.uplink ? 'uplink ' : 'port '));
             body.appendChild(portLink(f));
             body.appendChild(document.createTextNode(' '));
-            body.appendChild(el('span', 'chg-text', flapText(f, now)));
-            body.appendChild(el('span', 'chg-hint', ' ' + flapHint(f)));
+            body.appendChild(el('span', 'chg-text', flapSummary(f, now)));
             li.appendChild(body);
             ul.appendChild(li);
         });
         host.appendChild(ul);
+        var lower = function (t) { return t.charAt(0).toLowerCase() + t.slice(1); };
+        var parts = [];
+        if (kinds.port) parts.push('For a port, ' + lower(FLAP_HINT_PORT));
+        if (kinds.uplink) parts.push('For an uplink, ' + lower(FLAP_HINT_UPLINK));
+        var hint = el('p', 'chg-hint chg-flap-hint', 'What to check: ' + parts.join(' '));
+        host.appendChild(hint);
+    }
+
+    function liveText() {
+        if (state.error) return state.error;
+        var pending = pendingCount();
+        if (state.loading && pending) return 'Loading change reports: ' + (state.rows.length - pending) + ' of ' + state.rows.length + '...';
+        return 'Live: checks for new reports every ' + Math.round(POLL_MS / 1000) + ' s' + (state.lastChecked ? ' (last ' + clockText(state.lastChecked) + ')' : '') + '.';
+    }
+    function paintLive() {
+        var live = byId('chg-live');
+        if (!live) return;
+        live.textContent = liveText();
+        live.className = 'chg-live' + (state.error ? ' chg-live-error' : '');
     }
 
     function buildControls(host) {
@@ -503,74 +553,85 @@
                 sel.appendChild(opt);
             });
             sel.value = state.filters[key];
-            sel.addEventListener('change', function () { state.filters[key] = sel.value; render(); });
+            sel.addEventListener('change', function () { state.filters[key] = sel.value; renderTimelineOnly(); });
             lab.appendChild(sel);
             bar.appendChild(lab);
         }
         select('chg-filter-severity', 'Severity:', [['all', 'Everything'], ['warning', 'Warnings and errors'], ['error', 'Errors only']], 'severity');
-        select('chg-filter-mode', 'From:', [['all', 'Crawls and quick checks'], ['crawl', 'Crawls only'], ['quick', 'Quick checks only']], 'mode');
-        var lab = el('label', null, 'Device: ');
+        select('chg-filter-mode', 'Show:', [['all', 'Crawls and quick checks'], ['crawl', 'Crawls only'], ['quick', 'Quick checks only']], 'mode');
+        var lab = el('label', null, 'Switch: ');
         var input = el('input');
         input.setAttribute('id', 'chg-filter-device');
         input.setAttribute('type', 'search');
         input.setAttribute('spellcheck', 'false');
+        input.setAttribute('autocomplete', 'off');
         input.setAttribute('placeholder', 'Name, IP or port');
         input.value = state.filters.device;
         input.addEventListener('input', function () { state.filters.device = input.value; renderTimelineOnly(); });
         lab.appendChild(input);
         bar.appendChild(lab);
-        var status = el('span', 'chg-live' + (state.error ? ' chg-live-error' : ''), state.error
-            ? state.error
-            : 'Live: checks for new reports every 15 s' + (state.lastChecked ? ' (last ' + clockText(state.lastChecked) + ')' : '') + '.');
+        var status = el('span', 'chg-live');
         status.setAttribute('id', 'chg-live');
+        status.setAttribute('role', 'status');
         bar.appendChild(status);
         host.appendChild(bar);
+        return { bar: bar, device: input };
     }
 
     function renderTimeline(host) {
+        clear(host);
         var seen = timeMs(storageGet(SEEN_KEY));
         var shown = 0;
         var now = nowMs();
         groupByDay(state.rows, now).forEach(function (g) {
-            var dayRows = [];
-            g.rows.forEach(function (r) {
-                var items = filterEntry(r, state.reports[r.name] || null, state.filters);
-                if (items) dayRows.push({ row: r, items: items });
-            });
+            var dayRows = g.rows.filter(function (r) { return filterEntry(r, state.reports[r.name] || null, state.filters) !== null; });
             if (!dayRows.length) return;
             host.appendChild(el('h4', 'diag-subhead chg-day', g.label));
-            dayRows.forEach(function (d) { renderEntry(host, d.row, d.items, seen); shown++; });
+            dayRows.forEach(function (r) { renderEntry(host, r, seen); shown++; });
         });
-        if (!shown) {
-            host.appendChild(el('p', 'chg-dim', state.rows.length
+        var pending = pendingCount();
+        if (str(state.filters.device).trim() && pending) {
+            host.appendChild(el('p', 'chg-dim', pending + ' report' + (pending === 1 ? ' is' : 's are') + ' still loading; more entries may match.'));
+        } else if (!shown) {
+            host.appendChild(el('p', 'chg-dim chg-empty', state.rows.length
                 ? 'No change report matches the filters.'
-                : 'No change reports yet. A crawl writes one when something changed since the scan before it, and so does a quick check.'));
+                : 'No change reports yet. A crawl writes one when something changed since the crawl before it, and so does a quick check.'));
         }
     }
 
-    function renderTimelineOnly() {
-        var host = byId('chg-timeline');
-        if (!host) { render(); return; }
-        host.textContent = '';
-        renderTimeline(host);
+    function built() {
+        var root = byId('changes-content');
+        var ui = state.ui;
+        return !!(root && ui && ui.root === root && (ui.timeline.parentNode || ui.timeline.parent) === root);
     }
 
+    function renderTimelineOnly() {
+        if (!built()) { render(); return; }
+        renderTimeline(state.ui.timeline);
+    }
+
+    // Builds the tab once; later calls repaint the flaps, the timeline and the status line in place,
+    // so the filters keep their focus and what is typed in them while reports arrive.
     function render() {
         var root = byId('changes-content');
         if (!root) return;
-        root.textContent = '';
-        root.appendChild(el('p', 'diag-note', 'What changed on the network, newest first: one entry per crawl or quick check that found something. '
-            + 'Click an entry to see what changed; click a switch or a port to open it in the device panel.'));
-        buildControls(root);
-        var flaps = el('div', 'chg-flap-box');
-        flaps.setAttribute('id', 'chg-flaps');
-        renderFlaps(flaps);
-        root.appendChild(flaps);
-        root.appendChild(el('h4', 'diag-subhead', 'Timeline'));
-        var tl = el('div', 'chg-timeline');
-        tl.setAttribute('id', 'chg-timeline');
-        renderTimeline(tl);
-        root.appendChild(tl);
+        if (!built()) {
+            clear(root);
+            root.appendChild(el('p', 'diag-note', 'What changed on the network, newest first: one entry per crawl or quick check that found something. '
+                + 'Click an entry to see what changed; click a switch or a port to open it in the device panel.'));
+            var controls = buildControls(root);
+            var flaps = el('div', 'chg-flap-box');
+            flaps.setAttribute('id', 'chg-flaps');
+            root.appendChild(flaps);
+            root.appendChild(el('h4', 'diag-subhead', 'Timeline'));
+            var tl = el('div', 'chg-timeline');
+            tl.setAttribute('id', 'chg-timeline');
+            root.appendChild(tl);
+            state.ui = { root: root, flaps: flaps, timeline: tl, device: controls.device };
+        }
+        paintLive();
+        renderFlaps(state.ui.flaps);
+        renderTimeline(state.ui.timeline);
     }
 
     // ---- Drawer -------------------------------------------------------------------------------
@@ -584,7 +645,10 @@
         host.appendChild(el('h4', 'diag-subhead', 'Recent changes'));
         var lines = deviceRecentChanges(entries(), ip, nowMs(), DRAWER_LIMIT);
         if (!lines.length) {
-            host.appendChild(el('p', 'chg-dim', 'Nothing changed on this switch in the ' + state.rows.length + ' loaded change report' + (state.rows.length === 1 ? '' : 's') + '.'));
+            var pending = pendingCount();
+            host.appendChild(el('p', 'chg-dim', state.loading && pending
+                ? 'Loading the change reports (' + (state.rows.length - pending) + ' of ' + state.rows.length + ')...'
+                : 'Nothing changed on this switch in the ' + state.rows.length + ' loaded change report' + (state.rows.length === 1 ? '' : 's') + '.'));
             return;
         }
         var ul = el('ul', 'chg-items chg-drawer-list');
@@ -598,12 +662,13 @@
             ul.appendChild(li);
         });
         host.appendChild(ul);
-        var more = el('a', 'diag-link chg-more', 'All changes');
+        var more = el('a', 'diag-link chg-more', 'All changes on this switch');
         more.setAttribute('href', '#');
         more.addEventListener('click', function (ev) {
             if (ev && ev.preventDefault) ev.preventDefault();
             var name = (typeof currentSelectedNodeData !== 'undefined' && currentSelectedNodeData && currentSelectedNodeData.Hostname) || ip;
             state.filters.device = String(name);
+            if (state.ui && state.ui.device) state.ui.device.value = state.filters.device;
             show();
         });
         host.appendChild(more);
@@ -627,17 +692,28 @@
         return resp.json();
     }
 
-    // Reports are never rewritten, so each is fetched once. One at a time: the server is single-threaded.
+    // Reports are never rewritten, so each is fetched once.
+    async function loadOne(r) {
+        if (state.reports[r.name] || r.readable === false) return;
+        try {
+            state.reports[r.name] = await fetchJson('/api/changes/' + encodeURIComponent(r.name));
+        } catch (e) {
+            // Pruned since it was listed (quick-check reports are kept to the newest 100).
+            if (e && e.status === 404) state.rows = state.rows.filter(function (x) { return x.name !== r.name; });
+        }
+    }
+
+    // One at a time, as the server is single-threaded; the tab repaints every few reports so the
+    // list fills in while they arrive.
     async function loadDetails(rows) {
-        for (var i = 0; i < rows.length; i++) {
-            var r = rows[i];
-            if (state.reports[r.name] || r.readable === false) continue;
-            try {
-                state.reports[r.name] = await fetchJson('/api/changes/' + encodeURIComponent(r.name));
-            } catch (e) {
-                // Pruned since it was listed (quick-check reports are kept to the newest 100).
-                if (e && e.status === 404) state.rows = state.rows.filter(function (x) { return x.name !== r.name; });
+        state.loading = true;
+        try {
+            for (var i = 0; i < rows.length; i++) {
+                await loadOne(rows[i]);
+                if (i % 10 === 9 && isShowing()) { paintLive(); renderFlaps(state.ui.flaps); }
             }
+        } finally {
+            state.loading = false;
         }
     }
 
@@ -651,6 +727,7 @@
         state.available = true;
         state.rows = sortRows(Array.isArray(data.reports) ? data.reports : []);
         state.latestName = data.latest ? data.latest.name : null;
+        state.loading = state.rows.length > 0;
         // A first visit starts with nothing unread: only what arrives from now on is new.
         if (!storageGet(SEEN_KEY)) storageSet(SEEN_KEY, newestTime(state.rows) || new Date(0).toISOString());
         showTab(true);
@@ -677,12 +754,11 @@
                 await loadDetails(incoming);
                 afterChange();
             } else {
-                var live = byId('chg-live');
-                if (live) live.textContent = 'Live: checks for new reports every 15 s (last ' + clockText(state.lastChecked) + ').';
+                paintLive();
             }
         } catch (e) {
-            state.error = 'Could not check for new change reports: ' + (e && e.message ? e.message : String(e));
-            if (isShowing()) render();
+            state.error = 'Could not check for new change reports: ' + (e && e.message ? e.message : String(e)) + ' Trying again in ' + Math.round(POLL_MS / 1000) + ' s.';
+            paintLive();
         } finally {
             state.fetching = false;
         }

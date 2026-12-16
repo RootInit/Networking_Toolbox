@@ -177,6 +177,17 @@ test('schedule and compliance refusals are placed beside the right field', () =>
     }
 });
 
+test('beside its field a message drops the section name the bar needs', () => {
+    assert.equal(S.fieldMessage("Scheduled crawls: Start from switch: '10.1' is not an IPv4 address."), "'10.1' is not an IPv4 address.");
+    assert.equal(S.fieldMessage('Firmware target row 2: bad'), 'Firmware target row 2: bad');
+});
+
+test('the settings page names the real start-up options and no removed setting', () => {
+    assert.match(html, /-MaxConcurrent 8/);
+    assert.doesNotMatch(html, /-Concurrency\b/);
+    assert.doesNotMatch(html, /privacy choice/);
+});
+
 function settingsEnv({ values = {}, loadedSettings = {}, schedule = null, withPanel = true } = {}) {
     const ids = ['setting-cpuWarnPct', 'setting-cpuCriticalPct', 'setting-memWarnPct', 'setting-memCriticalPct', 'setting-crawlAgeFreshMin',
         'setting-crawlAgeStaleMin', 'setting-recentRebootMin', 'clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius',

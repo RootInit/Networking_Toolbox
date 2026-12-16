@@ -179,6 +179,25 @@ test('the task list escapes server text, warns about a missing switch login and 
   assert.deepEqual(Object.keys(created[0]).sort(), ['at', 'crawlType', 'everyHours', 'kind', 'seed']);
 });
 
+test('a running task cannot be started again, each task shows its state, and a bad field is named', () => {
+  const panel = makeElement('div');
+  S.renderTasks(panel, { available: true, secretSaved: true, tasks: [
+    { name: 'PS_NetworkMapper quick', state: 'Running', nextRun: null, lastRun: null, onlyWhenLoggedOn: true },
+  ] }, { onAction: () => {} }, Date.now());
+  const all = panel.all();
+  const run = all.find(e => e.attributes['data-action'] === 'run');
+  assert.equal(run.disabled, true);
+  assert.equal(run.title, 'It is running now.');
+  const pill = all.find(e => String(e.className).includes('schedule-state '));
+  assert.equal(pill.className, 'schedule-state schedule-state-running');
+  assert.equal(pill.textContent, 'Running');
+  assert.equal(S.validateTaskForm({ seed: '', kind: 'daily', at: '02:30', crawlType: 'normal' }).field, 'seed');
+  assert.equal(S.validateTaskForm({ seed: '10.0.0.1', kind: 'daily', at: '2:3', crawlType: 'normal' }).field, 'at');
+  assert.equal(S.validateTaskForm({ seed: '10.0.0.1', kind: 'hourly', at: '02:30', everyHours: '0', crawlType: 'normal' }).field, 'hours');
+  const other = new Date(2026, 11, 15, 10, 0).getTime();
+  assert.equal(S.formatWhen(new Date(2026, 11, 12, 9, 5).getTime(), other), '12 Dec at 09:05');
+});
+
 test('off Windows the panel just explains why, with no form; with a saved login there is no warning', () => {
   const panel = makeElement('div');
   S.renderTasks(panel, { available: false, reason: 'Windows scheduled tasks are only available when the mapper runs on Windows.' });

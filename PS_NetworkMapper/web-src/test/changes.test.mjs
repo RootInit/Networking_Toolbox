@@ -114,6 +114,10 @@ test('flaps: up/down transitions are counted per port across the reports, most f
   assert.equal(C.countFlaps(flapEntries, { min: 4 }).length, 1);
   assert.equal(C.countFlaps(flapEntries, { top: 1 }).length, 1);
   assert.deepEqual(C.countFlaps([]), []);
+  assert.equal(C.flapSummary(flaps[0], NOW), 'went down twice and came back twice between 14:05 and 14:50.');
+  // Reported down in report after report, never back up: not a flap.
+  const stuck = [1, 2, 3].map(i => ({ row: row(String(i), at(0, 14, i), 'quick'), report: { problems: [P('info', 'port-down', 'acc-3', '10.1.1.4', 'ge-0/0/9', 'x')] } }));
+  assert.deepEqual(C.countFlaps(stuck), []);
 });
 
 test('the drawer lines pair a down with the next up: "went down 14:05, came back 14:20", newest first', () => {

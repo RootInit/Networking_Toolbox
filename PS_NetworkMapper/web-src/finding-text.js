@@ -406,7 +406,7 @@
     SUMMARY['vc-mixed-firmware'] = function (f, e, n) {
         var versions = list(e.versions);
         if (versions.length < 2) return null;
-        return n(f.deviceIp) + ' is a virtual chassis whose members run different Junos versions: ' + joinWords(versions) + '.';
+        return n(f.deviceIp) + ' is a stack (virtual chassis) whose members run different Junos versions: ' + joinWords(versions) + '.';
     };
     // One per baseline check, from compliance.js's list (the same list rules.js generates its rules from).
     (function () {

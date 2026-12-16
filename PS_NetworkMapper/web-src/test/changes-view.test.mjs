@@ -17,6 +17,8 @@ function makeElement(tag) {
     setAttribute(name, value) { this.attributes[name] = String(value); },
     getAttribute(name) { return this.attributes[name]; },
     appendChild(child) { child.parent = this; this.children.push(child); return child; },
+    removeChild(child) { this.children = this.children.filter(c => c !== child); child.parent = null; return child; },
+    get parentNode() { return this.parent; },
     addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
     fire(type, ev) { (this.listeners[type] || []).forEach(fn => fn(ev || { preventDefault() {} })); },
     get classList() {
@@ -147,7 +149,8 @@ test('opening the tab paints the timeline and marks everything read', () => {
   assert.match(text, /Quick check/);
   assert.match(text, /1 error/);
   assert.match(text, /Ports going up and down/);
-  assert.match(text, /Port ge-0\/0\/12 went down once and came back once between 00:05 and 00:20\./);
+  assert.match(text, /port ge-0\/0\/12 went down once and came back once between 00:05 and 00:20\./);
+  assert.match(text, /What to check: For a port, check the cabling/);
   const entries = content.find(e => String(e.className).startsWith('chg-entry'));
   assert.equal(entries.length, 3);
   assert.match(entries[0].className, /chg-has-error/, 'the newest entry has an error and is highlighted');
@@ -168,6 +171,22 @@ test('expanding an entry lists its items; a port link opens the drawer at the po
   const devA = timeline.find(e => String(e.className).includes('chg-dev') && e.tagName === 'A')[0];
   devA.fire('click');
   assert.deepEqual(goCalls.pop(), ['10.1.1.1', null, 0]);
+});
+
+test('opening an entry repaints that entry only: the filters and the other entries are the same elements, so focus stays put', () => {
+  const device = content.find(e => e.id === 'chg-filter-device')[0];
+  const heads = content.find(e => e.className === 'chg-head');
+  heads[1].fire('keydown', { key: 'Enter', preventDefault() {} });
+  assert.equal(heads[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(content.find(e => e.id === 'chg-filter-device')[0], device);
+  assert.deepEqual(content.find(e => e.className === 'chg-head'), heads);
+  heads[1].fire('keydown', { key: ' ', preventDefault() {} });
+  assert.equal(heads[1].getAttribute('aria-expanded'), 'false');
+  // A new report arriving repaints the timeline, not the controls.
+  device.value = 'acc'; device.fire('input');
+  C.render();
+  assert.equal(content.find(e => e.id === 'chg-filter-device')[0], device);
+  device.value = ''; device.fire('input');
 });
 
 test('filters: errors only, quick checks only, and a device search', () => {
