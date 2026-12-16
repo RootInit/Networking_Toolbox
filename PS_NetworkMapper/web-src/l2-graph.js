@@ -217,6 +217,8 @@ function selfReported(device) {
     return asList(device.SectionsCaptured).length > 0;
 }
 
+// options.macsByPortOf(device), when given, answers "port -> the MACs behind it" (physical ports,
+// upper-cased) from an index the caller already built, instead of a further pass over the MAC table.
 function buildPortGraph(topology, options) {
     var devices = asList(topology);
     var opts = options || {};
@@ -360,15 +362,18 @@ function buildPortGraph(topology, options) {
         var index = indexes.get(ip);
         var transit = transitPortsFor(device, index);
         var medPorts = new Set(asList(device.MedNeighbors).map(function (m) { return stripUnit(m.LocalPort); }));
-        var macsByPort = new Map();
-        asList(device.MacTable).forEach(function (row) {
-            var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
-            if (!port || isInterconnect(port)) return;
-            if (!macsByPort.has(port)) macsByPort.set(port, new Set());
-            macsByPort.get(port).add(String(row.MacAddress).toUpperCase());
-        });
+        var macsByPort = opts.macsByPortOf ? opts.macsByPortOf(device) : null;
+        if (!macsByPort) {
+            macsByPort = new Map();
+            asList(device.MacTable).forEach(function (row) {
+                var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
+                if (!port) return;
+                if (!macsByPort.has(port)) macsByPort.set(port, new Set());
+                macsByPort.get(port).add(String(row.MacAddress).toUpperCase());
+            });
+        }
         macsByPort.forEach(function (macs, port) {
-            if (macs.size < 3) return;
+            if (macs.size < 3 || isInterconnect(port)) return;
             if (transit.has(port) || medPorts.has(port)) return;
             terminals.push({
                 kind: 'inferred-segment', ip: ip, port: port, memberPort: port,

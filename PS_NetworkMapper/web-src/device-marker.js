@@ -419,7 +419,7 @@
                     }
                 }
             });
-            // An errored device's block is outlined in red, as the card's border used to be.
+            // An errored device's block is outlined in red.
             if (showHealth && e.health === 'error') {
                 ctx.lineWidth = 1.6; ctx.strokeStyle = hs.color;
                 roundRect(ctx, 0.8, dev.y - (lay.devices.length === 1 ? G.CAP - 0.8 : 1.5), W - 1.6,

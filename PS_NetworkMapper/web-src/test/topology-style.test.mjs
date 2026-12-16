@@ -317,9 +317,6 @@ test('the legend shows every edge colour and every health colour the diagram use
   assert.ok(legend.includes(TS.COLORS.selected.toLowerCase()), 'selection ring');
   assert.ok(legend.includes(TS.COLORS.cluster.toLowerCase()), 'collapsed group');
   assert.ok(legend.includes(TS.COLORS.overviewOk.toLowerCase()), 'the zoomed-out healthy block');
-  // graph.js draws the traced path in the same cyan the legend shows.
-  const graph = fs.readFileSync(new URL('../graph.js', import.meta.url), 'utf8');
-  assert.equal(graph.match(/var PATH_EDGE_COLOR = '([^']*)';/)[1], TS.EDGE_COLORS.path);
 });
 
 // ---- layout root ----

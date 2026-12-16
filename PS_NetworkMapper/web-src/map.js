@@ -1175,8 +1175,8 @@ window.openLocationEditor = function(ip) {
     // Reopening for a different device without closing first would stack up extra once-listeners.
     leafletMap.off('click', onEditorMapClick);
     leafletMap.once('click', onEditorMapClick);
-    // Leaflet markers swallow clicks, and a rack is far bigger than the old dot: while placing, the
-    // racks let clicks through to the map (CSS keys on this class).
+    // Leaflet markers swallow clicks and a rack covers a lot of map: while placing, the racks let
+    // clicks through to the map (CSS keys on this class).
     leafletMap.getContainer().classList.add('map-placing');
 };
 

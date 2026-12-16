@@ -628,6 +628,16 @@ function onAfterDrawing(ctx) {
     ctx.restore();
 }
 
+// A new snapshot every few minutes must not throw away the user's view. buildSwitchMap sets this, and
+// the render after it keeps the cards where they are (drags and rotation included) when the visible
+// tree is the one already drawn, and keeps the camera unless most of the devices are new.
+var keepLayoutOnNextRender = false;
+var lastLayoutKey = '';
+function visibleLayoutKey(visible, settings) {
+    return JSON.stringify(settings) + '#' + visible.visibleNodeIds.slice().sort().join(',') + '#'
+        + visible.visibleEdges.map(function (e) { return e.from + '>' + e.to; }).sort().join(',');
+}
+
 // Read live from the DOM: the first render after page load can precede the input's change event.
 function getClusterThreshold() {
     var el = document.getElementById('clusterThreshold');
@@ -726,7 +736,7 @@ window.extractVlans = function() {
 // its await and bails rather than mixing an old visible set with new metadata.
 var renderGeneration = 0;
 
-// Node/edge metadata only; positions are computed separately by renderVisibleGraph.
+// Node/edge metadata for the active snapshot; positions are computed by renderVisibleGraph.
 window.buildSwitchMap = async function() {
     renderGeneration++;
     allNodeMeta.clear();
@@ -755,9 +765,19 @@ window.buildSwitchMap = async function() {
         return meta && meta.scanned ? window.GraphLayout.roleRank(meta.hostname) : 3;
     });
     primaryTree = window.GraphLayout.buildPrimaryTree(nodeIds, allEdges, graphRoot);
+    // Clusters the user opened stay open while their device is still in the fleet.
+    var wasExpanded = expandedNodes;
     expandedNodes = new Set();
+    wasExpanded.forEach(function (id) { if (allNodeMeta.has(id)) expandedNodes.add(id); });
 
-    if (network !== null) { network.destroy(); network = null; }
+    // One vis.Network for the page's life: a snapshot change rewrites its datasets, and the render
+    // keeps the layout and camera (keepLayoutOnNextRender).
+    keepLayoutOnNextRender = network !== null;
+    if (network === null) createNetwork();
+    await window.renderVisibleGraph();
+};
+
+function createNetwork() {
     var container = document.getElementById('mynetwork');
     // While display:none, clientWidth/Height read 0 and vis fits against that. The canvas size
     // self-corrects once visible; the pan/zoom transform does not - resizeDiagram fixes it.
@@ -787,12 +807,9 @@ window.buildSwitchMap = async function() {
     // A dragged node moves without the view moving.
     network.on('dragging', function (params) { if (params.nodes && params.nodes.length) labelState.dirty = true; });
     // vis sends no blurNode when the pointer leaves the canvas straight off a node.
-    if (!container.dataset.hoverLeave) {
-        container.dataset.hoverLeave = '1';
-        container.addEventListener('mouseleave', function () {
-            if (hoverNodeId !== null && network) { hoverNodeId = null; labelState.dirty = true; network.redraw(); }
-        });
-    }
+    container.addEventListener('mouseleave', function () {
+        if (hoverNodeId !== null && network) { hoverNodeId = null; labelState.dirty = true; network.redraw(); }
+    });
     fitOnNextRender = true;
     window.buildDiagramNav();
     // "selectNode" doesn't fire for a blank click, but "click" does, so close the drawer here.
@@ -820,9 +837,7 @@ window.buildSwitchMap = async function() {
             window.renderVisibleGraph();
         }
     });
-
-    await window.renderVisibleGraph();
-};
+}
 
 // Recomputes the visible subgraph and lays it out. Owns the progress bar so every caller is covered.
 var renderChain = Promise.resolve();
@@ -841,9 +856,24 @@ async function doRenderVisibleGraph() {
     // try/finally so a throw can't leave the overlay stuck at "Computing layout...".
     try {
         var visible = window.GraphLayout.computeVisibleTree(graphRoot, primaryTree.childrenOf, expandedNodes, getClusterThreshold(), primaryTree.extraRoots);
-        var positions = await window.ElkLayout.computeLayout(visible.visibleNodeIds, visible.visibleEdges, getLayoutSettings());
+        var layoutSettings = getLayoutSettings();
+        var layoutKey = visibleLayoutKey(visible, layoutSettings);
+        var keepLayout = keepLayoutOnNextRender;
+        keepLayoutOnNextRender = false;
+        var drawn = keepLayout && network && typeof network.getPositions === 'function' ? network.getPositions() : null;
+        var positions;
+        if (drawn && layoutKey === lastLayoutKey && visible.visibleNodeIds.every(function (id) { return drawn[id]; })) {
+            positions = new Map(visible.visibleNodeIds.map(function (id) { return [id, drawn[id]]; }));
+        } else {
+            positions = await window.RadialLayout.computeLayout(visible.visibleNodeIds, visible.visibleEdges, layoutSettings);
+            if (drawn) {
+                var kept = visible.visibleNodeIds.filter(function (id) { return drawn[id]; }).length;
+                if (kept * 2 < visible.visibleNodeIds.length) fitOnNextRender = true;
+            }
+        }
         // buildSwitchMap ran during the await, so the graph state no longer matches `visible`.
         if (myGeneration !== renderGeneration) return;
+        lastLayoutKey = layoutKey;
 
         diagnosticErrorIps = computeDiagnosticErrorIps();
         nodesDataset.clear(); edgesDataset.clear();
@@ -987,8 +1017,8 @@ window.applyVlanFilter = function() {
     if (currentSelectedNodeData) window.openRightDrawer(currentSelectedNodeData.DeviceIP);
 };
 
-// Refreshes one node after a rescan. Not buildSwitchMap, which would recreate the vis.Network and
-// reset pan/zoom. .update() no-ops for a node in a collapsed cluster, which is correct.
+// Refreshes one node after a rescan, without rebuilding the whole graph. .update() no-ops for a node
+// in a collapsed cluster, which is correct.
 window.refreshNodeVisual = function(ip) {
     var device = globalTopologyData.find(d => d && String(d.DeviceIP) === String(ip));
     if (!device) return;
@@ -1036,8 +1066,6 @@ window.refreshNodeVisual = function(ip) {
 // no dataset rebuild, so the user's pan, zoom and expansion survive it. A hop whose devices are inside
 // a collapsed cluster has no edge to colour and is silently not drawn, which is why the hop TABLE, not
 // the diagram, is the authoritative report.
-// Cyan, distinct from every link state: red already means a link that is down.
-var PATH_EDGE_COLOR = '#22d3ee';
 var highlightedPathEdgeIds = [];
 
 function edgePairKey(from, to) {

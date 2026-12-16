@@ -136,9 +136,6 @@
         });
         return out;
     }
-    function grepInactive(cfg, re) {
-        return cfg.inactive.filter(function (entry) { return re.test(entry.path); });
-    }
     function linesOf(hits) {
         return uniq(hits.map(function (h) { return redactLine((h.entry || h).text); }));
     }

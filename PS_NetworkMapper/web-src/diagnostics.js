@@ -15,10 +15,6 @@
 // findingDelta, humaniseNote) so the summaries can be tested without a DOM; only the paint below
 // touches the document.
 
-// Rule severities are `error` / `warning` / `info`; the dashboard's bars and badges speak
-// `crit` / `warn` / `ok`. `info` is new to the UI with the L2 rules (`neighbour-never-scanned`) and is
-// mapped explicitly rather than falling through to a default.
-var DIAG_TIER = { error: 'crit', warning: 'warn', info: 'neutral' };
 var DIAG_SEVERITY_ORDER = ['error', 'warning', 'info'];
 var DIAG_SEVERITY_LABEL = { error: 'Error', warning: 'Warning', info: 'Info' };
 
@@ -446,11 +442,18 @@ function complianceSignatureNow() {
     return window.Compliance ? window.Compliance.signature(complianceNow()) : '';
 }
 
+// A previous snapshot that has since been collected matches nothing, so the evaluation is redone as it
+// would have been had the reference been strong.
+var COLLECTED = {};
+function cachedPrevious(bundle) {
+    return bundle.previousRef ? (bundle.previousRef.deref() || COLLECTED) : null;
+}
+
 function diagnosticsCached(snapshot) {
     if (!snapshot) return false;
     var cached = diagnosticsCache.get(snapshot);
     return !!(cached && cached.allowedScopes.join(',') === allowedScopesNow().join(',')
-        && cached.previous === previousSnapshotOf(snapshot) && cached.compliance === complianceSignatureNow());
+        && cachedPrevious(cached) === previousSnapshotOf(snapshot) && cached.compliance === complianceSignatureNow());
 }
 
 function diagnosticsFor(snapshot) {
@@ -463,7 +466,7 @@ function diagnosticsFor(snapshot) {
     // And on the snapshot before it: loading an earlier capture turns a cumulative error counter from
     // "nonzero since the last clear" into "rising since then", which is a different severity.
     var complianceSig = complianceSignatureNow();
-    if (cached && cached.allowedScopes.join(',') === scopes.join(',') && cached.previous === previous
+    if (cached && cached.allowedScopes.join(',') === scopes.join(',') && cachedPrevious(cached) === previous
         && cached.compliance === complianceSig) return cached;
     var result = window.Rules.evaluate(
         { Topology: snapshot.topology, ScanTimestamp: snapshot.scanTimestamp },
@@ -473,7 +476,10 @@ function diagnosticsFor(snapshot) {
             previous: previous ? { Topology: previous.topology, ScanTimestamp: previous.scanTimestamp } : null,
         });
     var bundle = {
-        result: result, graph: result.graph, allowedScopes: scopes, previous: previous, compliance: complianceSig,
+        result: result, graph: result.graph, allowedScopes: scopes, compliance: complianceSig,
+        // Weakly: a strong reference made each crawl's cached evaluation hold the crawl before it, so
+        // every crawl a long-open page ever loaded stayed in memory after it was dropped from the list.
+        previousRef: previous ? new WeakRef(previous) : null,
         byDevice: null, counts: null,
     };
     diagnosticsCache.set(snapshot, bundle);

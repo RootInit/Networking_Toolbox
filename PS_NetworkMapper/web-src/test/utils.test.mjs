@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 // utils.js is a classic script, not a dual-mode module: it assigns onto `window` and calls
 // window.addEventListener twice at load time. Shim just enough of `window` for that top-level code
-// to run before importing it, mirroring elk-layout.test.mjs.
+// to run before importing it, mirroring radial-layout.test.mjs.
 global.window = global.window || {};
 global.window.addEventListener = global.window.addEventListener || (() => {});
 global.window.location = global.window.location || { href: 'http://localhost/' };

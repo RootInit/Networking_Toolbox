@@ -43,12 +43,9 @@ function portLastUsedLib() {
 }
 
 // Zone-aware reading of Junos wall-clock stamps ("2026-03-12 15:32:07 CET"); see junos-time.js.
-var JunosTimeModule = (typeof module !== 'undefined' && module.exports) ? require('./junos-time.js') : null;
+var JunosTime = (typeof module !== 'undefined' && module.exports) ? require('./junos-time.js') : window.JunosTime;
 function junosTimeMs(text) {
-    var lib = JunosTimeModule || (typeof window !== 'undefined' ? window.JunosTime : null);
-    if (lib) return lib.parseJunosTimestampMs(text);
-    var ms = Date.parse(text);
-    return isFinite(ms) ? ms : null;
+    return JunosTime.parseJunosTimestampMs(text);
 }
 
 var OUTCOME = { FIRED: 'FIRED', PASSED: 'PASSED', SUPPRESSED: 'SUPPRESSED', NOT_EVALUATED: 'NOT_EVALUATED' };
@@ -306,10 +303,10 @@ function scopeProtocols(keys, device) {
     return out.sort();
 }
 
-function vlanAndScopeUse(device) {
-    var byName = vlanTagIndex(device);
+// `macs` is macTableIndex's: the MAC table's traffic is indexed there, in the one pass over the table.
+function vlanAndScopeUse(device, byName, macs) {
     var vlanMembers = new Map();   // tag -> ports configured in it
-    var vlanTraffic = new Map();   // tag -> ports something was learned on in it
+    var vlanTraffic = macs.vlanTraffic;   // tag -> ports something was learned on in it
     var scopePorts = new Map();    // scope key -> ports running it
     var protocols = [];
     asList(device.Interfaces).forEach(function (row) {
@@ -325,12 +322,6 @@ function vlanAndScopeUse(device) {
         asList(vlan.Interfaces).forEach(function (member) {
             addUse(vlanMembers, Number(vlan.Tag), member && member.Port ? stripUnit(member.Port) : null);
         });
-    });
-    asList(device.MacTable).forEach(function (row) {
-        var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
-        var tag = row.VlanTag !== null && row.VlanTag !== undefined && isFinite(Number(row.VlanTag))
-            ? Number(row.VlanTag) : tagOfEntry(row.VlanName, byName);
-        addUse(vlanTraffic, tag, port);
     });
     asList(device.Clients).forEach(function (client) {
         var tag = client.VLAN_Tag !== null && client.VLAN_Tag !== undefined && isFinite(Number(client.VLAN_Tag))
@@ -357,6 +348,49 @@ function learnedEntry(row) {
     return /D/.test(String(flags)) || /^learned$/i.test(String(flags)) || /^dynamic$/i.test(String(flags));
 }
 
+// Every per-row reading of the MAC table the rules make, in one pass: at fleet scale the table is most
+// of the snapshot (750,000 rows at 350 devices), and each rule family walking it again was most of an
+// evaluation. Ports are physical ("ge-0/0/1", not ".0"); MACs are upper-cased.
+function macRowPort(row) {
+    return row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
+}
+
+function macTableIndex(device, byName) {
+    var macsByPort = new Map();        // port -> every MAC behind it
+    var learnedByPort = new Map();     // port -> the MACs learned, not configured, there
+    var vlanNamesByPort = new Map();   // port -> the VLAN names it learned in, first-seen order
+    var vlanTraffic = new Map();       // tag -> the ports something was learned on in it
+    var tagOfMac = new Map();          // MAC -> its VLAN tag, the last row's
+    var tagOfName = new Map();
+    asList(device.MacTable).forEach(function (row) {
+        var port = macRowPort(row);
+        var mac = String(row.MacAddress).toUpperCase();
+        var tag;
+        if (row.VlanTag !== null && row.VlanTag !== undefined && isFinite(Number(row.VlanTag))) {
+            tag = Number(row.VlanTag);
+        } else {
+            if (!tagOfName.has(row.VlanName)) tagOfName.set(row.VlanName, tagOfEntry(row.VlanName, byName));
+            tag = tagOfName.get(row.VlanName);
+        }
+        if (tag !== null) tagOfMac.set(mac, tag);
+        if (!port) return;
+        addUse(vlanTraffic, tag, port);
+        var names = vlanNamesByPort.get(port);
+        if (!names) { names = []; vlanNamesByPort.set(port, names); }
+        var name = String(row.VlanName);
+        if (names.indexOf(name) === -1) names.push(name);
+        if (!macsByPort.has(port)) macsByPort.set(port, new Set());
+        macsByPort.get(port).add(mac);
+        if (!learnedEntry(row)) return;
+        if (!learnedByPort.has(port)) learnedByPort.set(port, new Set());
+        learnedByPort.get(port).add(mac);
+    });
+    return {
+        macsByPort: macsByPort, learnedByPort: learnedByPort, vlanNamesByPort: vlanNamesByPort,
+        vlanTraffic: vlanTraffic, tagOfMac: tagOfMac,
+    };
+}
+
 // Seconds since boot, read from the relative uptime the worker records (P1). The absolute "System
 // booted" stamp is only a fallback: it carries a zone abbreviation, which Date.parse cannot read for
 // CET, CEST, AEST, BST, JST and most others, so it goes through junos-time.js's zone table.
@@ -381,25 +415,17 @@ function deviceFacts(device, referenceMs) {
         if (!neighborsByPort.has(port)) neighborsByPort.set(port, []);
         neighborsByPort.get(port).push(neighbor);
     });
-    var macsByPort = new Map();
-    var learnedByPort = new Map();
-    asList(device.MacTable).forEach(function (row) {
-        var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
-        if (!port) return;
-        if (!macsByPort.has(port)) macsByPort.set(port, new Set());
-        macsByPort.get(port).add(String(row.MacAddress).toUpperCase());
-        if (!learnedEntry(row)) return;
-        if (!learnedByPort.has(port)) learnedByPort.set(port, new Set());
-        learnedByPort.get(port).add(String(row.MacAddress).toUpperCase());
-    });
+    var byName = vlanTagIndex(device);
+    var macs = macTableIndex(device, byName);
     // Fifth-from-last in the batch, so a Partial node can lose it - G-BASELINE reports NOT_EVALUATED
     // rather than assuming a long uptime.
     var bootAgeSeconds = bootAgeOf(device, referenceMs);
     var captured = Date.parse(device.CaptureTimestamp);
-    var use = vlanAndScopeUse(device);
+    var use = vlanAndScopeUse(device, byName, macs);
     return {
-        sections: sections, rowsByPort: rowsByPort, medPorts: medPorts,
-        neighborsByPort: neighborsByPort, macsByPort: macsByPort, learnedByPort: learnedByPort,
+        device: device, sections: sections, rowsByPort: rowsByPort, medPorts: medPorts,
+        neighborsByPort: neighborsByPort, macsByPort: macs.macsByPort, learnedByPort: macs.learnedByPort,
+        vlanNamesByPort: macs.vlanNamesByPort, tagOfMac: macs.tagOfMac,
         bootAgeSeconds: bootAgeSeconds,
         capturedMs: isFinite(captured) ? captured : referenceMs,
         // Filled by evaluate() when a previous snapshot is supplied and holds this device.
@@ -483,17 +509,11 @@ function irbVlanMap(devices, factsByIp) {
         var ip = String(device.DeviceIP);
         var facts = factsByIp.get(ip);
         if (!facts || !facts.contributes) return;
-        var byName = vlanTagIndex(device);
         asList(device.Vlans).forEach(function (vlan) {
             var l3 = vlan && (vlan.L3Interface || vlan.Layer3Interface);
             if (l3 && vlan.Tag !== null && vlan.Tag !== undefined) unitTag.set(ip + '|' + String(l3), Number(vlan.Tag));
         });
-        var tagOfMac = new Map();
-        asList(device.MacTable).forEach(function (row) {
-            var tag = row.VlanTag !== null && row.VlanTag !== undefined && isFinite(Number(row.VlanTag))
-                ? Number(row.VlanTag) : tagOfEntry(row.VlanName, byName);
-            if (tag !== null) tagOfMac.set(String(row.MacAddress).toUpperCase(), tag);
-        });
+        var tagOfMac = facts.tagOfMac;
         var votes = new Map();
         asList(device.ArpEntries).forEach(function (entry) {
             var iface = entry && entry.Interface ? String(entry.Interface) : '';
@@ -864,11 +884,12 @@ function adminUp(ctx) {
     return admin === null || admin === undefined || lower(admin) === 'up';
 }
 
+// Per device and port, shared by every rule and scope that asks the same question of the same port.
 function memoOf(ctx, key, compute) {
-    var memo = ctx.facts.memo;
-    var full = key + '|' + ctx.port;
-    if (!memo.has(full)) memo.set(full, compute());
-    return memo.get(full);
+    var slot = ctx.facts.memo.get(ctx.port);
+    if (!slot) { slot = new Map(); ctx.facts.memo.set(ctx.port, slot); }
+    if (!slot.has(key)) slot.set(key, compute());
+    return slot.get(key);
 }
 
 // ---- Counter deltas (G-BASELINE). A cumulative counter is history since the last boot or clear: a
@@ -966,7 +987,7 @@ function counterRule(spec) {
 
 var INPUT_ERROR_COUNTERS = [
     { name: 'errors', read: function (row) { return (row.InputErrors || {}).Errors; } },
-    // Junos EX counts one bad frame in all three places, so one cable used to be three findings.
+    // Junos EX counts one bad frame in all three places, so the three are read by one rule.
     { name: 'framing', read: function (row) { return (row.InputErrors || {})['Framing errors']; } },
     { name: 'crcAlign', read: function (row) { return cell(row.MacStatistics, 'CRC/Align errors', 'Receive'); } },
 ];
@@ -1021,9 +1042,13 @@ function sameVlan(a, b) {
     return lower(a.vlan) === lower(b.vlan);
 }
 
+// The earlier MAC table is indexed only for a device that has a duplicate to ask about: most have none.
 function learnedBefore(facts, mac, port) {
     var history = facts && facts.history;
-    return !!(history && history.macPorts.has(mac + '|' + port));
+    if (!history) return false;
+    if (!history.learnedByPort) history.learnedByPort = macTableIndex(history.device, vlanTagIndex(history.device)).learnedByPort;
+    var learned = history.learnedByPort.get(port);
+    return !!(learned && learned.has(mac));
 }
 
 function duplicatedMacs(ctx) {
@@ -1068,15 +1093,9 @@ function portVlanNames(ctx) {
 
 function strayVlans(ctx) {
     var carried = portVlanNames(ctx);
-    var stray = [];
-    asList(ctx.device.MacTable).forEach(function (row) {
-        var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
-        if (port !== ctx.port) return;
-        var name = String(row.VlanName);
-        if (!name || name === 'undefined' || carried.indexOf(name) !== -1) return;
-        if (stray.indexOf(name) === -1) stray.push(name);
+    return (ctx.facts.vlanNamesByPort.get(ctx.port) || []).filter(function (name) {
+        return name && name !== 'undefined' && carried.indexOf(name) === -1;
     });
-    return stray;
 }
 
 // The mirror of stpComparable, and for the same reason: an end carrying NO tag while its peer carries
@@ -1596,7 +1615,7 @@ function unusedVlanLinks(ctx) {
     });
 }
 
-// ---- The fields R7 and R10 retained and nothing read (Appendix A, audited 2026-09-16).
+// ---- The fields R7 and R10 retained that the rules above do not read (Appendix A).
 
 // A statistics table the section delivered and the port does not print is hardware absence: PCS and FEC
 // exist on optics only. While the section is missing the port stays a subject, as `reports` has it.
@@ -1965,9 +1984,8 @@ var RULES = [
     {
         // The DETECTED remote fault, from the autonegotiation exchange: "Link partner: ... Remote fault:
         // OK" and "Local resolution: ... Remote fault: Link OK". The Link-level line's "Remote fault:
-        // Online" this used to read is the CONFIGURED option, not a detection. A copper port whose
-        // partner stanza printed neither value reports
-        // NOT_EVALUATED here rather than a clean bill it never measured.
+        // Online" is the CONFIGURED option, not a detection. A copper port whose partner stanza printed
+        // neither value reports NOT_EVALUATED here rather than a clean bill it never measured.
         id: 'remote-fault', layer: 'L1', severity: 'error', scope: 'port',
         title: 'Remote fault reported on the link',
         hint: 'Check the far end\'s port and the fibre or cable between them; a remote fault means the other side cannot hear this one.',
@@ -2040,7 +2058,7 @@ var RULES = [
     // --- Stability ---------------------------------------------------------------------------------
     {
         // C5's reason for keeping the state separate: "Never" is the healthy case and an undecodable
-        // duration is a parser gap, and both used to read as the same null.
+        // duration is a parser gap, and the two must not read as the same null.
         // Switch-to-switch ports only. On a host port a docking laptop, a sleeping PC renegotiating for
         // wake-on-LAN or a rebooting phone is "flapped within the hour" all day long; on a link between
         // switches the same flap moved every user behind it.
@@ -2102,22 +2120,18 @@ var RULES = [
         field: 'PoeAdminStatus', cmp: 'eqi', value: 'Disabled',
     },
     {
-        // PROVISIONAL vocabulary, narrowed 2026-09-14. The measured capture's PoE table prints only ON
-        // and OFF in the Oper-status column, and OFF with Admin Enabled is the ordinary "nothing plugged
-        // in" state, so no fault string here was ever observed. Juniper's published output-field table
-        // enumerates the column as ON / OFF / FAULT / Disabled, which is narrower than the five values
-        // this used to match - the extra four were invented. Still unconfirmed against hardware.
+        // PROVISIONAL vocabulary (section 3.5). The measured capture's PoE table prints only ON and OFF in
+        // the Oper-status column, and OFF with Admin Enabled is the ordinary "nothing plugged in" state,
+        // so no fault string here has been observed. Juniper documents the column as ON / OFF / FAULT /
+        // Disabled; the fault REASON is a separate "Operational status detail" field the brief table does
+        // not carry.
         id: 'poe-denied', layer: 'L1', severity: 'error', scope: 'port',
         title: 'PoE fault on the port',
         hint: 'Run \'show poe interface <port>\' for the fault reason; check the device\'s power class and the switch\'s PoE budget.',
         only: poeCapable,
         guard: function (ctx) { return needPort(ctx, 'PoeOperStatus'); },
-        // Juniper documents exactly four Oper status values - ON, OFF, FAULT, Disabled - so the four
-        // extra strings this used to match ("Denied", "Power-Denied", "Overload", "Powered-down") were
-        // invented, and matching them made the rule look better-founded than it was. The FAULT REASON
-        // is a separate "Operational status detail" field the brief table does not carry. Matched
-        // case-insensitively and by substring, because the one thing the capture proves is that this
-        // column's case is not stable across releases.
+        // Case-insensitive substring: the one thing the capture proves is that this column's case is not
+        // stable across releases.
         field: 'PoeOperStatus', cmp: 'contains', value: 'fault',
     },
     {
@@ -3098,15 +3112,9 @@ function attachHistory(devices, factsByIp, previous) {
         if (!isFinite(captured)) return;
         var rowsByPort = new Map();
         asList(earlier.Interfaces).forEach(function (row) { if (row && row.Port) rowsByPort.set(String(row.Port), row); });
-        var macPorts = new Set();
-        asList(earlier.MacTable).forEach(function (row) {
-            if (!learnedEntry(row)) return;
-            var port = row.PhysicalPort ? String(row.PhysicalPort) : stripUnit(row.Interface);
-            macPorts.add(String(row.MacAddress).toUpperCase() + '|' + port);
-        });
         facts.history = {
             device: earlier, capturedMs: captured, sections: asList(earlier.SectionsCaptured).map(String),
-            rowsByPort: rowsByPort, macPorts: macPorts,
+            rowsByPort: rowsByPort, learnedByPort: null,
         };
         matched = true;
     });
@@ -3130,7 +3138,13 @@ function evaluate(input, options) {
     devices.forEach(function (device) { factsByIp.set(String(device.DeviceIP), deviceFacts(device, referenceMs)); });
 
     var needsGraph = rules.some(function (rule) { return rule.scope === 'edge' || rule.usesGraph; });
-    var graph = opts.graph || (needsGraph && L2 ? L2.buildPortGraph(devices, { allowedScopes: opts.allowedScopes }) : null);
+    var graph = opts.graph || (needsGraph && L2 ? L2.buildPortGraph(devices, {
+        allowedScopes: opts.allowedScopes,
+        macsByPortOf: function (device) {
+            var facts = factsByIp.get(String(device.DeviceIP));
+            return facts && facts.device === device ? facts.macsByPort : null;
+        },
+    }) : null);
     var fleet = fleetFacts(devices, factsByIp, graph, opts.allowedScopes);
     fleet.factsByIp = factsByIp;
     fleet.options = {

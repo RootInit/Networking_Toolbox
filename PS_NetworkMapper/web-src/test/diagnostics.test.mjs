@@ -17,7 +17,6 @@ function load() {
         return hit[0];
     };
     const body = [
-        pick(/var DIAG_TIER = \{[^}]*\};/),
         pick(/var DIAG_SEVERITY_ORDER = \[[^\]]*\];/),
         pick(/function groupFindings\(result\)[\s\S]*?\n\}/),
         pick(/function sectionRefusals\(devices\)[\s\S]*?\n\}/),
@@ -26,7 +25,7 @@ function load() {
         pick(/function pathPanelModel\(fromResolution, toResolution, requestedTag\)[\s\S]*?\n\}/),
         pick(/function evidenceValueText\(value\)[\s\S]*?\n\}/),
         pick(/function evidenceText\(evidence\)[\s\S]*?\n\}/),
-        'return { groupFindings, missingHistogram, sectionRefusals, inferVlanTag, pathPanelModel, evidenceText, DIAG_TIER, DIAG_SEVERITY_ORDER };',
+        'return { groupFindings, missingHistogram, sectionRefusals, inferVlanTag, pathPanelModel, evidenceText, DIAG_SEVERITY_ORDER };',
     ].join('\n');
     return new Function(body)();
 }
@@ -34,11 +33,10 @@ function load() {
 const evaluatedSnapshot = () => byName('partial-node-missing-stp-section').snapshot;
 const evaluated = () => Rules.evaluate(evaluatedSnapshot(), { allowedScopes: ALLOWED_SCOPES });
 
-test('every severity a rule can carry has a tier, including the info the L2 rules introduced', () => {
-    const { DIAG_TIER, DIAG_SEVERITY_ORDER } = load();
+test('every severity a rule can carry has a band, including the info the L2 rules introduced', () => {
+    const { DIAG_SEVERITY_ORDER } = load();
     const used = Array.from(new Set(Rules.RULES.map(r => r.severity))).sort();
     for (const severity of used) {
-        assert.ok(DIAG_TIER[severity], `severity ${severity} has no tier`);
         assert.ok(DIAG_SEVERITY_ORDER.includes(severity), `severity ${severity} is in no band`);
     }
     assert.ok(used.includes('info'), 'the catalogue still has an info rule; this test is about it');
@@ -567,4 +565,46 @@ test('invalidateDiagnosticsCache also drops the last-used and hostname caches', 
     assert.equal(win.portLastUsed(fresh.DeviceIP, target.port).state, 'DISABLED');
     assert.notEqual(api.hostnameIndex(snapshot), namesBefore);
     assert.equal(api.hostnameIndex(snapshot).get(String(fresh.DeviceIP)), 'renamed-by-rescan');
+});
+
+// A page left open through scheduled crawls drops the oldest crawl from the loaded list. Each cached
+// evaluation used to hold the crawl before it strongly, so the whole chain of dropped crawls (each a full
+// parsed fleet) stayed reachable from the newest one and was never collected.
+test('a cached evaluation does not keep the crawl before it alive', async () => {
+    const v8 = await import('node:v8');
+    const vm = await import('node:vm');
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc');
+    const pick = (re) => { const hit = src.match(re); assert.ok(hit, `diagnostics.js no longer contains ${re}`); return hit[0]; };
+    const body = [
+        'var diagnosticsCache = new WeakMap();',
+        pick(/function activeSnapshot\(\)[\s\S]*?\n\}/),
+        pick(/function allowedScopesNow\(\)[\s\S]*?\n\}/),
+        pick(/function complianceSignatureNow\(\)[\s\S]*?\n\}/),
+        pick(/function complianceNow\(\)[\s\S]*?\n\}/),
+        pick(/var COLLECTED = \{\};/),
+        pick(/function cachedPrevious\(bundle\)[\s\S]*?\n\}/),
+        pick(/function diagnosticsCached\(snapshot\)[\s\S]*?\n\}/),
+        pick(/function diagnosticsFor\(snapshot\)[\s\S]*?\n\}/),
+        pick(/function previousSnapshotOf\(snapshot\)[\s\S]*?\n\}/),
+        'return { diagnosticsFor, diagnosticsCached };',
+    ].join('\n');
+    const holder = { loadedSnapshots: [] };
+    const window = { loadSettings: () => ({}), asArray: (v) => (Array.isArray(v) ? v : v == null ? [] : [v]),
+        Rules: { evaluate: () => ({ findings: [], graph: null }) } };
+    const lib = new Function('window', 'holder', 'var activeSnapshotIndex = 0;\n'
+        + body.replace(/loadedSnapshots/g, 'holder.loadedSnapshots'))(window, holder);
+    const crawl = (ts) => ({ scanTimestamp: ts, topology: new Array(1000).fill(0).map((_, i) => ({ DeviceIP: '10.0.0.' + i })) });
+    let older = crawl('2026-12-01T00:00:00Z');
+    const newer = crawl('2026-12-01T01:00:00Z');
+    holder.loadedSnapshots = [older, newer];
+    lib.diagnosticsFor(older);
+    lib.diagnosticsFor(newer);
+    assert.ok(lib.diagnosticsCached(newer));
+    const ref = new WeakRef(older);
+    holder.loadedSnapshots = [newer];
+    older = null;
+    for (let i = 0; i < 5 && ref.deref(); i++) { await new Promise((r) => setImmediate(r)); gc(); }
+    assert.equal(ref.deref(), undefined, 'the dropped crawl is collected');
+    assert.equal(lib.diagnosticsCached(newer), false, 'its comparison crawl is gone, so it is evaluated again without one');
 });

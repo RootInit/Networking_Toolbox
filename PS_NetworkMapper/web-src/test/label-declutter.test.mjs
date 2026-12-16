@@ -161,10 +161,14 @@ test('a pass grows linearly with the number of devices (uniform grid), and 350 t
     const side = Math.sqrt(n) * 70;
     const items = crowd(n, 21, side, side);
     LD.declutter(items, { measure, width: side, height: side });       // warm caches and the JIT
-    const runs = 5;
-    const t0 = performance.now();
-    for (let i = 0; i < runs; i++) LD.declutter(items, { measure, width: side, height: side });
-    return (performance.now() - t0) / runs;
+    // The fastest of several runs: a mean absorbs every pause a loaded machine adds to one of them.
+    let best = Infinity;
+    for (let i = 0; i < 9; i++) {
+      const t0 = performance.now();
+      LD.declutter(items, { measure, width: side, height: side });
+      best = Math.min(best, performance.now() - t0);
+    }
+    return best;
   };
   time(350);
   const t350 = time(350), t2800 = time(2800);

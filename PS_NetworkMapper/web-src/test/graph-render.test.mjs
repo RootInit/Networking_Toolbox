@@ -52,10 +52,10 @@ const BODY = src.match(/var fitOnNextRender = false;/)[0] + '\n' +
   src.match(/function applyDiagnosticMark\(row\)[\s\S]*?\n\}/)[0] + '\n' +
   // The marker/label/edge-style block the rows are built through, and the path-highlight state it reads.
   src.match(/\/\/ ---- Markers, labels, edge encodings[\s\S]*?(?=\/\/ Read live from the DOM)/)[0] + '\n' +
-  src.match(/var PATH_EDGE_COLOR = '[^']*';/)[0] + '\n' +
   src.match(/var highlightedPathEdgeIds = \[\];/)[0] + '\n' +
   src.match(/async function doRenderVisibleGraph\(\)[\s\S]*?\n\}/)[0] +
-  '\nreturn doRenderVisibleGraph().then(() => { state.fit = fitOnNextRender; });';
+  '\nif (state.keep !== undefined) { keepLayoutOnNextRender = state.keep; lastLayoutKey = state.lastKey; }' +
+  '\nreturn doRenderVisibleGraph().then(() => { state.fit = fitOnNextRender; state.lastKey = lastLayoutKey; });';
 
 async function render(leaves, opts) {
   const o = opts || {};
@@ -63,7 +63,9 @@ async function render(leaves, opts) {
   const nodesDataset = makeDataset();
   const edgesDataset = makeDataset();
   const network = { fitCalls: 0, fit() { this.fitCalls++; } };
-  const state = { fit: o.fitOnNextRender !== false };
+  if (o.drawn) network.getPositions = () => o.drawn;
+  const state = { fit: o.fitOnNextRender !== false, keep: o.keep, lastKey: o.lastKey };
+  const layoutCalls = [];
   await new Function(
     'renderGeneration', 'window', 'nextPaint', 'graphRoot', 'primaryTree', 'expandedNodes',
     'getClusterThreshold', 'getLayoutSettings', 'nodesDataset', 'edgesDataset', 'allNodeMeta',
@@ -73,7 +75,7 @@ async function render(leaves, opts) {
     {
       showProgress: () => {}, hideProgress: () => {}, applyVlanFilter: () => {}, TopologyStyle, DeviceMarker, LabelDeclutter,
       GraphLayout: { computeVisibleTree: () => fx.visible },
-      ElkLayout: { computeLayout: async (ids) => new Map(ids.map(id => [id, { x: 0, y: 0 }])) },
+      RadialLayout: { computeLayout: async (ids) => { layoutCalls.push(ids.length); return new Map(ids.map(id => [id, { x: 0, y: 0 }])); } },
     },
     async () => {},
     'root',
@@ -86,7 +88,7 @@ async function render(leaves, opts) {
     !!o.sizedWhileHidden,
     state,
   );
-  return { nodesDataset, edgesDataset, network, fitStillPending: state.fit };
+  return { nodesDataset, edgesDataset, network, fitStillPending: state.fit, layoutKey: state.lastKey, layoutCalls };
 }
 
 test('the node and edge datasets are each written once, however many items there are', async () => {
@@ -185,4 +187,28 @@ test('rendered rows are custom-drawn shared markers and fully styled edges', asy
   }
   // No link data for these synthetic edges: the neutral "mode not known" style, never a state colour.
   assert.equal(edgesDataset.rows[0].color.color, TopologyStyle.EDGE_COLORS.unknown);
+});
+
+// A scheduled crawl or quick check loads a new snapshot every few minutes; each one used to recreate the
+// vis.Network, re-run the layout and re-fit, so the user's pan, zoom, drags and rotation were lost.
+test('a new snapshot drawing the same tree keeps every card where it was, and the camera', async () => {
+  const first = await render(5);
+  assert.equal(first.layoutCalls.length, 1);
+  const drawn = Object.fromEntries(first.nodesDataset.rows.map((r, i) => [r.id, { x: 100 + i, y: -50 * i }]));
+  const next = await render(5, { keep: true, lastKey: first.layoutKey, drawn, fitOnNextRender: false });
+  assert.deepEqual(next.layoutCalls, [], 'the layout is not recomputed');
+  assert.deepEqual(next.nodesDataset.rows.map(r => [r.id, r.x, r.y]), first.nodesDataset.rows.map((r, i) => [r.id, 100 + i, -50 * i]));
+  assert.equal(next.network.fitCalls, 0);
+});
+
+test('a changed tree is laid out again; the camera stays unless most devices are new', async () => {
+  const first = await render(5);
+  const drawn = Object.fromEntries(first.nodesDataset.rows.map(r => [r.id, { x: 1, y: 1 }]));
+  const grown = await render(6, { keep: true, lastKey: first.layoutKey, drawn, fitOnNextRender: false });
+  assert.deepEqual(grown.layoutCalls, [7]);
+  assert.equal(grown.network.fitCalls, 0, 'one new switch keeps the view');
+  const other = await render(20, { keep: true, lastKey: first.layoutKey, drawn, fitOnNextRender: false });
+  assert.equal(other.network.fitCalls, 1, 'another fleet is framed afresh');
+  const settingsChanged = await render(5, { keep: false, lastKey: first.layoutKey, drawn, fitOnNextRender: false });
+  assert.deepEqual(settingsChanged.layoutCalls, [6], 'an explicit re-render (a setting, an expand) lays out again');
 });

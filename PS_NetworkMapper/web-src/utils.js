@@ -84,8 +84,8 @@ window.requestFailureText = function(err) {
 
 // ---- API error text and the ended-session banner.
 //
-// The server (WebServer.ps1) answers every refused /api/ call with a JSON body carrying `error`, and
-// every call site used to print "HTTP 403" instead. The one 403 an operator actually meets is the
+// The server (WebServer.ps1) answers every refused /api/ call with a JSON body carrying `error`, which
+// is what a status line should show rather than the bare "HTTP 403". The one 403 an operator meets is the
 // per-launch token: the mapper was restarted, the token changed, and this tab still holds the old
 // cookie. Reloading the page shows the sign-in page (WebServer.ps1 /login), or the link the console
 // prints opens a fresh session - so it gets a banner of its own, with a sign-in link, rather than a

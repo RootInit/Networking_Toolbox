@@ -1,5 +1,5 @@
-// Computes positions for the visible subgraph via GraphLayout.computeRecursiveRadialLayout. ELK.js
-// is not used despite the filename; the `window.ElkLayout` name is kept so callers don't change.
+// Computes positions for the visible subgraph via GraphLayout.computeRecursiveRadialLayout, one radial
+// tree per connected component, with a grid as the fallback when the layout fails.
 
 const NODE_WIDTH = 160;
 const NODE_HEIGHT = 50;
@@ -86,5 +86,5 @@ async function computeLayout(visibleNodeIds, visibleEdges, layoutSettings) {
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = { computeGridFallback, computeLayout };
 } else if (typeof window !== 'undefined') {
-    window.ElkLayout = { computeGridFallback, computeLayout };
+    window.RadialLayout = { computeGridFallback, computeLayout };
 }

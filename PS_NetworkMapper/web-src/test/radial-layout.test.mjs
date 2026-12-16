@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeGridFallback, computeLayout } from '../elk-layout.js';
+import { computeGridFallback, computeLayout } from '../radial-layout.js';
 import * as GraphLayout from '../graph-layout.js';
 
 // computeLayout reaches its engine via window.GraphLayout - set that up once for this file.

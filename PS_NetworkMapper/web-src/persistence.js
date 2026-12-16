@@ -1,9 +1,6 @@
 // The settings panel plus the cross-session device and alarm/reboot histories the dashboard builds
 // on. The histories are derived caches: PowerShell never writes them, and a reload rebuilds them.
 
-// --- Theme ---
-// Dark mode only: index.html stamps data-theme="dark" at first paint and nothing changes it.
-
 // --- Configurable Thresholds (#sidebar-tab-settings) --- persisted in Configuration.json.
 // The layout values must mirror index.html's static defaults, the fallback until a config loads.
 var DEFAULT_SETTINGS = {

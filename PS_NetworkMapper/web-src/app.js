@@ -393,6 +393,19 @@ window.forceLoadFolder = async function() {
     await window.processSelectedFiles(files);
 };
 
+// As many crawl snapshots as the startup autoload offers (Invoke-GetSnapshotsAction's 20 newest). Each
+// one is a parsed copy of the fleet, ~150 MB of heap at 350 devices, so a page left open through a day of
+// scheduled crawls otherwise grows until the tab runs out of memory. The oldest crawls go first; quick
+// checks have their own limit (trimQuickSnapshots).
+var MAX_LOADED_CRAWLS = 20;
+window.capLoadedCrawls = function(snapshots, max) {
+    var time = function(s) { var t = window.parseTimestampMs(s.scanTimestamp); return t === null ? -Infinity : t; };
+    var crawls = snapshots.filter(s => !window.isQuickCheckInfo(s.crawlInfo));
+    if (crawls.length <= max) return snapshots;
+    var dropped = new Set(crawls.slice().sort((a, b) => time(a) - time(b)).slice(0, crawls.length - max));
+    return snapshots.filter(s => !dropped.has(s));
+};
+
 // Turns a list of File objects into loadedSnapshots plus the active graph/search state.
 window.processSelectedFiles = async function(files, batchOptions) {
     var myGeneration = ++loadFilesGeneration;
@@ -403,6 +416,9 @@ window.processSelectedFiles = async function(files, batchOptions) {
     btn.disabled = true;
     if (folderBtn) folderBtn.disabled = true;
     if (scanBtn) scanBtn.disabled = true;
+    // A scheduled crawl or quick check lands while someone may be reading a device: it reopens on the
+    // same device in the new snapshot rather than vanishing every few minutes.
+    var openDeviceIp = currentSelectedNodeData ? String(currentSelectedNodeData.DeviceIP) : null;
     window.closeDrawer();
     // These three hold references into the data replaced below.
     window.closeLocationEditor();
@@ -472,9 +488,8 @@ window.processSelectedFiles = async function(files, batchOptions) {
         if (addToLoaded) {
             var incomingNames = new Set(newSnapshots.map(s => s.sourceFile));
             var kept = loadedSnapshots.filter(s => !incomingNames.has(s.sourceFile));
-            keptCount = kept.length;
-            // Quick checks every few minutes must not pile up in memory (window.trimQuickSnapshots).
-            loadedSnapshots = window.trimQuickSnapshots(kept.concat(newSnapshots), 3);
+            // Neither quick checks nor scheduled crawls may pile up in memory while the page stays open.
+            loadedSnapshots = window.capLoadedCrawls(window.trimQuickSnapshots(kept.concat(newSnapshots), 3), MAX_LOADED_CRAWLS);
             keptCount = loadedSnapshots.length - newSnapshots.filter(s => loadedSnapshots.indexOf(s) !== -1).length;
         } else {
             loadedSnapshots = newSnapshots;
@@ -507,6 +522,7 @@ window.processSelectedFiles = async function(files, batchOptions) {
         if (myGeneration !== loadFilesGeneration) return;
         await window.setActiveSnapshot(bestIndex);
         if (myGeneration !== loadFilesGeneration) return;
+        if (addToLoaded && openDeviceIp && deviceByIp.has(openDeviceIp)) window.openRightDrawer(openDeviceIp);
 
         document.getElementById('layers-diagram').style.display = '';
         var firstRun = document.getElementById('first-run');

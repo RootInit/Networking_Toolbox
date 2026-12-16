@@ -346,14 +346,15 @@ test('V6: a single-device Topology written as an object loads as a one-element a
     await assert.rejects(parse('none.json', '{}'), /missing 'Topology'/);
 });
 
-function loadProcessSelectedFiles(existing) {
+function loadProcessSelectedFiles(existing, holder = {}) {
     const el = () => ({ disabled: false, style: {}, innerHTML: '', value: '' });
     const elements = {};
     const document = { getElementById: (id) => (elements[id] = elements[id] || el()) };
     const calls = { status: [], active: null };
     const window = {
         asArray, parseTimestampMs,
-        closeDrawer() {}, closeLocationEditor() {}, setStatus: (m) => calls.status.push(m), showProgress() {}, hideProgress() {},
+        closeDrawer() { calls.closed = (calls.closed || 0) + 1; }, closeLocationEditor() {},
+        openRightDrawer: (ip) => { calls.reopened = ip; }, setStatus: (m) => calls.status.push(m), showProgress() {}, hideProgress() {},
         buildSearchIndex() {}, renderSnapshotSwitcher() {}, updateDeviceHistory() {},
         setActiveSnapshot: async (i) => { calls.active = i; },
         parseSnapshotText: async (name, text) => ({ sourceFile: name, scanTimestamp: JSON.parse(text).ScanTimestamp, crawlInfo: JSON.parse(text).CrawlInfo || null, topology: JSON.parse(text).Topology }),
@@ -368,14 +369,16 @@ function loadProcessSelectedFiles(existing) {
     const pick = (re) => { const m = src.match(re); assert.ok(m, String(re)); return m[0]; };
     const body = [
         'var loadFilesGeneration = 0, searchHighlightQuery = "", globalTopologyData = [{}];',
+        'var currentSelectedNodeData = holder.open || null, deviceByIp = holder.deviceByIp || new Map();',
         'var loadedSnapshots = existing;',
         'function nextPaint() { return Promise.resolve(); }',
         'function setTimeout(fn) { fn(); }',
         pick(/function readSnapshotSource\(source\)[\s\S]*?\n\}/),
+        pick(/var MAX_LOADED_CRAWLS = \d+;\nwindow\.capLoadedCrawls = function[\s\S]*?\n\};/),
         pick(/window\.processSelectedFiles = async function[\s\S]*?\n\};/),
         'return { get loaded() { return loadedSnapshots; } };',
     ].join('\n');
-    const api = new Function('window', 'document', 'existing', body)(window, document, existing);
+    const api = new Function('window', 'document', 'existing', 'holder', body)(window, document, existing, holder);
     return { window, calls, api };
 }
 
@@ -416,4 +419,34 @@ test('V7: scan completion hands processSelectedFiles a lazy source with addToLoa
     assert.doesNotMatch(src, /new File\(/, 'no File round trip of the whole snapshot');
     assert.match(src, /added alongside the snapshots already loaded/);
     assert.doesNotMatch(src, /will replace the currently-loaded data/);
+});
+
+// Scheduled crawls every few minutes into a page that stays open: each used to stay loaded for good.
+test('a page left open keeps the 20 newest crawls as scheduled crawls keep arriving', async () => {
+    const { window, api } = loadProcessSelectedFiles([]);
+    await window.processSelectedFiles([source('NetworkMap_000.json', '2026-09-01T00:00:00Z')]);
+    for (let i = 1; i < 30; i++) {
+        const ts = new Date(Date.UTC(2026, 8, 1, 0, i * 10)).toISOString();
+        await window.processSelectedFiles([source('NetworkMap_' + String(i).padStart(3, '0') + '.json', ts)], { addToLoaded: true });
+    }
+    assert.equal(api.loaded.length, 20);
+    assert.equal(api.loaded[0].sourceFile, 'NetworkMap_010.json', 'the oldest went first');
+    assert.equal(api.loaded[19].sourceFile, 'NetworkMap_029.json');
+});
+
+// The drawer used to close on every scheduled crawl or quick check, every few minutes, under the reader.
+test('a snapshot that arrives while a device is open reopens the drawer on that device', async () => {
+    const holder = { open: { DeviceIP: '10.0.0.1' }, deviceByIp: new Map([['10.0.0.1', {}]]) };
+    const existing = [{ sourceFile: 'NetworkMap_a.json', scanTimestamp: '2026-09-01T00:00:00Z', crawlInfo: null, topology: [] }];
+    const { window, calls } = loadProcessSelectedFiles(existing, holder);
+    await window.processSelectedFiles([source('NetworkMap_b.json', '2026-09-02T00:00:00Z')], { addToLoaded: true });
+    assert.equal(calls.reopened, '10.0.0.1');
+
+    const gone = loadProcessSelectedFiles(existing, { open: { DeviceIP: '10.9.9.9' }, deviceByIp: new Map() });
+    await gone.window.processSelectedFiles([source('NetworkMap_b.json', '2026-09-02T00:00:00Z')], { addToLoaded: true });
+    assert.equal(gone.calls.reopened, undefined, 'a device not in the new snapshot stays closed');
+
+    const manual = loadProcessSelectedFiles(existing, holder);
+    await manual.window.processSelectedFiles([source('NetworkMap_c.json', '2026-09-03T00:00:00Z')]);
+    assert.equal(manual.calls.reopened, undefined, 'a file the user loaded replaces the view');
 });
