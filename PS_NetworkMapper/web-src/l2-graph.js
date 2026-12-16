@@ -434,8 +434,15 @@ function edgesFor(graph, ip) {
     return graph.edges.filter(function (edge) { return edge.a.ip === String(ip) || edge.b.ip === String(ip); });
 }
 
+// The device's own transit predicate alone (no graph build): its LLDP neighbour ports and their
+// bundles. The map's client heatmap uses it to leave uplink MACs out, as Clients does.
+function transitPortsOf(device) {
+    return transitPortsFor(device, portIndexFor(device));
+}
+
 var L2Graph = {
     buildPortGraph: buildPortGraph,
+    transitPortsOf: transitPortsOf,
     groupSharedSegments: groupSharedSegments,
     edgesFor: edgesFor,
     portEndFor: portEndFor,

@@ -720,6 +720,10 @@
         (Array.isArray(data && data.unreadable) ? data.unreadable : []).forEach(function (n) { unreadable[n] = true; });
         if (Object.keys(missing).length) state.rows = state.rows.filter(function (x) { return !missing[x.name]; });
         state.rows.forEach(function (x) { if (unreadable[x.name]) x.readable = false; });
+        // The Map's flap ripples (map-effects.js) listen for new reports.
+        if (Object.keys(reports).length && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('psnm:change-reports'));
+        }
         return Array.isArray(data && data.remaining) ? data.remaining.filter(function (n) { return !state.reports[n]; }) : [];
     }
 
@@ -840,6 +844,8 @@
     }
 
     window.PsnmChanges = Object.assign({}, Pure, {
+        // entries(): the loaded reports as countFlaps/portEvents take them (the Map reads flaps from it).
+        entries: entries,
         init: init, poll: poll, render: render, onShown: onShown, show: show, renderDrawerSection: renderDrawerSection,
         updateBadges: updateBadges, markRead: markRead, state: state, batchUrl: batchUrl, onUpdate: onUpdate,
     });

@@ -12,7 +12,7 @@
 
     var SECTION_LABELS = {
         account: 'My account', users: 'Users & sign-in', access: 'Switch login & scope', health: 'Health thresholds', compliance: 'Compliance',
-        schedule: 'Scheduled crawls & quick checks', privacy: 'Logs & privacy', display: 'Diagram layout', about: 'About',
+        schedule: 'Scheduled crawls & quick checks', privacy: 'Logs & privacy', display: 'Diagram & map display', about: 'About',
     };
 
     function normalize(text) {

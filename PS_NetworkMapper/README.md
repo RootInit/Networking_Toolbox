@@ -1066,6 +1066,46 @@ work through.
 
 ![Geographic view with LLDP links drawn between pinned devices](docs/screenshots/geographic-map.png)
 
+#### Live status on the map
+
+The map doubles as a status wall. Everything below is in the map's **Layers** panel; the heatmaps are
+off by default, and your choices are remembered per browser.
+
+- **Health halos** – each rack or group bubble glows in its worst member's status: OK, warnings, errors,
+  unreachable (a quick check that got no answer), or *status not current* (a check that reached the switch
+  but could not read it, or a status older than the stale limit). Errors that just happened pulse: a new
+  chassis alarm, an uplink down, an err-disabled port, a missing VC member. A rack a quick check or crawl
+  has just updated gets a short shimmer, and anything that recovered since the previous snapshot glows
+  green for a few seconds.
+- **Link utilization** – links are coloured by load, with flowing dashes whose speed follows the load and
+  whose direction follows the busier way. Thickness is still the link speed. **This is an average between
+  crawls, not a live reading**: the byte counters of the two newest crawls that both read the port,
+  divided by the time between the two captures (each switch's own capture time). Hover a link for
+  "avg 34% in / 12% out over the last 31 min" and the two crawl times. A bundle is the sum of its up
+  members. A pair is skipped when the counters restarted in between (the member's uptime went down, a
+  reboot inside the interval, or *clear statistics*); a counter that went down with a steady uptime is
+  read as a 32- or 64-bit wrap, unless that would be more than the port can carry. Quick checks have no
+  counters and are not used. No data: grey, no movement. Down links stay red and still, STP-blocked links
+  keep their still dashes.
+- **Flap ripples** – a rack with a port that keeps going down and up (counted from the loaded change
+  reports, as Change history counts them) carries a thin ring, and sends out a ripple on each new flap.
+- **Heatmaps** – *Wired clients* (distinct MACs learned on access ports, uplinks and trunks left out),
+  *PoE power* (a gauge per closet of watts drawn against what the enabled ports may draw - the switch's own
+  PoE budget is not collected; group bubbles show building or site totals), *Free ports* (front-panel
+  access ports with no link, out of all access ports) and *Error growth* (CRC, input-error and FCS growth
+  per closet between the two newest crawls with counters, same wrap and reset rules; hover for the worst
+  ports). Each has a legend in the panel.
+- **Hover cards** – hover a rack or a building for its status, flapping and erroring ports, and sparklines
+  over the loaded snapshots: wired clients, error growth, PoE drawn and its busiest uplink. Snapshots
+  without that data are marked as gaps.
+- **Animations** – one switch in the Layers panel and in Settings > Diagram & map display. Off, or with
+  the system's *reduce motion* setting, the same states are drawn still (a stronger halo for a fresh
+  error, no flowing dashes). Nothing animates while the tab is hidden or the map is not on screen.
+- **During a history replay** the halos show each rack's state at the replay time (unknown reads as
+  *not known from the reports*), links take the replay's styles with no utilization colour or flow (there
+  is no honest figure for a past moment), and only the replay's own ripples play. Back to live puts the
+  live picture back as it was.
+
 ### Compliance (Analysis → Compliance)
 
 Checks the fleet against your own policy, set in Settings:
@@ -1489,6 +1529,9 @@ plan — is the entire reason this exists.
   its per-log anonymized cache.
 - `lib/` — crawl engine, SSH/Junos helpers, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
+- `web-src/map-effects.js`, `web-src/map-fx-model.js`, `web-src/link-util.js` — the map's
+  [live status](#live-status-on-the-map): the canvas overlay, its reading of the snapshots (halos,
+  heatmaps, flaps, sparklines) and the utilization and error-growth math.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
   `lib/Network_Visualizer.html` after changing anything here.
 - `Network_Maps/` — crawl output: one timestamped snapshot per run, used for history and diffing, and
@@ -1504,7 +1547,17 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (899 tests)
+node --test test/*.test.mjs                                   # the JS test suite (927 tests)
+```
+
+`--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`
+spaces the crawls 31 minutes apart with byte and error counters that move between them (the default is
+one crawl a day), and `--quick 3` adds three quick checks after the newest crawl in which an uplink goes
+down and comes back, a port is err-disabled and recovers, an alarm is raised, a VC member goes missing
+and a switch stops answering:
+
+```bash
+node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes 31 --quick 3 --now
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that

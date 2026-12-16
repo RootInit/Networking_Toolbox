@@ -6,7 +6,7 @@
 (function () {
     // ---- the layers ----
 
-    // section: devices | status | links | overlays (Diagram); links | display (Map).
+    // section: devices | status | links | overlays (Diagram); links | display | live | heat (Map).
     // Every row of a Layers panel in index.html carries data-layer="<id>" for exactly one of these.
     var DIAGRAM_LAYERS = [
         { id: 'dev.switch',    section: 'devices',  label: 'Switch' },
@@ -52,6 +52,16 @@
         // Off until asked for: a temperature halo per rack from its hottest sensor, and fan/PSU alert
         // icons (map-environment.js). defaultOn: false keeps it off on a first visit and after Reset.
         { id: 'map.environment', section: 'display', label: 'Temperature and fan/PSU alerts', defaultOn: false },
+        // Live status (map-effects.js). The heatmaps start off (defaultOn: false) - they answer a question
+        // someone asks, rather than describing the map.
+        { id: 'fx.halos',      section: 'live',    label: 'Health halos' },
+        { id: 'fx.util',       section: 'live',    label: 'Link utilization (average between crawls)' },
+        { id: 'fx.flaps',      section: 'live',    label: 'Flap ripples' },
+        { id: 'fx.anim',       section: 'live',    label: 'Animations' },
+        { id: 'heat.clients',  section: 'heat',    label: 'Wired clients', defaultOn: false },
+        { id: 'heat.poe',      section: 'heat',    label: 'PoE power', defaultOn: false },
+        { id: 'heat.free',     section: 'heat',    label: 'Free ports', defaultOn: false },
+        { id: 'heat.errors',   section: 'heat',    label: 'Error growth', defaultOn: false },
     ];
     // Not a checkbox: auto (by zoom, the default) | full | compact.
     var RACK_DETAIL_VALUES = ['auto', 'full', 'compact'];
@@ -63,6 +73,7 @@
     var PROBLEM_HEALTH = ['health.warn', 'health.partial', 'health.error', 'health.failed'];
 
     function ids(spec) { return spec.map(function (l) { return l.id; }); }
+    // Every layer at its default: on, unless the spec marks it defaultOn: false.
     function allOn(spec) {
         var out = {};
         spec.forEach(function (l) { out[l.id] = l.defaultOn !== false; });

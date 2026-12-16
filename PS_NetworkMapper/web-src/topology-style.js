@@ -325,6 +325,7 @@
         esc: esc, vendorOf: vendorOf, nodeKind: nodeKind,
         healthLevel: healthLevel, healthStyle: healthStyle,
         parseSpeedMbps: parseSpeedMbps, formatSpeed: formatSpeed, pairKey: pairKey,
+        rowMode: rowMode, rowErrDisabled: rowErrDisabled, rowDown: rowDown,
         computeLinkDetails: computeLinkDetails, edgeWidth: edgeWidth, edgeStyle: edgeStyle, edgeBadge: edgeBadge,
         linkStyle: linkStyle, lineScale: lineScale, LINK_DIM: LINK_DIM,
         portSummary: portSummary, edgeTooltipHtml: edgeTooltipHtml, nodeTooltipHtml: nodeTooltipHtml,

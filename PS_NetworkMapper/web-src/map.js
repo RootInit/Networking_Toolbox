@@ -551,6 +551,7 @@ function applyMapFocus() {
     });
     mapFocusRackKeys = focusRacks ? new Set(source.map(displayIdOfIp)) : null;
     restyleMapEdges();
+    mapFx('focus');
 }
 var mapFocusRackKeys = null;   // the focused racks (or bubbles) themselves (their links stay lit); null = no focus
 
@@ -573,7 +574,8 @@ function mapLineStyle(l) {
     // History replay (replay.js): the line as it was at the replay time, or null to draw it as it is.
     var base = (window.MapReplayView && window.MapReplayView.active && window.MapReplayView.lineBase(l)) || l.base;
     var st = window.TopologyStyle.linkStyle(base, { surface: 'map', k: mapMarkerSc.k, path: onPath, vlan: l.vlan, focus: focus });
-    return { color: st.color, weight: st.width, opacity: st.opacity, dashArray: st.dashes ? st.dashes.join(' ') : null };
+    var out = { color: st.color, weight: st.width, opacity: st.opacity, dashArray: st.dashes ? st.dashes.join(' ') : null };
+    return window.MapFx ? window.MapFx.lineStyle(l, out) : out;   // utilization colour (map-effects.js)
 }
 var mapPathPairs = null;   // Set of TopologyStyle.pairKey(ipA, ipB) for each hop of the traced path
 function restyleMapEdges() {
@@ -614,6 +616,7 @@ window.applyMapLayers = function (changed) {
     if (ids.indexOf('map.health') !== -1) window.renderMapMarkers();
     if (ids.indexOf('map.focus') !== -1) { mapFocusKey = '?'; applyMapFocus(); }
     applyMapEnvironment();
+    mapFx('layers', ids);
     scheduleMapLabels();
     if (mapLayersPanel) {
         var counts = Object.assign({ 'map.unplaced': mapUnplacedCount, 'map.environment': mapEnvAlertCount || '' }, mapLinkCounts);
@@ -962,6 +965,7 @@ window.renderMapMarkers = function(opts) {
     // the labels; then the hover-or-selection focus.
     window.applyMapLayers();
     applyMapFocus();
+    mapFx('render');
 };
 
 // ---- grouping nearby racks (map-cluster.js) ----
@@ -1095,6 +1099,7 @@ function applyClusters() {
     mapClusterStats = { ms: performance.now() - t0, groupMs: res.ms, runs: mapClusterStats.runs + 1, zoom: z,
         bubbles: keep.size, fanned: res.fanned.size };
     if (window.MapReplayView) window.MapReplayView.afterMapDraw();
+    mapFx('clusters');
 }
 
 function makeBubbleMarker(id, rackKeys, at, sig) {
@@ -1610,3 +1615,23 @@ window.mapExportGeo = function () {
     });
     return { devices: devices, links: links };
 };
+
+// ---- live status effects (map-effects.js: halos, animated links, heatmaps, hover cards) ----
+// Hooks only: map-effects.js reads this state through these accessors and never writes it.
+function mapFxHost() {
+    return {
+        shown: function () { return mapShown; },
+        edges: function () { return mapEdgeLines; },
+        edgeLayer: function () { return window.mapEdgeLayer; },
+        dimmedIps: function () { return mapDimmedIps; },
+        markerScale: function () { return mapMarkerSc; },
+        layerOn: mapLayerOn,
+        layersPanel: function () { return mapLayersPanel; },
+        restyleEdges: restyleMapEdges,
+        markerById: function (id) { return mapClusterMarkers.get(id) || mapRackByKey.get(id) || null; },
+        markerOfIp: function (ip) { return mapMarkersByIp.get(String(ip)) || null; },
+    };
+}
+function mapFx(event, ids) {
+    if (window.MapFx && leafletMap) window.MapFx.notify(event, leafletMap, mapFxHost, ids);
+}

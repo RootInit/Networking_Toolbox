@@ -5,6 +5,9 @@
 //   node tools/generate-fixture.mjs --snapshots 6         # six daily crawls of one fleet
 //   node tools/generate-fixture.mjs --now                 # stamp it as a scan that just ran
 //   node tools/generate-fixture.mjs --stp vstp            # per-VLAN spanning-tree instances as well
+//   node tools/generate-fixture.mjs --snapshots 2 --interval-minutes 31 --quick 3 --now
+//                                                         # two crawls 31 min apart with link load on
+//                                                         # the uplinks, then three quick checks
 //
 // Port lists are scraped from chassis.js's artwork, so a device's Interfaces always match what its
 // faceplate draws and art that stops matching its port names fails the fixture's assertions.
@@ -31,10 +34,18 @@ const USAGE = `Usage: node tools/generate-fixture.mjs [options]
   --stp rstp|vstp    spanning-tree mode (default rstp)
   --env-faults <n>   chassis-environment faults in the newest snapshot: failed fans, a removed
                      power supply, hot or Check sensors (default 0)
+  --interval-minutes <n>
+                     minutes between successive crawls (default 1440, one a day). Any other value
+                     also aligns every counter to its device's CaptureTimestamp and gives the
+                     switch-to-switch links a varying load, so counter deltas between two crawls
+                     read as a realistic link utilization
+  --quick <n>        after the newest crawl, n quick-check snapshots 5 minutes apart, with status
+                     events (an uplink down then back, an err-disabled port, a new alarm, a missing
+                     virtual-chassis member, a switch that does not answer) (default 0)
   --now              stamp the newest snapshot as a scan that just ran
   -h, --help         print this help and exit
 `;
-const VALUE_FLAGS = ['--out', '--devices', '--seed', '--snapshots', '--faults', '--stp', '--env-faults'];
+const VALUE_FLAGS = ['--out', '--devices', '--seed', '--snapshots', '--faults', '--stp', '--env-faults', '--interval-minutes', '--quick'];
 const BARE_FLAGS = ['--now'];
 if (argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(USAGE);
@@ -79,6 +90,13 @@ const FAULT_COUNT = Math.max(0, parseInt(flag('faults', '0'), 10));
 // against. Zero by default, and drawn from their own PRNG, so the default fleet is byte-for-byte the
 // one a run without this option writes.
 const ENV_FAULT_COUNT = Math.max(0, parseInt(flag('env-faults', '0'), 10));
+
+// Minutes between crawls. The default (a day) keeps the output byte-for-byte what it always was; any
+// other value switches on alignCountersToCapture below, for the map's link-utilization view.
+const INTERVAL_MINUTES = Math.max(1, parseInt(flag('interval-minutes', '1440'), 10));
+const LIVE_COUNTERS = INTERVAL_MINUTES !== 1440;
+// Quick-check snapshots written after the newest crawl (writeQuickChecks).
+const QUICK_COUNT = Math.max(0, parseInt(flag('quick', '0'), 10));
 
 // mulberry32: a fixture must be reproducible from --seed alone, so never reach for Math.random().
 function makeRng(seed) {
@@ -273,7 +291,8 @@ const FAILURE_TEXT = {
 };
 
 // Fixed by default so a run is byte-reproducible; --now anchors it to the present instead.
-const SCAN_DATE = argv.includes('--now') ? new Date() : new Date('2026-09-08T14:32:07Z');
+// With --quick, --now stamps the newest quick check as just run, so the crawl goes back by their span.
+const SCAN_DATE = argv.includes('--now') ? new Date(Date.now() - QUICK_COUNT * 5 * 60000) : new Date('2026-09-08T14:32:07Z');
 const iso = (d) => d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
 const daysAgo = (n) => new Date(SCAN_DATE.getTime() - n * 86400000);
 
@@ -1992,6 +2011,173 @@ function withFailures(fleet, snapshotIndex, scanTime) {
     });
 }
 
+// --interval-minutes only. A real crawl reads each switch's counters at that switch's own
+// CaptureTimestamp, so the delta between two crawls divided by the two capture times is the average
+// rate in between. applyPortDetail counts every port up to scanTime instead (the default output is
+// pinned, so it stays so), which a daily fixture never notices and a 30-minute one would read as a
+// rate wrong by up to half. This pass recounts each live port up to its own device's capture time,
+// from the per-member boot time the device reports, and gives every switch-to-switch port (and its
+// bundle members) a load that drifts slowly through the day: under 40 % on most links, up to 75 % on
+// some, a few running hot (to about 94 %). A bundle's own counters are the sum of its members', as a switch reports them.
+function parseSpeedBps(text) {
+    const m = /^\s*([\d.]+)\s*([kmgt])?/i.exec(String(text || ''));
+    if (!m) return null;
+    const mult = { k: 1e3, m: 1e6, g: 1e9, t: 1e12 }[(m[2] || 'm').toLowerCase()];
+    const v = parseFloat(m[1]) * mult;
+    return v > 0 ? v : null;
+}
+function linkLoad(seed) {
+    const h = detailHash(seed);
+    const band = h % 10;
+    // The drift below adds up to 35 %, so a base of at most 0.70 peaks under the port's speed.
+    const base = band < 6 ? 0.02 + (h % 2600) / 10000 : band < 9 ? 0.28 + (h % 2700) / 10000 : 0.56 + (h % 1400) / 10000;
+    return { base, outRatio: 0.35 + ((h >>> 8) % 95) / 100, period: (2 + ((h >>> 4) % 5)) * 3600, phase: ((h >>> 12) % 628) / 100 };
+}
+// Bytes sent from boot up to `secs` at rate R(t) = R * (1 + 0.35 sin(w t + phase)): the closed-form
+// integral, so two snapshots taken at any two times agree on what passed in between.
+function cumulativeBytes(rateBytes, secs, period, phase) {
+    const w = 2 * Math.PI / period;
+    return rateBytes * secs + rateBytes * 0.35 / w * (Math.cos(phase) - Math.cos(w * secs + phase));
+}
+function alignCountersToCapture(fleet) {
+    for (const node of fleet) {
+        if (node.ScanStatus !== 'Ok' || !node.CaptureTimestamp) continue;
+        const capMs = Date.parse(node.CaptureTimestamp);
+        const bootOf = {};
+        for (const r of node.FpcUptimes || []) if (typeof r.UptimeSeconds === 'number') bootOf[String(r.FPC)] = capMs - r.UptimeSeconds * 1000;
+        const masterFpc = String((node.StackMembers || []).find(m => m.IsMaster)?.FPC ?? '0');
+        const transit = new Set(node.Neighbors.map(n => String(n.LocalPort).replace(/\.\d+$/, '')));
+        const rows = node.Interfaces;
+        for (const row of rows) {
+            if (typeof row.InputBytes !== 'number' || /^ae/.test(row.Port)) continue;
+            if (String(row.Link).toLowerCase() !== 'up') continue;
+            const boot = bootOf[fpcOfPort(row.Port) ?? masterFpc] ?? bootOf[masterFpc];
+            if (!isFinite(boot)) continue;
+            const secs = Math.max(0, (capMs - boot) / 1000);
+            let inBytes, outBytes, inBps, outBps, frame;
+            if (transit.has(row.Port) || (row.Bundle && rows.some(r => r.Port === row.Bundle) && node.Neighbors.some(n => String(n.LocalPort).replace(/\.\d+$/, '') === row.Port))) {
+                const speed = parseSpeedBps(row.SpeedNegotiated || row.SpeedResolved || row.SpeedConfigured) || 1e9;
+                const load = linkLoad(`${node.DeviceIP}|${row.Port}|load`);
+                const rin = speed / 8 * load.base, rout = speed / 8 * Math.min(0.95, load.base * load.outRatio);
+                inBytes = cumulativeBytes(rin, secs, load.period, load.phase);
+                outBytes = cumulativeBytes(rout, secs, load.period, load.phase + 1.3);
+                inBps = rin * 8; outBps = rout * 8; frame = 900;
+            } else {
+                const profile = trafficProfile(node.DeviceIP, row.Port);
+                const ratio = row.InputBytes > 0 ? row.OutputBytes / row.InputBytes : 1.4;
+                inBytes = profile.pps * profile.frame * secs;
+                outBytes = inBytes * ratio;
+                inBps = row.InputBps; outBps = row.OutputBps; frame = profile.frame;
+            }
+            row.InputBytes = Math.round(inBytes); row.OutputBytes = Math.round(outBytes);
+            row.InputPackets = Math.round(inBytes / frame); row.OutputPackets = Math.round(outBytes / frame);
+            row.InputBps = Math.round(inBps); row.OutputBps = Math.round(outBps);
+            const st = row.MacStatistics || {};
+            // A few ports with a bad cable or optic, whose receive errors started climbing two hours before
+            // the newest crawl: the map's error heatmap finds them between two crawls.
+            const bad = detailHash(`${node.DeviceIP}|${row.Port}|crc`);
+            if (detailHash(`${node.DeviceIP}|crcdev`) % 9 === 0 && bad % 23 === 0) {
+                const since = Math.max(0, (capMs - (SCAN_DATE.getTime() - 2 * 3600000)) / 1000);
+                const grown = Math.round(since * (0.02 + (bad % 300) / 1000));
+                if (st['CRC/Align errors']) st['CRC/Align errors'].Receive = (st['CRC/Align errors'].Receive || 0) + grown;
+                if (row.InputErrors) {
+                    row.InputErrors.Errors = (row.InputErrors.Errors || 0) + grown;
+                    row.InputErrors['Framing errors'] = (row.InputErrors['Framing errors'] || 0) + Math.round(grown * 0.8);
+                }
+            }
+            if (st['Total octets']) { st['Total octets'].Receive = row.InputBytes; st['Total octets'].Transmit = row.OutputBytes; }
+            if (st['Total packets']) { st['Total packets'].Receive = row.InputPackets; st['Total packets'].Transmit = row.OutputPackets; }
+        }
+        for (const ae of rows) {
+            if (!/^ae/.test(ae.Port) || typeof ae.InputBytes !== 'number') continue;
+            const members = rows.filter(r => r.Bundle === ae.Port && typeof r.InputBytes === 'number');
+            if (!members.length) continue;
+            for (const f of ['InputBytes', 'OutputBytes', 'InputPackets', 'OutputPackets', 'InputBps', 'OutputBps']) {
+                ae[f] = members.reduce((a, r) => a + (r[f] || 0), 0);
+            }
+        }
+    }
+}
+
+// --quick only. Quick checks as lib/QuickCheck.ps1 writes them: the newest crawl with each answering
+// switch's status laid over it (QuickCheckedAt, QuickCheckStatus) and CrawlInfo.Mode 'quick'. Counters
+// and everything else are the crawl's, carried over. The events, cumulative from check to check:
+//   1st: an access switch's uplink goes down (both ends), a port becomes err-disabled, a switch raises a
+//        new major alarm, and one switch does not answer (its status stays the crawl's).
+//   2nd: the uplink is back, a virtual-chassis member goes missing.
+//   3rd on: the err-disabled port is recovered and the silent switch answers again.
+function writeQuickChecks(last, count) {
+    const rng = makeRng((SEED ^ 0x51C4) >>> 0);
+    const pickFrom = (arr) => arr[Math.floor(rng() * arr.length)];
+    const base = last.fleet;
+    const ok = base.filter(d => d.ScanStatus === 'Ok');
+    const byIp = new Map(base.map(d => [d.DeviceIP, d]));
+    const bare = (p) => String(p).replace(/\.\d+$/, '');
+    const uplinkHost = pickFrom(ok.filter(d => /-acc/.test(d.Hostname) && d.Neighbors.some(n => byIp.get(n.ManagementIP)?.ScanStatus === 'Ok')));
+    const uplinkNb = uplinkHost.Neighbors.find(n => byIp.get(n.ManagementIP)?.ScanStatus === 'Ok');
+    const accessPort = (d) => d.Interfaces.find(r => /^(ge|mge)-/.test(r.Port) && r.Link === 'up' && !d.Neighbors.some(n => bare(n.LocalPort) === r.Port) && !r.Bundle);
+    const errHost = pickFrom(ok.filter(d => d !== uplinkHost && accessPort(d)));
+    const errPort = accessPort(errHost).Port;
+    const alarmHost = pickFrom(ok.filter(d => d !== uplinkHost && d !== errHost));
+    const silentHost = pickFrom(ok.filter(d => ![uplinkHost, errHost, alarmHost].includes(d)));
+    const vcHost = pickFrom(ok.filter(d => d.StackMembers.length > 2 && ![uplinkHost, errHost, alarmHost, silentHost].includes(d)));
+    const baseName = path.basename(last.mapPath);
+    const baseIso = last.scanTime.toISOString();
+    for (let k = 0; k < count; k++) {
+        const at = new Date(last.scanTime.getTime() + (k + 1) * 5 * 60000);
+        const fleet = JSON.parse(JSON.stringify(base));
+        const find = (d) => fleet.find(x => x.DeviceIP === d.DeviceIP);
+        // The port, and if it is in a bundle, the bundle and its other members: the whole uplink.
+        const setLink = (d, port, up) => {
+            const host = find(d);
+            const row = host.Interfaces.find(x => x.Port === port);
+            const bundle = row && row.Bundle ? row.Bundle : (row && /^ae/.test(port) ? port : null);
+            for (const r of host.Interfaces) {
+                if (r.Port !== port && !(bundle && (r.Port === bundle || r.Bundle === bundle))) continue;
+                r.Link = up ? 'up' : 'down';
+                r.LastFlappedSeconds = up ? 60 : 240;
+                r.ActiveAlarms = up ? 'None' : 'LINK';
+                r.ActiveDefects = up ? 'None' : 'LINK';
+            }
+        };
+        const upNow = k >= 1;
+        setLink(uplinkHost, bare(uplinkNb.LocalPort), upNow);
+        if (uplinkNb.RemotePort) setLink(byIp.get(uplinkNb.ManagementIP), bare(uplinkNb.RemotePort), upNow);
+        const errRow = find(errHost).Interfaces.find(r => r.Port === errPort);
+        if (k < 2) { errRow.EthernetSwitchingError = 'MAC limit exceeded'; errRow.Link = 'down'; }
+        find(alarmHost).Alarms = [...(find(alarmHost).Alarms || []),
+            { Time: iso(new Date(at.getTime() - 4 * 60000)), Class: 'Major', Description: 'FPC 0 PEM 1 Not Powered' }];
+        if (k >= 1) {
+            const m = find(vcHost).StackMembers.filter(x => !x.IsMaster).slice(-1)[0];
+            if (m) m.Status = 'NotPrsnt';
+        }
+        for (const node of fleet) {
+            if (node.ScanStatus !== 'Ok') {
+                node.QuickCheckStatus = 'NotChecked';
+                node.QuickCheckError = 'Not checked: the last crawl did not scan this device Ok.';
+                continue;
+            }
+            node.QuickCheckedAt = new Date(at.getTime() - Math.floor(rng() * 40000)).toISOString();
+            node.QuickCheckSeconds = Math.round((3 + rng() * 2) * 10) / 10;
+            node.QuickCheckStatus = 'Ok';
+            if (node.DeviceIP === silentHost.DeviceIP && k < 2) {
+                node.QuickCheckStatus = 'Timeout';
+                node.QuickCheckError = 'The switch did not answer within 40 s; its previous data is kept.';
+            }
+        }
+        const stamp = at.toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '');
+        const quickPath = path.join(OUT_DIR, `NetworkMap_${stamp}_quick.fixture.json`);
+        const crawlInfo = {
+            Mode: 'quick', Reason: `status refresh of the devices in ${baseName}`, StartedAt: at.toISOString(),
+            BaseSnapshot: baseName, DetailsFrom: baseIso, DetailsMode: 'warm', LastFullAt: baseIso, TotalSeconds: 31,
+        };
+        fs.writeFileSync(quickPath, JSON.stringify({ Topology: fleet, ScanTimestamp: at.toISOString(), CrawlInfo: crawlInfo }));
+        process.stderr.write(`${quickPath}\n  quick check ${k + 1} of ${count}: uplink ${uplinkHost.Hostname} ${bare(uplinkNb.LocalPort)} ${upNow ? 'back up' : 'down'}`
+            + `, err-disabled ${errHost.Hostname} ${errPort}${k < 2 ? '' : ' recovered'}, alarm on ${alarmHost.Hostname}`
+            + `${k >= 1 ? `, VC member missing on ${vcHost.Hostname}` : ''}${k < 2 ? `, ${silentHost.Hostname} not answering` : ''}\n`);
+    }
+}
+
 // Section 8.3. Deliberate faults, described by a manifest.
 //
 // Injection runs on the cloned fleet withFailures has already produced, which is one site rather than
@@ -3626,8 +3812,9 @@ const written = [];
 for (let i = 0; i < SNAPSHOT_COUNT; i++) {
     // Oldest first, so each snapshot is written from the fleet as the previous one left it.
     const daysBack = SNAPSHOT_COUNT - 1 - i;
-    if (i > 0) { ageFleet(daysBack + 1); assertNothingOrphaned(topology); }
-    const scanTime = new Date(SCAN_DATE.getTime() - daysBack * 86400000);
+    // In days, as ageFleet counts; (daysBack + 1) exactly at the default interval.
+    if (i > 0) { ageFleet((daysBack + 1) * INTERVAL_MINUTES / 1440); assertNothingOrphaned(topology); }
+    const scanTime = new Date(SCAN_DATE.getTime() - daysBack * INTERVAL_MINUTES * 60000);
     const stamp = scanTime.toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '');
     // NetworkMap_* so the loaders pick it up, .fixture.json so it can be gitignored separately.
     const mapPath = path.join(OUT_DIR, `NetworkMap_${stamp}.fixture.json`);
@@ -3640,6 +3827,7 @@ for (let i = 0; i < SNAPSHOT_COUNT; i++) {
     applyVstpScopes(topology);
     applyPortDetail(topology, i, scanTime);
     const fleet = withFailures(topology, i, scanTime);
+    if (LIVE_COUNTERS) alignCountersToCapture(fleet);
     // After withFailures, because it is the pass that blanks a truncated device's MAC table: learning
     // into one and then blanking it would be the same fiction the other way round.
     applyTransitLearning(fleet);
@@ -3658,7 +3846,7 @@ for (let i = 0; i < SNAPSHOT_COUNT; i++) {
         // Only with --env-faults, so the default manifest is unchanged.
         ...(ENV_FAULT_COUNT ? { EnvironmentFaults: envFaults } : {}),
     }, null, 2));
-    written.push({ mapPath, fleet, tree, manifest });
+    written.push({ mapPath, fleet, tree, manifest, scanTime });
 }
 
 const FIXTURE_CONFIG = {
@@ -3698,6 +3886,8 @@ for (const { mapPath, fleet, tree, manifest } of written) {
         `  ${(fs.statSync(mapPath).size / 1048576).toFixed(1)} MiB\n`
     );
 }
+// After the crawls' summaries, so the quick checks read in time order.
+if (QUICK_COUNT > 0) writeQuickChecks(written[written.length - 1], QUICK_COUNT);
 process.stderr.write(
     `${configPath}\n  ${configDevices.length} placed devices in ${ALL_BUILDINGS.length} buildings ` +
     `across ${CAMPUS.length} campus zones, seed ${SEED}\n`

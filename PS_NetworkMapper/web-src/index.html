@@ -127,6 +127,34 @@
         .layers-key { margin: 4px 6px 2px; padding: 6px 6px 2px; grid-template-columns: auto 1fr auto 1fr !important; border-top: 1px solid var(--map-ui-rule); display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; align-items: center; font-size: 11px; color: #8d97a4; }
         .layers-key .lg-ico { width: 22px; height: 12px; }
         .layers-key span { white-space: nowrap; }
+        .fx-key { clear: both; margin: 4px 6px 4px 30px; font-size: 10.5px; color: #8d97a4; }
+        .fx-key[hidden] { display: none; }
+        .fx-key-bar { height: 6px; border-radius: 3px; }
+        .fx-key-util { background: linear-gradient(90deg, #5b7fa6 0%, #3fa7c9 5%, #3fb37f 25%, #b5c934 50%, #f0b429 70%, #ff7a3d 85%, #ff3d7f 100%); }
+        .fx-key-heat { background: linear-gradient(90deg, rgba(30,80,170,.45), #28aac8 40%, #78d26e 65%, #f5c83c 85%, #ff6e46); }
+        .fx-key-err { margin-top: 5px; background: linear-gradient(90deg, rgba(255,90,79,.15), rgba(255,90,79,.55) 45%, #ff5a4f); }
+        .fx-key-bar[hidden], .fx-key-ends[hidden] { display: none; }
+        .fx-key-ends { display: flex; justify-content: space-between; margin-top: 2px; font-variant-numeric: tabular-nums; }
+        .fx-key-note { margin-top: 3px; line-height: 1.35; color: #6f7b8b; }
+        .fx-key-note:empty { display: none; }
+        /* The link hover card (map-effects.js; text only, set with textContent). */
+        .fx-tip { position: absolute; z-index: 1000; pointer-events: none; max-width: 320px; padding: 7px 10px; border-radius: 6px;
+            background: #1b2028; color: #e6ebf2; border: 1px solid #343c49; box-shadow: 0 6px 18px rgba(0,0,0,0.6);
+            font: 12px 'Segoe UI', Tahoma, Arial, sans-serif; line-height: 1.45; transform: translate(-50%, calc(-100% - 12px)); }
+        .fx-tip[hidden] { display: none; }
+        .fx-tip-title { font-weight: 700; color: #fff; word-break: break-all; }
+        .fx-tip-main { font-weight: 600; }
+        .fx-tip-sub { color: #9fb0c6; font-size: 11px; }
+        .fx-tip-note { color: #6f7b8b; font-size: 10.5px; margin-top: 2px; }
+        .fx-swatch { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+        .leaflet-psnmfx-pane canvas { pointer-events: none; }
+        .fx-card { transform: translate(14px, 14px); min-width: 220px; }
+        .fx-card .fx-spark { display: grid; grid-template-columns: 82px 110px auto; align-items: center; gap: 2px 8px; margin-top: 4px; }
+        .fx-card .fx-spark span { color: #9fb0c6; font-size: 11px; white-space: nowrap; }
+        .fx-card .fx-spark b { font-weight: 600; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .fx-card canvas { width: 110px; height: 22px; display: block; }
+        .fx-card ul { margin: 3px 0 0; padding-left: 15px; }
+        .fx-card li { font-size: 11px; }
         .layers-note { margin: 4px 12px 10px; padding: 6px 8px; border-radius: 6px; background: rgba(224,164,58,0.12); color: #e8c27e; font-size: 11px; }
         .layers-hint { margin: 2px 12px 10px; font-size: 10.5px; color: #6f7b8b; }
         @media (prefers-reduced-motion: reduce) { .layers-panel *, .layers-panel { transition: none !important; } }
@@ -1330,7 +1358,7 @@
                     <button type="button" role="tab" class="settings-nav-item" id="settings-nav-compliance" data-section="compliance" aria-controls="settings-section-compliance">Compliance</button>
                     <button type="button" role="tab" class="settings-nav-item" id="settings-nav-schedule" data-section="schedule" aria-controls="settings-section-schedule">Scheduled crawls &amp; quick checks</button>
                     <button type="button" role="tab" class="settings-nav-item" id="settings-nav-privacy" data-section="privacy" aria-controls="settings-section-privacy">Logs &amp; privacy</button>
-                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-display" data-section="display" aria-controls="settings-section-display">Diagram layout</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-display" data-section="display" aria-controls="settings-section-display">Diagram &amp; map display</button>
                     <button type="button" role="tab" class="settings-nav-item" id="settings-nav-about" data-section="about" aria-controls="settings-section-about">About</button>
                 </div>
                 <div id="settings-main" class="settings-main">
@@ -1516,8 +1544,15 @@
                     </section>
 
                     <section id="settings-section-display" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-display" data-section="display">
-                        <h3 class="settings-section-title">Diagram layout</h3>
-                        <p class="settings-section-intro">The diagram previews these as you change them; Save keeps them, Cancel puts the saved values back.</p>
+                        <h3 class="settings-section-title">Diagram &amp; map display</h3>
+                        <p class="settings-section-intro">The diagram previews these as you change them; Save keeps them, Cancel puts the saved values back. Map animations apply at once and are kept in this browser, like the Map's Layers panel.</p>
+                        <div class="settings-immediate" data-settings-immediate="1">
+                            <div class="settings-row" data-keywords="map animation animations motion flowing links pulse halo reduced">
+                                <div class="settings-label"><label for="setting-mapAnimations">Map animations</label> <span class="settings-badge">Applies immediately</span>
+                                    <p class="settings-help">Flowing dashes on links, pulsing error halos and the shimmer when a check updates a rack. Off, the map shows the same states still. Your system's reduced-motion setting always keeps it still. The same switch is in the Map's Layers panel.</p></div>
+                                <div class="settings-control"><input type="checkbox" id="setting-mapAnimations" checked></div>
+                            </div>
+                        </div>
                         <div class="settings-row" data-keywords="graph cluster group children">
                             <div class="settings-label"><label for="clusterThreshold">Max children before grouping</label>
                                 <p class="settings-help">A switch with more neighbors than this shows them as one group until you open it.</p></div>
@@ -1838,7 +1873,7 @@
         <section id="layers-map" class="layers-panel map-overlay" aria-label="Map layers">
             <button type="button" class="layers-pill" aria-expanded="false" aria-controls="layers-map-body" title="Show or hide parts of the map"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 1.5 5 8 8.5 14.5 5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M1.5 8 8 11.5 14.5 8M1.5 11 8 14.5 14.5 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><span>Layers</span></button>
             <div class="layers-body" id="layers-map-body" role="region" aria-label="Map layers">
-            <div class="layers-head"><h2>Map layers</h2><button type="button" class="layers-reset" title="Turn every layer back on">Reset</button><button type="button" class="layers-close" aria-label="Collapse the Map layers panel" title="Collapse">&#x2715;</button></div>
+            <div class="layers-head"><h2>Map layers</h2><button type="button" class="layers-reset" title="Put every layer back to its default (heatmaps off)">Reset</button><button type="button" class="layers-close" aria-label="Collapse the Map layers panel" title="Collapse">&#x2715;</button></div>
             <div class="layers-scroll">
             <fieldset class="layers-sec"><legend>Links</legend>
                 <label class="layer-row"><input type="checkbox" data-layer="link.trunk"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><line x1="1" y1="8" x2="29" y2="8" stroke="#7f9bbd" stroke-width="2.4"/></svg><span class="layer-name">Trunk</span><span class="layer-count" data-count="link.trunk"></span></label>
@@ -1855,6 +1890,32 @@
                 <label class="layer-row"><input type="checkbox" data-layer="map.focus"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="1" y="4" width="9" height="8" rx="2" fill="#1d232b" stroke="#7ab8ff"/><rect x="20" y="4" width="9" height="8" rx="2" fill="#1d232b" stroke="#56606e" opacity="0.35"/><line x1="10" y1="8" x2="20" y2="8" stroke="#7f9bbd" stroke-width="1.4"/></svg><span class="layer-name" title="Dim everything but the hovered or selected device's neighbours">Focus on hover</span></label>
                 <label class="layer-row"><input type="checkbox" data-layer="map.unplaced"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="4" y="1.5" width="22" height="13" rx="2" fill="#1b2028" stroke="#343c49"/><line x1="7" y1="5.5" x2="20" y2="5.5" stroke="#7ab8ff" stroke-width="1.4"/><line x1="7" y1="10" x2="17" y2="10" stroke="#7ab8ff" stroke-width="1.4"/></svg><span class="layer-name" title="The list of devices with no location set">Unplaced list</span><span class="layer-count" data-count="map.unplaced"></span></label>
                 <label class="layer-row"><input type="checkbox" data-layer="map.environment"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><circle cx="11" cy="8" r="6.5" fill="#e0a43a" fill-opacity="0.35" stroke="#e0a43a" stroke-width="1.4"/><rect x="19" y="2" width="9" height="9" rx="2" fill="#e5534b"/><text x="23.5" y="9.5" text-anchor="middle" font-size="8" font-weight="700" fill="#fff">!</text></svg><span class="layer-name" title="Off by default. Each rack is ringed in the colour of its hottest sensor (against Settings &gt; Health thresholds); a red mark flags a failed fan or power supply">Temperature &amp; fan/PSU alerts</span><span class="layer-count" data-count="map.environment"></span></label>
+            </fieldset>
+            <!-- Live status and heatmaps: drawn on one canvas by map-effects.js. Utilization is an average
+                 between the two newest crawls with counters (link-util.js), never a live reading. -->
+            <fieldset class="layers-sec"><legend>Live status</legend>
+                <label class="layer-row"><input type="checkbox" data-layer="fx.halos"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><defs><radialGradient id="lg-halo-g"><stop offset="0" stop-color="#e5534b" stop-opacity=".75"/><stop offset="1" stop-color="#e5534b" stop-opacity="0"/></radialGradient></defs><ellipse cx="15" cy="8" rx="14" ry="8" fill="url(#lg-halo-g)"/><rect x="9" y="4.5" width="12" height="7" rx="1.5" fill="#1d232b" stroke="#56606e"/></svg><span class="layer-name" title="A soft glow in each rack's or group's worst status: OK, warnings, errors, unreachable, or status not current. Errors that just happened (a new alarm, an uplink down, an err-disabled port, a missing stack member) pulse; a rack that recovered since the previous snapshot glows green for a moment">Health halos</span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="fx.util"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><defs><linearGradient id="lg-util-g" x1="0" x2="1"><stop offset="0" stop-color="#3fa7c9"/><stop offset=".5" stop-color="#b5c934"/><stop offset="1" stop-color="#ff3d7f"/></linearGradient></defs><line x1="1" y1="8" x2="29" y2="8" stroke="url(#lg-util-g)" stroke-width="3"/><line x1="3" y1="8" x2="29" y2="8" stroke="#fff" stroke-opacity=".6" stroke-width="1.4" stroke-dasharray="3 6" stroke-linecap="round"/></svg><span class="layer-name" title="Link colour from the average utilization between the two newest crawls that both read the port's byte counters - not a live reading. Hover a link for the figures">Link utilization</span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="fx.flaps"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><circle cx="15" cy="8" r="3" fill="#d9b860"/><circle cx="15" cy="8" r="5.5" fill="none" stroke="#d9b860" stroke-opacity=".65" stroke-width="1.2"/><circle cx="15" cy="8" r="7.5" fill="none" stroke="#d9b860" stroke-opacity=".3" stroke-width="1"/></svg><span class="layer-name" title="A rack with a port that keeps going down and up (from the loaded change reports, as Change history counts them) carries a thin ring, and sends out a ripple on each new flap. Hover the rack for the port and its count">Flap ripples</span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="fx.anim"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><path d="M3 8h17" stroke="#9fb0c6" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="2 4"/><path d="M19 4.5 25 8l-6 3.5" fill="none" stroke="#9fb0c6" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg><span class="layer-name" title="Flowing dashes on links (speed by utilization), pulsing error halos and update shimmers. Off, or with the system's reduced-motion setting, the same states are drawn still. Also in Settings &gt; Diagram &amp; map display">Animations</span></label>
+                <div class="fx-key" id="fx-util-key" aria-label="Utilization colours">
+                    <div class="fx-key-bar fx-key-util"></div>
+                    <div class="fx-key-ends"><span>0%</span><span>50%</span><span>100%</span></div>
+                    <div class="fx-key-note">Average between the two newest crawls, not live. Grey and still: no counters to compare.</div>
+                </div>
+            </fieldset>
+            <fieldset class="layers-sec"><legend>Heatmaps</legend>
+                <label class="layer-row"><input type="checkbox" data-layer="heat.clients"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><defs><radialGradient id="lg-heat-g"><stop offset="0" stop-color="#ff6e46"/><stop offset=".45" stop-color="#f5c83c" stop-opacity=".85"/><stop offset=".75" stop-color="#28aac8" stop-opacity=".6"/><stop offset="1" stop-color="#1e50aa" stop-opacity="0"/></radialGradient></defs><ellipse cx="15" cy="8" rx="13" ry="7.5" fill="url(#lg-heat-g)"/></svg><span class="layer-name" title="Wired client density: distinct MACs learned on each switch's access ports (uplinks and trunks left out), summed per closet">Wired clients</span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="heat.poe"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><circle cx="15" cy="8" r="5.5" fill="none" stroke="#2a313b" stroke-width="2.6"/><path d="M15 2.5a5.5 5.5 0 1 1-5.2 7.3" fill="none" stroke="#3fb37f" stroke-width="2.6" stroke-linecap="round"/></svg><span class="layer-name" title="PoE power drawn per closet against the enabled ports' limits (show poe interface); a group shows its building's or site's total. The switches' own PoE budget is not collected">PoE power</span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="heat.free"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><rect x="3" y="3.5" width="24" height="9" rx="4.5" fill="#1b2a22" stroke="#3fb37f"/><text x="15" y="10.6" text-anchor="middle" font-size="6.5" font-weight="700" fill="#bfeacf">12</text></svg><span class="layer-name" title="Per closet: front-panel access ports with no link (down or disabled), out of all access ports. Red under 10 % free, amber under 25 %">Free ports</span></label>
+                <label class="layer-row"><input type="checkbox" data-layer="heat.errors"><svg class="lg-ico" viewBox="0 0 30 16" aria-hidden="true"><defs><radialGradient id="lg-err-g"><stop offset="0" stop-color="#ff5a4f" stop-opacity=".95"/><stop offset="1" stop-color="#ff5a4f" stop-opacity="0"/></radialGradient></defs><ellipse cx="15" cy="8" rx="12" ry="7.5" fill="url(#lg-err-g)"/><path d="M13 4.5h4l-1 5h-2z" fill="#fff"/><circle cx="15" cy="11.5" r="1" fill="#fff"/></svg><span class="layer-name" title="Per closet: how much the CRC, input-error and FCS (framing) counters grew between the two newest crawls that read them - bad cabling or optics show up by location. Hover a closet for its worst ports">Error growth</span></label>
+                <div class="fx-key" id="fx-heat-key" aria-label="Heatmap colours" hidden>
+                    <div class="fx-key-bar fx-key-heat"></div>
+                    <div class="fx-key-ends"><span>Fewer clients</span><span>More</span></div>
+                    <div class="fx-key-bar fx-key-err" id="fx-err-bar"></div>
+                    <div class="fx-key-ends" id="fx-err-ends"><span>Few errors</span><span>Many (log scale)</span></div>
+                    <div class="fx-key-note" id="fx-heat-note"></div>
+                </div>
             </fieldset>
             <fieldset class="layers-sec" role="radiogroup" aria-label="Device labels"><legend>Device labels</legend>
                 <label class="layer-row"><input type="radio" name="mapLabelMode" data-setting="labelMode" value="auto"><span class="layer-name" title="Every device is labelled where there is room; where labels would collide the less important ones drop their IP, shorten, then hide">Auto (declutter)</span></label>
@@ -2022,6 +2083,9 @@
     <script src="map-racks.js"></script>
     <script src="map-cluster.js"></script>
     <script src="map-environment.js"></script>
+    <script src="link-util.js"></script>
+    <script src="map-fx-model.js"></script>
+    <script src="map-effects.js"></script>
     <script src="map.js"></script>
     <script src="replay-index.js"></script>
     <script src="replay-timeline.js"></script>

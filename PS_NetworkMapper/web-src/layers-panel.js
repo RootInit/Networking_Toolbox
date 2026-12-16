@@ -99,6 +99,12 @@
         return {
             get state() { return state; },
             on: function (id) { return state.layers[id] !== false; },
+            // Sets one layer from outside the panel (Settings' mirror of a toggle), as a click would.
+            set: function (id, value) {
+                if ((state.layers[id] !== false) === !!value) return;
+                state.layers[id] = !!value;
+                changed([id]);
+            },
             labelMode: function () { return state.labelMode || 'auto'; },
             setCounts: function (counts) {
                 root.querySelectorAll('[data-count]').forEach(function (el) {

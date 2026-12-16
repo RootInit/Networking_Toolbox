@@ -6,9 +6,10 @@
 //   - links: map.js and graph.js ask MapReplayView.lineBase(line) for each line's resting style while
 //     replay is on (null = leave the line as it is) and restyle their existing polylines and edges;
 //     nothing is re-created per frame;
-//   - racks: one generated stylesheet glows the racks with errors at T (.dm-dev[data-ip=...]), and
-//     dims the live health marks, which describe now, not T. Group bubbles get a class. The same
-//     MapReplayView.deviceHealth(ip) is there for the halo layer to use;
+//   - racks: the map's health halos (map-effects.js) read MapReplayView.deviceHealth(ip) and glow in
+//     the state at T; only when that layer is off does one generated stylesheet glow the racks here
+//     (.dm-dev[data-ip=...]; group bubbles get a class). The live health marks, which describe now,
+//     not T, are dimmed either way;
 //   - ripples: short-lived markers in a layer of their own, never under prefers-reduced-motion;
 //   - the bar, the LIVE / REPLAY badge and the event feed are elements of their own in #center-panel.
 // The reports come from changes.js's loader (PsnmChanges.state), never fetched again here.
@@ -50,8 +51,11 @@
     function safeIp(ip) { return /^[0-9A-Fa-f.:]{3,45}$/.test(String(ip)) ? String(ip) : null; }
 
     // The stylesheet for the racks at T: errors glow red, warnings amber, an unknown state is greyed.
-    // { css, counts: { error, warning, unknown } }. reduced: no pulse.
-    function healthCss(frame, reduced) {
+    // { css, counts: { error, warning, unknown } }. reduced: no pulse. opts.glow === false leaves the
+    // red and amber glow out: the map's health halos (map-effects.js) draw the states at T instead, so
+    // there is one glow on the map, not two.
+    function healthCss(frame, reduced, opts) {
+        var glow = !(opts && opts.glow === false);
         var sel = { error: [], warning: [], unknown: [] };
         if (frame) frame.devices.forEach(function (d, ip) {
             var s = safeIp(ip);
@@ -59,8 +63,8 @@
         });
         var css = [];
         var anim = reduced ? '' : 'animation:replay-pulse 1.8s ease-in-out infinite;';
-        if (sel.error.length) css.push(sel.error.join(',') + '{box-shadow:0 0 0 2px #e5534b,0 0 14px 5px rgba(229,83,75,.8);' + anim + '}');
-        if (sel.warning.length) css.push(sel.warning.join(',') + '{box-shadow:0 0 0 2px #e0a43a,0 0 12px 4px rgba(224,164,58,.65)}');
+        if (glow && sel.error.length) css.push(sel.error.join(',') + '{box-shadow:0 0 0 2px #e5534b,0 0 14px 5px rgba(229,83,75,.8);' + anim + '}');
+        if (glow && sel.warning.length) css.push(sel.warning.join(',') + '{box-shadow:0 0 0 2px #e0a43a,0 0 12px 4px rgba(224,164,58,.65)}');
         if (sel.unknown.length) css.push(sel.unknown.join(',') + '{opacity:.42;filter:grayscale(1);outline:1.5px dashed #8d97a4;outline-offset:1px}');
         return { css: css.join('\n'), counts: { error: sel.error.length, warning: sel.warning.length, unknown: sel.unknown.length } };
     }
@@ -131,7 +135,12 @@
         if (typeof window.diagramRestyleEdges === 'function') window.diagramRestyleEdges();
     }
 
+    // The halo layer draws the replay's states when it is on; this file's glow is the fallback.
+    function halosDrawHealth() { return !!(window.MapFx && typeof window.MapFx.drawsReplayHealth === 'function' && window.MapFx.drawsReplayHealth()); }
+    function fxReplayChanged() { if (window.MapFx && typeof window.MapFx.replayChanged === 'function') window.MapFx.replayChanged(); }
+
     function applyBubbles(frame) {
+        var glow = !halosDrawHealth();
         var api = window.mapReplayApi;
         if (!api || typeof api.forEachBubble !== 'function') return;
         api.forEachBubble(function (bm, ips) {
@@ -145,8 +154,8 @@
                 if (d.health === 'error') worst = 'error';
                 else if (d.health === 'warning' && worst !== 'error') worst = 'warning';
             });
-            e.classList.toggle('replay-bubble-error', worst === 'error');
-            e.classList.toggle('replay-bubble-warning', worst === 'warning');
+            e.classList.toggle('replay-bubble-error', glow && worst === 'error');
+            e.classList.toggle('replay-bubble-warning', glow && worst === 'warning');
             e.classList.toggle('replay-bubble-unknown', !!frame && ips.length > 0 && unknown === ips.length);
         });
     }
@@ -157,7 +166,7 @@
             if (m) m.classList.add('replay-on');
             var cp = centerPanel();
             if (cp) cp.classList.add('replay-active');
-            var h = healthCss(frame, reducedMotion());
+            var h = healthCss(frame, reducedMotion(), { glow: !halosDrawHealth() });
             if (h.css !== lastCss) {
                 if (!styleEl) { styleEl = el('style'); styleEl.id = 'replay-health'; document.head.appendChild(styleEl); }
                 styleEl.textContent = h.css;
@@ -165,6 +174,7 @@
             }
             applyBubbles(frame);
             restyleLines();
+            fxReplayChanged();
         },
         ripple: function (e) {
             if (typeof activeCenterView !== 'undefined' && activeCenterView !== 'map') return;
@@ -190,6 +200,7 @@
             if (rippleLayer) { rippleLayer.clearLayers(); if (rippleLayer.remove) rippleLayer.remove(); rippleLayer = null; }
             applyBubbles(null);
             restyleLines();
+            fxReplayChanged();
         },
     };
 
@@ -202,6 +213,9 @@
         deviceHealth: function (ip) { var d = ctl.active && ctl.frame ? ctl.frame.devices.get(String(ip)) : null; return d ? d.health : null; },
         // map.js calls this after it regroups the racks (group bubbles are re-created on a zoom).
         afterMapDraw: function () { if (ctl.active) applyBubbles(ctl.frame); },
+        // Re-applies the state at T (map-effects.js calls it when the halo layer is switched, so this
+        // file's fallback glow comes and goes with it).
+        refresh: function () { if (ctl.active) view.apply(ctl.frame); },
     };
 
     // ---- Playback loop -------------------------------------------------------------------------
