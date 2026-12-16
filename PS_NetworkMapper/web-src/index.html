@@ -4,6 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Enterprise Network Visualizer</title>
+    <!-- An empty icon, so the browser does not request /favicon.ico (a 404 on every page load). -->
+    <link rel="icon" href="data:,">
 
     <!-- Dark mode only. Stamped before the <style> below is parsed, so dark rules apply from first
          paint. -->
@@ -42,6 +44,8 @@
             --danger-bg: #3a1f1d; --danger-text: #e8796c; --danger-border: #6b3a35;
             --warn-bg: #332b12; --warn-text: #d9ae5c;
             --info-text: #8fb8ee;
+            /* WCAG AA: --accent-fill carries white text (5.3:1), --accent-text is accent-coloured text on the dark panels (6.5:1). */
+            --accent-fill: #1B68D0; --accent-fill-hover: #1e5cba; --accent-text: #6aa5f2;
             color-scheme: dark;
         }
         /* clip, not hidden: overflow:hidden still allows PROGRAMMATIC scrolling, and vis-network's
@@ -79,7 +83,6 @@
             backdrop-filter: blur(4px); transition: background .15s, opacity .16s, transform .16s; }
         .layers-pill:hover { background: var(--map-ui-hover); }
         .layers-pill svg { width: 15px; height: 15px; flex: none; }
-        .layers-badge { min-width: 18px; padding: 0 5px; border-radius: 999px; background: #e5534b; color: #fff; font-size: 10.5px; line-height: 17px; text-align: center; }
         .layers-panel.open .layers-pill { opacity: 0; transform: scale(.96); pointer-events: none; }
         .layers-body { position: absolute; top: 0; right: 0; width: 236px; max-height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
             background: rgba(22,27,34,0.95); border: 1px solid var(--map-ui-border); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.55);
@@ -166,8 +169,8 @@
         /* color-scheme on :root only themes native chrome while the control paints no background. */
         input, select { background-color: var(--panel-bg); color: var(--text); }
 
-        button { background-color: var(--accent); color: white; font-weight: bold; cursor: pointer; border: none; transition: 0.2s; }
-        button:hover { background-color: #1e5cba; }
+        button { background-color: var(--accent-fill); color: white; font-weight: bold; cursor: pointer; border: none; transition: 0.2s; }
+        button:hover { background-color: var(--accent-fill-hover); }
         button:disabled { background-color: #555b66; }
         :root:not([data-theme="dark"]) button:disabled { background-color: #cccccc; }
 
@@ -184,12 +187,12 @@
         .search-result .sr-device { font-weight: bold; color: var(--heading); }
         .search-result .sr-snapshot { display:inline-block; margin-left:8px; font-size:0.68rem; font-weight:normal; color: var(--text-dim); background: var(--subtle-bg); padding:1px 6px; border-radius:10px; }
         .search-result .sr-match { color: var(--text-muted); margin-top: 2px; }
-        .search-result .sr-match b { color: var(--accent); font-weight: bold; }
+        .search-result .sr-match b { color: var(--accent-text); font-weight: bold; }
         .search-result .sr-port { color: var(--text-muted); font-family: monospace; font-size: 0.75rem; }
         .search-no-results { padding: 10px; font-size: 0.8rem; color: var(--text-dim); text-align: center; }
         /* Header above a drill-down list, which reuses #searchResults so it behaves like a search. */
         .search-results-header { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; background: var(--subtle-bg); border-bottom: 1px solid var(--border); font-size: 0.72rem; font-weight: bold; color: var(--heading); position: sticky; top: 0; }
-        .search-results-clear { font-weight: normal; color: var(--accent); cursor: pointer; }
+        .search-results-clear { font-weight: normal; color: var(--accent-text); cursor: pointer; }
         .search-results-clear:hover { text-decoration: underline; }
 
         /* Literal rgba: the alpha blends over whatever is mid-load, and var() can't be used in rgba(). */
@@ -301,7 +304,7 @@
         .diag-hint { font-size: 0.78rem; color: var(--text-muted); margin: 3px 0 0; }
         .diag-rule > .diag-hint { margin: 0 10px 6px; }
         .diag-more { margin-top: 3px; font-size: 0.75rem; }
-        .diag-more > summary { cursor: pointer; color: var(--accent); width: max-content; }
+        .diag-more > summary { cursor: pointer; color: var(--accent-text); width: max-content; }
         .diag-dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 4px 0 2px; color: var(--text-muted); }
         .diag-dl dt { font-weight: bold; } .diag-dl dd { margin: 0; word-break: break-word; }
         .diag-callout { font-size: 0.8rem; background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-text); border-radius: 4px; padding: 7px 10px; margin: 0 0 12px; }
@@ -315,7 +318,7 @@
         .diag-table td, .diag-table th { vertical-align: top; }
         .diag-evidence { color: var(--text-muted); word-break: break-word; }
         .diag-dim { color: var(--text-dim); }
-        .diag-link { color: var(--accent); text-decoration: none; cursor: pointer; }
+        .diag-link { color: var(--accent-text); text-decoration: none; cursor: pointer; }
         .diag-link:hover { text-decoration: underline; }
         /* Change history (changes.js): a timeline of change reports, the flap list and the drawer section. */
         .chg-controls { flex-wrap: wrap; row-gap: 8px; }
@@ -339,7 +342,7 @@
         .chg-chip.chg-warning { background: var(--warn-bg); color: var(--warn-text); }
         .chg-chip.chg-info { background: var(--subtle-bg); color: var(--text-muted); }
         .chg-headline { flex: 1 1 14em; min-width: 0; }
-        .chg-new { font-size: 0.66rem; font-weight: bold; color: var(--accent); text-transform: uppercase; }
+        .chg-new { font-size: 0.66rem; font-weight: bold; color: var(--accent-text); text-transform: uppercase; }
         .chg-items { list-style: none; margin: 0; padding: 4px 10px 8px 10px; font-size: 0.8rem; }
         .chg-item { display: flex; gap: 8px; padding: 3px 0; border-top: 1px solid var(--border); }
         .chg-item:first-child { border-top: none; }
@@ -655,11 +658,12 @@
         .heatmap-legend .heatmap-cell { cursor: default; }
 
         .tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--subtle-bg); }
-        /* Opt-in wrapping for the Analysis tab bar only: it doesn't fit one row at default width. */
-        .tabs.wrap { flex-wrap: wrap; }
+        /* The Analysis tab bar stays one row: tabs share the width while they fit, then it scrolls sideways. */
+        .tabs.scroll-x { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; flex-shrink: 0; }
+        .tabs.scroll-x > .analysis-tab { flex: 1 0 auto; padding: 10px 12px; }
         .tab, .analysis-tab { flex: 1; padding: 10px 4px; text-align: center; cursor: pointer; font-size: 0.74rem; font-weight: bold; color: var(--text-muted); border-bottom: 3px solid transparent; transition: 0.2s; white-space: nowrap; }
         .tab:hover, .analysis-tab:hover { background: var(--hover-neutral-bg); }
-        .tab.active, .analysis-tab.active { color: var(--accent); border-bottom: 3px solid var(--accent); background: var(--panel-bg); }
+        .tab.active, .analysis-tab.active { color: var(--accent-text); border-bottom: 3px solid var(--accent); background: var(--panel-bg); }
 
         /* overflow-x too: the Interfaces table is wider than a narrow side panel, and body is
            overflow:clip, so anything past the panel edge - the right half of a port's detail grid
@@ -675,7 +679,7 @@
         /* .sort-arrow's text is set only on the active column, so the rest stay blank. */
         th.sortable { cursor: pointer; user-select: none; }
         th.sortable:hover { background: var(--hover-accent-bg); }
-        .sort-arrow { display: inline-block; margin-left: 4px; font-size: 0.7rem; color: var(--accent); }
+        .sort-arrow { display: inline-block; margin-left: 4px; font-size: 0.7rem; color: var(--accent-text); }
 
         /* A port's clients sit INSIDE its expanded box (same tint and accent bar as .intf-detail), indented
            on a tree rule - a trunk down the left and a tick into each card - so they read as that port's.
@@ -687,17 +691,17 @@
         .client-subrow-inner::before { content: ''; position: absolute; left: -13px; top: -4px; bottom: -4px; border-left: 2px solid var(--accent); opacity: 0.45; }
         .client-subrow-inner::after { content: ''; position: absolute; left: -13px; top: 50%; width: 12px; border-top: 2px solid var(--accent); opacity: 0.45; }
         tr.client-subrow.last .client-subrow-inner::before { bottom: 50%; }
-        .client-subrow-inner .csr-identity { font-weight: bold; color: var(--accent); }
+        .client-subrow-inner .csr-identity { font-weight: bold; color: var(--accent-text); }
         .client-subrow-inner .csr-mac { font-family: monospace; color: var(--text-muted); }
 
-        .link-btn { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font-size: 0.75rem; text-decoration: underline; }
+        .link-btn { background: none; border: none; color: var(--accent-text); cursor: pointer; padding: 0; font-size: 0.75rem; text-decoration: underline; }
         .link-btn:hover { color: #1a5cb0; }
 
         .badge { padding: 2px 6px; border-radius: 3px; font-size: 0.7rem; font-weight: bold; color: white; display: inline-block;}
         .badge.green { background-color: #27ae60; }
         .badge.red { background-color: #e74c3c; }
         .badge.gray { background-color: #7f8c8d; }
-        .badge.accent { background-color: var(--accent); }
+        .badge.accent { background-color: var(--accent-fill); }
         .badge.warn-badge { background-color: #d68910; }
 
         /* Deliberately unthemed, like an editor's find-highlight. Color is forced on every descendant -
@@ -823,13 +827,13 @@
         #interfaces-table tr.client-subrow.csr-match .client-subrow-inner *:not(.badge):not(.type-badge):not(.vendor-tag):not(.daisy-badge):not(.ine-badge):not(.wap-badge) { color: #3a3306 !important; }
         #interfaces-table tr.client-subrow.client-focus .client-subrow-inner { box-shadow: 0 0 0 2px #f39c12, 0 1px 6px rgba(0,0,0,0.25); }
         .intf-chev { display: inline-block; width: 12px; color: var(--text-dim); font-size: 0.7rem; transition: transform 0.15s; }
-        tr.intf-row.selected .intf-chev { transform: rotate(90deg); color: var(--accent); }
+        tr.intf-row.selected .intf-chev { transform: rotate(90deg); color: var(--accent-text); }
         .intf-type { white-space: nowrap; }
         .intf-type .badge { margin-right: 6px; }
         .intf-type-detail { color: var(--text-dim); font-size: 0.75rem; }
         .intf-remote { font-family: monospace; color: var(--text-dim); font-size: 0.72rem; }
         .intf-mac { font-family: monospace; font-size: 0.74rem; color: var(--text-muted); margin-right: 6px; }
-        .intf-more { font-size: 0.7rem; color: var(--accent); }
+        .intf-more { font-size: 0.7rem; color: var(--accent-text); }
         .intf-desc { font-style: italic; color: var(--text-muted); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         tr.intf-detail td { padding: 8px 12px 10px 28px; background: var(--hover-accent-bg); border-left: 3px solid var(--accent); border-bottom: 1px solid var(--border); }
         .intf-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px 18px; font-size: 0.8rem; }
@@ -902,7 +906,7 @@
 
         .toggle-container { padding: 10px 15px; background: var(--subtle-bg); border-bottom: 1px solid var(--border); font-size: 0.85rem; display: flex; align-items: center; }
         .toggle-container input { width: auto; margin: 0 10px 0 0; }
-        .c-ip { font-weight: bold; color: var(--accent); font-size: 0.95rem; }
+        .c-ip { font-weight: bold; color: var(--accent-text); font-size: 0.95rem; }
         .c-mac { color: var(--text-muted); font-family: monospace; font-size: 0.75rem; }
         .c-vlan { display: inline-block; background: var(--primary); padding: 3px 8px; border-radius: 4px; font-size: 0.7rem; color: white; font-weight: bold; width: fit-content; margin-top: 5px;}
 
@@ -914,12 +918,12 @@
         .crawl-age.unknown { background: var(--subtle-bg); color: var(--text-muted); }
 
         .type-badge { display: inline-block; padding: 1px 5px; border-radius: 3px; font-size: 0.65rem; font-weight: bold; color: white; margin-left: 6px; }
-        .type-badge.dynamic { background-color: #2B7CE9; }
+        .type-badge.dynamic { background-color: var(--accent-fill); }
         .type-badge.static { background-color: #8e44ad; }
 
         /* Saturated fills read fine on a dark page; vendor-other/-unknown are the near-white exceptions. */
         .vendor-tag { display: inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 3px; font-size: 0.65rem; font-weight: bold; color: white; cursor: help; }
-        .vendor-tag.vendor-network-infra { background-color: #2B7CE9; }
+        .vendor-tag.vendor-network-infra { background-color: var(--accent-fill); }
         .vendor-tag.vendor-phone { background-color: #16a085; }
         .vendor-tag.vendor-laptop-oem { background-color: #8e44ad; }
         .vendor-tag.vendor-dock-adapter-chipset { background-color: #7f8c8d; }
@@ -980,7 +984,7 @@
         .diag-port-finding { border-left: 3px solid var(--tier); padding-left: 8px; }
         .diag-port-finding .diag-port-summary { font-size: 0.82rem; color: var(--text); }
         .diag-port-finding .diag-port-hint { display: block; font-size: 0.76rem; color: var(--text); margin-top: 2px; }
-        .diag-port-finding .diag-port-rule { display: inline-block; margin-top: 2px; color: var(--accent); text-decoration: none; font-size: 0.76rem; }
+        .diag-port-finding .diag-port-rule { display: inline-block; margin-top: 2px; color: var(--accent-text); text-decoration: none; font-size: 0.76rem; }
         .diag-port-finding .diag-port-rule:hover { text-decoration: underline; }
         .diag-port-finding .diag-port-evidence { display: block; color: var(--text-muted); font-size: 0.74rem; word-break: break-word; }
         /* ===== Compliance tab and its Settings editors (compliance-view.js). Dark-theme variables only. ===== */
@@ -1477,7 +1481,7 @@
         <div id="mapview" style="display:none; position:absolute; inset:0; top:40px;"></div>
         <!-- Analysis Dashboard, the third centre view: its tables need the centre column's width. -->
         <div id="analysisview" style="display:none;">
-            <div class="tabs wrap">
+            <div class="tabs scroll-x" role="tablist" aria-label="Analysis views">
                 <div class="analysis-tab active" tabindex="0" role="tab" aria-selected="true" onclick="window.switchAnalysisTab('analysis-tab-fleethealth')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-fleethealth'))" id="btn-analysis-tab-fleethealth">Fleet Health</div>
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-newdevices')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-newdevices'))" id="btn-analysis-tab-newdevices">New Devices</div>
                 <div class="analysis-tab" tabindex="0" role="tab" aria-selected="false" onclick="window.switchAnalysisTab('analysis-tab-trends')" onkeydown="window.activateOnKey(event, () => window.switchAnalysisTab('analysis-tab-trends'))" id="btn-analysis-tab-trends">Trends</div>
@@ -1609,7 +1613,7 @@
         </div>
         <!-- Map-only: the same Layers control for the Map (map.js applyMapLayers). -->
         <section id="layers-map" class="layers-panel map-overlay" aria-label="Map layers">
-            <button type="button" class="layers-pill" aria-expanded="false" aria-controls="layers-map-body" title="Show or hide parts of the map"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 1.5 5 8 8.5 14.5 5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M1.5 8 8 11.5 14.5 8M1.5 11 8 14.5 14.5 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><span>Layers</span><span class="layers-badge" hidden></span></button>
+            <button type="button" class="layers-pill" aria-expanded="false" aria-controls="layers-map-body" title="Show or hide parts of the map"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 1.5 5 8 8.5 14.5 5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M1.5 8 8 11.5 14.5 8M1.5 11 8 14.5 14.5 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><span>Layers</span></button>
             <div class="layers-body" id="layers-map-body" role="region" aria-label="Map layers">
             <div class="layers-head"><h2>Map layers</h2><button type="button" class="layers-reset" title="Turn every layer back on">Reset</button><button type="button" class="layers-close" aria-label="Collapse the Map layers panel" title="Collapse">&#x2715;</button></div>
             <div class="layers-scroll">
@@ -1645,7 +1649,7 @@
         <!-- Diagram-only overlays, hidden unless #center-panel carries .view-diagram. The Layers panel is
              the legend: one row per encoding, each a real checkbox (layers-panel.js, topology-layers.js). -->
         <section id="layers-diagram" class="layers-panel diagram-overlay" style="display:none;" aria-label="Diagram layers">
-            <button type="button" class="layers-pill" aria-expanded="false" aria-controls="layers-diagram-body" title="Show or hide parts of the diagram"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 1.5 5 8 8.5 14.5 5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M1.5 8 8 11.5 14.5 8M1.5 11 8 14.5 14.5 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><span>Layers</span><span class="layers-badge" hidden></span></button>
+            <button type="button" class="layers-pill" aria-expanded="false" aria-controls="layers-diagram-body" title="Show or hide parts of the diagram"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 1.5 5 8 8.5 14.5 5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M1.5 8 8 11.5 14.5 8M1.5 11 8 14.5 14.5 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><span>Layers</span></button>
             <div class="layers-body" id="layers-diagram-body" role="region" aria-label="Layers">
             <div class="layers-head"><h2>Layers</h2><button type="button" class="layers-reset" title="Turn every layer back on and forget the saved choice">Reset</button><button type="button" class="layers-close" aria-label="Collapse the Layers panel" title="Collapse">&#x2715;</button></div>
             <div class="layers-presets" role="group" aria-label="Presets">

@@ -305,7 +305,7 @@
         var h = healthStyle(level);
         var html = '<div class="topo-tip"><div class="topo-tip-title">' + esc(m.hostname && m.hostname !== 'Unknown' ? m.hostname : m.ip) + '</div>';
         html += '<div class="topo-tip-row"><span>IP</span><b>' + esc(m.ip) + '</b></div>';
-        if (m.isStack) html += '<div class="topo-tip-row"><span>Virtual chassis</span><b>' + esc(m.memberCount) + ' members</b></div>';
+        if (m.isStack) html += '<div class="topo-tip-row"><span>Stack</span><b>' + esc(m.memberCount) + ' members</b></div>';
         if (m.model) html += '<div class="topo-tip-row"><span>Model</span><b>' + esc(m.model) + '</b></div>';
         if (!m.scanned && m.description) html += '<div class="topo-tip-row"><span>Reported as</span><b>' + esc(m.description) + '</b></div>';
         html += '<div class="topo-tip-row"><span>Status</span><b style="color:' + h.color + '">' + esc(h.label) + '</b></div>';

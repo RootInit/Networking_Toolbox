@@ -859,7 +859,7 @@
 
     function firmwareCsvRows(model) {
         var header = ['Device IP', 'Hostname', 'Model', 'Junos version', 'Target pattern', 'Target version', 'Minimum version',
-            'Status', 'Virtual chassis', 'Member versions'];
+            'Status', 'Stack', 'Member versions'];
         return [header].concat(list(model && model.devices).map(function (r) {
             return [
                 r.deviceIp, r.hostname && r.hostname !== 'Unknown' ? r.hostname : '-', r.model || 'unknown', r.version || 'unknown',

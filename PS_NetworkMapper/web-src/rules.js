@@ -2960,7 +2960,7 @@ var COMPLIANCE_RULES = [
         // JunosVersion: without one every multi-member VC is NOT_EVALUATED, never a pass.
         id: 'vc-mixed-firmware', layer: 'Firmware', category: 'firmware', severity: 'warning', scope: 'device',
         title: 'Virtual-chassis members run different Junos versions',
-        hint: 'Run \'show version\' on the virtual chassis and upgrade the odd member to the same release (\'request system software add ... member N\').',
+        hint: 'Run \'show version\' on the stack and upgrade the odd member to the same release (\'request system software add ... member N\').',
         only: function (ctx) {
             if (!complianceActive(ctx)) return false;
             return !hasSection(ctx, 'VIRTUAL_CHASSIS') || complianceLib().memberVersions(ctx.device).applies;

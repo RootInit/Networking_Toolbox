@@ -149,7 +149,6 @@ test('counts: one per device row and status row, one per link row, zero where no
   assert.equal(c['link.down'], 1);
   assert.equal(c['link.degraded'], 0);
   assert.equal(c['ov.ports'], undefined, 'overlays have no count');
-  assert.equal(TL.problemCount(c), 1 + 1 + 1 + 1, 'warn + failed + down + blocked');
   assert.deepEqual(TL.countLayers([], []), Object.fromEntries(TL.DIAGRAM_LAYERS.filter(l => l.section !== 'overlays').map(l => [l.id, 0])));
 });
 

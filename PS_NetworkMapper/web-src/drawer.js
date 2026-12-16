@@ -160,7 +160,7 @@ window.rescanDevice = async function() {
             if (!merged) {
                 finish("Rescan of " + ip + " completed, but the snapshot it was scanned against is no longer loaded (a new file set was loaded while it was running) - the result was discarded.", "orange");
             } else {
-                finish("Rescanned " + ip + " at " + new Date().toLocaleTimeString('en-US') + ".", "green");
+                finish("Rescanned " + ip + " at " + window.formatClockTime(Date.now(), Date.now()) + ".", "green");
             }
         } catch (e) {
             finish("Rescan of " + ip + " completed, but showing the result failed: " + e.message + ". Reload the files to see the updated data.", "red");
@@ -473,7 +473,7 @@ window.renderSummary = function() {
 
     var rescannedHtml = d.RescannedAt
         ? `<div style="grid-column:1/-1; background:var(--warn-bg); color:var(--warn-text); padding:6px 12px; border-radius:4px; font-size:0.8rem; margin-bottom:4px;">
-             Live rescan at ${esc(new Date(d.RescannedAt).toLocaleTimeString('en-US'))} - not saved to the snapshot file, this session only.
+             Live rescan at ${esc(window.formatClockTime(Date.parse(d.RescannedAt), Date.now()))} - not saved to the snapshot file, this session only.
            </div>`
         : '';
 
@@ -1088,7 +1088,7 @@ window.populateConfigCompareSelect = function() {
             sameDeviceOptions.push({
                 idx: idx,
                 ts: snapTs !== null ? snapTs : 0,
-                label: snapTs !== null ? new Date(snapTs).toLocaleString('en-US') : snap.sourceFile,
+                label: snapTs !== null ? window.formatDateTime(snapTs) : snap.sourceFile,
             });
         }
     });
@@ -1165,7 +1165,7 @@ window.searchConfigCompareDevices = function() {
             matches.push({
                 idx: idx, ip: String(other.DeviceIP), hostname: hostname,
                 ts: snapTs !== null ? snapTs : 0,
-                snapLabel: snapTs !== null ? new Date(snapTs).toLocaleString('en-US') : snap.sourceFile,
+                snapLabel: snapTs !== null ? window.formatDateTime(snapTs) : snap.sourceFile,
             });
         });
     });
@@ -1282,7 +1282,7 @@ window.downloadDeviceConfig = function() {
 // RADIUS/TACACS+ secrets. Opens with a visible Print button rather than auto-firing window.print().
 window.printDeviceReport = function() {
     var d = currentSelectedNodeData;
-    if (!d) { window.setStatus("No device selected.", "red"); return; }
+    if (!d) { window.setStatus("No device selected.", "red", { report: false }); return; }
 
     var alarms = window.asArray(d.Alarms);
     var stack = window.asArray(d.StackMembers);
@@ -1315,7 +1315,7 @@ window.printDeviceReport = function() {
 </head><body>
 <div id="printBar"><button onclick="window.print()">Print / Save as PDF</button></div>
 <h1>${esc(d.Hostname || 'Unknown')}</h1>
-<div class="subtitle">${esc(d.DeviceIP)} &mdash; Junos ${esc(d.JunosVersion)} &mdash; report generated ${esc(new Date().toLocaleString('en-US'))}</div>
+<div class="subtitle">${esc(d.DeviceIP)} &mdash; Junos ${esc(d.JunosVersion)} &mdash; report generated ${esc(window.formatDateTime(Date.now()))}</div>
 
 <h2>Identity</h2>
 ${table(['Field', 'Value'], [
@@ -1354,7 +1354,7 @@ ${table(['IP', 'MAC', 'Port', 'VLAN', 'Dot1x User', 'Dot1x State'], clients.map(
 
 // Exactly the rows on screen, in screen order. "Inactive For" is as of the snapshot's capture.
 window.exportInterfacesCsv = function() {
-    if (!currentSelectedNodeData) { window.setStatus("Select a switch first.", "red"); return; }
+    if (!currentSelectedNodeData) { window.setStatus("Select a switch first.", "red", { report: false }); return; }
     var rows = [['Port', 'Admin', 'Link', 'STP', 'PoE', 'Description', 'Inactive For']];
 
     window.buildInterfaceView(currentSelectedNodeData).rows.forEach(intf => {
@@ -1366,7 +1366,7 @@ window.exportInterfacesCsv = function() {
 };
 
 window.exportClientsCsv = function() {
-    if (!currentSelectedNodeData) { window.setStatus("Select a switch first.", "red"); return; }
+    if (!currentSelectedNodeData) { window.setStatus("Select a switch first.", "red", { report: false }); return; }
     var vlanFilter = document.getElementById('vlanFilter').value;
     var clients = window.asArray(currentSelectedNodeData.TrueClients).slice();
 

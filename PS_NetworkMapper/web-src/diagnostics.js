@@ -1115,7 +1115,7 @@ function renderDelta(snapshot, previous) {
 
     var when = function (s) {
         var ms = Date.parse(s.scanTimestamp);
-        return isFinite(ms) ? new Date(ms).toLocaleString('en-US') : s.sourceFile;
+        return isFinite(ms) ? window.formatDateTime(ms) : s.sourceFile;
     };
     host.innerHTML = '<p class="diag-note">Compared with the scan of ' + esc(when(previous)) + ', problem by problem on each switch and port.</p>'
         + deltaTable('New since the previous scan', 'crit', delta.appeared)

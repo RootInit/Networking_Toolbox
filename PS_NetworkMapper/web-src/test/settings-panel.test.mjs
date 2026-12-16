@@ -202,7 +202,7 @@ function settingsEnv({ values = {}, loadedSettings = {}, schedule = null, withPa
         getLoadedSettings: () => loadedSettings, setLoadedSettings: s => { saved.settings = s; },
         getLoadedCredentials: () => ({ username: '', password: '' }), setLoadedCredentials() {},
         ensureConfigLoaded: async () => true, saveConfiguration: async () => { saved.saves++; return true; },
-        setStatus() {}, renderCrawlAge() {},
+        setStatus(msg, color, opts) { saved.status = { msg, color, opts }; }, renderCrawlAge() {},
     };
     if (schedule) window.PsnmSchedule = { readScheduleForm: () => schedule, populateScheduleForm() {}, suggestedIp: () => '', refreshStatus() {} };
     if (withPanel) window.PsnmSettings = { fieldForError: S.fieldForError, showErrors: e => { saved.shown = e; }, markClean: () => { saved.clean++; }, update() {} };
@@ -220,6 +220,9 @@ test('Save collects every problem, shows each beside its field, and writes nothi
     const text = env.elements['settings-status'].textContent;
     assert.match(text, /^Settings not saved\. RE CPU warn \(%\) must be a number of at least 0; Minimum branch radius \(px\) must be a number of at least 20; Allowed Scopes line '300\.1\.' is not an IPv4 prefix/);
     assert.match(text, /Scheduled crawls: Repeat every: enter a whole number\.$/);
+    // A refused form is the user's input, not a page fault: shown red, not logged as a client error.
+    assert.equal(env.saved.status.color, 'red');
+    assert.equal(env.saved.status.opts.report, false);
 });
 
 test('validateSettingsValues is pure: good values pass, each bad one names its own field', () => {

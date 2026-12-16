@@ -32,10 +32,10 @@ var SETTING_FIELD_LABELS = {
 
 // The Settings tab's own message line, so a refusal shows where the Save button was clicked; the
 // sidebar status line is on the Load File tab and hidden from here.
-function settingsMessage(msg, color) {
+function settingsMessage(msg, color, opts) {
     var el = document.getElementById('settings-status');
     if (el) { el.textContent = msg; el.style.color = color === 'green' ? 'var(--ok-text, #1e7e34)' : (color === 'red' ? 'var(--danger-text, #b03a2e)' : ''); }
-    window.setStatus(msg, color, { noMirror: !!el });
+    window.setStatus(msg, color, { noMirror: !!el, report: !(opts && opts.report === false) });
 }
 
 // Deliberately outside DEFAULT_SETTINGS: that map is all-numeric (the save loop parseFloats every
@@ -140,7 +140,7 @@ window.validateSettingsValues = function(values) {
 
 // Shows a refusal in the bar, and beside each field when the Settings page is wired (settings-panel.js).
 function refuseSettings(errors) {
-    settingsMessage("Settings not saved. " + errors.map(function (e) { return e.message; }).join('; ') + ".", "red");
+    settingsMessage("Settings not saved. " + errors.map(function (e) { return e.message; }).join('; ') + ".", "red", { report: false });
     if (window.PsnmSettings) window.PsnmSettings.showErrors(errors);
 }
 

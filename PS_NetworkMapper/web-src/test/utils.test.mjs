@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 // window.addEventListener twice at load time. Shim just enough of `window` for that top-level code
 // to run before importing it, mirroring radial-layout.test.mjs.
 global.window = global.window || {};
-global.window.addEventListener = global.window.addEventListener || (() => {});
+const windowListeners = {};
+global.window.addEventListener = global.window.addEventListener || ((type, fn) => { windowListeners[type] = fn; });
 global.window.location = global.window.location || { href: 'http://localhost/' };
 
 await import('../utils.js');
@@ -217,4 +218,43 @@ test('scanStatusMeaning distinguishes all four C1 classes', () => {
 test('scanStatusMeaning returns null for Ok and for an unknown status, so callers can omit it', () => {
   assert.equal(scanStatusMeaning('Ok'), null);
   assert.equal(scanStatusMeaning('SomethingNew'), null);
+});
+
+// ---- what reaches Mapper_Debug.log as a CLIENT ERROR ----
+
+function captureClientErrors(run) {
+  const posted = [];
+  const realFetch = global.fetch;
+  global.fetch = (url, init) => { posted.push(JSON.parse(init.body)); return Promise.resolve({ ok: true }); };
+  try { run(); } finally { global.fetch = realFetch; }
+  return posted;
+}
+
+test('the benign ResizeObserver loop warning is not logged as a client error; a real error still is', () => {
+  const posted = captureClientErrors(() => {
+    windowListeners.error({ message: 'ResizeObserver loop completed with undelivered notifications.' });
+    windowListeners.error({ message: 'ResizeObserver loop limit exceeded' });
+    windowListeners.error({ message: 'TypeError: x is undefined (resize-test)', error: new Error('boom') });
+  });
+  assert.deepEqual(posted.map(p => p.message), ['TypeError: x is undefined (resize-test)']);
+});
+
+test('a red status that answers the user\'s own input is shown but not logged; other red statuses are', () => {
+  const status = { innerText: '', style: {}, offsetParent: {} };
+  global.document = { getElementById: id => (id === 'status-text' ? status : null) };
+  const posted = captureClientErrors(() => {
+    window.setStatus('Settings not saved. CPU warn must be a number (status-test).', 'red', { report: false });
+    window.setStatus('Could not start the scan (status-test).', 'red');
+    window.setStatus('Loaded (status-test).', 'green');
+  });
+  delete global.document;
+  assert.deepEqual(posted.map(p => p.message), ['Could not start the scan (status-test).']);
+  assert.equal(status.innerText, 'Loaded (status-test).');
+});
+
+test('formatDateTime writes a snapshot time short and local, with the year only when it is not this year', () => {
+  const now = new Date(2026, 11, 16, 12, 0).getTime();
+  assert.equal(window.formatDateTime(new Date(2026, 11, 16, 5, 5, 1).getTime(), now), '16 Dec 05:05');
+  assert.equal(window.formatDateTime(new Date(2026, 0, 3, 23, 9).getTime(), now), '3 Jan 23:09');
+  assert.equal(window.formatDateTime(new Date(2025, 11, 31, 0, 0).getTime(), now), '31 Dec 2025 00:00');
 });

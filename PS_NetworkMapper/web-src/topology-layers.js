@@ -10,7 +10,7 @@
     // Every row of a Layers panel in index.html carries data-layer="<id>" for exactly one of these.
     var DIAGRAM_LAYERS = [
         { id: 'dev.switch',    section: 'devices',  label: 'Switch' },
-        { id: 'dev.stack',     section: 'devices',  label: 'Virtual chassis' },
+        { id: 'dev.stack',     section: 'devices',  label: 'Stack' },
         { id: 'dev.unscanned', section: 'devices',  label: 'Unscanned neighbour' },
         { id: 'dev.other',     section: 'devices',  label: 'Other-vendor neighbour' },
         { id: 'dev.cluster',   section: 'devices',  label: 'Collapsed group' },
@@ -211,13 +211,6 @@
         return counts;
     }
 
-    // How many problems the counts show - the collapsed pill's badge.
-    function problemCount(counts) {
-        var c = counts || {};
-        return PROBLEM_HEALTH.concat(PROBLEM_LINK_KINDS.map(function (k) { return 'link.' + k; }))
-            .reduce(function (sum, id) { return sum + (c[id] || 0); }, 0);
-    }
-
     // ---- persistence ----
 
     var DIAGRAM_KEY = 'psnm.layers.diagram.v1';
@@ -271,7 +264,7 @@
         PRESETS: PRESETS, PROBLEM_LINK_KINDS: PROBLEM_LINK_KINDS, DIAGRAM_KEY: DIAGRAM_KEY, MAP_KEY: MAP_KEY,
         matchingPreset: matchingPreset, healthLayer: healthLayer, nodeLayers: nodeLayers, edgeLayer: edgeLayer,
         isProblemLink: isProblemLink, computeVisibility: computeVisibility, countLayers: countLayers,
-        problemCount: problemCount, defaultState: defaultState, readState: readState, writeState: writeState,
+        defaultState: defaultState, readState: readState, writeState: writeState,
         clearState: clearState,
     };
 

@@ -162,7 +162,7 @@ window.performGlobalSearch = function() {
         var hostname = device && device.Hostname ? ` (${esc(device.Hostname)})` : '';
         var snapshotTs = snapshot ? window.parseTimestampMs(snapshot.scanTimestamp) : null;
         var snapshotTag = (loadedSnapshots.length > 1 && snapshot)
-            ? `<span class="sr-snapshot">${esc(snapshotTs !== null ? new Date(snapshotTs).toLocaleString('en-US') : snapshot.sourceFile)}</span>`
+            ? `<span class="sr-snapshot">${esc(snapshotTs !== null ? window.formatDateTime(snapshotTs) : snapshot.sourceFile)}</span>`
             : '';
         return {
             line1Html: `${esc(m.deviceIp)}${hostname}${snapshotTag}`,

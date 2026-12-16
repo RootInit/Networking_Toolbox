@@ -28,8 +28,11 @@ window.switchAnalysisTab = function(tabId) {
     document.querySelectorAll('.analysis-tab-content').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('.analysis-tab').forEach(el => { el.classList.remove('active'); el.setAttribute('aria-selected', 'false'); });
     document.getElementById(tabId).classList.add('active');
-    document.getElementById('btn-' + tabId).classList.add('active');
-    document.getElementById('btn-' + tabId).setAttribute('aria-selected', 'true');
+    var tabBtn = document.getElementById('btn-' + tabId);
+    tabBtn.classList.add('active');
+    tabBtn.setAttribute('aria-selected', 'true');
+    // The bar scrolls sideways when narrow; a tab opened from elsewhere (a drawer link) is brought into view.
+    if (typeof tabBtn.scrollIntoView === 'function') tabBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (tabId === 'analysis-tab-trends') window.renderTrendChart();
     if (tabId === 'analysis-tab-fleethealth') window.renderFleetDashboard();
     if (tabId === 'analysis-tab-accounts') window.renderLocalAccountsAudit();
@@ -430,12 +433,12 @@ window.renderNewDevicesTable = function() {
         var firstSeenMs = window.parseTimestampMs(r.firstSeen);
         var lastSeenMs = window.parseTimestampMs(r.lastSeen);
         return `<tr>
-            <td>${esc(firstSeenMs !== null ? new Date(firstSeenMs).toLocaleString() : 'unknown')}</td>
+            <td>${esc(firstSeenMs !== null ? window.formatDateTime(firstSeenMs) : 'unknown')}</td>
             <td style="font-family:monospace;">${esc(r.mac.toUpperCase())}</td>
             <td>${vendorStr}</td>
             <td>${esc(r.lastIp)}</td>
             <td>${esc(r.lastDeviceIp)} / ${esc(r.lastPort)}</td>
-            <td>${esc(lastSeenMs !== null ? new Date(lastSeenMs).toLocaleString() : 'unknown')}</td>
+            <td>${esc(lastSeenMs !== null ? window.formatDateTime(lastSeenMs) : 'unknown')}</td>
         </tr>`;
     }).join('') + (hidden ? `<tr><td colspan="6" class="fleet-list-empty" style="text-align:center;">${hidden} older entr${hidden === 1 ? 'y' : 'ies'} not shown.</td></tr>` : '');
 };
@@ -694,7 +697,7 @@ window.populateTopologyDiffSelects = function() {
         return {
             idx: idx,
             ts: tsMs !== null ? tsMs : idx,
-            label: tsMs !== null ? new Date(tsMs).toLocaleString() : s.sourceFile,
+            label: tsMs !== null ? window.formatDateTime(tsMs) : s.sourceFile,
         };
     }).sort((a, b) => a.ts - b.ts);
 

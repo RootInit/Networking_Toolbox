@@ -102,10 +102,9 @@ function pollRunningScan() {
             return;
         }
 
-        if (statusResp.status === 404) {
-            finish("The server no longer has a scan running (it was restarted, or the scan finished long ago). Use Load Folder of Snapshots to open any scan it saved, or click Scan Network to start again.", "red");
-            return;
-        }
+        // 404, or 200 with status 'idle': the server has no scan job (restarted, or collected long ago).
+        var noScanText = "The server no longer has a scan running (it was restarted, or the scan finished long ago). Use Load Folder of Snapshots to open any scan it saved, or click Scan Network to start again.";
+        if (statusResp.status === 404) { finish(noScanText, "red"); return; }
 
         var status;
         try {
@@ -119,6 +118,7 @@ function pollRunningScan() {
             finish("The scan stopped: " + window.apiErrorText(statusResp, status) + ". Nothing already loaded was changed.", "red");
             return;
         }
+        if (status.status === 'idle') { finish(noScanText, "red"); return; }
         if (status.status === 'running') {
             if (btn) btn.textContent = status.quick ? 'Quick check running...' : 'Scanning (' + status.visited + ' found)...';
             scanNetworkPollTimer = setTimeout(runPoll, 2000);

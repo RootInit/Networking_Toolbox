@@ -1,9 +1,6 @@
 // App entry point: global error handler, cross-cutting session state, file loading, snapshot
 // switching, and app-shell chrome.
 
-// "ResizeObserver loop completed/limit exceeded" is a benign warning Chromium dispatches as a
-// window `error` event; vis-network raises it during panel transitions and would pop the modal.
-var IGNORED_ERROR_MESSAGES = /ResizeObserver loop/;
 window.onerror = function(message, source, lineno, colno, error) {
     if (IGNORED_ERROR_MESSAGES.test(message)) return true;
 
@@ -75,7 +72,7 @@ window.renderSnapshotSwitcher = function() {
 
     select.innerHTML = loadedSnapshots.map((s, idx) => {
         var tsMs = window.parseTimestampMs(s.scanTimestamp);
-        var label = tsMs !== null ? new Date(tsMs).toLocaleString('en-US') : `${s.sourceFile} (no timestamp)`;
+        var label = tsMs !== null ? window.formatDateTime(tsMs) : `${s.sourceFile} (no timestamp)`;
         if (window.isQuickCheckInfo(s.crawlInfo)) label += ' (quick check)';
         return `<option value="${idx}">${esc(label)}</option>`;
     }).join('');
@@ -370,7 +367,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 window.forceLoadFile = async function() {
     var input = document.getElementById('jsonUpload');
     if (!input.files || input.files.length === 0) {
-        window.setStatus("No file chosen yet. Click Choose Files, pick one or more NetworkMap_*.json files, then click Render Topology.", "red");
+        window.setStatus("No file chosen yet. Click Choose Files, pick one or more NetworkMap_*.json files, then click Render Topology.", "red", { report: false });
         return;
     }
     await window.processSelectedFiles(Array.from(input.files));
@@ -379,7 +376,7 @@ window.forceLoadFile = async function() {
 window.forceLoadFolder = async function() {
     var input = document.getElementById('jsonUploadFolder');
     if (!input.files || input.files.length === 0) {
-        window.setStatus("No folder chosen yet. Pick the folder that holds your NetworkMap_*.json files.", "red");
+        window.setStatus("No folder chosen yet. Pick the folder that holds your NetworkMap_*.json files.", "red", { report: false });
         return;
     }
     // A folder picker returns every file; the .tmp exclusion keeps a mid-crawl file out.
@@ -537,7 +534,7 @@ window.processSelectedFiles = async function(files, batchOptions) {
                 : addToLoaded
                 ? `Loaded the new scan: ${globalTopologyData.length} devices, added to the ${keptCount} snapshot${keptCount === 1 ? '' : 's'} already loaded (${loadedSnapshots.length} in all).`
                 : loadedSnapshots.length > 1
-                ? `Loaded ${loadedSnapshots.length} snapshots (${totalDevices} device records in all). Showing the newest, from ${bestSnapTs !== null ? new Date(bestSnapTs).toLocaleString('en-US') : loadedSnapshots[bestIndex].sourceFile}.${skippedNote}`
+                ? `Loaded ${loadedSnapshots.length} snapshots (${totalDevices} device records in all). Showing the newest, from ${bestSnapTs !== null ? window.formatDateTime(bestSnapTs) : loadedSnapshots[bestIndex].sourceFile}.${skippedNote}`
                 : `Loaded ${globalTopologyData.length} devices.`,
             skipped.length > 0 ? "orange" : "green"
         );

@@ -201,8 +201,14 @@ window.reportClientError = function(message, opts) {
     } catch (e) { /* fetch itself unavailable/throwing - nothing else to do */ }
 };
 
+// "ResizeObserver loop completed with undelivered notifications" is a benign warning Chromium
+// dispatches as a window `error` event (vis-network triggers it during panel transitions); it is
+// neither shown (app.js window.onerror) nor logged.
+var IGNORED_ERROR_MESSAGES = /ResizeObserver loop/;
+
 // Catches errors that never reach a try/catch calling setStatus(..., "red").
 window.addEventListener('error', function(e) {
+    if (IGNORED_ERROR_MESSAGES.test(e.message || '')) return;
     window.reportClientError(e.message || 'Uncaught error', {
         source: 'window.onerror', stack: e.error && e.error.stack,
     });
@@ -217,6 +223,8 @@ window.addEventListener('unhandledrejection', function(e) {
 // #status-text is hidden unless the Load tab is active, yet many callers fire while it is hidden -
 // so mirror to showMapStatus when it isn't visible, and skip when it is. opts.noMirror lets a
 // caller that already wrote its own detailed showMapStatus suppress this generic echo.
+// opts.report === false marks a red message that answers the user's own input (a refused form,
+// nothing selected yet): shown as an error, but it is not a fault of the page to log.
 window.setStatus = function(msg, color="blue", opts) {
     var el = document.getElementById('status-text');
     if(el) { el.innerText = msg; el.style.color = color; }
@@ -224,7 +232,7 @@ window.setStatus = function(msg, color="blue", opts) {
         window.showMapStatus(msg);
     }
     // "red" is this app's convention for an error, so every user-visible error gets logged.
-    if (color === "red") { window.reportClientError(msg, { source: 'status' }); }
+    if (color === "red" && !(opts && opts.report === false)) { window.reportClientError(msg, { source: 'status' }); }
 };
 
 window.formatAge = function(ms) {
@@ -257,6 +265,14 @@ window.isQuickCheckInfo = function(crawlInfo) {
 
 var MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 function pad2Time(n) { return (n < 10 ? '0' : '') + n; }
+
+// "16 Dec 05:05" (local time), with the year when it is not this year's: a snapshot's time wherever
+// it labels one (the snapshot dropdown, the status line, search results, the device history).
+window.formatDateTime = function(ms, nowMs) {
+    var d = new Date(ms);
+    var year = d.getFullYear() !== new Date(nowMs === undefined ? Date.now() : nowMs).getFullYear() ? ' ' + d.getFullYear() : '';
+    return d.getDate() + ' ' + MONTH_SHORT[d.getMonth()] + year + ' ' + pad2Time(d.getHours()) + ':' + pad2Time(d.getMinutes());
+};
 // "12:05" for a time today, "14 Dec 11:30" for another day (local time), as the Change history writes it.
 window.formatClockTime = function(ms, nowMs) {
     var d = new Date(ms), now = new Date(nowMs);

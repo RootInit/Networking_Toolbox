@@ -16,7 +16,6 @@
         var pill = root.querySelector('.layers-pill');
         var body = root.querySelector('.layers-body');
         var note = root.querySelector('.layers-note');
-        var badge = root.querySelector('.layers-badge');
         var boxes = Array.prototype.slice.call(root.querySelectorAll('input[type="checkbox"][data-layer]'));
         var radios = Array.prototype.slice.call(root.querySelectorAll('input[type="radio"][data-setting]'));
         var presetBtns = Array.prototype.slice.call(root.querySelectorAll('[data-preset]'));
@@ -107,12 +106,6 @@
                     el.textContent = (typeof n === 'number') ? String(n) : '';
                     el.closest('.layer-row') && el.closest('.layer-row').classList.toggle('empty', n === 0);
                 });
-                if (badge) {
-                    var p = TL.problemCount(counts);
-                    badge.textContent = p ? String(p) : '';
-                    badge.hidden = !p;
-                    badge.title = p ? p + ' problem device(s) and link(s)' : '';
-                }
             },
             setNote: function (text) {
                 if (!note) return;
