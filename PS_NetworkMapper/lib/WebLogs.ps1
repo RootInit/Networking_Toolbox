@@ -212,10 +212,9 @@ function Get-MapperLogStreamFingerprint {
     return [Convert]::ToBase64String((Read-MapperLogStreamBytes -Stream $Stream -From ($End - $N) -Count $N))
 }
 
-# The map every anonymized view copies, seeded once from the newest snapshot, the saved locations and
-# the switch login (New-LogAnonymizerSeededMap, as the console's `anonymize` seeds). Seeded again when
-# any of those change. -Session: Get-MapperConsoleSession.
-function Get-MapperLogAnonBase {
+# What the base map is seeded from, as one string: the newest snapshot (name, size, time), the switch
+# login (the password only as a hash) and the saved locations. Cheap: a directory listing.
+function Get-MapperLogAnonBaseKey {
     param([Parameter(Mandatory = $true)][hashtable]$Session)
     $SnapDir = [string]$Session.SnapshotDir
     $Parts = [System.Collections.Generic.List[string]]::new()
@@ -228,7 +227,16 @@ function Get-MapperLogAnonBase {
     $Sha = [System.Security.Cryptography.SHA256]::Create()
     try { $Parts.Add([Convert]::ToBase64String($Sha.ComputeHash($script:MapperLogUtf8.GetBytes([string]$Session.JunosPassword)))) } finally { $Sha.Dispose() }
     $Parts.Add((ConvertTo-Json -InputObject @($Session.Locations) -Compress -Depth 6))
-    $Key = $Parts -join '|'
+    return ($Parts -join '|')
+}
+
+# The map every anonymized view copies, seeded once from the newest snapshot, the saved locations and
+# the switch login (New-LogAnonymizerSeededMap, as the console's `anonymize` seeds). Seeded again when
+# any of those change. -Session: Get-MapperConsoleSession.
+function Get-MapperLogAnonBase {
+    param([Parameter(Mandatory = $true)][hashtable]$Session)
+    $SnapDir = [string]$Session.SnapshotDir
+    $Key = Get-MapperLogAnonBaseKey -Session $Session
     if ($script:MapperLogAnonBase -and $script:MapperLogAnonBase.Key -ceq $Key) { return $script:MapperLogAnonBase }
     $Opt = @{ KeepOui = $true; AnonymizeVlanNames = $false; SecretValues = @() }
     $Users = @()
@@ -354,16 +362,175 @@ function Update-MapperLogAnonView {
         $V.Mtime = $Info.LastWriteTimeUtc.Ticks
         $V.Used = [DateTime]::UtcNow.Ticks
         $script:MapperLogAnonViews[$Key] = $V
-        # The least recently viewed go first.
-        while ($script:MapperLogAnonViews.Count -gt $script:MapperLogAnonViewLimit) {
-            $Oldest = @($script:MapperLogAnonViews.GetEnumerator() | Sort-Object -Property { $_.Value.Used })[0]
-            $Oldest.Value.Stream.Dispose()
-            $script:MapperLogAnonViews.Remove($Oldest.Key)
-        }
+        Limit-MapperLogAnonViews
         return $V
     } finally {
         $Fs.Dispose()
     }
+}
+
+# Keeps at most $script:MapperLogAnonViewLimit views; the least recently viewed go first.
+function Limit-MapperLogAnonViews {
+    while ($script:MapperLogAnonViews.Count -gt $script:MapperLogAnonViewLimit) {
+        $Oldest = @($script:MapperLogAnonViews.GetEnumerator() | Sort-Object -Property { $_.Value.Used })[0]
+        $Oldest.Value.Stream.Dispose()
+        $script:MapperLogAnonViews.Remove($Oldest.Key)
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Background anonymization. Seeding from a big snapshot and the first pass over a log take tens of
+# seconds, which on the single accept loop would stall every other request. That work runs in one
+# background runspace instead, one job at a time; the request is answered 202 (Retry-After) with
+# { preparing = true; message } and the viewer asks again. A view that only has to take in a few
+# appended lines is still brought up to date on the spot.
+# ------------------------------------------------------------------------------------------------
+$script:MapperLogAnonLibDir = $PSScriptRoot
+$script:MapperLogAnonRunspace = $null
+# @{ Kind ('view' | 'download'); Name; ViewKey; PS; Handle; Started; Temp } while a job runs.
+$script:MapperLogAnonJob = $null
+# A finished job whose requester has not asked again yet: @{ Kind; Name; Res; Temp; Error; Finished }.
+$script:MapperLogAnonDone = $null
+$script:MapperLogAnonDoneKeepMinutes = 10
+$script:MapperLogAnonSyncMaxBytes = 256KB
+$script:MapperLogAnonRetrySeconds = 2
+$script:MapperLogAnonJobScript = @'
+param($Kind, $Session, $Path, $Name, $Base, $View, $Gen, $MaxBytes, $OutFile)
+if ($Kind -eq 'download') {
+    return @{ Res = (Invoke-LogAnonymizerConsoleCommand -Parameters @{ Path = @($Path); OutFile = $OutFile } -Session $Session 6>$null 3>$null) }
+}
+$script:MapperLogAnonBase = $Base
+$script:MapperLogAnonViews = @{}
+if ($View) { $script:MapperLogAnonViews[[System.IO.Path]::GetFullPath($Path).ToUpperInvariant()] = $View }
+$script:MapperLogAnonGen = $Gen
+$script:MapperLogAnonViewMaxBytes = $MaxBytes
+$B = Get-MapperLogAnonBase -Session $Session
+$V = Update-MapperLogAnonView -Path $Path -Name $Name -Base $B
+return @{ Base = $B; View = $V; Gen = $script:MapperLogAnonGen }
+'@
+
+function Start-MapperLogAnonJob {
+    param([Parameter(Mandatory = $true)][string]$Kind, [Parameter(Mandatory = $true)][string]$Name, [Parameter(Mandatory = $true)][hashtable]$Arguments, [string]$ViewKey, [string]$Temp)
+    $Rs = $script:MapperLogAnonRunspace
+    if (-not $Rs -or $Rs.RunspaceStateInfo.State -ne [System.Management.Automation.Runspaces.RunspaceState]::Opened) {
+        if ($Rs) { try { $Rs.Dispose() } catch {} }
+        $Iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        [void]$Iss.StartupScripts.Add((Join-Path $script:MapperLogAnonLibDir 'LogAnonymizer.ps1'))
+        [void]$Iss.StartupScripts.Add((Join-Path $script:MapperLogAnonLibDir 'WebLogs.ps1'))
+        $Rs = [runspacefactory]::CreateRunspace($Iss)
+        $Rs.Open()
+        $script:MapperLogAnonRunspace = $Rs
+    }
+    $Ps = [powershell]::Create()
+    $Ps.Runspace = $Rs
+    [void]$Ps.AddScript($script:MapperLogAnonJobScript)
+    [void]$Ps.AddParameter('Kind', $Kind)
+    foreach ($K in $Arguments.Keys) { [void]$Ps.AddParameter($K, $Arguments[$K]) }
+    $script:MapperLogAnonJob = @{ Kind = $Kind; Name = $Name; ViewKey = $ViewKey; PS = $Ps; Handle = $Ps.BeginInvoke(); Started = [DateTime]::UtcNow; Temp = $Temp }
+}
+
+# Takes in a finished job: a view becomes the current one (with its base map); a download or a failure
+# waits in $script:MapperLogAnonDone for its requester. Nothing happens while the job still runs.
+function Receive-MapperLogAnonJob {
+    $D = $script:MapperLogAnonDone
+    if ($D -and ([DateTime]::UtcNow - $D.Finished).TotalMinutes -gt $script:MapperLogAnonDoneKeepMinutes) { Clear-MapperLogAnonDone }
+    $J = $script:MapperLogAnonJob
+    if (-not $J -or -not $J.Handle.IsCompleted) { return }
+    $script:MapperLogAnonJob = $null
+    $Out = $null
+    $Err = $null
+    try {
+        $R = $J.PS.EndInvoke($J.Handle)
+        if ($R.Count -gt 0) { $Out = $R[$R.Count - 1] }
+        if (-not ($Out -is [hashtable])) {
+            $Out = $null
+            $Err = 'the background job returned nothing'
+            if ($J.PS.Streams.Error.Count -gt 0) { $Err = [string]$J.PS.Streams.Error[0] }
+        }
+    } catch {
+        $Err = $_.Exception.GetBaseException().Message
+    } finally {
+        $J.PS.Dispose()
+    }
+    if ($J.Kind -eq 'view' -and $Out) {
+        if (-not $script:MapperLogAnonBase -or $script:MapperLogAnonBase.Key -cne $Out.Base.Key) { $script:MapperLogAnonViews = @{} }
+        $script:MapperLogAnonBase = $Out.Base
+        $script:MapperLogAnonViews[$J.ViewKey] = $Out.View
+        if ($Out.Gen -gt $script:MapperLogAnonGen) { $script:MapperLogAnonGen = $Out.Gen }
+        Limit-MapperLogAnonViews
+        return
+    }
+    Clear-MapperLogAnonDone
+    $Res = $null
+    if ($Out) { $Res = $Out.Res }
+    $script:MapperLogAnonDone = @{ Kind = $J.Kind; Name = $J.Name; Res = $Res; Temp = $J.Temp; Error = $Err; Finished = [DateTime]::UtcNow }
+}
+
+function Clear-MapperLogAnonDone {
+    $D = $script:MapperLogAnonDone
+    $script:MapperLogAnonDone = $null
+    if ($D -and $D.Temp -and (Test-Path -LiteralPath $D.Temp)) { Remove-Item -LiteralPath $D.Temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# The finished job for this request (-Kind, -Name), taken out of $script:MapperLogAnonDone; $null if none.
+function Get-MapperLogAnonDone {
+    param([string]$Kind, [string]$Name)
+    $D = $script:MapperLogAnonDone
+    if (-not $D -or $D.Kind -ne $Kind -or $D.Name -cne $Name) { return $null }
+    $script:MapperLogAnonDone = $null
+    return $D
+}
+
+# What the running job is doing, for the 202 reply.
+function Get-MapperLogAnonJobText {
+    $J = $script:MapperLogAnonJob
+    if (-not $J) { return 'Preparing the anonymized copy ...' }
+    $Secs = [int]([DateTime]::UtcNow - $J.Started).TotalSeconds
+    if ($J.Kind -eq 'download') { return "Making the anonymized download of $($J.Name) ($Secs s so far) ..." }
+    return "Anonymizing $($J.Name) ($Secs s so far; the first time on a large log or fleet takes a while) ..."
+}
+
+function Send-MapperLogAnonPreparing {
+    param($Response)
+    $Response.Headers['Retry-After'] = [string]$script:MapperLogAnonRetrySeconds
+    Send-WebJson -Response $Response -StatusCode 202 -Object @{ preparing = $true; message = (Get-MapperLogAnonJobText); retryAfter = $script:MapperLogAnonRetrySeconds }
+}
+
+# The anonymized view of -Entry (a catalog entry) when it can be had without stalling the accept loop:
+# @{ Base; View }. Otherwise the work is started (or is already running) in the background: @{ Wait = $true }.
+# A failed background run for this log: @{ Error }.
+function Get-MapperLogAnonViewNow {
+    param([Parameter(Mandatory = $true)]$Entry, [Parameter(Mandatory = $true)][hashtable]$Session)
+    Receive-MapperLogAnonJob
+    $Failed = Get-MapperLogAnonDone -Kind 'view' -Name $Entry.Name
+    if ($Failed) { return @{ Error = $Failed.Error } }
+    if ($script:MapperLogAnonJob) { return @{ Wait = $true } }
+    $Key = Get-MapperLogAnonBaseKey -Session $Session
+    $Base = $script:MapperLogAnonBase
+    $ViewKey = [System.IO.Path]::GetFullPath($Entry.FullPath).ToUpperInvariant()
+    $View = $null
+    if ($Base -and $Base.Key -ceq $Key -and $script:MapperLogAnonViews.ContainsKey($ViewKey)) { $View = $script:MapperLogAnonViews[$ViewKey] }
+    if ($View) {
+        $Len = (New-Object System.IO.FileInfo($Entry.FullPath)).Length
+        if ($Len -ge $View.Done -and ($Len - $View.Done) -le $script:MapperLogAnonSyncMaxBytes) {
+            return @{ Base = $Base; View = (Update-MapperLogAnonView -Path $Entry.FullPath -Name $Entry.Name -Base $Base) }
+        }
+    }
+    Start-MapperLogAnonJob -Kind 'view' -Name $Entry.Name -ViewKey $ViewKey -Arguments @{
+        Session = $Session; Path = $Entry.FullPath; Name = $Entry.Name; Base = $Base; View = $View; Gen = $script:MapperLogAnonGen; MaxBytes = $script:MapperLogAnonViewMaxBytes
+    }
+    return @{ Wait = $true }
+}
+
+# Shutdown: stops a running job and closes the runspace without waiting on it.
+function Stop-MapperLogAnonJobs {
+    $J = $script:MapperLogAnonJob
+    $script:MapperLogAnonJob = $null
+    if ($J) { try { [void]$J.PS.BeginStop($null, $null) } catch {} }
+    Clear-MapperLogAnonDone
+    if ($J -and $J.Temp -and (Test-Path -LiteralPath $J.Temp)) { Remove-Item -LiteralPath $J.Temp -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($script:MapperLogAnonRunspace -and -not $J) { try { $script:MapperLogAnonRunspace.Dispose() } catch {} }
+    $script:MapperLogAnonRunspace = $null
 }
 
 # One page of an anonymized view: its complete lines plus the line still being written.
@@ -412,8 +579,15 @@ function Invoke-GetLogPageAction {
             reset = $false; gen = 0; firstLine = $null; clipped = $false; clippedFrom = $null; leaks = 0; leakCategories = @{}
         }
         if ($Anonymized) {
-            $Base = Get-MapperLogAnonBase -Session (Get-MapperConsoleSession)
-            $View = Update-MapperLogAnonView -Path $Entry.FullPath -Name $Entry.Name -Base $Base
+            $Now = Get-MapperLogAnonViewNow -Entry $Entry -Session (Get-MapperConsoleSession)
+            if ($Now.Wait) { Send-MapperLogAnonPreparing -Response $Response; return }
+            if ($Now.ContainsKey('Error')) {
+                Write-MapperDebugLog "LOG VIEW ERROR [$(ConvertTo-SafeLogField -Text $Name -MaxLength 200)] background: $($Now.Error)"
+                Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not anonymize $($Name): $($Now.Error)" }
+                return
+            }
+            $Base = $Now.Base
+            $View = $Now.View
             $Out.gen = $View.Gen
             $Out.clipped = [bool]$View.Clipped
             if ($View.Clipped) { $Out.clippedFrom = $View.Start }

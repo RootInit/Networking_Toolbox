@@ -8,6 +8,10 @@
 #                                          listing, no file is read): the viewer polls it every 15 s
 #   GET /api/changes/<name>                one report, verbatim; <name> must be a ChangeReport_*.json
 #                                          name, so no path can be named
+#   GET /api/changes/batch?names=a,b,..    up to $script:MapperChangesBatchMax reports in one reply:
+#                                          { reports: { <name>: <report> }, missing: [..], unreadable: [..],
+#                                          remaining: [..] } - remaining: asked for but over the size cap,
+#                                          to be asked for again
 #
 # Must run on Windows PowerShell 5.1 and pwsh 7: no ??, ?., ternary, &&. ASCII only.
 
@@ -15,6 +19,8 @@
 $script:MapperChangeReportNamePattern = '^ChangeReport_(?<stamp>\d{4}-\d{2}-\d{2}_\d{6})(?<quick>_quick)?\.json\z'
 $script:MapperChangesDefaultLimit = 50
 $script:MapperChangesMaxLimit = 500
+$script:MapperChangesBatchMax = 50
+$script:MapperChangesBatchMaxBytes = 32MB
 # Summaries of reports already read, by name; a report is never rewritten, so size and time key it.
 $script:MapperChangeSummaryCache = @{}
 
@@ -130,7 +136,51 @@ function Get-MapperChangesLatestResponse {
     return @{ Status = 200; Body = @{ name = $All[0].Name; time = (ConvertTo-MapperChangeIsoTime $All[0].Time); count = $All.Count } }
 }
 
-# Answers /api/changes, /api/changes/latest-stamp and /api/changes/<name>; $false for any other path.
+# GET /api/changes/batch. The reports are copied into the reply as they are on disk (nothing is parsed);
+# one that does not look like a whole JSON object (cut short) is listed as unreadable instead.
+# Returns @{ Status; Body } for an error, else @{ Status = 200; Json }.
+function Get-MapperChangesBatchResponse {
+    param([Parameter(Mandatory = $true)][string]$SnapshotDir, [AllowNull()][string]$Names)
+    $List = [System.Collections.Generic.List[string]]::new()
+    foreach ($N in @(([string]$Names) -split ',')) {
+        $N = $N.Trim()
+        if (-not $N -or $List.Contains($N)) { continue }
+        if (-not (Test-MapperChangeReportName $N)) {
+            return @{ Status = 400; Body = @{ error = 'names must be change report names (ChangeReport_<date>_<time>.json or ChangeReport_<date>_<time>_quick.json), separated by commas.' } }
+        }
+        $List.Add($N)
+    }
+    if ($List.Count -eq 0) { return @{ Status = 400; Body = @{ error = 'Say which reports: ?names=<name>,<name>,...' } } }
+    if ($List.Count -gt $script:MapperChangesBatchMax) { return @{ Status = 400; Body = @{ error = "At most $($script:MapperChangesBatchMax) reports per request." } } }
+    $Sb = [System.Text.StringBuilder]::new()
+    [void]$Sb.Append('{"reports":{')
+    $Missing = [System.Collections.Generic.List[string]]::new()
+    $Unreadable = [System.Collections.Generic.List[string]]::new()
+    $Remaining = [System.Collections.Generic.List[string]]::new()
+    $Bytes = 0
+    $First = $true
+    foreach ($N in $List) {
+        if ($Remaining.Count -gt 0) { $Remaining.Add($N); continue }
+        $Full = Join-Path $SnapshotDir $N
+        if (-not (Test-Path -LiteralPath $Full -PathType Leaf)) { $Missing.Add($N); continue }
+        $Text = $null
+        try { $Text = [System.IO.File]::ReadAllText($Full, [System.Text.Encoding]::UTF8).Trim() } catch { $Unreadable.Add($N); continue }
+        if (-not $Text.StartsWith('{') -or -not $Text.EndsWith('}')) { $Unreadable.Add($N); continue }
+        if (-not $First -and $Bytes + $Text.Length -gt $script:MapperChangesBatchMaxBytes) { $Remaining.Add($N); continue }
+        if (-not $First) { [void]$Sb.Append(',') }
+        $First = $false
+        $Bytes += $Text.Length
+        # A validated name is letters, digits, '_', '-' and '.': nothing in it needs escaping.
+        [void]$Sb.Append('"').Append($N).Append('":').Append($Text)
+    }
+    $Arr = { param($L) if ($L.Count -eq 0) { return '[]' } return '["' + ($L -join '","') + '"]' }
+    [void]$Sb.Append('},"missing":').Append((& $Arr $Missing)).Append(',"unreadable":').Append((& $Arr $Unreadable))
+    [void]$Sb.Append(',"remaining":').Append((& $Arr $Remaining)).Append('}')
+    return @{ Status = 200; Json = $Sb.ToString() }
+}
+
+# Answers /api/changes, /api/changes/latest-stamp, /api/changes/batch and /api/changes/<name>; $false
+# for any other path.
 function Invoke-MapperChangesRoute {
     param($Request, $Response, [int]$Port, [Parameter(Mandatory = $true)][string]$SnapshotDir)
     $Path = [string]$Request.Url.AbsolutePath
@@ -151,6 +201,12 @@ function Invoke-MapperChangesRoute {
         return $true
     }
     $Name = $Path.Substring($Prefix.Length)
+    if ($Name -eq 'batch') {
+        $R = Get-MapperChangesBatchResponse -SnapshotDir $SnapshotDir -Names (Get-QueryParam -Query $Request.Url.Query -Name 'names')
+        if ($R.Status -ne 200) { Send-WebJson -Response $Response -StatusCode $R.Status -Object $R.Body }
+        else { Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($R.Json)) -ContentType 'application/json; charset=utf-8' }
+        return $true
+    }
     if ($Name -eq 'latest-stamp') {
         $R = Get-MapperChangesLatestResponse -SnapshotDir $SnapshotDir
         Send-WebJson -Response $Response -StatusCode $R.Status -Object $R.Body

@@ -668,6 +668,17 @@ function New-MockResponse {
         OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new()
     }
 }
+# Anonymized log replies are made in the background (202 + Retry-After until ready): asks again until
+# the answer is something else. -Call returns a fresh response object each time.
+function Wait-AnonReply {
+    param([scriptblock]$Call, [int]$TimeoutSeconds = 300)
+    $Until = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $R = & $Call
+        if ($R.StatusCode -ne 202 -or [DateTime]::UtcNow -gt $Until) { return $R }
+        Start-Sleep -Milliseconds 200
+    }
+}
 function Get-MockResponseText {
     param($Response)
     [System.Text.Encoding]::UTF8.GetString($Response.OutputStream.ToArray())
@@ -3538,10 +3549,16 @@ try {
             $Cross = Invoke-AgLiveRequest -Path '/api/logs/anonymized?name=Mapper_Debug.log&tail=5' -Headers @{ Origin = 'http://evil.example'; 'X-PSNM-Token' = $AgToken }
             $Bad = Invoke-AgLiveRequest -Path '/api/logs/view?name=..%2FConfiguration.json&tail=5' -Headers $Good
             $Anon = Invoke-AgLiveRequest -Path '/api/logs/anonymized?name=Mapper_Debug.log&tail=5' -Headers $Good
+            $First = $Anon.Status
+            $Until = [DateTime]::UtcNow.AddSeconds(300)
+            while ($Anon.Status -eq 202 -and [DateTime]::UtcNow -lt $Until) {
+                Start-Sleep -Milliseconds 300
+                $Anon = Invoke-AgLiveRequest -Path '/api/logs/anonymized?name=Mapper_Debug.log&tail=5' -Headers $Good
+            }
             $J = $View.Body | ConvertFrom-Json
             $A = $Anon.Body | ConvertFrom-Json
             $View.Status -eq 200 -and @($J.lines).Count -ge 1 -and $J.anonymized -eq $false -and $NoTok.Status -eq 403 -and $NoOrigin.Status -eq 403 -and
-                $Cross.Status -eq 403 -and $Bad.Status -eq 404 -and $Anon.Status -eq 200 -and $A.anonymized -eq $true -and $A.gen -ge 1
+                $Cross.Status -eq 403 -and $Bad.Status -eq 404 -and $First -eq 202 -and $Anon.Status -eq 200 -and $A.anonymized -eq $true -and $A.gen -ge 1
         }
         Test-Case "live gate: a declared body over the cap is refused with 413 before any handler reads it" {
             $Big = [System.Text.Encoding]::ASCII.GetBytes('{"ip":"' + ('a' * (1MB + 10)) + '"}')
@@ -6774,8 +6791,13 @@ try {
         @($Codes | Where-Object { $_ -ne 404 }).Count -eq 0 -and $Empty.StatusCode -eq 400 -and
             @(Get-ChildItem -LiteralPath (Join-Path $LgTemp 'AnonymizedLogs') -Filter 'map_*').Count -eq 0
     }
-    $LgDl = New-LgResponse
-    Invoke-GetAnonymizedLogAction -Response $LgDl -Name 'RawDumps/Raw_10.44.5.6.txt'
+    $LgFirst = New-LgResponse
+    Invoke-GetAnonymizedLogAction -Response $LgFirst -Name 'RawDumps/Raw_10.44.5.6.txt'
+    $LgDl = Wait-AnonReply { $R = New-LgResponse; Invoke-GetAnonymizedLogAction -Response $R -Name 'RawDumps/Raw_10.44.5.6.txt'; $R }
+    Test-Case "logs: the anonymized download is made in the background - the first request is 202 with Retry-After, not a stalled loop" {
+        $LgFirst.StatusCode -eq 202 -and $LgFirst.Headers['Retry-After'] -match '^\d+$' -and
+            ([System.Text.Encoding]::UTF8.GetString($LgFirst.OutputStream.ToArray()) | ConvertFrom-Json).preparing -eq $true
+    }
     $LgDlText = [System.Text.Encoding]::UTF8.GetString($LgDl.OutputStream.ToArray())
     Test-Case "logs: the anonymized download of a planted raw dump has no real IP or MAC left, keeps its shape, and is an _anonymized attachment" {
         $Disp = [string]$LgDl.Headers['Content-Disposition']
@@ -9039,6 +9061,30 @@ try {
         $R = Invoke-ChRoute -Path '/api/changes/ChangeReport_2020-01-01_000000.json'
         $R.Status -eq 404 -and $R.Json.error -match 'Reload the Change history'
     }
+    Test-Case "changes batch: several reports in one reply, keyed by name; absent ones are missing, a cut-short one unreadable" {
+        $R = Invoke-ChRoute -Path '/api/changes/batch?names=ChangeReport_2026-12-14_101500.json,ChangeReport_2026-12-15_090500_quick.json,ChangeReport_2026-01-01_000000.json,ChangeReport_2026-12-15_093000.json,ChangeReport_2026-12-14_101500.json'
+        $R.Status -eq 200 -and $R.Json.reports.'ChangeReport_2026-12-14_101500.json'.headline -eq 'crawl one' -and
+            $R.Json.reports.'ChangeReport_2026-12-15_090500_quick.json'.headline -eq 'quick one' -and @($R.Json.reports.PSObject.Properties).Count -eq 2 -and
+            (@($R.Json.missing) -join ',') -eq 'ChangeReport_2026-01-01_000000.json' -and (@($R.Json.unreadable) -join ',') -eq 'ChangeReport_2026-12-15_093000.json' -and
+            @($R.Json.remaining).Count -eq 0 -and $R.Response.Headers['Cache-Control'] -eq 'no-store'
+    }
+    Test-Case "changes batch: a name that is not a report name, no names, or more than the cap is 400" {
+        $Bad = Invoke-ChRoute -Path ('/api/changes/batch?names=' + [uri]::EscapeDataString('ChangeReport_2026-12-14_101500.json,../Configuration.json'))
+        $None = Invoke-ChRoute -Path '/api/changes/batch'
+        $Many = Invoke-ChRoute -Path ('/api/changes/batch?names=' + ((1..51 | ForEach-Object { 'ChangeReport_2026-12-14_10{0:D4}.json' -f $_ }) -join ','))
+        $Bad.Status -eq 400 -and $Bad.Text -notmatch 'ChSecretValue' -and $None.Status -eq 400 -and $Many.Status -eq 400
+    }
+    Test-Case "changes batch: reports over the size cap come back as 'remaining', to be asked for again" {
+        $Saved = $script:MapperChangesBatchMaxBytes
+        try {
+            $script:MapperChangesBatchMaxBytes = 10
+            $R = Invoke-ChRoute -Path '/api/changes/batch?names=ChangeReport_2026-12-14_101500.json,ChangeReport_2026-12-15_090500_quick.json'
+            $R.Status -eq 200 -and @($R.Json.reports.PSObject.Properties).Count -eq 1 -and (@($R.Json.remaining) -join ',') -eq 'ChangeReport_2026-12-15_090500_quick.json'
+        } finally { $script:MapperChangesBatchMaxBytes = $Saved }
+    }
+    Test-Case "changes batch: same-origin only, like every /api route" {
+        (Invoke-ChRoute -Path '/api/changes/batch?names=ChangeReport_2026-12-14_101500.json' -Headers @{ Origin = 'http://evil.example' }).Status -eq 403
+    }
     Test-Case "changes: same-origin only - no Origin/Referer, a foreign Origin or a look-alike Referer is 403, on every route" {
         $Res = foreach ($P in '/api/changes', '/api/changes/latest-stamp', '/api/changes/ChangeReport_2026-12-15_090500_quick.json') {
             (Invoke-ChRoute -Path $P -Headers @{}).Status
@@ -9143,9 +9189,12 @@ $script:AgentContextLocations = $LaLocations
 function New-LvResponse { [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new() } }
 function Get-LvPage {
     param([string]$Name, [string]$Query, [switch]$Anonymized)
-    $R = New-LvResponse
     $Q = '?name=' + [uri]::EscapeDataString($Name) + $Query
-    if ($Anonymized) { Invoke-GetLogPageAction -Response $R -Name $Name -Query $Q -Anonymized } else { Invoke-GetLogPageAction -Response $R -Name $Name -Query $Q }
+    $R = Wait-AnonReply {
+        $R = New-LvResponse
+        if ($Anonymized) { Invoke-GetLogPageAction -Response $R -Name $Name -Query $Q -Anonymized } else { Invoke-GetLogPageAction -Response $R -Name $Name -Query $Q }
+        $R
+    }
     $Text = [System.Text.Encoding]::UTF8.GetString($R.OutputStream.ToArray())
     $J = $null
     try { $J = $Text | ConvertFrom-Json } catch {}
@@ -9287,6 +9336,15 @@ try {
     for ($I = 1; $I -le 40; $I++) { $LvAnonLines.Add("[2026-12-01 11:00:$('{0:D2}' -f ($I % 60))] #$I crawl 10.40.1.10 uw-mor-acc01 neighbour uw-lan-acc02 10.40.2.10 serial PE3714100218 port 28:8a:1c:aa:00:05 by netops-svc") }
     $LvAnonLines[3] = '[2026-12-01 11:00:04] #4 the account mkallas was refused on 10.40.1.10'
     [System.IO.File]::WriteAllText($LvLog, (($LvAnonLines -join "`n") + "`n"))
+    $LvCold = New-LvResponse
+    $LvColdStart = [DateTime]::UtcNow
+    Invoke-GetLogPageAction -Response $LvCold -Name 'Mapper_Debug.log' -Query '?name=Mapper_Debug.log&tail=10' -Anonymized
+    $LvColdMs = ([DateTime]::UtcNow - $LvColdStart).TotalMilliseconds
+    Test-Case "viewer anonymized: the first page of a log (no seeded map yet) is 202 + Retry-After at once, while the work runs in the background" {
+        $J = [System.Text.Encoding]::UTF8.GetString($LvCold.OutputStream.ToArray()) | ConvertFrom-Json
+        $LvCold.StatusCode -eq 202 -and $LvCold.Headers['Retry-After'] -match '^\d+$' -and $J.preparing -eq $true -and $J.retryAfter -ge 1 -and
+            $J.message -match 'Mapper_Debug\.log' -and $null -ne $script:MapperLogAnonJob -and $LvColdMs -lt 5000
+    }
     $LvX = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=10' -Anonymized
     $LvXb = Get-LvPage -Name 'Mapper_Debug.log' -Query "&tail=40&before=$($LvX.Json.start)&gen=$($LvX.Json.gen)" -Anonymized
     $LvKey = [System.IO.Path]::GetFullPath($LvLog).ToUpperInvariant()
@@ -9358,6 +9416,7 @@ try {
 } finally {
     $script:DebugLogPath, $script:MapperConsoleSnapshotDir, $script:MapperChangeLogDir, $script:MapperConsoleDumpDir, $script:JunosUsername, $script:JunosPassword, $script:AgentContextLocations = $LvServerBefore
     $script:MapperLogPageMaxBytes, $script:MapperLogAnonViewMaxBytes = $LvLimitsBefore
+    Stop-MapperLogAnonJobs
     $script:MapperLogAnonViews = @{}
     $script:MapperLogAnonBase = $null
     Remove-Item -LiteralPath $LvRoot -Recurse -Force -ErrorAction SilentlyContinue

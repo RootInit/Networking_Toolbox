@@ -1277,13 +1277,16 @@ function Get-MapperAnonymizedDownloadName {
     return $Name
 }
 
+# The download is made in the background (lib\WebLogs.ps1): the first request starts it and is answered
+# 202 with Retry-After; asking again while it runs gets 202 again; the request after it finished gets
+# the file (or the error).
 function Invoke-GetAnonymizedLogAction {
     param($Response, [AllowNull()][string]$Name)
     if ([string]::IsNullOrEmpty($Name) -or $Name.Length -gt 400) {
         Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = 'Say which log to anonymize: ?name=<a name from the Logs list>.' }
         return
     }
-    $Temp = $null
+    $Done = $null
     try {
         $Entry = $null
         foreach ($E in (Get-MapperServerLogCatalog)) { if ($E.Name -ceq $Name) { $Entry = $E; break } }
@@ -1298,20 +1301,29 @@ function Invoke-GetAnonymizedLogAction {
             Send-WebJson -Response $Response -StatusCode 413 -Object @{ error = "$Name is $([math]::Round($Size / 1MB)) MB, over the $([math]::Round($script:MaxAnonymizeLogBytes / 1MB)) MB the viewer converts. Use the console instead: anonymize $Name" }
             return
         }
-        $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("psnm_anon_" + [guid]::NewGuid().ToString('N'))
-        $Session = Get-MapperConsoleSession
-        Write-MapperDebugLog "LOG ANONYMIZE [$SafeName] started from the viewer"
-        # The engine's progress lines are for the console command; here they would break into the prompt.
-        $Res = Invoke-LogAnonymizerConsoleCommand -Parameters @{ Path = @($Entry.FullPath); OutFile = $Temp } -Session $Session 6>$null 3>$null
-        if (-not $Res.Ok) {
+        Receive-MapperLogAnonJob
+        $Done = Get-MapperLogAnonDone -Kind 'download' -Name $Entry.Name
+        if (-not $Done) {
+            if (-not $script:MapperLogAnonJob) {
+                Clear-MapperLogAnonDone
+                $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("psnm_anon_" + [guid]::NewGuid().ToString('N'))
+                Write-MapperDebugLog "LOG ANONYMIZE [$SafeName] started from the viewer"
+                Start-MapperLogAnonJob -Kind 'download' -Name $Entry.Name -Temp $Temp -Arguments @{ Session = (Get-MapperConsoleSession); Path = $Entry.FullPath; OutFile = $Temp }
+            }
+            Send-MapperLogAnonPreparing -Response $Response
+            return
+        }
+        $Res = $Done.Res
+        if (-not $Res -or -not $Res.Ok) {
             $Status = 500
-            if ($Res.Leaks -and $Res.Leaks.Total -gt 0) { $Status = 409 }
-            Write-MapperDebugLog "LOG ANONYMIZE FAILED [$SafeName] $($Res.Error)"
-            Send-WebJson -Response $Response -StatusCode $Status -Object @{ error = "No anonymized copy of $Name was made: $($Res.Error)" }
+            $Why = $Done.Error
+            if ($Res) { $Why = $Res.Error; if ($Res.Leaks -and $Res.Leaks.Total -gt 0) { $Status = 409 } }
+            Write-MapperDebugLog "LOG ANONYMIZE FAILED [$SafeName] $Why"
+            Send-WebJson -Response $Response -StatusCode $Status -Object @{ error = "No anonymized copy of $Name was made: $Why" }
             return
         }
         $EntryName = @($Res.Files)[0]
-        $OutPath = Join-Path $Temp ($EntryName -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+        $OutPath = Join-Path $Done.Temp ($EntryName -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         $Bytes = [System.IO.File]::ReadAllBytes($OutPath)
         $DownloadName = Get-MapperAnonymizedDownloadName -EntryName $EntryName
         $MapLeaf = [System.IO.Path]::GetFileName([string]$Res.MapPath)
@@ -1325,7 +1337,7 @@ function Invoke-GetAnonymizedLogAction {
         Write-MapperDebugLog "LOG ANONYMIZE ERROR $_"
         Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not anonymize $($Name): $_" }
     } finally {
-        if ($Temp -and (Test-Path -LiteralPath $Temp)) { Remove-Item -LiteralPath $Temp -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($Done -and $Done.Temp -and (Test-Path -LiteralPath $Done.Temp)) { Remove-Item -LiteralPath $Done.Temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -2313,6 +2325,7 @@ function Start-MapperWebServer {
             if ($script:PendingPing -and -not $script:PendingPing.Collected) { $StopList.Add($script:PendingPing.PS) }
             foreach ($Orphan in $script:OrphanedPings) { $StopList.Add($Orphan.PS) }
         } catch { Write-MapperDebugLog "SHUTDOWN ERROR [ping cleanup] $_" }
+        try { Stop-MapperLogAnonJobs } catch { Write-MapperDebugLog "SHUTDOWN ERROR [log anonymizer job] $_" }
         $AbandonedPipelines = 0
         try { $AbandonedPipelines = Stop-MapperPipelinesBounded -Pipelines $StopList.ToArray() -TimeoutSeconds $script:ShutdownStopSeconds } catch { Write-MapperDebugLog "SHUTDOWN ERROR [pipeline stop] $_" }
         try {
