@@ -216,7 +216,9 @@
         #session-ended-banner .session-ended-detail { display: block; font-size: 0.78rem; opacity: 0.85; margin-top: 2px; }
         #session-ended-banner .session-ended-signin { color: inherit; font-weight: bold; text-decoration: underline; margin-left: 8px; }
         /* logs.js: the Settings tab's Logs panel (anonymized copies of the mapper's logs). */
-        #logs-panel .logs-note { font-size: 0.75rem; color: var(--text-dim); margin: 0 0 8px; }
+        #logs-panel .logs-title { font-size: 0.92rem; font-weight: bold; color: var(--text); margin: 0 0 4px; }
+        #logs-panel .logs-note { font-size: 0.78rem; color: var(--text-dim); margin: 0 0 8px; line-height: 1.45; }
+        #logs-panel .logs-mode { font-size: 0.78rem; margin: 0 0 8px; padding: 6px 9px; border-radius: 4px; background: var(--hover-accent-bg); color: var(--text); }
         #logs-panel .logs-bar button { width: auto; margin: 0 0 8px; padding: 4px 10px; font-size: 0.75rem; background: var(--hover-neutral-bg); color: var(--text); }
         #logs-panel .logs-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); }
         #logs-panel .logs-info { flex: 1; min-width: 0; }
@@ -438,21 +440,87 @@
         .fleet-list-empty { color: var(--text-dim); font-size: 0.83rem; font-style: italic; padding: 4px 0; }
         .history-storage-notice { background: var(--warn-bg); color: var(--warn-text); border-left: 3px solid var(--warn-text); padding: 8px 10px; margin: 0 0 10px; font-size: 0.83rem; border-radius: 3px; }
 
-        /* Configurable thresholds + layout, inline in the Settings tab rather than an overlay. */
-        .settings-subhead { font-size: 0.7rem; font-weight: bold; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; margin: 18px 0 10px; }
-        .settings-subhead:first-child { margin-top: 0; }
-        .settings-row { margin-bottom: 14px; }
-        .settings-row label { display: block; font-size: 0.78rem; font-weight: bold; color: var(--text-muted); margin-bottom: 5px; }
+        /* Settings (settings-panel.js): while its tab is active the Settings pane is a full-window page -
+           header with search, section nav on the left, one Save/Cancel bar at the bottom. settings-panel.js
+           moves the element to <body> so no stacking context of the side panel can sit over it. */
+        #sidebar-tab-settings.active { position: fixed; inset: 0; z-index: 2000; background: var(--bg); color: var(--text); display: flex; }
+        .settings-shell { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
+        .settings-header { display: flex; align-items: center; gap: 16px; padding: 12px 24px; background: var(--panel-bg); border-bottom: 1px solid var(--border); }
+        .settings-header h2 { margin: 0; font-size: 1.15rem; flex: 0 0 auto; }
+        .settings-search-wrap { flex: 1 1 auto; max-width: 520px; }
+        #settings-search { margin: 0; padding: 7px 10px; font-size: 0.88rem; }
+        #settings-close-btn { width: auto; margin: 0 0 0 auto; padding: 7px 16px; font-size: 0.85rem; background: var(--hover-neutral-bg); color: var(--text); }
+        #settings-close-btn:hover { background: var(--border); }
+        .settings-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+        .settings-body { display: flex; flex: 1 1 auto; min-height: 0; }
+        .settings-nav { flex: 0 0 236px; display: flex; flex-direction: column; gap: 2px; padding: 16px 10px; background: var(--panel-bg); border-right: 1px solid var(--border); overflow-y: auto; box-sizing: border-box; }
+        .settings-nav-item { display: flex; align-items: center; gap: 8px; width: 100%; margin: 0; padding: 9px 12px; text-align: left; font-size: 0.86rem; font-weight: 600; background: transparent; color: var(--text-muted); border-radius: 6px; border-left: 3px solid transparent; }
+        .settings-nav-item:hover { background: var(--hover-neutral-bg); color: var(--text); }
+        .settings-nav-item[aria-selected="true"] { background: var(--hover-accent-bg); color: var(--text); border-left-color: var(--accent); }
+        .settings-nav-item.settings-nav-nomatch { opacity: 0.4; }
+        .settings-nav-dot { margin-left: auto; font-size: 0.68rem; font-weight: bold; padding: 1px 6px; border-radius: 8px; background: var(--warn-bg); color: var(--warn-text); }
+        .settings-nav-dot.settings-nav-dot-error { background: var(--danger-bg); color: var(--danger-text); }
+        .settings-main { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 20px 32px 32px; box-sizing: border-box; }
+        .settings-section { display: none; max-width: 980px; }
+        .settings-section.settings-section-active, .settings-searching .settings-section.settings-section-match { display: block; }
+        .settings-searching .settings-section + .settings-section { margin-top: 26px; }
+        .settings-section-title { font-size: 1.05rem; margin: 0 0 4px; color: var(--heading); }
+        .settings-section-intro { font-size: 0.82rem; color: var(--text-dim); margin: 0 0 14px; line-height: 1.45; }
+        .settings-search-empty { font-size: 0.9rem; color: var(--text-muted); }
+        /* One row: label and help on the left, the control on the right; stacked when narrow. */
+        .settings-row { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr); gap: 6px 28px; align-items: start; padding: 14px 0; border-top: 1px solid var(--border); }
+        .settings-row.settings-row-wide { grid-template-columns: minmax(0, 1fr); }
+        .settings-row.settings-search-hidden, .settings-section .settings-search-hidden { display: none !important; }
+        .settings-label label, .settings-label .settings-label-text { display: block; font-size: 0.88rem; font-weight: bold; color: var(--text); margin: 0 0 3px; }
+        .settings-label label { cursor: pointer; }
+        .settings-help { font-size: 0.78rem; color: var(--text-dim); margin: 0; line-height: 1.45; }
+        .settings-control { min-width: 0; }
+        .settings-control > input, .settings-control > select, .settings-control > textarea, .settings-pair > input, .settings-pair > select { margin: 0; }
+        .settings-control textarea { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-bg); color: var(--text); font-family: monospace; font-size: 0.84rem; resize: vertical; }
+        .settings-control.settings-check { display: flex; justify-content: flex-end; }
+        .settings-control.settings-check input[type="checkbox"] { width: 20px; height: 20px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); cursor: pointer; }
         .settings-pair { display: flex; gap: 8px; }
         .settings-pair input { margin-bottom: 0; }
-        /* Dark mode toggle: deliberately outside the server-synced settings form below it. */
+        .settings-row-info .settings-control { display: none; }
+        .settings-row-info { grid-template-columns: minmax(0, 1fr); }
+        .settings-main input:focus-visible, .settings-main select:focus-visible, .settings-main textarea:focus-visible, .settings-shell button:focus-visible, #settings-search:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+        .settings-main [aria-invalid="true"] { border-color: var(--danger-text) !important; box-shadow: 0 0 0 1px var(--danger-text); }
+        .settings-field-error { grid-column: 1 / -1; margin: 2px 0 0; font-size: 0.8rem; font-weight: bold; color: var(--danger-text); }
+        .settings-row.settings-row-error { background: linear-gradient(90deg, var(--danger-bg), transparent 70%); padding-left: 10px; margin-left: -10px; border-radius: 4px; }
+        .settings-immediate { margin-top: 18px; padding: 12px 14px 2px; border: 1px dashed var(--border); border-radius: 6px; background: var(--panel-bg); }
+        .settings-badge { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 9px; font-size: 0.68rem; font-weight: bold; vertical-align: middle; background: var(--hover-accent-bg); color: var(--accent); text-transform: none; letter-spacing: 0; }
+        /* The Save/Cancel bar: always visible, states clean / unsaved / errors. */
+        .settings-actions { display: flex; align-items: center; gap: 10px; padding: 10px 24px; background: var(--panel-bg); border-top: 1px solid var(--border); }
+        .settings-actions[data-state="dirty"] { box-shadow: inset 0 3px 0 var(--warn-text); }
+        .settings-actions[data-state="error"] { box-shadow: inset 0 3px 0 var(--danger-text); }
+        #settings-status { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 0.84rem; font-weight: bold; color: var(--text-muted); }
+        .settings-actions button { flex: 0 0 auto; width: auto; margin: 0; padding: 8px 18px; font-size: 0.85rem; }
+        #settings-reset-btn, #settings-cancel-btn { background: var(--hover-neutral-bg); color: var(--text); }
+        #settings-reset-btn:hover, #settings-cancel-btn:hover { background: var(--border); }
+        #settings-cancel-btn:disabled, #settings-save-btn:disabled { background: var(--hover-neutral-bg); color: var(--text-dim); cursor: default; }
+        /* Inner forms that keep the simple stacked label-above-control layout. */
+        .schedule-task-form .settings-row { display: block; padding: 0; border: 0; margin-bottom: 12px; }
+        .schedule-task-form .settings-row label { display: block; font-size: 0.78rem; font-weight: bold; color: var(--text-muted); margin-bottom: 5px; }
+        .settings-immediate > .settings-row { border-top: 0; padding-top: 4px; }
+        .settings-subhead { font-size: 0.7rem; font-weight: bold; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; margin: 18px 0 10px; }
+        .settings-subhead:first-child { margin-top: 0; }
+        /* Check rows inside the compliance editor. */
         .settings-toggle-row { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
         .settings-toggle-row input { width: auto; margin: 0; padding: 0; border: none; }
         .settings-toggle-row label { font-size: 0.85rem; font-weight: bold; color: var(--text); cursor: pointer; }
-        #settings-actions { display: flex; gap: 8px; margin-top: 4px; }
-        #settings-actions button { flex: 1; width: auto; margin-bottom: 0; padding: 8px 6px; font-size: 0.8rem; }
-        #settings-reset-btn { background: var(--hover-neutral-bg); color: var(--text); }
-        #settings-reset-btn:hover { background: var(--border); }
+        @media (max-width: 760px) {
+            .settings-header { flex-wrap: wrap; padding: 10px 14px; gap: 10px; }
+            .settings-search-wrap { order: 3; flex-basis: 100%; max-width: none; }
+            .settings-body { flex-direction: column; }
+            .settings-nav { flex: 0 0 auto; flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: 6px 8px; border-right: 0; border-bottom: 1px solid var(--border); }
+            .settings-nav-item { width: auto; flex: 0 0 auto; white-space: nowrap; border-left: 0; border-bottom: 3px solid transparent; border-radius: 4px 4px 0 0; }
+            .settings-nav-item[aria-selected="true"] { border-left-color: transparent; border-bottom-color: var(--accent); }
+            .settings-main { padding: 14px 14px 24px; }
+            .settings-row { grid-template-columns: minmax(0, 1fr); }
+            .settings-control.settings-check { justify-content: flex-start; }
+            .settings-actions { flex-wrap: wrap; padding: 8px 14px; }
+            #settings-status { flex-basis: 100%; }
+        }
         /* Settings > Scheduled crawls (schedule.js). */
         .schedule-group-title { font-size: 0.85rem; font-weight: bold; color: var(--heading); margin: 4px 0 6px; }
         .schedule-note, .schedule-empty { font-size: 0.75rem; color: var(--text-dim); margin: 0 0 8px; }
@@ -475,6 +543,7 @@
 
         /* A third tab class: querySelectorAll('.tab') must not collide across independent groups. */
         #tool-tabs .tab { flex: 1 1 auto; }
+        #btn-sidebar-tab-settings[data-unsaved="1"]::after { content: ' \2022'; color: var(--warn-text); }
         /* The tool pane takes what it needs up to a share of the panel and scrolls inside itself. */
         #tool-panel { flex: 0 1 auto; max-height: 42vh; min-height: 0; overflow-y: auto; padding: 16px 18px; box-sizing: border-box; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; }
         #tool-panel > * { flex: 0 0 auto; }   /* panes keep their natural height; the panel scrolls, panes never squash */
@@ -1006,134 +1075,235 @@
             </select>
         </div>
 
-        <div id="sidebar-tab-settings" class="sidebar-tab-content">
-            <div class="settings-subhead">Juniper Switch Login</div>
-            <div class="settings-row">
-                <label for="setting-junosUsername">Username</label>
-                <input type="text" id="setting-junosUsername" autocomplete="username">
-            </div>
-            <div class="settings-row">
-                <label for="setting-junosPassword">Password</label>
-                <input type="password" id="setting-junosPassword" autocomplete="current-password">
-            </div>
-            <p style="font-size:0.75rem; color:var(--text-dim); margin:0 0 4px;">Optional - required for Crawl, Rescan, and Launch SSH Session. Stored in Configuration.json, same as saved device locations.</p>
-
-            <div class="settings-subhead">Allowed Scopes</div>
-            <div class="settings-row">
-                <label for="setting-allowedScopes">IPv4 prefixes the crawl may follow</label>
-                <textarea id="setting-allowedScopes" rows="3" spellcheck="false" placeholder="192.0.2.&#10;198.51.100."></textarea>
-            </div>
-            <p style="font-size:0.75rem; color:var(--text-dim); margin:0 0 4px;">One prefix per line. This is the fence that stops a crawl following LLDP neighbors off your network, and it also gates Rescan and Launch SSH Session. <strong>While this is empty nothing can be crawled or connected to.</strong></p>
-
-            <div class="settings-subhead">Fleet Health Thresholds</div>
-            <div class="settings-row">
-                <label>RE CPU warn / critical (%)</label>
-                <div class="settings-pair"><input type="number" id="setting-cpuWarnPct" min="0" max="100" aria-label="RE CPU warn (%)"><input type="number" id="setting-cpuCriticalPct" min="0" max="100" aria-label="RE CPU critical (%)"></div>
-            </div>
-            <div class="settings-row">
-                <label>RE Memory warn / critical (%)</label>
-                <div class="settings-pair"><input type="number" id="setting-memWarnPct" min="0" max="100" aria-label="RE Memory warn (%)"><input type="number" id="setting-memCriticalPct" min="0" max="100" aria-label="RE Memory critical (%)"></div>
-            </div>
-            <div class="settings-row">
-                <label>Crawl-age fresh / stale cutoff (minutes)</label>
-                <div class="settings-pair"><input type="number" id="setting-crawlAgeFreshMin" min="0" aria-label="Crawl-age fresh cutoff (minutes)"><input type="number" id="setting-crawlAgeStaleMin" min="0" aria-label="Crawl-age stale cutoff (minutes)"></div>
-            </div>
-            <div class="settings-row">
-                <label>"Recently rebooted" cutoff (minutes)</label>
-                <div class="settings-pair"><input type="number" id="setting-recentRebootMin" min="0" aria-label="Recently rebooted cutoff (minutes)"></div>
-            </div>
-            <div class="settings-row">
-                <label title="A port counts as in use, rather than merely having a transmitter attached, once its traffic between two crawls clears either value.">Port "in use" floor: mean frame (bytes) / packets per second</label>
-                <div class="settings-pair"><input type="number" id="setting-lastUsedFloorFrameBytes" min="0" aria-label="Port in-use floor: mean frame size (bytes)"><input type="number" id="setting-lastUsedFloorPps" min="0" step="0.1" aria-label="Port in-use floor: packets per second"></div>
-            </div>
-
-            <!-- ===== Compliance settings (compliance-view.js ComplianceEditor; saved by persistence.js as
-                 settings.firmwareTargets and settings.configBaseline) ===== -->
-            <div class="settings-subhead">Firmware Targets</div>
-            <p class="cmp-settings-help">The Junos release each model should run, checked on the Analysis &rarr; Compliance tab and in Diagnostics. A pattern may use * and ? (ex2300-*); the most specific match wins. Versions look like 23.4R2-S3 or 21.4R3-S5.4. Switches below the minimum are flagged as a warning.</p>
-            <div id="cmp-fw-editor"></div>
-            <button type="button" class="cmp-add-btn" onclick="window.ComplianceEditor.addRow()">+ Add firmware target</button>
-            <div class="settings-subhead">Config Baseline Checks</div>
-            <p class="cmp-settings-help">Best-practice checks run against each switch&#39;s captured configuration. Switch a check off to hide it everywhere.</p>
-            <div id="cmp-baseline-editor"></div>
-            <!-- ===== end Compliance settings ===== -->
-
-            <div class="settings-subhead">Graph Layout</div>
-            <label for="clusterThreshold" style="font-size: 0.85rem; font-weight: bold;">Max children before grouping</label>
-            <input type="number" id="clusterThreshold" min="2" max="200" value="50" onchange="window.setClusterThreshold(this.value)">
-
-            <label for="nodeSpacing" style="font-size: 0.85rem; font-weight: bold;">Branch spacing (px) - distance between clusters</label>
-            <input type="number" id="nodeSpacing" min="20" max="1000" step="10" value="350" onchange="window.setLayoutSetting()">
-
-            <label for="leafSpacing" style="font-size: 0.85rem; font-weight: bold;">Leaf spacing (px) - distance within a cluster</label>
-            <input type="number" id="leafSpacing" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()">
-
-            <label for="minRadius" style="font-size: 0.85rem; font-weight: bold;">Minimum branch radius (px)</label>
-            <input type="number" id="minRadius" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()">
-
-            <!-- ===== Scheduled crawls (schedule.js). The first group is saved with the Save button below as
-                 settings.schedule; the Windows task list acts immediately through /api/schedule/tasks. ===== -->
-            <div class="settings-subhead">Scheduled crawls</div>
-            <div id="schedule-section">
-                <div class="schedule-group-title">While the mapper is running</div>
-                <p class="schedule-note">The mapper can crawl the network again by itself, on a timer, as long as its PowerShell window stays open. It never starts while another crawl is running - it skips that turn instead.</p>
-                <div class="settings-toggle-row">
-                    <input type="checkbox" id="schedule-enabled">
-                    <label for="schedule-enabled">Recrawl automatically</label>
+        <!-- Settings (settings-panel.js): a full-window page while its tab is active, with a section nav on
+             the left, a search box, and one Save/Cancel bar. Everything outside a data-settings-immediate
+             block is saved together by persistence.js's saveSettingsPanel into Configuration.json. -->
+        <div id="sidebar-tab-settings" class="sidebar-tab-content" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+          <div class="settings-shell">
+            <div class="settings-header">
+                <h2 id="settings-title">Settings</h2>
+                <div class="settings-search-wrap">
+                    <label for="settings-search" class="settings-sr-only">Search settings</label>
+                    <input type="search" id="settings-search" placeholder="Search settings (e.g. password, schedule, anonymize)" autocomplete="off" spellcheck="false" aria-controls="settings-main">
                 </div>
-                <div class="settings-row">
-                    <label for="schedule-startIp">Start from switch (IPv4 address)</label>
-                    <input type="text" id="schedule-startIp" placeholder="10.1.1.5" spellcheck="false" autocomplete="off">
-                </div>
-                <div class="settings-row">
-                    <label for="schedule-mode">How often</label>
-                    <select id="schedule-mode">
-                        <option value="interval">Every few minutes or hours</option>
-                        <option value="daily">Once a day</option>
-                    </select>
-                </div>
-                <div class="settings-row" id="schedule-interval-row">
-                    <label for="schedule-every">Repeat every</label>
-                    <div class="settings-pair"><input type="number" id="schedule-every" min="1" max="1440" value="6" aria-label="Repeat every (number)"><select id="schedule-unit" aria-label="Repeat every (unit)"><option value="minutes">minutes</option><option value="hours" selected>hours</option></select></div>
-                </div>
-                <div class="settings-row" id="schedule-daily-row" style="display:none;">
-                    <label for="schedule-dailyAt">Time of day (24-hour, HH:mm)</label>
-                    <input type="text" id="schedule-dailyAt" value="02:30" placeholder="02:30" inputmode="numeric" autocomplete="off">
-                </div>
-                <div class="settings-row">
-                    <label for="schedule-crawlType">Type of crawl</label>
-                    <select id="schedule-crawlType">
-                        <option value="normal">Normal (faster, with a full crawl once a day)</option>
-                        <option value="full">Full (collect everything every time)</option>
-                    </select>
-                </div>
-                <div class="settings-toggle-row schedule-quick-toggle">
-                    <input type="checkbox" id="schedule-quickCheck">
-                    <label for="schedule-quickCheck">Quick check between crawls</label>
-                </div>
-                <div class="settings-row">
-                    <label for="schedule-quickEveryMinutes">Quick check every (minutes, 2-60)</label>
-                    <input type="number" id="schedule-quickEveryMinutes" min="2" max="60" value="5">
-                </div>
-                <p class="schedule-note">A quick check logs in to each switch the last crawl reached and reads only port, alarm, virtual-chassis, spanning-tree and neighbor status - usually well under a minute. Everything else stays as the last crawl found it. Each check is one login per switch, so your login server (RADIUS/TACACS+) logs one per switch every time. It never runs while a crawl is running.</p>
-                <div id="schedule-status" class="schedule-status" role="status" aria-live="polite"></div>
-                <p class="schedule-note">Changes here take effect when you click Save below.</p>
-
-                <div class="schedule-group-title">Windows scheduled tasks</div>
-                <p class="schedule-note">Windows can run a crawl at set times even when the mapper is closed. Changes here take effect right away.</p>
-                <div id="schedule-tasks-panel"></div>
+                <button type="button" id="settings-close-btn" aria-label="Close settings" title="Close (Esc). Unsaved changes are kept until you save or cancel them.">Close</button>
             </div>
-            <!-- ===== end Scheduled crawls ===== -->
+            <div class="settings-body">
+                <div id="settings-nav" class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-access" data-section="access" aria-controls="settings-section-access">Switch login &amp; scope</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-health" data-section="health" aria-controls="settings-section-health">Health thresholds</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-compliance" data-section="compliance" aria-controls="settings-section-compliance">Compliance</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-schedule" data-section="schedule" aria-controls="settings-section-schedule">Scheduled crawls &amp; quick checks</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-privacy" data-section="privacy" aria-controls="settings-section-privacy">Logs &amp; privacy</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-display" data-section="display" aria-controls="settings-section-display">Diagram layout</button>
+                    <button type="button" role="tab" class="settings-nav-item" id="settings-nav-about" data-section="about" aria-controls="settings-section-about">About</button>
+                </div>
+                <div id="settings-main" class="settings-main">
+                    <p id="settings-search-empty" class="settings-search-empty" hidden></p>
 
-            <!-- Save writes every group above; Reset restores only the numeric defaults, deliberately
-                 leaving credentials and allowed scopes alone - both are fleet facts, not preferences. -->
-            <div id="settings-actions" style="margin-top:18px;">
-                <button type="button" id="settings-reset-btn" onclick="window.resetSettingsPanel()">Reset to Defaults</button>
+                    <section id="settings-section-access" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-access" data-section="access">
+                        <h3 class="settings-section-title">Switch login &amp; scope</h3>
+                        <p class="settings-section-intro">The account the mapper logs in to your Juniper switches with, and the fence that keeps a crawl on your own network.</p>
+                        <div class="settings-row">
+                            <div class="settings-label"><label for="setting-junosUsername">Username</label>
+                                <p class="settings-help">Optional - required for Crawl, Rescan and Launch SSH Session.</p></div>
+                            <div class="settings-control"><input type="text" id="setting-junosUsername" autocomplete="username"></div>
+                        </div>
+                        <div class="settings-row">
+                            <div class="settings-label"><label for="setting-junosPassword">Password</label>
+                                <p class="settings-help">Stored in Configuration.json on this computer, same as saved device locations.</p></div>
+                            <div class="settings-control"><input type="password" id="setting-junosPassword" autocomplete="current-password"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="scope fence prefix subnet lldp">
+                            <div class="settings-label"><label for="setting-allowedScopes">Allowed scopes</label>
+                                <p class="settings-help">IPv4 prefixes the crawl may follow, one per line. This is the fence that stops a crawl following LLDP neighbors off your network, and it also gates Rescan and Launch SSH Session. <strong>While this is empty nothing can be crawled or connected to.</strong></p></div>
+                            <div class="settings-control"><textarea id="setting-allowedScopes" rows="4" spellcheck="false" placeholder="192.0.2.&#10;198.51.100."></textarea></div>
+                        </div>
+                        <div class="settings-row settings-row-info" data-keywords="concurrency parallel threads workers crawl mode cold full">
+                            <div class="settings-label"><span class="settings-label-text">Crawl speed and mode</span>
+                                <p class="settings-help">How many switches are crawled at once, and cold or full crawls, are chosen when you start the mapper (for example -Concurrency 8, -ColdStart, -FullCrawl) - see the README. They are not settings here.</p></div>
+                            <div class="settings-control"></div>
+                        </div>
+                    </section>
+
+                    <section id="settings-section-health" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-health" data-section="health">
+                        <h3 class="settings-section-title">Health thresholds</h3>
+                        <p class="settings-section-intro">When the dashboard, Diagnostics and the crawl-age badge call something a warning or critical.</p>
+                        <div class="settings-row" data-keywords="cpu routing engine re">
+                            <div class="settings-label"><span class="settings-label-text" id="lbl-cpu">RE CPU warn / critical (%)</span>
+                                <p class="settings-help">Routing Engine CPU use that turns a switch amber, then red.</p></div>
+                            <div class="settings-control settings-pair"><input type="number" id="setting-cpuWarnPct" min="0" max="100" aria-label="RE CPU warn (%)"><input type="number" id="setting-cpuCriticalPct" min="0" max="100" aria-label="RE CPU critical (%)"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="memory ram routing engine re">
+                            <div class="settings-label"><span class="settings-label-text">RE Memory warn / critical (%)</span>
+                                <p class="settings-help">Routing Engine memory use that turns a switch amber, then red.</p></div>
+                            <div class="settings-control settings-pair"><input type="number" id="setting-memWarnPct" min="0" max="100" aria-label="RE Memory warn (%)"><input type="number" id="setting-memCriticalPct" min="0" max="100" aria-label="RE Memory critical (%)"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="age stale fresh old snapshot">
+                            <div class="settings-label"><span class="settings-label-text">Crawl-age fresh / stale cutoff (minutes)</span>
+                                <p class="settings-help">How old the loaded snapshot may be before its badge reads ageing, then stale.</p></div>
+                            <div class="settings-control settings-pair"><input type="number" id="setting-crawlAgeFreshMin" min="0" aria-label="Crawl-age fresh cutoff (minutes)"><input type="number" id="setting-crawlAgeStaleMin" min="0" aria-label="Crawl-age stale cutoff (minutes)"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="reboot uptime restart">
+                            <div class="settings-label"><label for="setting-recentRebootMin">"Recently rebooted" cutoff (minutes)</label>
+                                <p class="settings-help">A switch up for less than this is flagged as recently rebooted.</p></div>
+                            <div class="settings-control settings-pair"><input type="number" id="setting-recentRebootMin" min="0"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="port last used traffic idle unused">
+                            <div class="settings-label"><span class="settings-label-text">Port "in use" floor: mean frame (bytes) / packets per second</span>
+                                <p class="settings-help">A port counts as in use, rather than merely having a transmitter attached, once its traffic between two crawls clears either value.</p></div>
+                            <div class="settings-control settings-pair"><input type="number" id="setting-lastUsedFloorFrameBytes" min="0" aria-label="Port in-use floor: mean frame size (bytes)"><input type="number" id="setting-lastUsedFloorPps" min="0" step="0.1" aria-label="Port in-use floor: packets per second"></div>
+                        </div>
+                    </section>
+
+                    <!-- ===== Compliance settings (compliance-view.js ComplianceEditor; saved by persistence.js as
+                         settings.firmwareTargets and settings.configBaseline) ===== -->
+                    <section id="settings-section-compliance" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-compliance" data-section="compliance">
+                        <h3 class="settings-section-title">Compliance</h3>
+                        <p class="settings-section-intro">What the Analysis &rarr; Compliance tab and Diagnostics check every switch against.</p>
+                        <div class="settings-row settings-row-wide" data-keywords="firmware junos version release target minimum model upgrade">
+                            <div class="settings-label"><span class="settings-label-text">Firmware targets</span>
+                                <p class="cmp-settings-help settings-help">The Junos release each model should run. A pattern may use * and ? (ex2300-*); the most specific match wins. Versions look like 23.4R2-S3 or 21.4R3-S5.4. Switches below the minimum are flagged as a warning.</p></div>
+                            <div class="settings-control">
+                                <div id="cmp-fw-editor"></div>
+                                <button type="button" class="cmp-add-btn" onclick="window.ComplianceEditor.addRow()">+ Add firmware target</button>
+                            </div>
+                        </div>
+                        <div class="settings-row settings-row-wide" data-keywords="config baseline best practice checks ntp syslog snmp lldp">
+                            <div class="settings-label"><span class="settings-label-text">Config baseline checks</span>
+                                <p class="cmp-settings-help settings-help">Best-practice checks run against each switch&#39;s captured configuration. Switch a check off to hide it everywhere.</p></div>
+                            <div class="settings-control"><div id="cmp-baseline-editor"></div></div>
+                        </div>
+                    </section>
+                    <!-- ===== end Compliance settings ===== -->
+
+                    <!-- ===== Scheduled crawls (schedule.js). The first group is saved with the Save bar as
+                         settings.schedule; the Windows task list acts immediately through /api/schedule/tasks. ===== -->
+                    <section id="settings-section-schedule" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-schedule" data-section="schedule">
+                        <h3 class="settings-section-title">Scheduled crawls &amp; quick checks</h3>
+                        <div id="schedule-section">
+                            <div class="schedule-group-title">While the mapper is running</div>
+                            <p class="schedule-note settings-section-intro">The mapper can crawl the network again by itself, on a timer, as long as its PowerShell window stays open. It never starts while another crawl is running - it skips that turn instead. Saved with the Save bar.</p>
+                            <div class="settings-row" data-keywords="schedule timer automatic recrawl">
+                                <div class="settings-label"><label for="schedule-enabled">Recrawl automatically</label>
+                                    <p class="settings-help">Crawl again on the timer below while the mapper is open.</p></div>
+                                <div class="settings-control settings-check"><input type="checkbox" id="schedule-enabled"></div>
+                            </div>
+                            <div class="settings-row" data-keywords="schedule seed root start">
+                                <div class="settings-label"><label for="schedule-startIp">Start from switch (IPv4 address)</label>
+                                    <p class="settings-help">The switch each scheduled crawl starts from; filled in from the diagram's root when empty.</p></div>
+                                <div class="settings-control"><input type="text" id="schedule-startIp" placeholder="10.1.1.5" spellcheck="false" autocomplete="off"></div>
+                            </div>
+                            <div class="settings-row" data-keywords="schedule interval daily frequency">
+                                <div class="settings-label"><label for="schedule-mode">How often</label></div>
+                                <div class="settings-control"><select id="schedule-mode">
+                                    <option value="interval">Every few minutes or hours</option>
+                                    <option value="daily">Once a day</option>
+                                </select></div>
+                            </div>
+                            <div class="settings-row" id="schedule-interval-row" data-keywords="schedule interval hours minutes">
+                                <div class="settings-label"><span class="settings-label-text">Repeat every</span></div>
+                                <div class="settings-control settings-pair"><input type="number" id="schedule-every" min="1" max="1440" value="6" aria-label="Repeat every (number)"><select id="schedule-unit" aria-label="Repeat every (unit)"><option value="minutes">minutes</option><option value="hours" selected>hours</option></select></div>
+                            </div>
+                            <div class="settings-row" id="schedule-daily-row" style="display:none;" data-keywords="schedule daily time clock">
+                                <div class="settings-label"><label for="schedule-dailyAt">Time of day (24-hour, HH:mm)</label></div>
+                                <div class="settings-control"><input type="text" id="schedule-dailyAt" value="02:30" placeholder="02:30" inputmode="numeric" autocomplete="off"></div>
+                            </div>
+                            <div class="settings-row" data-keywords="schedule normal full warm cold">
+                                <div class="settings-label"><label for="schedule-crawlType">Type of crawl</label></div>
+                                <div class="settings-control"><select id="schedule-crawlType">
+                                    <option value="normal">Normal (faster, with a full crawl once a day)</option>
+                                    <option value="full">Full (collect everything every time)</option>
+                                </select></div>
+                            </div>
+                            <div class="settings-row schedule-quick-toggle" data-keywords="quick check status ports alarms">
+                                <div class="settings-label"><label for="schedule-quickCheck">Quick check between crawls</label>
+                                    <p class="settings-help">A quick check logs in to each switch the last crawl reached and reads only port, alarm, virtual-chassis, spanning-tree and neighbor status - usually well under a minute. Everything else stays as the last crawl found it. Each check is one login per switch, so your login server (RADIUS/TACACS+) logs one per switch every time. It never runs while a crawl is running.</p></div>
+                                <div class="settings-control settings-check"><input type="checkbox" id="schedule-quickCheck"></div>
+                            </div>
+                            <div class="settings-row" data-keywords="quick check interval minutes">
+                                <div class="settings-label"><label for="schedule-quickEveryMinutes">Quick check every (minutes, 2-60)</label></div>
+                                <div class="settings-control"><input type="number" id="schedule-quickEveryMinutes" min="2" max="60" value="5"></div>
+                            </div>
+                            <div id="schedule-status" class="schedule-status" role="status" aria-live="polite"></div>
+
+                            <div class="settings-immediate" data-settings-immediate="1">
+                                <div class="schedule-group-title">Windows scheduled tasks <span class="settings-badge">Applies immediately</span></div>
+                                <p class="schedule-note">Windows can run a crawl at set times even when the mapper is closed. Adding, running or deleting a task here takes effect right away - it is not part of Save or Cancel.</p>
+                                <div class="settings-row settings-row-wide" data-keywords="windows task scheduler unattended closed">
+                                    <div class="settings-control"><div id="schedule-tasks-panel"></div></div>
+                                </div>
+                            </div>
+                        </div>
+                    </section>
+                    <!-- ===== end Scheduled crawls ===== -->
+
+                    <section id="settings-section-privacy" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-privacy" data-section="privacy">
+                        <h3 class="settings-section-title">Logs &amp; privacy</h3>
+                        <div class="settings-row" data-keywords="anonymize anonymise privacy pseudonym redact ai assistant share logs">
+                            <div class="settings-label"><label for="setting-anonymizeLogs">Anonymize logs</label>
+                                <p class="settings-help" id="setting-anonymizeLogs-help">When on, the debug logs, raw switch output, unattended-run logs and the reports written for AI assistants (AgentContext.md, diagnostics dumps, FieldCheck, ChangeReport .md) are written already anonymized, with the same stand-in for the same switch in every file. The key stays in LogPseudonyms on this computer and is never exported. Snapshots, the change report data the viewer reads, Configuration.json and what the PowerShell window shows stay real. Takes effect when you save.</p></div>
+                            <div class="settings-control settings-check"><input type="checkbox" id="setting-anonymizeLogs"></div>
+                        </div>
+                        <!-- logs.js fills this when the local server lists its logs; hidden otherwise. -->
+                        <div class="settings-immediate" data-settings-immediate="1">
+                            <div id="logs-panel" style="display:none;"></div>
+                        </div>
+                    </section>
+
+                    <section id="settings-section-display" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-display" data-section="display">
+                        <h3 class="settings-section-title">Diagram layout</h3>
+                        <p class="settings-section-intro">The diagram previews these as you change them; Save keeps them, Cancel puts the saved values back.</p>
+                        <div class="settings-row" data-keywords="graph cluster group children">
+                            <div class="settings-label"><label for="clusterThreshold">Max children before grouping</label>
+                                <p class="settings-help">A switch with more neighbors than this shows them as one group until you open it.</p></div>
+                            <div class="settings-control"><input type="number" id="clusterThreshold" min="2" max="200" value="50" onchange="window.setClusterThreshold(this.value)"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="graph spacing branch distance">
+                            <div class="settings-label"><label for="nodeSpacing">Branch spacing (px)</label>
+                                <p class="settings-help">Distance between clusters.</p></div>
+                            <div class="settings-control"><input type="number" id="nodeSpacing" min="20" max="1000" step="10" value="350" onchange="window.setLayoutSetting()"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="graph spacing leaf distance">
+                            <div class="settings-label"><label for="leafSpacing">Leaf spacing (px)</label>
+                                <p class="settings-help">Distance within a cluster.</p></div>
+                            <div class="settings-control"><input type="number" id="leafSpacing" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="graph radius branch">
+                            <div class="settings-label"><label for="minRadius">Minimum branch radius (px)</label></div>
+                            <div class="settings-control"><input type="number" id="minRadius" min="20" max="1000" step="10" value="250" onchange="window.setLayoutSetting()"></div>
+                        </div>
+                    </section>
+
+                    <section id="settings-section-about" class="settings-section" role="tabpanel" aria-labelledby="settings-nav-about" data-section="about">
+                        <h3 class="settings-section-title">About</h3>
+                        <div class="settings-row" data-keywords="configuration file stored where saved">
+                            <div class="settings-label"><span class="settings-label-text">Where settings live</span>
+                                <p class="settings-help">In Configuration.json in the mapper's folder, on this computer, next to the saved device locations. The viewer reads and writes it through the local server only.</p></div>
+                            <div class="settings-control"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="save cancel immediate reset defaults">
+                            <div class="settings-label"><span class="settings-label-text">What Save covers</span>
+                                <p class="settings-help">Save writes every section at once; Cancel puts back what was last saved. Two blocks act on their own and say so: the Windows scheduled tasks list and the Logs list. Reset to defaults refills the health thresholds, diagram layout and compliance (no firmware targets, default checks) only - never the login, scopes, schedule or privacy choice - and still needs Save.</p></div>
+                            <div class="settings-control"></div>
+                        </div>
+                        <div class="settings-row" data-keywords="keyboard shortcuts escape">
+                            <div class="settings-label"><span class="settings-label-text">Keyboard</span>
+                                <p class="settings-help">Arrow keys move between sections, Esc closes Settings, and Ctrl+S saves.</p></div>
+                            <div class="settings-control"></div>
+                        </div>
+                    </section>
+                </div>
+            </div>
+            <!-- Save writes every section above; Reset restores only the numeric defaults and the compliance
+                 checks, deliberately leaving credentials and allowed scopes alone - both are fleet facts. -->
+            <div id="settings-actions" class="settings-actions">
+                <p id="settings-status" role="status" aria-live="polite"></p>
+                <button type="button" id="settings-reset-btn" onclick="window.resetSettingsPanel()">Reset to defaults</button>
+                <button type="button" id="settings-cancel-btn">Cancel</button>
                 <button type="button" id="settings-save-btn" onclick="window.saveSettingsPanel()">Save</button>
             </div>
-            <p id="settings-status" role="status" aria-live="polite" style="font-size:0.82rem; font-weight:bold; margin:8px 0 0;"></p>
-            <!-- logs.js fills this when the local server lists its logs; hidden otherwise. -->
-            <div id="logs-panel" style="display:none;"></div>
+          </div>
         </div>
         </div>
 
@@ -1570,6 +1740,7 @@
     <script src="scan-network.js"></script>
     <script src="schedule.js"></script>
     <script src="logs.js"></script>
+    <script src="settings-panel.js"></script>
     <script src="changes.js"></script>
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="map-racks.js"></script>

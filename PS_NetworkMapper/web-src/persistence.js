@@ -56,8 +56,8 @@ function complianceEditor() {
     return window.ComplianceEditor && window.Compliance && window.ComplianceEditor.mounted() ? window.ComplianceEditor : null;
 }
 
-// {firmwareTargets, configBaseline} from the form, or {error} naming the row and field to fix. With no
-// editor mounted (a test stub) the stored values are carried over untouched.
+// {firmwareTargets, configBaseline} from the form, or {error, errors} naming the row and field to fix.
+// With no editor mounted (a test stub) the stored values are carried over untouched.
 function readComplianceSettings() {
     var editor = complianceEditor();
     if (!editor) {
@@ -71,7 +71,7 @@ function readComplianceSettings() {
     var fw = window.Compliance.validateFirmwareTargets(form.firmwareTargets);
     var bl = window.Compliance.validateBaseline(form.configBaseline);
     var errors = fw.errors.concat(bl.errors);
-    if (errors.length) return { error: errors.join('; ') };
+    if (errors.length) return { error: errors.join('; '), errors: errors };
     return { value: { firmwareTargets: fw.value, configBaseline: bl.value } };
 }
 
@@ -111,6 +111,10 @@ window.populateSettingsInputs = function() {
     // switch is filled in from the diagram's root.
     if (window.PsnmSchedule) window.PsnmSchedule.populateScheduleForm(settings.schedule, null, window.PsnmSchedule.suggestedIp());
 
+    // Settings > Logs & privacy. Off unless the configuration says exactly true.
+    var anonEl = document.getElementById('setting-anonymizeLogs');
+    if (anonEl) anonEl.checked = settings.anonymizeLogs === true;
+
     // Programmatic el.value doesn't fire the layout inputs' onchange, so re-layout is triggered by
     // hand - only on a real change, since this runs twice per tab-open.
     var layoutChanged = LAYOUT_SETTING_KEYS.some(function (key, i) {
@@ -118,7 +122,34 @@ window.populateSettingsInputs = function() {
         return el ? el.value !== layoutBefore[i] : false;
     });
     if (layoutChanged && typeof window.renderVisibleGraph === 'function' && network) window.renderVisibleGraph();
+    // What is on screen now is the saved state: the Save/Cancel bar starts clean from here.
+    if (window.PsnmSettings) window.PsnmSettings.markClean();
 };
+
+// Field-level refusals for the Save bar: [{field, message}]. Pure apart from reading the inputs, so a
+// test can drive it with stub elements; schedule and compliance messages are added by saveSettingsPanel.
+window.validateSettingsValues = function(values) {
+    var errors = [];
+    Object.keys(DEFAULT_SETTINGS).forEach(function (key) {
+        var n = parseFloat(values[key]);
+        var min = LAYOUT_SETTING_KEYS.indexOf(key) === -1 ? 0 : (key === 'clusterThreshold' ? 2 : 20);
+        if (!Number.isFinite(n) || n < min) errors.push({ field: settingInputId(key), message: (SETTING_FIELD_LABELS[key] || key) + ' must be a number of at least ' + min });
+    });
+    if (values.allowedScopes !== undefined) {
+        var badScope = parseScopeList(values.allowedScopes).find(function (s) {
+            if (!/^\d{1,3}(\.\d{1,3}){0,3}\.?$/.test(s)) return true;
+            return s.replace(/\.$/, '').split('.').some(function (o) { return parseInt(o, 10) > 255; });
+        });
+        if (badScope) errors.push({ field: 'setting-allowedScopes', message: "Allowed Scopes line '" + badScope + "' is not an IPv4 prefix. Write the start of an address, one per line, with numbers from 0 to 255 - for example 192.0.2. or 10.4.1.7" });
+    }
+    return errors;
+};
+
+// Shows a refusal in the bar, and beside each field when the Settings page is wired (settings-panel.js).
+function refuseSettings(errors) {
+    settingsMessage("Settings not saved. " + errors.map(function (e) { return e.message; }).join('; ') + ".", "red");
+    if (window.PsnmSettings) window.PsnmSettings.showErrors(errors);
+}
 
 // The config must be loaded before the form is read: saveConfiguration's own ensureConfigLoaded
 // would otherwise run after setLoadedSettings and overwrite the just-typed values.
@@ -131,53 +162,50 @@ window.saveSettingsPanel = async function() {
         return;
     }
 
-    var settings = {};
-    var invalid = [];
-    Object.keys(DEFAULT_SETTINGS).forEach(key => {
+    // Every problem is collected before anything is refused, so the bar and the fields show them all.
+    var values = {};
+    Object.keys(DEFAULT_SETTINGS).forEach(function (key) {
         var el = document.getElementById(settingInputId(key));
-        var n = el ? parseFloat(el.value) : NaN;
-        var min = LAYOUT_SETTING_KEYS.indexOf(key) === -1 ? 0 : (key === 'clusterThreshold' ? 2 : 20);
-        if (!Number.isFinite(n) || n < min) { invalid.push((SETTING_FIELD_LABELS[key] || key) + ' must be a number of at least ' + min); return; }
-        settings[key] = n;
+        values[key] = el ? el.value : '';
     });
-    if (invalid.length) {
-        settingsMessage("Settings not saved. " + invalid.join('; ') + ".", "red");
-        return;
-    }
-
-    // Not DEFAULT_SETTINGS keys, but written here regardless: setLoadedSettings REPLACES the settings
-    // object, so anything left out would be dropped on the next threshold save.
     var scopesEl = document.getElementById('setting-allowedScopes');
-    // The server re-validates; this catches the typo before a round trip and names the bad entry.
-    if (scopesEl) {
-        var scopes = parseScopeList(scopesEl.value);
-        var badScope = scopes.find(function (s) {
-            if (!/^\d{1,3}(\.\d{1,3}){0,3}\.?$/.test(s)) return true;
-            return s.replace(/\.$/, '').split('.').some(function (o) { return parseInt(o, 10) > 255; });
-        });
-        if (badScope) {
-            settingsMessage("Settings not saved. Allowed Scopes line '" + badScope + "' is not an IPv4 prefix. Write the start of an address, one per line, with numbers from 0 to 255 - for example 192.0.2. or 10.4.1.7", "red");
-            return;
-        }
-        settings.allowedScopes = scopes;
-    }
+    if (scopesEl) values.allowedScopes = scopesEl.value;
+    var problems = window.validateSettingsValues(values);
+
+    var settings = {};
+    Object.keys(DEFAULT_SETTINGS).forEach(function (key) { settings[key] = parseFloat(values[key]); });
+    // Not DEFAULT_SETTINGS keys, but written here regardless: setLoadedSettings REPLACES the settings
+    // object, so anything left out would be dropped on the next threshold save. The server re-validates
+    // the scopes; the check above catches the typo before a round trip and names the bad entry.
+    if (scopesEl) settings.allowedScopes = parseScopeList(scopesEl.value);
 
     var compliance = readComplianceSettings();
     if (compliance.error) {
-        settingsMessage("Settings not saved. " + compliance.error + ".", "red");
-        return;
+        (compliance.errors || [compliance.error]).forEach(function (msg) {
+            problems.push({ field: /^Firmware target/i.test(msg) ? 'cmp-fw-editor' : 'cmp-baseline-editor', message: msg });
+        });
+    } else {
+        Object.assign(settings, compliance.value);
     }
-    Object.assign(settings, compliance.value);
 
     // settings.schedule: validated here (and again by the server, which applies it live). Without the
     // form on the page the stored schedule is carried over, since setLoadedSettings replaces the object.
     var priorForSchedule = window.getLoadedSettings ? (window.getLoadedSettings() || {}) : {};
     var schedule = window.PsnmSchedule ? window.PsnmSchedule.readScheduleForm(null, priorForSchedule.schedule) : { value: priorForSchedule.schedule };
     if (schedule.error) {
-        settingsMessage("Settings not saved. " + schedule.error, "red");
+        problems.push({ field: window.PsnmSettings ? window.PsnmSettings.fieldForError(schedule.error) : 'schedule-enabled', message: String(schedule.error).replace(/\.$/, '') });
+    }
+    if (problems.length) {
+        refuseSettings(problems);
         return;
     }
     if (schedule.value !== undefined) settings.schedule = schedule.value;
+
+    // Settings > Logs & privacy: always written as a boolean. Without the checkbox (a test stub) the stored
+    // choice is carried over.
+    var anonEl = document.getElementById('setting-anonymizeLogs');
+    if (anonEl) settings.anonymizeLogs = !!anonEl.checked;
+    else if (typeof priorForSchedule.anonymizeLogs === 'boolean') settings.anonymizeLogs = priorForSchedule.anonymizeLogs;
 
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');
@@ -196,6 +224,12 @@ window.saveSettingsPanel = async function() {
         var complianceTab = document.getElementById('analysis-tab-compliance');
         if (complianceTab && complianceTab.classList.contains('active') && typeof window.renderCompliance === 'function') window.renderCompliance();
         if (window.PsnmSchedule) window.PsnmSchedule.refreshStatus();
+        if (window.PsnmSettings) window.PsnmSettings.markClean();
+        // The server applies the Anonymize logs choice at once; the Logs list says which way it is now.
+        if (window.PsnmLogs && typeof window.PsnmLogs.refresh === 'function') {
+            var logsPanel = document.getElementById('logs-panel');
+            if (logsPanel && logsPanel.style.display !== 'none') window.PsnmLogs.refresh(logsPanel);
+        }
         settingsMessage("Settings saved.", "green");
     } else {
         // saveConfiguration wrote the detailed reason to #mapStatusNote, which is on the Map view;
@@ -206,7 +240,8 @@ window.saveSettingsPanel = async function() {
     }
 };
 
-// Resets the form fields only; nothing reaches Configuration.json until Save is clicked.
+// Resets the form fields only; nothing reaches Configuration.json until Save is clicked (the bar then
+// reads "Unsaved changes", and Cancel undoes the reset).
 window.resetSettingsPanel = function() {
     Object.keys(DEFAULT_SETTINGS).forEach(key => {
         var el = document.getElementById(settingInputId(key));
@@ -215,6 +250,7 @@ window.resetSettingsPanel = function() {
     var editor = complianceEditor();
     if (editor) editor.reset();
     if (typeof window.renderVisibleGraph === 'function' && network) window.renderVisibleGraph();
+    if (window.PsnmSettings) window.PsnmSettings.update();
 };
 
 // --- Multi-Snapshot Analysis: New Devices + Trends (see #analysisview / dashboard.js) ---

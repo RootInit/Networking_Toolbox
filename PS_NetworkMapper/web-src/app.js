@@ -223,6 +223,7 @@ window.addEventListener('resize', function() {
 
 // Hidden panes stay in the DOM, so getElementById reads elsewhere work whichever tab is active.
 window.switchSidebarTab = async function(tabId) {
+    var cameFrom = activeSidebarTab;
     document.querySelectorAll('.sidebar-tab-content').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('#tool-tabs .tab').forEach(el => { el.classList.remove('active'); el.setAttribute('aria-selected', 'false'); });
     document.getElementById(tabId).classList.add('active');
@@ -231,10 +232,14 @@ window.switchSidebarTab = async function(tabId) {
     activeSidebarTab = tabId;
 
     if (tabId === 'sidebar-tab-settings') {
-        // Paint what's known, then repaint once the config resolves; the fetch happens once.
-        window.populateSettingsInputs();
+        // Settings opens as a full-window page (settings-panel.js); Close returns to cameFrom. Paint what's
+        // known, then repaint once the config resolves (the fetch happens once) - but never over edits the
+        // user has not saved yet: closing Settings keeps them, and the bar still offers Save or Cancel.
+        var settingsPage = window.PsnmSettings;
+        if (settingsPage) settingsPage.onOpen(cameFrom);
+        if (!(settingsPage && settingsPage.isDirty())) window.populateSettingsInputs();
         await window.ensureConfigLoaded();
-        window.populateSettingsInputs();
+        if (!(settingsPage && settingsPage.isDirty())) window.populateSettingsInputs();
     }
 };
 

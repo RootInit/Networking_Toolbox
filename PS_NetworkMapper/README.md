@@ -396,7 +396,7 @@ in by `tools\Build-AnonymizeLog.ps1`. Edit `lib\` or `tools\Anonymize-Log.templa
 generated file, then run `.\tools\Build-AnonymizeLog.ps1` and commit both; `Run-Tests.ps1` fails while
 the committed file differs from a fresh build.
 
-**From the viewer:** the **Settings** tab has a **Logs** panel (when the page is served by the running
+**From the viewer:** **Settings > Logs & privacy** has a **Logs** list (when the page is served by the running
 mapper). It lists the logs the mapper wrote - `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`
 (the fleet crawl's debug log), `RawDumps\Raw_<ip>.txt` (with `-Log`), the `ChangeLog\` audit log and
 `AgentDumps\` diag dumps - and an **Anonymized copy** button on each downloads `<name>_anonymized.<ext>`,
@@ -474,6 +474,36 @@ Independently of the export, the session's passwords, the switch login in its `u
 askpass/credential temp-file paths are scrubbed from `Mapper_Debug.log` and the crawl log as they are
 written, and a browser error report is logged without the page URL's query string and fragment.
 
+#### Anonymize logs (write them anonymized in the first place)
+
+If switch data may never be shared with an AI assistant or leave your site in readable form, turn on
+**Settings > Logs & privacy > Anonymize logs** and click **Save** (stored as `settings.anonymizeLogs`
+in `Configuration.json`; off unless it is exactly `true`). It applies at once to the running server,
+and to unattended and scheduled runs, which read the same setting. The split is:
+
+| Written anonymized while it is on | Stays real (operational data, never meant for sharing) |
+|---|---|
+| `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`, `Network_Maps\QuickCheck_Debug.log` | Snapshots (`Network_Maps\NetworkMap_*.json`) - the viewer, diffs and the next crawl need the real addresses |
+| `RawDumps\Raw_<ip>.txt` / `RawErr_<ip>.txt` (`-Log`), including the file name | `ChangeReport_*.json` and `ChangeLog\changes.jsonl`, which the viewer's Change history reads |
+| `UnattendedLogs\Run_*` / `QuickRun_*` summaries | `Configuration.json` (login, scopes, locations) |
+| AI-facing reports: `AgentContext.md`, `AgentDumps\dump_*.json` and `change_*.json`, `ChangeReport_*.md` | What the PowerShell window shows on screen |
+| `FieldCheck_<sw-NNNN>_<time>_anonymized.md` - the real-name copy is not written at all | |
+
+Every line is anonymized as it is written, with the same engine as `Anonymize-Log.ps1`, and every
+file uses **one stable map per install**: the same switch, address or user gets the same stand-in
+(`sw-0003`, `198.18.0.7`) in every file, every run and every process, so logs from different days still
+line up. A report is leak-checked before it is written and is not written at all if the check finds a
+real value (the console and the debug log say so). The map is filled from the newest snapshot when the
+setting is turned on, when a crawl starts and when it finishes; a crawl also re-checks its logs at the
+end, so anything written before a new switch's name was known is anonymized then.
+
+**The map** is `LogPseudonyms\LogPseudonyms.anon-map.jsonl` in the mapper folder (append-only, one
+entry per line). It is created readable by your Windows account only, is git-ignored, is never listed
+in the Logs panel or included in an `anonymize` export, and nothing in the mapper uploads it. It is
+what turns `sw-0003 ge-0/0/12` in an answer back into the real switch - keep it, never share it. With
+the setting on, `anonymize` exports and the Logs panel's anonymized copies use the same stand-ins.
+Turning the setting off writes full logs again from then on; files already written stay anonymized.
+
 ### Checking a real switch
 
 Some parsers were written from Juniper's documentation rather than from a switch this project has seen:
@@ -521,15 +551,42 @@ It writes two files to `Network_Maps`:
   with the raw text of **only** the sections that did not pass, so an AI assistant can fix the parser.
   **Upload this one.** It is only written when its leak check is clean.
 
+With [Anonymize logs](#anonymize-logs-write-them-anonymized-in-the-first-place) on, only the anonymized
+copy is written, using the install's stable map.
+
 The configuration is never included in either file, and secrets (your password, SNMP communities,
 keys, hashes) are redacted in both. The console prints a short summary and the path of the file to
 upload. `-FieldCheck` exits with **0** when everything passed, **1** when there are findings, and **2**
 for a login or configuration error (no saved login, no Allowed Scopes, an address outside them, or a
 login the switch refused) - nothing is written then.
 
+### The Settings page
+
+**Settings** opens a full-window page with a section list on the left (a strip across the top in a
+narrow window), a search box that filters the settings by name, help text and keywords, and one bar at
+the bottom:
+
+| Section | What is in it |
+|---|---|
+| Switch login & scope | Username, password, Allowed Scopes. Crawl speed and modes are start-up options (`-Concurrency`, `-ColdStart`, `-FullCrawl`), not settings. |
+| Health thresholds | RE CPU / memory warn and critical, crawl-age cutoffs, "recently rebooted", the port "in use" floor. |
+| Compliance | Firmware targets and the config baseline checks. |
+| Scheduled crawls & quick checks | The in-process schedule and quick checks, then the Windows scheduled tasks list. |
+| Logs & privacy | *Anonymize logs*, then the Logs list with its anonymized copies. |
+| Diagram layout | Grouping and spacing; the diagram previews them as you type. |
+| About | Where settings are stored, what Save covers, keyboard keys. |
+
+The bar shows *No unsaved changes*, or which sections have unsaved changes (they are also marked in the
+section list, and on the Settings tab once you close the page). **Save** writes every section at once
+(Ctrl+S); **Cancel** puts back what was last saved; **Reset to defaults** refills thresholds, layout
+and compliance and still needs Save. A refused save lists every problem in the bar and beside its
+field, and opens the section of the first one. Two blocks act on their own and are marked *Applies
+immediately*: the Windows scheduled tasks list and the Logs list. Arrow keys move between sections,
+Esc closes the page (unsaved changes are kept until you save or cancel them).
+
 ### Settings > Scheduled crawls
 
-The viewer's **Settings** tab has a **Scheduled crawls** panel with two parts.
+The viewer's **Settings > Scheduled crawls & quick checks** section has two parts.
 
 **While the mapper is running** (any platform). Turn on *Recrawl automatically*, enter the switch to
 start from, choose *every N minutes or hours* (5-1440 minutes, 1-24 hours) or *once a day at HH:mm*,

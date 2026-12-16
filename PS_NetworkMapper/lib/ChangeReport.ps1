@@ -628,22 +628,31 @@ function ConvertTo-MapperChangeReportJson {
     return ($Report | ConvertTo-Json -Depth 20)
 }
 
-# Writes ChangeReport_<stamp>.md and .json into -Directory; returns @{ Markdown; Json } paths. The
-# files hold host names, IPs and versions (never configuration lines or secrets), so they are written
-# in plaintext and, where possible, readable by the current user only.
+# Writes ChangeReport_<stamp>.md and .json into -Directory; returns @{ Markdown; Json; MarkdownError }
+# paths. The files hold host names, IPs and versions (never configuration lines or secrets), so they are
+# written in plaintext and, where possible, readable by the current user only. With "Anonymize logs" on
+# (lib\LogPrivacy.ps1) the .md - the report people paste elsewhere - is written anonymized (and not at
+# all when its leak check finds something: Markdown is then $null and MarkdownError says why); the
+# .json stays real, since the viewer's Change history reads it.
 function Write-MapperChangeReportFiles {
     param([Parameter(Mandatory = $true)]$Report, [Parameter(Mandatory = $true)][string]$Directory, [Parameter(Mandatory = $true)][string]$Stamp)
     $Md = Join-Path $Directory "ChangeReport_$Stamp.md"
     $Js = Join-Path $Directory "ChangeReport_$Stamp.json"
     $Utf8 = New-Object System.Text.UTF8Encoding($false)
-    foreach ($Pair in @(@($Md, (Format-MapperChangeReportMarkdown -Report $Report)), @($Js, (ConvertTo-MapperChangeReportJson -Report $Report)))) {
+    $Pairs = @(@($Md, (Format-MapperChangeReportMarkdown -Report $Report)), @($Js, (ConvertTo-MapperChangeReportJson -Report $Report)))
+    $MdError = $null
+    if ((Get-Command -Name Test-MapperLogPrivacyEnabled -ErrorAction SilentlyContinue) -and (Test-MapperLogPrivacyEnabled)) {
+        try { [void](Write-MapperPrivateFile -Path $Md -Text ([string]$Pairs[0][1])) } catch { $MdError = [string]$_.Exception.Message; $Md = $null }
+        $Pairs = @(, $Pairs[1])
+    }
+    foreach ($Pair in $Pairs) {
         $Full = $Pair[0]
         if (Get-Command -Name Resolve-PathForDotNetIo -ErrorAction SilentlyContinue) { $Full = Resolve-PathForDotNetIo -Path $Pair[0] }
         [System.IO.File]::WriteAllText($Full, '', $Utf8)
         if (([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) -and (Get-Command -Name Protect-JunosSensitiveFileAcl -ErrorAction SilentlyContinue)) { Protect-JunosSensitiveFileAcl -Path $Pair[0] }
         [System.IO.File]::WriteAllText($Full, [string]$Pair[1], $Utf8)
     }
-    return @{ Markdown = $Md; Json = $Js }
+    return @{ Markdown = $Md; Json = $Js; MarkdownError = $MdError }
 }
 
 # The stamp part of NetworkMap_<stamp>.json, so a report pairs with its snapshot by name.
@@ -710,7 +719,10 @@ function Add-MapperCrawlChangeReport {
                 if ($Out) { $InputObject['Report'] = $Out.Report }
             } catch {
                 if ($DebugLogPath) {
-                    try { [System.IO.File]::AppendAllText($DebugLogPath, "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))] CHANGE REPORT FAILED $($_.Exception.Message)`r`n") } catch {}
+                    # Through the shared writer: it serialises with the other writers and anonymizes when asked to.
+                    $Line = "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))] CHANGE REPORT FAILED $($_.Exception.Message)"
+                    if (Get-Command -Name Add-JunosLogText -ErrorAction SilentlyContinue) { Add-JunosLogText -Path $DebugLogPath -Lines @($Line) }
+                    elseif (-not [System.Environment]::GetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP')) { try { [System.IO.File]::AppendAllText($DebugLogPath, "$Line`r`n") } catch {} }
                 }
             }
         }

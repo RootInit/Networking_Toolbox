@@ -154,6 +154,21 @@ if (Test-Path -LiteralPath $ConfigPath) {
     }
 }
 
+# "Anonymize logs" (Settings > Logs & privacy, settings.anonymizeLogs): on for this process and every
+# runspace and process it starts (lib\LogPrivacy.ps1). Logs and AI-facing reports are then written
+# anonymized with this install's pseudonym map (LogPseudonyms\ - never share it); the console stays real.
+$AnonymizeLogs = $false
+if ($ConfigParsed) { $AnonymizeLogs = Get-MapperAnonymizeLogsSetting $ConfigParsed.settings }
+$null = Set-MapperLogPrivacy -ProjectRoot $ScriptDir -Enabled $AnonymizeLogs
+if ($AnonymizeLogs) {
+    Write-Host "Anonymize logs is on: logs and AI reports are written anonymized. The key that reverses them is in $(Join-Path $ScriptDir 'LogPseudonyms') - never share it." -ForegroundColor DarkGray
+    $SeedLocations = @()
+    if ($ConfigParsed.devices) { $SeedLocations = @($ConfigParsed.devices) }
+    if (Update-MapperLogPrivacySeedFromNewest -SnapshotDir $SnapshotDir -Locations $SeedLocations -Usernames @($JunosUsername)) {
+        Write-Host "Anonymize logs: the names in the newest snapshot are registered, so the logs replace them too." -ForegroundColor DarkGray
+    }
+}
+
 # Before any prompt: -FieldCheck checks one switch and exits with its own code.
 if ($PSBoundParameters.ContainsKey('FieldCheck')) {
     if (-not (Get-Command -Name Invoke-MapperFieldCheck -ErrorAction SilentlyContinue)) {

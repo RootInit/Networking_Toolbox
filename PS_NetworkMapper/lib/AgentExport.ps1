@@ -2301,6 +2301,8 @@ function Write-AgentContextFile {
     $Names = @()
     if ($SnapshotDir) { $Names = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir | ForEach-Object { $_.Name }) }
     $Md = New-AgentContextMarkdown -Topology $Topology -SnapshotFile $SnapshotFile -ScanTimestamp $ScanTimestamp -Locations @(ConvertTo-AgentLocationList $Locations) -SnapshotNames $Names
+    # "Anonymize logs" on (lib\LogPrivacy.ps1): written anonymized, or not at all when its leak check fails.
+    if (Test-MapperLogPrivacyEnabled) { [void](Write-MapperPrivateFile -Path $Path -Text $Md); return $Path }
     $Dir = Split-Path -Parent $Path
     if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
     Set-FileContentAtomic -DestinationPath $Path -Content $Md -Encoding utf8
@@ -2912,7 +2914,9 @@ function Invoke-AgentDiagnosticsExport {
         if ($OutDir -and -not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
     }
     $Json = ConvertTo-AgentJson $Dump
-    Set-FileContentAtomic -DestinationPath $OutFile -Content $Json -Encoding utf8
+    # "Anonymize logs" on (lib\LogPrivacy.ps1): the dump is for an AI agent, so it is written anonymized.
+    if (Test-MapperLogPrivacyEnabled) { [void](Write-MapperPrivateFile -Path $OutFile -Text $Json) }
+    else { Set-FileContentAtomic -DestinationPath $OutFile -Content $Json -Encoding utf8 }
     $Full = (Resolve-Path -LiteralPath $OutFile).ProviderPath
     $Size = (Get-Item -LiteralPath $Full).Length
 

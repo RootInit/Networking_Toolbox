@@ -441,7 +441,7 @@ function Protect-AgentConfigText {
 }
 
 # ================================================================================================
-# From lib/LogAnonymizer.ps1 (107 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
+# From lib/LogAnonymizer.ps1 (109 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
 # ================================================================================================
 
 $script:LogAnonState = $null
@@ -587,6 +587,12 @@ function New-LogPseudonymMap {
         LiteralVersion = 0
         LiteralRx      = $null
         LiteralRxVersion = -1
+        # Literals added since LiteralRx was last built: a short list gets its own small regex
+        # (LiteralDeltaRx) instead of a rebuild of the whole trie, so a long-lived map that learns one
+        # name at a time (lib\LogPrivacy.ps1, "Anonymize logs") stays fast.
+        LiteralRecent  = [System.Collections.Generic.List[string]]::new()
+        LiteralDeltaRx = $null
+        LiteralRxList  = @()
         VlanNames      = [System.Collections.Generic.HashSet[string]]::new($Cmp)
         # Evaluator caches (raw match -> output); case-sensitive, since the output keeps the case.
         FieldCache     = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
@@ -695,7 +701,7 @@ function Add-LogAnonLiteral {
     param($Map, [string]$Category, [string]$Value, [string]$Token)
     if (-not (Test-LogAnonLiteralOk -Map $Map -Category $Category -Value $Value)) { return }
     $V = $Value.Trim()
-    if (-not $Map.Literals.ContainsKey($V)) { $Map.Literals[$V] = $Token; $Map.LiteralCategories[$V] = $Category; $Map.LiteralVersion++ }
+    if (-not $Map.Literals.ContainsKey($V)) { $Map.Literals[$V] = $Token; $Map.LiteralCategories[$V] = $Category; $Map.LiteralRecent.Add($V); $Map.LiteralVersion++ }
     # Spelling variants of the same name: dashes as underscores (uw_cmu_core01), dots as dashes
     # (sw1-example-net), URL-encoded (uw%2Dcmu%2Dcore01). Each gets the matching variant of the token.
     $Variants = [System.Collections.Generic.List[object]]::new()
@@ -705,7 +711,7 @@ function Add-LogAnonLiteral {
     foreach ($Va in $Variants) {
         if ($Va[0] -cne $V -and -not $Map.Literals.ContainsKey($Va[0])) {
             $Map.Literals[$Va[0]] = $Va[1]; $Map.LiteralCategories[$Va[0]] = $Category
-            [void]$Map.Issued.Add($Va[1]); $Map.LiteralVersion++
+            [void]$Map.Issued.Add($Va[1]); $Map.LiteralRecent.Add($Va[0]); $Map.LiteralVersion++
         }
     }
     # The same value inside a JSON file has its backslashes and quotes escaped (lab\\user581).
@@ -715,6 +721,7 @@ function Add-LogAnonLiteral {
         $Map.Literals[$Esc] = $EscToken
         $Map.LiteralCategories[$Esc] = $Category
         [void]$Map.Issued.Add($EscToken)
+        $Map.LiteralRecent.Add($Esc)
         $Map.LiteralVersion++
     }
 }
@@ -875,6 +882,8 @@ function Get-LogAnonMacToken {
     if ($Map.Issued.Contains($Text)) { return $Text }
     $Hex = ($Text -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
     if ($Hex.Length -ne 12) { return $Text }
+    # A pseudonym in another notation (aabb.ccdd.eeff of a token issued as aa:bb:..): already anonymized.
+    if ($Map.Issued.Contains($Hex)) { return $Text }
     if ($Hex -eq '000000000000' -or $Hex -eq 'ffffffffffff' -or $Hex.StartsWith('0180c2') -or $Hex.StartsWith('01005e') -or $Hex.StartsWith('3333')) { return $Text }
     $FakeHex = $null
     if (-not $Map.Forward.TryGetValue('mac:' + $Hex, [ref]$FakeHex)) {
@@ -886,6 +895,7 @@ function Get-LogAnonMacToken {
         } while ($Map.Forward.ContainsKey('mac:' + $FakeHex))
         $Canon = ($FakeHex -replace '(..)(?!$)', '$1:')
         $Map.Forward['mac:' + $Hex] = $FakeHex
+        [void]$Map.Issued.Add($FakeHex)
         $Map.Entries.Add([ordered]@{ category = 'mac'; pseudonym = $Canon; real = ($Hex -replace '(..)(?!$)', '$1:') })
     }
     # Same notation and case as the original.
@@ -1109,16 +1119,35 @@ function ConvertTo-LogAnonTriePattern {
     return $Root.P
 }
 
+# Up to this many literals added since the last full build are matched by a second, small regex.
+$script:LogAnonLiteralDeltaMax = 256
+
+function New-LogAnonLiteralRegex {
+    param([string[]]$Words)
+    $P = ConvertTo-LogAnonTriePattern -Words $Words
+    return [regex]::new("(?<![A-Za-z0-9-])(?:$P)(?![A-Za-z0-9-])", 'IgnoreCase, CultureInvariant')
+}
+
+# The regexes the free-text literal pass runs, in order: the trie of every literal known at the last
+# full build, then (when there are any) one for the literals added since. Returns an array.
 function Get-LogAnonLiteralRegex {
     param($Map)
-    if ($Map.LiteralRxVersion -eq $Map.LiteralVersion) { return $Map.LiteralRx }
-    $Map.LiteralRx = $null
-    if ($Map.Literals.Count -gt 0) {
-        $P = ConvertTo-LogAnonTriePattern -Words @($Map.Literals.Keys)
-        $Map.LiteralRx = [regex]::new("(?<![A-Za-z0-9-])(?:$P)(?![A-Za-z0-9-])", 'IgnoreCase, CultureInvariant')
+    if ($Map.LiteralRxVersion -eq $Map.LiteralVersion) { return , @($Map.LiteralRxList) }
+    $Recent = $Map.LiteralRecent
+    if ($Map.LiteralRx -and $Recent.Count -gt 0 -and $Recent.Count -le $script:LogAnonLiteralDeltaMax) {
+        $Map.LiteralDeltaRx = New-LogAnonLiteralRegex -Words @($Recent)
+    } else {
+        $Map.LiteralRx = $null
+        $Map.LiteralDeltaRx = $null
+        if ($Map.Literals.Count -gt 0) { $Map.LiteralRx = New-LogAnonLiteralRegex -Words @($Map.Literals.Keys) }
+        $Recent.Clear()
     }
+    $List = [System.Collections.Generic.List[object]]::new()
+    if ($Map.LiteralRx) { $List.Add($Map.LiteralRx) }
+    if ($Map.LiteralDeltaRx) { $List.Add($Map.LiteralDeltaRx) }
+    $Map.LiteralRxList = $List.ToArray()
     $Map.LiteralRxVersion = $Map.LiteralVersion
-    return $Map.LiteralRx
+    return , @($Map.LiteralRxList)
 }
 
 $script:LogAnonLiteralEval = [System.Text.RegularExpressions.MatchEvaluator]{
@@ -1404,8 +1433,7 @@ function ConvertTo-AnonymizedText {
         $T = Protect-LogAnonSecrets -Text $Text -Opt $Opt
         $T = Invoke-LogAnonContextPasses -Text $T
         if (-not $Opt.RegisterOnly) {
-            $Rx = Get-LogAnonLiteralRegex $Map
-            if ($Rx) { $T = $Rx.Replace($T, $script:LogAnonLiteralEval) }
+            foreach ($Rx in (Get-LogAnonLiteralRegex $Map)) { $T = $Rx.Replace($T, $script:LogAnonLiteralEval) }
         }
         $T = $script:LogAnonAtRx.Replace($T, $script:LogAnonAtEval)
         foreach ($R in $script:LogAnonPathRules) {
@@ -1694,6 +1722,7 @@ function Import-LogPseudonymMap {
                 $Map.Forward['mac:' + $RealHex] = $FakeHex
                 $Map.Entries.Add([ordered]@{ category = 'mac'; pseudonym = $Pseudo; real = $Real })
                 [void]$Map.Issued.Add($Pseudo)
+                [void]$Map.Issued.Add($FakeHex)
                 $N = [Convert]::ToInt32($FakeHex.Substring(6), 16)
                 if ($N -gt $Map.MacCount) { $Map.MacCount = $N }
             }

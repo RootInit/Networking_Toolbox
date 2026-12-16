@@ -148,6 +148,14 @@ function Add-JunosLogText {
         [int]$TimeoutMilliseconds = 5000
     )
     if ([string]::IsNullOrEmpty($Path) -or $null -eq $Lines -or $Lines.Count -eq 0) { return }
+    # "Anonymize logs" (lib\LogPrivacy.ps1): the lines are anonymized before anything reaches the file,
+    # and withheld when they cannot be.
+    if ([System.Environment]::GetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP')) {
+        try {
+            if (Get-Command -Name ConvertTo-MapperPrivateLogLines -ErrorAction SilentlyContinue) { $Lines = ConvertTo-MapperPrivateLogLines -Lines $Lines }
+            else { $Lines = @("[$(Get-JunosLogTimestamp)] [$($Lines.Count) log line(s) withheld: Anonymize logs is on and lib\LogPrivacy.ps1 is not loaded]") }
+        } catch { $Lines = @("[$(Get-JunosLogTimestamp)] [$($Lines.Count) log line(s) withheld: Anonymize logs is on and they could not be anonymized]") }
+    }
     $FullPath = $Path
     try {
         if (-not [System.IO.Path]::IsPathRooted($Path)) {
@@ -333,4 +341,15 @@ function Get-JunosScanStatusHelp {
     }
     $Shown = $(if ($Key) { $Key } else { '(none)' })
     return @{ Status = $Shown; Summary = 'scan status not recognised'; NextStep = "Look up this device's IP in Mapper_Debug.log." }
+}
+
+# "Anonymize logs" (lib\LogPrivacy.ps1). Every writer of the shared logs dot-sources this file, so the
+# setting's functions come with it; the anonymizer engine itself (lib\LogAnonymizer.ps1 and what it
+# loads) only when the setting is on in this process and it is not loaded yet. The guard stops the
+# loop LogAnonymizer.ps1 -> AgentExport.ps1 -> JunosCliSession.ps1 -> this file.
+. (Join-Path $PSScriptRoot 'LogPrivacy.ps1')
+if ([System.Environment]::GetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP') -and -not $script:MapperLogAnonLoading -and
+    -not (Get-Command -Name ConvertTo-AnonymizedText -CommandType Function -ErrorAction SilentlyContinue)) {
+    $script:MapperLogAnonLoading = $true
+    try { . (Join-Path $PSScriptRoot 'LogAnonymizer.ps1') } catch { Write-Warning "Anonymize logs is on but lib\LogAnonymizer.ps1 did not load ($_); log lines are withheld until it does." }
 }

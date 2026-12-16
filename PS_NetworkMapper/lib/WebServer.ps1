@@ -1256,7 +1256,7 @@ function Invoke-GetLogsAction {
             @{ name = $E.Name; size = $E.Size; modified = $E.Modified.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture); kind = $E.Kind; tooLarge = ($E.Size -gt $script:MaxAnonymizeLogBytes) }
         })
         $Response.Headers.Add('Cache-Control', 'no-store')
-        Send-WebJson -Response $Response -StatusCode 200 -Object @{ logs = $List; maxBytes = $script:MaxAnonymizeLogBytes }
+        Send-WebJson -Response $Response -StatusCode 200 -Object @{ logs = $List; maxBytes = $script:MaxAnonymizeLogBytes; anonymizeLogs = (Test-MapperLogPrivacyEnabled) }
     } catch {
         if ($script:WebResponseStarted) { Write-MapperDebugLog "GET-LOGS ABORTED Client disconnected mid-response: $_"; return }
         Write-MapperDebugLog "GET-LOGS ERROR $_"
@@ -1439,6 +1439,16 @@ function Invoke-SaveConfigAction {
         }
     }
 
+    # "Anonymize logs" (settings.anonymizeLogs, lib\LogPrivacy.ps1): true or false; absent means off.
+    $NewAnonymizeLogs = $false
+    if ($null -ne $Parsed.settings -and $Parsed.settings.PSObject.Properties['anonymizeLogs']) {
+        if ($Parsed.settings.anonymizeLogs -isnot [bool]) {
+            Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Anonymize logs must be on or off (true or false). Nothing was saved." }
+            return
+        }
+        $NewAnonymizeLogs = [bool]$Parsed.settings.anonymizeLogs
+    }
+
     # Scheduled crawls (settings.schedule): validated and normalized here, applied live after the
     # write. A settings object without the key means the schedule is off.
     $NewSchedule = $null
@@ -1473,6 +1483,7 @@ function Invoke-SaveConfigAction {
         # Locations only, for the AI agent context written after the next web-triggered scan.
         $script:AgentContextLocations = @($Parsed.devices)
         if ($null -ne $NewSchedule) { Set-MapperScheduleConfig -Schedule $NewSchedule }
+        Set-MapperServerLogPrivacy -Enabled $NewAnonymizeLogs -ConfigPath $ConfigPath -Locations @($Parsed.devices)
 
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = "saved" }
     } catch {
@@ -1482,6 +1493,57 @@ function Invoke-SaveConfigAction {
         }
         Write-MapperDebugLog "SAVE-CONFIG ERROR [$ConfigPath] Failed to save configuration: $_"
         Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not save the settings to $($ConfigPath): $_ (is the file read-only or open in another program?). The previous settings are unchanged." }
+    }
+}
+
+# Applies "Anonymize logs" live after a save. Turned on: the newest snapshot's names are registered first
+# (once per snapshot), so the very next log line already loses them. Never throws: the save succeeded.
+# Registers the newest snapshot's names with the pseudonym map in a background runspace: on a large
+# fleet that takes tens of seconds, and the Save request that turned the setting on must not wait for
+# it. Writers meanwhile anonymize with what is already registered (addresses, MACs and serials are
+# caught by pattern regardless); the map's own lock keeps the two apart. One job at a time.
+function Start-MapperLogPrivacySeedJob {
+    param([string]$SnapshotDir, $Locations, [string[]]$Usernames)
+    if ($script:MapperLogPrivacySeedJob) {
+        if (-not $script:MapperLogPrivacySeedJob.Handle.IsCompleted) { return }
+        try { $script:MapperLogPrivacySeedJob.PS.EndInvoke($script:MapperLogPrivacySeedJob.Handle) | Out-Null } catch {}
+        try { $script:MapperLogPrivacySeedJob.PS.Dispose() } catch {}
+        try { $script:MapperLogPrivacySeedJob.Runspace.Dispose() } catch {}
+        $script:MapperLogPrivacySeedJob = $null
+    }
+    if (-not $SnapshotDir) { return }
+    $InitialState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $InitialState.StartupScripts.Add((Join-Path $PSScriptRoot "AgentExport.ps1")) | Out-Null
+    $Runspace = [runspacefactory]::CreateRunspace($InitialState)
+    $PS = [powershell]::Create().AddCommand("Update-MapperLogPrivacySeedFromNewest").
+        AddParameter("SnapshotDir", $SnapshotDir).AddParameter("Locations", $Locations).AddParameter("Usernames", @($Usernames))
+    try {
+        $Runspace.Open()
+        $PS.Runspace = $Runspace
+        $Handle = $PS.BeginInvoke()
+    } catch {
+        $PS.Dispose()
+        $Runspace.Dispose()
+        throw
+    }
+    $script:MapperLogPrivacySeedJob = [PSCustomObject]@{ PS = $PS; Runspace = $Runspace; Handle = $Handle }
+}
+
+function Set-MapperServerLogPrivacy {
+    param([bool]$Enabled, [string]$ConfigPath, $Locations)
+    try {
+        $Was = Test-MapperLogPrivacyEnabled
+        $Root = Split-Path -Parent ([System.IO.Path]::GetFullPath($ConfigPath))
+        $null = Set-MapperLogPrivacy -ProjectRoot $Root -Enabled $Enabled
+        if ($Enabled -and -not $Was) {
+            Write-Host "`n[Settings] Anonymize logs is on: logs and AI reports are written anonymized from now on. The key is in $(Join-Path $Root 'LogPseudonyms') - never share it." -ForegroundColor DarkGray
+            Start-MapperLogPrivacySeedJob -SnapshotDir $script:MapperConsoleSnapshotDir -Locations $Locations -Usernames @($script:JunosUsername)
+        } elseif ($Was -and -not $Enabled) {
+            Write-Host "`n[Settings] Anonymize logs is off: logs are written in full again." -ForegroundColor DarkGray
+        }
+        if ($Enabled -ne $Was) { Write-MapperDebugLog "LOG PRIVACY: Anonymize logs turned $(if ($Enabled) { 'on' } else { 'off' }) from the viewer." }
+    } catch {
+        Write-MapperDebugLog "LOG PRIVACY ERROR applying the setting: $_"
     }
 }
 

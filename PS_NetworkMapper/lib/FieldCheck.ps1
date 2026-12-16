@@ -629,7 +629,9 @@ function ConvertTo-MapperFieldCheckFileName {
 }
 
 # Both files: the plain report and the anonymized copy (written only when its leak check is clean).
-# Returns @{ ReportPath; AnonymizedPath; LeakFindings }.
+# With "Anonymize logs" on (lib\LogPrivacy.ps1) only the anonymized copy is written, with the install's
+# pseudonym map, so its tokens match the logs (ReportPath is then $null).
+# Returns @{ ReportPath; AnonymizedPath; LeakFindings; Error }.
 function Write-MapperFieldCheckReport {
     param([Parameter(Mandatory = $true)]$Analysis, [Parameter(Mandatory = $true)][string]$Directory, [string]$Username, [string]$Password, [datetime]$Now = (Get-Date))
     $Ci = [System.Globalization.CultureInfo]::InvariantCulture
@@ -640,6 +642,28 @@ function Write-MapperFieldCheckReport {
     $Host1 = ConvertTo-MapperFieldCheckFileName ([string]$Analysis.Facts.Hostname)
     if ($Host1 -eq 'switch') { $Host1 = ConvertTo-MapperFieldCheckFileName ([string]$Analysis.Facts.IP) }
     $Utf8 = New-Object System.Text.UTF8Encoding($false)
+    if ((Get-Command -Name Test-MapperLogPrivacyEnabled -ErrorAction SilentlyContinue) -and (Test-MapperLogPrivacyEnabled)) {
+        $Res = @{ ReportPath = $null; AnonymizedPath = $null; LeakFindings = @{ Total = 0; ByCategory = @{}; Findings = @() }; Error = $null }
+        try {
+            $Users = @()
+            if ($Username) { $Users = @($Username) }
+            # The switch's own names first, so the report's free text loses them too.
+            [void](Invoke-MapperLogPrivacyLocked -Path (Get-MapperLogPrivacyActivePath) -Script {
+                param($State)
+                Register-LogAnonymizerSeed -Map $State.Map -Topology @($Analysis.Full.Node, $Analysis.Quick.Node) -Usernames $Users -Options @{ SecretValues = $Secrets }
+            })
+            $AnonHost = ConvertTo-MapperPrivateFileName -Name $Host1
+            $W = Write-MapperPrivateFile -Path (Join-Path $Directory "FieldCheck_$($AnonHost)_$($Stamp)_anonymized.md") -Text $Text -SecretValues $Secrets
+            $Res.AnonymizedPath = $W.Path
+            $Res.LeakFindings = $W.Leaks
+        } catch {
+            $Res.Error = [string]$_.Exception.Message
+            $M = [regex]::Match($Res.Error, 'found (\d+) value')
+            if ($M.Success) { $Res.LeakFindings = @{ Total = [int]$M.Groups[1].Value; ByCategory = @{}; Findings = @() } }
+            else { $Res.LeakFindings = @{ Total = -1; ByCategory = @{}; Findings = @() } }
+        }
+        return $Res
+    }
     $Plain = Join-Path $Directory "FieldCheck_$($Host1)_$Stamp.md"
     [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Plain), $Text, $Utf8)
 
@@ -658,7 +682,7 @@ function Write-MapperFieldCheckReport {
         $AnonPath = Join-Path $Directory "FieldCheck_$($AnonHost)_$($Stamp)_anonymized.md"
         [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $AnonPath), $Anon, $Utf8)
     }
-    return @{ ReportPath = $Plain; AnonymizedPath = $AnonPath; LeakFindings = $Leaks }
+    return @{ ReportPath = $Plain; AnonymizedPath = $AnonPath; LeakFindings = $Leaks; Error = $null }
 }
 
 # A short plain-language summary for the console.
@@ -677,9 +701,11 @@ function Write-MapperFieldCheckSummary {
     }
     if ($Analysis.Findings -eq 0) { Write-Host '  Everything passed: the parsers read this switch correctly.' -ForegroundColor Green }
     else { Write-Host "  $($Analysis.Findings) finding(s). Share the anonymized report with your AI assistant so it can fix the parsers." -ForegroundColor Yellow }
-    Write-Host "  Report (keep it here, it names your switch): $($Files.ReportPath)" -ForegroundColor DarkGray
+    if ($Files.ReportPath) { Write-Host "  Report (keep it here, it names your switch): $($Files.ReportPath)" -ForegroundColor DarkGray }
+    else { Write-Host '  Anonymize logs is on: only the anonymized report was written (its tokens match the logs).' -ForegroundColor DarkGray }
     if ($Files.AnonymizedPath) { Write-Host "  Upload this file to the AI assistant: $($Files.AnonymizedPath)" -ForegroundColor Green }
-    else { Write-Host "  The anonymized copy was NOT written: its leak check found $($Files.LeakFindings.Total) value(s) that were not anonymized. Do not upload the report; review it first." -ForegroundColor Red }
+    elseif ($Files.LeakFindings.Total -gt 0) { Write-Host "  The anonymized copy was NOT written: its leak check found $($Files.LeakFindings.Total) value(s) that were not anonymized. Do not upload the report; review it first." -ForegroundColor Red }
+    else { Write-Host "  The anonymized copy was NOT written: $($Files.Error)" -ForegroundColor Red }
 }
 
 # The whole check. Never throws: returns @{ ExitCode; Error; Analysis; ReportPath; AnonymizedPath }.
