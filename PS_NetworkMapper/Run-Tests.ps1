@@ -9499,6 +9499,718 @@ try {
     Remove-Item -LiteralPath $LvRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ================================================================================================
+# 36. In-browser SSH terminal (lib\WebTerminal.ps1, lib\WebTerminalBridge.ps1). The SSH side is a
+#     fake (PsnmTest.FakeShell, a scripted Junos-like CLI); the WebSockets are real (an HttpListener
+#     on a loopback port and a ClientWebSocket), so the upgrade, the pump and the protocol run as they
+#     do in the mapper. tools\terminal-e2e\ has the end-to-end tests against a real sshd.
+# ================================================================================================
+Write-Host "`n--- 36. In-browser SSH terminal: upgrade gate, device checks, caps, host keys, audit, protocol ---" -ForegroundColor Cyan
+
+Initialize-MapperTerminalTypes -TypeLock $null
+
+$TmFakeSource = @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace PsnmTest
+{
+    // A scripted switch CLI behind a Stream: what the client writes is echoed and run line by line;
+    // Read blocks until there is output. "user@sw1>" / "[edit] user@sw1#".
+    public class FakeShell : Stream
+    {
+        public static FakeShell Last;
+        readonly BlockingCollection<byte[]> _out = new BlockingCollection<byte[]>();
+        readonly StringBuilder _line = new StringBuilder();
+        public readonly List<string> Lines = new List<string>();
+        public string User;
+        public int Cols;
+        public int Rows;
+        public int ResizeCalls;
+        public bool Disposed;
+        public bool Config;
+        public long BytesWritten;
+
+        public FakeShell(string user, int cols, int rows)
+        {
+            User = user; Cols = cols; Rows = rows;
+            Last = this;
+            Emit("\r\n--- JUNOS 23.4R2.13 (fake)\r\n");
+            Prompt();
+        }
+        void Emit(string s) { if (!_out.IsAddingCompleted) _out.Add(Encoding.UTF8.GetBytes(s)); }
+        void Prompt() { Emit(Config ? "\r\n[edit]\r\n" + User + "@sw1# " : User + "@sw1> "); }
+        public bool Resize(int cols, int rows) { Cols = cols; Rows = rows; ResizeCalls++; return true; }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (Disposed) throw new ObjectDisposedException("FakeShell");
+            BytesWritten += count;
+            for (int i = offset; i < offset + count; i++)
+            {
+                char c = (char)buffer[i];
+                if (c == '\r' || c == '\n')
+                {
+                    string cmd = _line.ToString();
+                    _line.Length = 0;
+                    Emit("\r\n");
+                    Run(cmd);
+                }
+                else { _line.Append(c); Emit(c.ToString()); }
+            }
+        }
+
+        void Run(string cmd)
+        {
+            lock (Lines) { Lines.Add(cmd); }
+            if (cmd == "stty size") Emit(Rows + " " + Cols + "\r\n");
+            else if (cmd == "configure") { Config = true; Emit("Entering configuration mode\r\n"); }
+            else if (cmd == "exit")
+            {
+                if (Config) { Config = false; Emit("Exiting configuration mode\r\n"); }
+                else { _out.CompleteAdding(); return; }
+            }
+            else if (cmd.StartsWith("flood "))
+            {
+                int n = int.Parse(cmd.Substring(6));
+                for (int i = 0; i < n; i++) Emit("line " + i.ToString("D6") + " the quick brown fox jumps over the lazy dog\r\n");
+            }
+            else if (cmd.Length > 0) Emit("unknown command.\r\n");
+            Prompt();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            byte[] chunk;
+            try { chunk = _out.Take(); } catch (InvalidOperationException) { return 0; }
+            int n = Math.Min(count, chunk.Length);
+            Buffer.BlockCopy(chunk, 0, buffer, offset, n);
+            return n;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            try { _out.CompleteAdding(); } catch (Exception) { }
+            base.Dispose(disposing);
+        }
+        public override void Flush() { }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override long Seek(long o, SeekOrigin s) { throw new NotSupportedException(); }
+        public override void SetLength(long v) { throw new NotSupportedException(); }
+    }
+
+    // The shape Invoke-MapperTerminalSession expects from a transport.
+    public class FakeTransport : IDisposable
+    {
+        public FakeShell Shell;
+        public Stream Stream { get { return Shell; } }
+        public string HostKeyAlgorithm, HostKey, HostKeyFingerprint, HostKeyDecision, ErrorCode, ErrorMessage;
+        public string Banner = "";
+        public bool CanResize = true;
+        public bool Resize(int cols, int rows) { return Shell != null && Shell.Resize(cols, rows); }
+        public void Dispose() { if (Shell != null) Shell.Dispose(); }
+    }
+}
+'@
+if (-not ('PsnmTest.FakeShell' -as [type])) {
+    if ($PSVersionTable.PSVersion.Major -ge 6) { Add-Type -TypeDefinition $TmFakeSource -Language CSharp }
+    else { Add-Type -TypeDefinition $TmFakeSource -Language CSharp -ReferencedAssemblies 'System.dll', 'System.Core.dll' }
+}
+
+# The fake SSH transport: the switch's host key and the password it accepts are files under the
+# test's mapper folder, so each case sets them. Copied into the session runspace by name.
+function New-TmFakeTransport {
+    param([hashtable]$Device, $Credential, [hashtable]$KnownHost, [AllowNull()][string]$AcceptFingerprint, [int]$Cols, [int]$Rows, [hashtable]$Settings, [hashtable]$Paths)
+    $Key = ([System.IO.File]::ReadAllText((Join-Path $Paths.Root 'fake-hostkey.txt'))).Trim()
+    $Want = ([System.IO.File]::ReadAllText((Join-Path $Paths.Root 'fake-password.txt'))).Trim()
+    $T = New-Object PsnmTest.FakeTransport
+    $T.HostKeyAlgorithm = 'ssh-ed25519'
+    $T.HostKey = $Key
+    $T.HostKeyFingerprint = [PsnmTerminal.HostKeyPolicy]::FingerprintOfBase64($Key)
+    $T.HostKeyDecision = [PsnmTerminal.HostKeyPolicy]::Decide($KnownHost.Algorithm, $KnownHost.Key, 'ssh-ed25519', $Key, $AcceptFingerprint)
+    if ($T.HostKeyDecision -eq 'changed') { $T.ErrorCode = 'hostkey-changed'; return $T }
+    $B = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Credential.Password)
+    try { $Plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($B) } finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($B) }
+    if ($Plain -ne $Want) { $T.ErrorCode = 'auth-failed'; $T.ErrorMessage = 'The switch refused the username or password.'; return $T }
+    $T.Banner = "Authorized use only`n"
+    $T.Shell = New-Object PsnmTest.FakeShell($Credential.UserName, $Cols, $Rows)
+    return $T
+}
+
+function New-TmKeyBase64 { param([int]$Seed) $B = New-Object byte[] 51; for ($i = 0; $i -lt 51; $i++) { $B[$i] = [byte](($Seed * 31 + $i * 7) % 256) }; [Convert]::ToBase64String($B) }
+
+$TmRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_term_" + [guid]::NewGuid().ToString('N'))
+$TmMaps = Join-Path $TmRoot 'Network_Maps'
+New-Item -ItemType Directory -Path $TmMaps -Force | Out-Null
+$TmSnapshotJson = '{"Topology":[{"DeviceIP":"10.20.0.11","Hostname":"uw-uwt-dist01","JunosVersion":"23.2"},{"DeviceIP":"10.20.0.12","Hostname":"uw-uwt-acc\"02","Neighbors":[{"RemoteIP":"10.99.0.1"}]}],"ScanTimestamp":"2026-12-15T10:00:00Z"}'
+[System.IO.File]::WriteAllText((Join-Path $TmMaps 'NetworkMap_2026-12-15_100000.json'), $TmSnapshotJson)
+[System.IO.File]::WriteAllText((Join-Path $TmMaps 'NetworkMap_2026-12-14_100000.json'), '{"Topology":[{"DeviceIP":"10.20.0.99","Hostname":"old"}]}')
+[System.IO.File]::WriteAllText((Join-Path $TmRoot 'fake-hostkey.txt'), (New-TmKeyBase64 1))
+[System.IO.File]::WriteAllText((Join-Path $TmRoot 'fake-password.txt'), 'Sup3r-Secret-PW!')
+$TmPaths = Get-MapperTerminalPaths -SnapshotDir $TmMaps
+$TmToken = New-MapperApiToken
+$TmBefore = @($script:MapperTerminalTransportCommand, $script:MapperTerminalSessionFunctions)
+
+function New-TmRequest {
+    param([string]$Path = '/api/terminal/ws?device=10.20.0.11', [hashtable]$Headers, [string]$Method = 'GET', [bool]$Upgrade = $true, [string]$Remote = '127.0.0.1', [string]$HostHeader = 'localhost:8787')
+    $H = @{ Host = $HostHeader; Origin = 'http://localhost:8787'; Cookie = "psnm_session_8787=$TmToken" }
+    if ($Headers) { foreach ($K in $Headers.Keys) { if ($null -eq $Headers[$K]) { $H.Remove($K) } else { $H[$K] = $Headers[$K] } } }
+    [PSCustomObject]@{ Url = [uri]"http://localhost:8787$Path"; HttpMethod = $Method; Headers = $H; ContentLength64 = [long]0; IsWebSocketRequest = $Upgrade
+        RemoteEndPoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse($Remote), 50000) }
+}
+function Invoke-TmRoute {
+    param($Request, [string[]]$Scopes = @('10.20.'))
+    $Resp = [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new() }
+    $Handled = Invoke-MapperTerminalRoute -Context ([PSCustomObject]@{ Request = $Request; Response = $Resp }) -Port 8787 -SnapshotDir $TmMaps -AllowedScopes $Scopes -ApiToken $TmToken -DebugLogPath $null
+    $Text = [System.Text.Encoding]::UTF8.GetString($Resp.OutputStream.ToArray())
+    $Json = $null
+    if ($Text) { try { $Json = $Text | ConvertFrom-Json } catch {} }
+    [PSCustomObject]@{ Handled = $Handled; Status = $Resp.StatusCode; Json = $Json; Text = $Text }
+}
+
+# ---- a real WebSocket pair: an HttpListener on a free loopback port and a ClientWebSocket ----
+function New-TmListener {
+    for ($Try = 0; $Try -lt 20; $Try++) {
+        $Port = Get-Random -Minimum 20000 -Maximum 60000
+        $L = [System.Net.HttpListener]::new()
+        $L.Prefixes.Add("http://localhost:$Port/")
+        try { $L.Start(); return @{ Listener = $L; Port = $Port } } catch { try { $L.Close() } catch {} }
+    }
+    throw 'no free port for the terminal tests'
+}
+# Connects a client to <path> and returns @{ Client; Context } once the server has the request.
+function Connect-TmClient {
+    param([hashtable]$L, [string]$Path, [string]$Origin, [string]$Token)
+    $C = [System.Net.WebSockets.ClientWebSocket]::new()
+    if ($Origin) { $C.Options.SetRequestHeader('Origin', $Origin) }
+    if ($Token) {
+        $Jar = [System.Net.CookieContainer]::new()
+        $Jar.Add([uri]"http://localhost:$($L.Port)/", [System.Net.Cookie]::new("psnm_session_$($L.Port)", $Token))
+        $C.Options.Cookies = $Jar
+    }
+    $Async = $L.Listener.BeginGetContext($null, $null)
+    $Connect = $C.ConnectAsync([uri]"ws://localhost:$($L.Port)$Path", [System.Threading.CancellationToken]::None)
+    if (-not $Async.AsyncWaitHandle.WaitOne(10000)) { throw 'the test listener got no request' }
+    return @{ Client = $C; Context = $L.Listener.EndGetContext($Async); Connect = $Connect }
+}
+# The next message, or $null on timeout: @{ Type = 'Text'|'Binary'|'Close'; Text; Count }.
+function Receive-TmMessage {
+    param($Client, [int]$TimeoutMs = 5000)
+    $Buf = New-Object byte[] 65536
+    $Ms = [System.IO.MemoryStream]::new()
+    while ($true) {
+        $T = $Client.ReceiveAsync([ArraySegment[byte]]::new($Buf), [System.Threading.CancellationToken]::None)
+        try { if (-not $T.Wait($TimeoutMs)) { return $null } } catch { return @{ Type = 'Error'; Text = $_.Exception.GetBaseException().Message } }
+        $R = $T.Result
+        if ($R.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) { return @{ Type = 'Close'; Text = [string]$R.CloseStatusDescription; Status = $R.CloseStatus } }
+        $Ms.Write($Buf, 0, $R.Count)
+        if ($R.EndOfMessage) { return @{ Type = [string]$R.MessageType; Text = [System.Text.Encoding]::UTF8.GetString($Ms.ToArray()); Count = [int]$Ms.Length } }
+    }
+}
+function Send-TmText { param($Client, [string]$Text) $B = [System.Text.Encoding]::UTF8.GetBytes($Text); [void]$Client.SendAsync([ArraySegment[byte]]::new($B), 'Text', $true, [System.Threading.CancellationToken]::None).Wait(5000) }
+function Send-TmKeys { param($Client, [string]$Text) $B = [System.Text.Encoding]::UTF8.GetBytes($Text); [void]$Client.SendAsync([ArraySegment[byte]]::new($B), 'Binary', $true, [System.Threading.CancellationToken]::None).Wait(5000) }
+# Reads until the terminal output matches -Pattern (or a closed frame / timeout). Returns
+# @{ Output; Controls (parsed); Matched; Closed }.
+function Read-TmUntil {
+    param($Client, [string]$Pattern, [int]$TimeoutMs = 8000, [string]$ControlType)
+    $Out = New-Object System.Text.StringBuilder
+    $Controls = New-Object System.Collections.Generic.List[object]
+    $Deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ([DateTime]::UtcNow -lt $Deadline) {
+        $Left = [int][Math]::Max(1, ($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        $M = Receive-TmMessage -Client $Client -TimeoutMs $Left
+        if ($null -eq $M) { break }
+        if ($M.Type -eq 'Binary') { [void]$Out.Append($M.Text) }
+        elseif ($M.Type -eq 'Text') {
+            $J = $M.Text | ConvertFrom-Json
+            $Controls.Add($J)
+            if ($ControlType -and $J.type -eq $ControlType) { return @{ Output = $Out.ToString(); Controls = $Controls.ToArray(); Matched = $true; Closed = $false } }
+            if ($J.type -eq 'closed' -and $ControlType -ne 'closed') { return @{ Output = $Out.ToString(); Controls = $Controls.ToArray(); Matched = $false; Closed = $true } }
+        } else { return @{ Output = $Out.ToString(); Controls = $Controls.ToArray(); Matched = $false; Closed = $true; Close = $M } }
+        # Only the tail is matched: patterns are short, and re-scanning megabytes per frame is quadratic.
+        $Tail = [Math]::Min($Out.Length, 16384)
+        if ($Pattern -and $Out.ToString($Out.Length - $Tail, $Tail) -match $Pattern) { return @{ Output = $Out.ToString(); Controls = $Controls.ToArray(); Matched = $true; Closed = $false } }
+    }
+    return @{ Output = $Out.ToString(); Controls = $Controls.ToArray(); Matched = $false; Closed = $false }
+}
+# One terminal session through the real route: the listener hands the upgrade request to
+# Invoke-MapperTerminalRoute exactly as the accept loop does.
+function Start-TmSession {
+    param([hashtable]$L, [string]$Device = '10.20.0.11', [string]$Origin, [string]$Token = $TmToken)
+    if (-not $PSBoundParameters.ContainsKey('Origin')) { $Origin = "http://localhost:$($L.Port)" }
+    $Conn = Connect-TmClient -L $L -Path "/api/terminal/ws?device=$Device" -Origin $Origin -Token $Token
+    $Handled = Invoke-MapperTerminalRoute -Context $Conn.Context -Port $L.Port -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -ApiToken $TmToken -DebugLogPath (Join-Path $TmRoot 'Mapper_Debug.log')
+    $Ok = $false
+    try { $Ok = $Conn.Connect.Wait(10000) } catch { $Ok = $false }
+    return @{ Client = $Conn.Client; Connected = $Ok; Handled = $Handled; Context = $Conn.Context }
+}
+function Start-TmShell {
+    param([hashtable]$L, [string]$Password = 'Sup3r-Secret-PW!', [string]$Extra = '', [int]$Cols = 100, [int]$Rows = 30)
+    $S = Start-TmSession -L $L
+    if (-not $S.Connected) { return $S }
+    $Hello = Read-TmUntil -Client $S.Client -ControlType 'hello'
+    Send-TmText -Client $S.Client -Text ('{"type":"start","cols":' + $Cols + ',"rows":' + $Rows + ',"username":"jdoe","password":"' + $Password + '"' + $Extra + '}')
+    $S.Hello = $Hello
+    return $S
+}
+function Wait-TmSessionsEnded {
+    param([int]$TimeoutMs = 10000)
+    $Deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ([DateTime]::UtcNow -lt $Deadline) {
+        Update-MapperTerminalSessions
+        if (-not $script:MapperTerminalState -or $script:MapperTerminalState.Sessions.Count -eq 0) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return $false
+}
+function Get-TmAudit {
+    if (-not (Test-Path -LiteralPath $TmPaths.Audit)) { return @() }
+    return @([System.IO.File]::ReadAllLines($TmPaths.Audit) | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+}
+
+try {
+    $script:MapperTerminalTransportCommand = 'New-TmFakeTransport'
+    $script:MapperTerminalSessionFunctions = @($TmBefore[1]) + @('New-TmFakeTransport')
+
+    # ---- the upgrade gate ----
+    Test-Case "terminal gate: the viewer's cookie, a same-origin Origin and an upgrade pass" {
+        $null -eq (Test-MapperTerminalUpgradeRequest -Request (New-TmRequest) -Port 8787 -ApiToken $TmToken)
+    }
+    Test-Case "terminal gate: no session cookie, or another launch's token, is refused 403 no-token" {
+        $A = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Cookie = $null }) -Port 8787 -ApiToken $TmToken
+        $B = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Cookie = "psnm_session_8787=$(New-MapperApiToken)" }) -Port 8787 -ApiToken $TmToken
+        $C = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Cookie = "psnm_session_9999=$TmToken" }) -Port 8787 -ApiToken $TmToken
+        $A.Status -eq 403 -and $A.Reason -eq 'no-token' -and $B.Reason -eq 'no-token' -and $C.Reason -eq 'no-token'
+    }
+    Test-Case "terminal gate: a WebSocket from another site (cross Origin, even with the cookie) is refused 403" {
+        $A = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = 'http://evil.example' }) -Port 8787 -ApiToken $TmToken
+        $B = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = 'http://localhost:9999' }) -Port 8787 -ApiToken $TmToken
+        $C = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = 'null' }) -Port 8787 -ApiToken $TmToken
+        $A.Status -eq 403 -and $A.Reason -eq 'cross-origin' -and $B.Reason -eq 'cross-origin' -and $C.Reason -eq 'cross-origin'
+    }
+    Test-Case "terminal gate: no Origin at all is refused, and a same-origin Referer does not stand in for it" {
+        $A = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = $null }) -Port 8787 -ApiToken $TmToken
+        $B = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = $null; Referer = 'http://localhost:8787/' }) -Port 8787 -ApiToken $TmToken
+        $A.Status -eq 403 -and $A.Reason -eq 'no-origin' -and $B.Reason -eq 'no-origin'
+    }
+    Test-Case "terminal gate: the server's own gate still applies - LAN peer and foreign Host refused" {
+        $A = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Remote '10.0.0.5') -Port 8787 -ApiToken $TmToken
+        $B = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -HostHeader 'evil.example:8787') -Port 8787 -ApiToken $TmToken
+        $A.Reason -eq 'not-loopback' -and $B.Reason -eq 'bad-host'
+    }
+    Test-Case "terminal gate: a plain GET of the WebSocket URL is 400, a POST is 405" {
+        $A = Invoke-TmRoute -Request (New-TmRequest -Upgrade $false)
+        $B = Invoke-TmRoute -Request (New-TmRequest -Method 'POST')
+        $A.Handled -and $A.Status -eq 400 -and $A.Json.code -eq 'not-websocket' -and $B.Status -eq 405
+    }
+    Test-Case "terminal route: a refused upgrade answers JSON and starts no session" {
+        $R = Invoke-TmRoute -Request (New-TmRequest -Headers @{ Origin = 'http://evil.example' })
+        $R.Status -eq 403 -and $R.Json.code -eq 'cross-origin' -and (-not $script:MapperTerminalState -or $script:MapperTerminalState.Sessions.Count -eq 0)
+    }
+    Test-Case "terminal route: /api/terminal/check needs a same-origin request too" {
+        $R = Invoke-TmRoute -Request (New-TmRequest -Path '/api/terminal/check?device=10.20.0.11' -Upgrade $false -Headers @{ Origin = 'http://evil.example' })
+        $R.Status -eq 403 -and $R.Json.ok -eq $false
+    }
+    Test-Case "terminal route: other paths are not taken" {
+        $R = Invoke-TmRoute -Request (New-TmRequest -Path '/api/terminals')
+        -not $R.Handled
+    }
+
+    # ---- the device: scopes and the snapshot ----
+    Test-Case "terminal device: not an IPv4 address (or an octet over 255) is 400" {
+        $A = Resolve-MapperTerminalDevice -IP '10.20.0' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        $B = Resolve-MapperTerminalDevice -IP '10.20.0.256' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        $C = Resolve-MapperTerminalDevice -IP "10.20.0.11`n" -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        $A.Status -eq 400 -and $B.Status -eq 400 -and $C.Code -eq 'bad-device'
+    }
+    Test-Case "terminal device: no Allowed Scopes means nothing (fail closed), outside them is refused" {
+        $A = Resolve-MapperTerminalDevice -IP '10.20.0.11' -SnapshotDir $TmMaps -AllowedScopes @() -Settings @{}
+        $B = Resolve-MapperTerminalDevice -IP '10.20.0.11' -SnapshotDir $TmMaps -AllowedScopes @('10.30.') -Settings @{}
+        $A.Code -eq 'no-scopes' -and $A.Status -eq 403 -and $B.Code -eq 'out-of-scope'
+    }
+    Test-Case "terminal device: a switch of the newest snapshot passes, with its name" {
+        $R = Resolve-MapperTerminalDevice -IP '10.20.0.12' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        $R.Ok -and $R.Name -eq 'uw-uwt-acc"02'
+    }
+    Test-Case "terminal device: in scope but not in the newest snapshot (an older one, or only a neighbour) is refused" {
+        $A = Resolve-MapperTerminalDevice -IP '10.20.0.99' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        $B = Resolve-MapperTerminalDevice -IP '10.20.0.50' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        $A.Code -eq 'not-in-snapshot' -and $B.Code -eq 'not-in-snapshot'
+    }
+    Test-Case "terminal device: AllowedDevices lets a switch in that is not crawled yet, but never one outside the scopes" {
+        $A = Resolve-MapperTerminalDevice -IP '10.20.0.50' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{ AllowedDevices = @('10.20.0.50') }
+        $B = Resolve-MapperTerminalDevice -IP '10.30.0.50' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{ AllowedDevices = @('10.30.0.50') }
+        $A.Ok -and $A.Name -eq '' -and $B.Code -eq 'out-of-scope'
+    }
+    Test-Case "terminal device: a newer snapshot is picked up (the cache keys on the file)" {
+        [System.IO.File]::WriteAllText((Join-Path $TmMaps 'NetworkMap_2026-12-16_090000_quick.json'), $TmSnapshotJson.Replace('10.20.0.12', '10.20.0.13'))
+        try {
+            $A = Resolve-MapperTerminalDevice -IP '10.20.0.13' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+            $B = Resolve-MapperTerminalDevice -IP '10.20.0.12' -SnapshotDir $TmMaps -AllowedScopes @('10.20.') -Settings @{}
+        } finally { Remove-Item -LiteralPath (Join-Path $TmMaps 'NetworkMap_2026-12-16_090000_quick.json') -Force }
+        $A.Ok -and $B.Code -eq 'not-in-snapshot'
+    }
+    Test-Case "terminal check: 200 with the device, the prompt credential mode, the limits and the saved username hint" {
+        $Before = $script:JunosUsername
+        $script:JunosUsername = 'jdoe'
+        try { $R = Invoke-TmRoute -Request (New-TmRequest -Path '/api/terminal/check?device=10.20.0.11' -Upgrade $false) } finally { $script:JunosUsername = $Before }
+        $R.Status -eq 200 -and $R.Json.ok -and $R.Json.device.name -eq 'uw-uwt-dist01' -and $R.Json.credentialMode -eq 'prompt' -and
+            $R.Json.limits.idleTimeoutMinutes -eq 30 -and $R.Json.usernameHint -eq 'jdoe' -and $R.Text -notmatch 'password'
+    }
+    Test-Case "terminal check: an out-of-scope device is refused with the reason" {
+        $R = Invoke-TmRoute -Request (New-TmRequest -Path '/api/terminal/check?device=10.20.0.11' -Upgrade $false) -Scopes @('10.30.')
+        $R.Status -eq 403 -and $R.Json.code -eq 'out-of-scope' -and $R.Json.error -match 'outside the Allowed Scopes'
+    }
+    Test-Case "terminal ws: a device outside the snapshot is refused before the upgrade, and the refusal is audited" {
+        $R = Invoke-TmRoute -Request (New-TmRequest -Path '/api/terminal/ws?device=10.20.0.77')
+        $A = @(Get-TmAudit | Where-Object { $_.event -eq 'refused' -and $_.device -eq '10.20.0.77' })
+        $R.Status -eq 403 -and $R.Json.code -eq 'not-in-snapshot' -and $A.Count -eq 1 -and $A[0].reason -eq 'not-in-snapshot' -and $A[0].clientIp -eq '127.0.0.1'
+    }
+
+    # ---- settings ----
+    Test-Case "terminal settings: defaults without a file (idle 30 min, 8 h, 4 per user, 12 in all, port 22)" {
+        $S = Get-MapperTerminalSettings -Path (Join-Path $TmRoot 'none.json')
+        $S.IdleTimeoutMinutes -eq 30 -and $S.MaxSessionHours -eq 8 -and $S.MaxSessionsPerUser -eq 4 -and $S.MaxSessions -eq 12 -and $S.SshPort -eq 22 -and @($S.Problems).Count -eq 0
+    }
+    Test-Case "terminal settings: TerminalSettings.json overrides; a bad value keeps the default and is reported" {
+        $P = Join-Path $TmRoot 'ts.json'
+        [System.IO.File]::WriteAllText($P, '{"IdleTimeoutMinutes":5,"MaxSessions":0,"MaxSessionsPerUser":"x","AllowedDevices":["10.20.0.50","nope"]}')
+        $S = Get-MapperTerminalSettings -Path $P
+        [System.IO.File]::WriteAllText($P, '{not json')
+        $Bad = Get-MapperTerminalSettings -Path $P
+        $S.IdleTimeoutMinutes -eq 5 -and $S.MaxSessions -eq 12 -and $S.MaxSessionsPerUser -eq 4 -and @($S.AllowedDevices) -join ',' -eq '10.20.0.50' -and @($S.Problems).Count -eq 3 -and
+            $Bad.IdleTimeoutMinutes -eq 30 -and @($Bad.Problems).Count -eq 1
+    }
+
+    # ---- caps ----
+    [void](Initialize-MapperTerminalService -Settings @{})
+    $TmSettings = Get-MapperTerminalSettings -Path $null
+    function Add-TmFakeEntry { param([string]$Id, [string]$UserKey, [string]$State = 'connected') $script:MapperTerminalState.Sessions[$Id] = [hashtable]::Synchronized(@{ Id = $Id; UserKey = $UserKey; State = $State; Handle = $null }) }
+    Test-Case "terminal caps: per-user cap (4) is hit before the global one; another user still gets in" {
+        foreach ($I in 1..4) { Add-TmFakeEntry "u$I" 'local' }
+        $Mine = Get-MapperTerminalCapacityProblem -UserKey 'local' -Settings $TmSettings
+        $Other = Get-MapperTerminalCapacityProblem -UserKey 'alice' -Settings $TmSettings
+        $Mine.Status -eq 429 -and $Mine.Code -eq 'too-many-user-sessions' -and $null -eq $Other
+    }
+    Test-Case "terminal caps: the global cap (12) holds across users; ended sessions do not count" {
+        foreach ($I in 1..8) { Add-TmFakeEntry "a$I" "user$I" }
+        $Full = Get-MapperTerminalCapacityProblem -UserKey 'bob' -Settings $TmSettings
+        $script:MapperTerminalState.Sessions['a1'].State = 'ended'
+        $Room = Get-MapperTerminalCapacityProblem -UserKey 'bob' -Settings $TmSettings
+        $Full.Code -eq 'too-many-sessions' -and $null -eq $Room
+    }
+    Test-Case "terminal caps: a WebSocket over the cap is refused 429 before the upgrade, and audited" {
+        $R = Invoke-TmRoute -Request (New-TmRequest)
+        $A = @(Get-TmAudit | Where-Object { $_.event -eq 'refused' -and $_.reason -eq 'too-many-user-sessions' })
+        $R.Status -eq 429 -and $R.Json.error -match 'limit is 4' -and $A.Count -ge 1
+    }
+    $script:MapperTerminalState.Sessions.Clear()
+
+    # ---- control frames ----
+    Test-Case "terminal protocol: the control parser takes flat objects only and keeps types" {
+        $D = [PsnmTerminal.FlatJson]::Parse('{"type":"resize","cols":120,"rows":40,"s":"a\"bA","n":null,"b":true}')
+        $D.Count -eq 6 -and $D['s'] -eq 'a"bA' -and [PsnmTerminal.FlatJson]::GetInt($D, 'cols', 2, 1000) -eq 120 -and $null -eq [PsnmTerminal.FlatJson]::GetInt($D, 'cols', 2, 100) -and
+            $null -eq [PsnmTerminal.FlatJson]::Parse('{"a":{"b":1}}') -and $null -eq [PsnmTerminal.FlatJson]::Parse('{"a":[1]}') -and $null -eq [PsnmTerminal.FlatJson]::Parse('{"a":1} x') -and
+            $null -eq [PsnmTerminal.FlatJson]::Parse('not json') -and $null -eq [PsnmTerminal.FlatJson]::GetInt([PsnmTerminal.FlatJson]::Parse('{"c":1.5}'), 'c', 0, 9)
+    }
+    Test-Case "terminal protocol: outgoing strings are escaped so a hostname cannot break out of the JSON" {
+        $J = ConvertTo-MapperTerminalJson ([ordered]@{ type = 'hello'; name = "sw`"1</script>`n"; n = 5; ok = $true; z = $null })
+        $P = $J | ConvertFrom-Json
+        $J -notmatch '</script>' -and $P.name -eq "sw`"1</script>`n" -and $P.n -eq 5 -and $P.ok -eq $true -and $null -eq $P.z
+    }
+
+    # ---- host keys ----
+    $K1 = New-TmKeyBase64 1
+    $K2 = New-TmKeyBase64 2
+    $F2 = [PsnmTerminal.HostKeyPolicy]::FingerprintOfBase64($K2)
+    Test-Case "terminal host keys: new, match, changed (key or algorithm), and replaced only for the exact accepted fingerprint" {
+        [PsnmTerminal.HostKeyPolicy]::Decide($null, $null, 'ssh-ed25519', $K1, $null) -eq 'new' -and
+            [PsnmTerminal.HostKeyPolicy]::Decide('ssh-ed25519', $K1, 'ssh-ed25519', $K1, $null) -eq 'match' -and
+            [PsnmTerminal.HostKeyPolicy]::Decide('ssh-ed25519', $K1, 'ssh-ed25519', $K2, $null) -eq 'changed' -and
+            [PsnmTerminal.HostKeyPolicy]::Decide('ssh-rsa', $K1, 'ssh-ed25519', $K1, $null) -eq 'changed' -and
+            [PsnmTerminal.HostKeyPolicy]::Decide('ssh-ed25519', $K1, 'ssh-ed25519', $K2, 'SHA256:' + ('A' * 43)) -eq 'changed' -and
+            [PsnmTerminal.HostKeyPolicy]::Decide('ssh-ed25519', $K1, 'ssh-ed25519', $K2, $F2) -eq 'replaced'
+    }
+    Test-Case "terminal host keys: the fingerprint is OpenSSH's SHA256 form" {
+        $Fp = [PsnmTerminal.HostKeyPolicy]::FingerprintOfBase64($K1)
+        $Fp -match $script:MapperTerminalFingerprintPattern -and $Fp -eq (Get-MapperTerminalFingerprint $K1)
+    }
+    Test-Case "terminal known hosts: one line per IP, replaced in place, other switches untouched, malformed keys refused" {
+        $P = Join-Path $TmRoot 'kh_test'
+        Set-MapperTerminalKnownHost -Path $P -IP '10.20.0.11' -Algorithm 'ssh-ed25519' -Key $K1
+        Set-MapperTerminalKnownHost -Path $P -IP '10.20.0.12' -Algorithm 'ssh-rsa' -Key $K1
+        Set-MapperTerminalKnownHost -Path $P -IP '10.20.0.11' -Algorithm 'ssh-ed25519' -Key $K2
+        $Lines = @([System.IO.File]::ReadAllLines($P) | Where-Object { $_ -and -not $_.StartsWith('#') })
+        $Threw = $false
+        try { Set-MapperTerminalKnownHost -Path $P -IP '10.20.0.13' -Algorithm 'ssh-ed25519' -Key "AAAA`n10.20.0.14 x y" } catch { $Threw = $true }
+        $Lines.Count -eq 2 -and (Get-MapperTerminalKnownHost -Path $P -IP '10.20.0.11').Key -eq $K2 -and (Get-MapperTerminalKnownHost -Path $P -IP '10.20.0.12').Algorithm -eq 'ssh-rsa' -and
+            $null -eq (Get-MapperTerminalKnownHost -Path $P -IP '10.20.0.1').Key -and $Threw
+    }
+
+    # ---- the SSH library pin ----
+    Test-Case "terminal SSH.NET: every vendored DLL matches its pinned SHA-256" {
+        $Bad = foreach ($Flavor in $script:MapperTerminalVendorFiles.Keys) {
+            foreach ($F in $script:MapperTerminalVendorFiles[$Flavor]) {
+                $P = Join-Path (Join-Path $TmPaths.VendorDir $Flavor) $F.Name
+                $H = [System.Security.Cryptography.SHA256]::Create()
+                try { $Hex = (@($H.ComputeHash([System.IO.File]::ReadAllBytes($P)) | ForEach-Object { $_.ToString('x2') })) -join '' } finally { $H.Dispose() }
+                if ($Hex -ne $F.Sha256) { $P }
+            }
+        }
+        @($Bad).Count -eq 0
+    }
+    Test-Case "terminal SSH.NET: a tampered copy is refused before anything is loaded" {
+        $Tamper = Join-Path $TmRoot 'vendor'
+        foreach ($Flavor in $script:MapperTerminalVendorFiles.Keys) {
+            New-Item -ItemType Directory -Path (Join-Path $Tamper $Flavor) -Force | Out-Null
+            foreach ($F in $script:MapperTerminalVendorFiles[$Flavor]) { Copy-Item -LiteralPath (Join-Path (Join-Path $TmPaths.VendorDir $Flavor) $F.Name) -Destination (Join-Path $Tamper $Flavor) }
+            $Renci = Join-Path (Join-Path $Tamper $Flavor) 'Renci.SshNet.dll'
+            $Bytes = [System.IO.File]::ReadAllBytes($Renci); $Bytes[$Bytes.Length - 1] = $Bytes[$Bytes.Length - 1] -bxor 1; [System.IO.File]::WriteAllBytes($Renci, $Bytes)
+        }
+        $Msg = ''
+        try { [void](Import-MapperTerminalSshLibrary -VendorDir $Tamper) } catch { $Msg = $_.Exception.Message }
+        $Msg -match 'failed its integrity check' -and @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'Renci.SshNet' }).Count -eq 0
+    }
+    Test-Case "terminal SSH.NET: the pinned build loads on this PowerShell, and the resize hook it needs is there" {
+        $Asm = Import-MapperTerminalSshLibrary -VendorDir $TmPaths.VendorDir
+        $Shell = $Asm.GetType('Renci.SshNet.ShellStream')
+        $Chan = $Asm.GetType('Renci.SshNet.Channels.IChannelSession')
+        $Asm.GetName().Version -eq [version]'2024.1.0.0' -and $null -ne $Shell.GetField('_channel', [System.Reflection.BindingFlags]'NonPublic,Instance') -and
+            $null -ne $Chan.GetMethod('SendWindowChangeRequest', [type[]]@([uint32], [uint32], [uint32], [uint32])) -and
+            $null -ne $Asm.GetType('Renci.SshNet.Common.HostKeyEventArgs').GetProperty('CanTrust')
+    }
+    Test-Case "terminal SSH.NET: an unreachable switch fails fast with a clear code (no hang, no password in the message)" {
+        $Asm = Import-MapperTerminalSshLibrary -VendorDir $TmPaths.VendorDir
+        $Sec = New-Object System.Security.SecureString; foreach ($C in 'Sup3r-Secret-PW!'.ToCharArray()) { $Sec.AppendChar($C) }
+        $T = [PsnmTerminal.SshTransport]::Open($Asm, '127.0.0.1', 1, 'jdoe', $Sec, $null, $null, $null, 80, 24, 5, 30)
+        $T.ErrorCode -eq 'unreachable' -and $T.ErrorMessage -notmatch 'Sup3r' -and $null -eq $T.Stream
+    }
+
+    # ---- sessions over a real WebSocket ----
+    $TmL = New-TmListener
+    try {
+        Test-Case "terminal session: hello, then the first connection stores the host key (TOFU) and the shell answers at the requested size" {
+            $S = Start-TmShell -L $TmL -Cols 132 -Rows 43
+            $Hk = Read-TmUntil -Client $S.Client -ControlType 'connected'
+            $Prompt = Read-TmUntil -Client $S.Client -Pattern 'jdoe@sw1> $'
+            Send-TmKeys -Client $S.Client -Text "stty size`r"
+            $Size = Read-TmUntil -Client $S.Client -Pattern '43 132'
+            $script:TmFirst = $S
+            $New = @($Hk.Controls | Where-Object { $_.type -eq 'hostkey' })
+            $S.Handled -and $S.Connected -and @($S.Hello.Controls)[0].type -eq 'hello' -and @($S.Hello.Controls)[0].credentialMode -eq 'prompt' -and
+                @($S.Hello.Controls)[0].notice -match 'your own switch account' -and $New.Count -eq 1 -and $New[0].status -eq 'new' -and
+                (Get-MapperTerminalKnownHost -Path $TmPaths.KnownHosts -IP '10.20.0.11').Key -eq $K1 -and $Prompt.Matched -and $Prompt.Output -match 'Authorized use only' -and $Size.Matched
+        }
+        Test-Case "terminal protocol: resize reaches the PTY (stty size changes); a bad resize gets an error frame" {
+            $C = $script:TmFirst.Client
+            Send-TmText -Client $C -Text '{"type":"resize","cols":90,"rows":20}'
+            Start-Sleep -Milliseconds 200
+            Send-TmKeys -Client $C -Text "stty size`r"
+            $A = Read-TmUntil -Client $C -Pattern '20 90'
+            Send-TmText -Client $C -Text '{"type":"resize","cols":0,"rows":20}'
+            $B = Read-TmUntil -Client $C -ControlType 'error'
+            $A.Matched -and [PsnmTest.FakeShell]::Last.ResizeCalls -ge 1 -and $B.Matched -and @($B.Controls)[-1].code -eq 'bad-resize'
+        }
+        Test-Case "terminal protocol: ping is answered with the same t; an unknown control gets an error frame" {
+            $C = $script:TmFirst.Client
+            Send-TmText -Client $C -Text '{"type":"ping","t":424242}'
+            $P = Read-TmUntil -Client $C -ControlType 'pong'
+            Send-TmText -Client $C -Text '{"type":"sudo"}'
+            $E = Read-TmUntil -Client $C -ControlType 'error'
+            $P.Matched -and @($P.Controls)[-1].t -eq 424242 -and $E.Matched -and @($E.Controls)[-1].code -eq 'bad-control'
+        }
+        Test-Case "terminal protocol: keystrokes reach the switch as typed; a big burst of output arrives whole" {
+            $C = $script:TmFirst.Client
+            Send-TmKeys -Client $C -Text "show secret-marker-cmd`r"
+            $A = Read-TmUntil -Client $C -Pattern 'unknown command'
+            Send-TmKeys -Client $C -Text "flood 5000`r"
+            $B = Read-TmUntil -Client $C -Pattern 'line 004999[^\n]*\n[\s\S]*jdoe@sw1> $' -TimeoutMs 20000
+            $A.Matched -and ([PsnmTest.FakeShell]::Last.Lines -contains 'show secret-marker-cmd') -and $B.Matched
+        }
+        Test-Case "terminal protocol: a close control ends the session as user-closed with a closed frame and a clean close" {
+            $C = $script:TmFirst.Client
+            Send-TmText -Client $C -Text '{"type":"close","reason":"tab closed"}'
+            $R = Read-TmUntil -Client $C -ControlType 'closed'
+            $Close = Receive-TmMessage -Client $C -TimeoutMs 5000
+            $R.Matched -and @($R.Controls)[-1].reason -eq 'user-closed' -and $Close.Type -eq 'Close' -and $Close.Text -eq 'user-closed' -and (Wait-TmSessionsEnded) -and [PsnmTest.FakeShell]::Last.Disposed
+        }
+        Test-Case "terminal audit: start and end lines name who, from where, which switch, bytes and the reason - never the password or what was typed" {
+            $Lines = @(Get-TmAudit | Where-Object { $_.session -eq @($script:TmFirst.Hello.Controls)[0].session })
+            $Start = @($Lines | Where-Object { $_.event -eq 'start' })[0]
+            $End = @($Lines | Where-Object { $_.event -eq 'end' })[0]
+            $Raw = [System.IO.File]::ReadAllText($TmPaths.Audit) + [System.IO.File]::ReadAllText((Join-Path $TmRoot 'Mapper_Debug.log'))
+            $Start.webUser -eq 'local' -and $Start.webSession -match '^web-[0-9a-f]{12}$' -and $Start.clientIp -eq '127.0.0.1' -and $Start.device -eq '10.20.0.11' -and
+                $Start.deviceName -eq 'uw-uwt-dist01' -and $Start.switchUser -eq 'jdoe' -and $Start.credentialSource -eq 'prompt' -and $Start.hostKey -match '^SHA256:' -and
+                $End.endReason -eq 'user-closed' -and $End.bytesIn -gt 20 -and $End.bytesOut -gt 200000 -and $End.connected -eq $true -and $End.start -and $End.end -and
+                @($Lines | Where-Object { $_.event -eq 'hostkey-new' }).Count -eq 1 -and
+                $Raw -notmatch 'Sup3r-Secret-PW' -and $Raw -notmatch 'secret-marker' -and $Raw -notmatch 'stty' -and $Raw -notmatch [regex]::Escape($TmToken)
+        }
+        Test-Case "terminal session: a changed host key blocks the connection with old and new fingerprints, and the stored key stays" {
+            [System.IO.File]::WriteAllText((Join-Path $TmRoot 'fake-hostkey.txt'), $K2)
+            $S = Start-TmShell -L $TmL
+            $R = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            $Hk = @($R.Controls | Where-Object { $_.type -eq 'hostkey' })
+            $Ended = Wait-TmSessionsEnded
+            $Hk.Count -eq 1 -and $Hk[0].status -eq 'changed' -and $Hk[0].fingerprint -eq $F2 -and $Hk[0].knownFingerprint -eq (Get-MapperTerminalFingerprint $K1) -and
+                @($R.Controls)[-1].reason -eq 'hostkey-changed' -and
+                (Get-MapperTerminalKnownHost -Path $TmPaths.KnownHosts -IP '10.20.0.11').Key -eq $K1 -and $Ended -and
+                @(Get-TmAudit | Where-Object { $_.event -eq 'hostkey-changed' -and $_.presentedFingerprint -eq $F2 }).Count -eq 1
+        }
+        Test-Case "terminal session: accepting some other fingerprint still blocks; accepting exactly the presented one replaces the key" {
+            $S = Start-TmShell -L $TmL -Extra (',"acceptHostKey":"SHA256:' + ('B' * 43) + '"')
+            $R1 = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            [void](Wait-TmSessionsEnded)
+            $S2 = Start-TmShell -L $TmL -Extra (',"acceptHostKey":"' + $F2 + '"')
+            $R2 = Read-TmUntil -Client $S2.Client -ControlType 'connected'
+            Send-TmKeys -Client $S2.Client -Text "exit`r"
+            $R3 = Read-TmUntil -Client $S2.Client -ControlType 'closed'
+            [void](Wait-TmSessionsEnded)
+            @($R1.Controls)[-1].reason -eq 'hostkey-changed' -and @($R2.Controls | Where-Object { $_.type -eq 'hostkey' -and $_.status -eq 'replaced' }).Count -eq 1 -and
+                (Get-MapperTerminalKnownHost -Path $TmPaths.KnownHosts -IP '10.20.0.11').Key -eq $K2 -and @($R3.Controls)[-1].reason -eq 'remote-closed' -and
+                @(Get-TmAudit | Where-Object { $_.event -eq 'hostkey-replaced' -and $_.previousFingerprint -eq (Get-MapperTerminalFingerprint $K1) }).Count -eq 1
+        }
+        Test-Case "terminal session: a malformed acceptHostKey or a missing size is a bad start" {
+            $S = Start-TmShell -L $TmL -Extra ',"acceptHostKey":"MD5:aa:bb"'
+            $R = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            [void](Wait-TmSessionsEnded)
+            $S2 = Start-TmSession -L $TmL
+            [void](Read-TmUntil -Client $S2.Client -ControlType 'hello')
+            Send-TmText -Client $S2.Client -Text '{"type":"start","username":"jdoe","password":"x"}'
+            $R2 = Read-TmUntil -Client $S2.Client -ControlType 'closed'
+            [void](Wait-TmSessionsEnded)
+            @($R.Controls)[-1].reason -eq 'bad-start' -and @($R2.Controls)[-1].reason -eq 'bad-start'
+        }
+        Test-Case "terminal session: a wrong password is auth-failed; no credentials is no-credentials; neither is retried" {
+            $S = Start-TmShell -L $TmL -Password 'wrong-one'
+            $R = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            [void](Wait-TmSessionsEnded)
+            $S2 = Start-TmSession -L $TmL
+            [void](Read-TmUntil -Client $S2.Client -ControlType 'hello')
+            Send-TmText -Client $S2.Client -Text '{"type":"start","cols":80,"rows":24}'
+            $R2 = Read-TmUntil -Client $S2.Client -ControlType 'closed'
+            [void](Wait-TmSessionsEnded)
+            $E = @($R.Controls | Where-Object { $_.type -eq 'error' })
+            @($R.Controls)[-1].reason -eq 'auth-failed' -and $E.Count -eq 1 -and $E[0].message -match 'refused' -and @($R2.Controls)[-1].reason -eq 'no-credentials' -and
+                [System.IO.File]::ReadAllText($TmPaths.Audit) -notmatch 'wrong-one'
+        }
+        Test-Case "terminal session: the browser closing the socket ends the session (client-closed) and frees its slot" {
+            $S = Start-TmShell -L $TmL
+            [void](Read-TmUntil -Client $S.Client -Pattern 'jdoe@sw1> $')
+            [void]$S.Client.CloseAsync('NormalClosure', 'bye', [System.Threading.CancellationToken]::None).Wait(5000)
+            $Ended = Wait-TmSessionsEnded
+            $Last = @(Get-TmAudit | Where-Object { $_.event -eq 'end' })[-1]
+            $Ended -and $Last.endReason -eq 'client-closed' -and (Get-MapperTerminalSessionCounts -UserKey 'local').Total -eq 0
+        }
+        Test-Case "terminal session: Stop-MapperTerminalSessions (server shutdown) closes live sessions with server-shutdown" {
+            $S = Start-TmShell -L $TmL
+            [void](Read-TmUntil -Client $S.Client -Pattern 'jdoe@sw1> $')
+            Stop-MapperTerminalSessions -TimeoutSeconds 8
+            $R = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            $Last = @(Get-TmAudit | Where-Object { $_.event -eq 'end' })[-1]
+            $R.Matched -and @($R.Controls)[-1].reason -eq 'server-shutdown' -and $Last.endReason -eq 'server-shutdown' -and $null -eq $script:MapperTerminalState
+        }
+        Test-Case "terminal session: no start frame within the handshake time is handshake-timeout" {
+            $script:MapperTerminalHandshakeSeconds = 2
+            try {
+                $S = Start-TmSession -L $TmL
+                $R = Read-TmUntil -Client $S.Client -ControlType 'closed' -TimeoutMs 10000
+            } finally { $script:MapperTerminalHandshakeSeconds = 30 }
+            [void](Wait-TmSessionsEnded)
+            $R.Matched -and @($R.Controls)[-1].reason -eq 'handshake-timeout'
+        }
+        Test-Case "terminal session: a real upgrade without the cookie or from another Origin gets an HTTP refusal, not a socket" {
+            $A = Start-TmSession -L $TmL -Token ''
+            $B = Start-TmSession -L $TmL -Origin "http://evil.example"
+            -not $A.Connected -and -not $B.Connected -and $A.Handled -and $B.Handled -and (-not $script:MapperTerminalState -or $script:MapperTerminalState.Sessions.Count -eq 0)
+        }
+
+        # ---- the pump on its own: idle timeout, maximum duration, backpressure ----
+        function New-TmBridgePair {
+            param([long]$HighWater = 1048576)
+            $Conn = Connect-TmClient -L $TmL -Path '/pump' -Origin $null -Token $null
+            $Ws = [PsnmTerminal.Upgrade]::Accept($Conn.Context, 10000)
+            [void]$Conn.Connect.Wait(5000)
+            return @{ Client = $Conn.Client; Bridge = (New-Object PsnmTerminal.Bridge($Ws, $HighWater)); Context = $Conn.Context }
+        }
+        function Start-TmPump {
+            param([hashtable]$Pair, $Shell, [int]$Idle, [int]$Max, [int]$Warn)
+            $PS = [powershell]::Create()
+            [void]$PS.AddScript('param($B, $S, $I, $M, $W) $B.Run($S, $S, $I, $M, $W)').AddArgument($Pair.Bridge).AddArgument($Shell).AddArgument($Idle).AddArgument($Max).AddArgument($Warn)
+            return @{ PS = $PS; Handle = $PS.BeginInvoke() }
+        }
+        Test-Case "terminal idle timeout: a warning before the end, then idle-timeout; typing resets the clock" {
+            $P = New-TmBridgePair
+            $Shell = New-Object PsnmTest.FakeShell('jdoe', 80, 24)
+            $Run = Start-TmPump -Pair $P -Shell $Shell -Idle 3 -Max 0 -Warn 2
+            Start-Sleep -Milliseconds 1500
+            Send-TmKeys -Client $P.Client -Text 'x'
+            $Sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $W = Read-TmUntil -Client $P.Client -ControlType 'notice' -TimeoutMs 6000
+            $Done = $Run.Handle.AsyncWaitHandle.WaitOne(8000)
+            $Took = $Sw.Elapsed.TotalSeconds
+            $Reason = @($Run.PS.EndInvoke($Run.Handle))[0]
+            $P.Bridge.Close($Reason, 2000); $P.Bridge.Dispose(); $Run.PS.Dispose()
+            $W.Matched -and @($W.Controls)[-1].code -eq 'idle-warning' -and $Done -and $Reason -eq 'idle-timeout' -and $Took -ge 2.5 -and $Shell.Disposed
+        }
+        Test-Case "terminal maximum duration: the session ends at the limit even while typing" {
+            $P = New-TmBridgePair
+            $Shell = New-Object PsnmTest.FakeShell('jdoe', 80, 24)
+            $Run = Start-TmPump -Pair $P -Shell $Shell -Idle 60 -Max 2 -Warn 1
+            foreach ($I in 1..6) { Send-TmKeys -Client $P.Client -Text 'a'; Start-Sleep -Milliseconds 300 }
+            $Done = $Run.Handle.AsyncWaitHandle.WaitOne(6000)
+            $Reason = @($Run.PS.EndInvoke($Run.Handle))[0]
+            $P.Bridge.Close($Reason, 2000); $P.Bridge.Dispose(); $Run.PS.Dispose()
+            $Done -and $Reason -eq 'max-duration'
+        }
+        Test-Case "terminal backpressure: a browser that stops reading holds the queue near the high-water mark, and no output is lost" {
+            $P = New-TmBridgePair -HighWater 65536
+            $Shell = New-Object PsnmTest.FakeShell('jdoe', 80, 24)
+            $Run = Start-TmPump -Pair $P -Shell $Shell -Idle 60 -Max 0 -Warn 0
+            Send-TmKeys -Client $P.Client -Text "flood 40000`r"
+            Start-Sleep -Milliseconds 2500
+            $Peak = $P.Bridge.PeakQueuedBytes
+            $R = Read-TmUntil -Client $P.Client -Pattern 'line 039999[^\n]*\n' -TimeoutMs 30000
+            Send-TmText -Client $P.Client -Text '{"type":"close"}'
+            [void]$Run.Handle.AsyncWaitHandle.WaitOne(5000)
+            $Run.PS.Dispose(); $P.Bridge.Close('user-closed', 2000); $P.Bridge.Dispose()
+            $Lines = ([regex]::Matches($R.Output, 'line \d{6} ')).Count
+            $Peak -le (65536 + 32768 + 1024) -and $Peak -gt 0 -and $R.Matched -and $Lines -eq 40000
+        }
+        Test-Case "terminal protocol: a control frame over 16 KB ends the session as protocol-error" {
+            $P = New-TmBridgePair
+            $Shell = New-Object PsnmTest.FakeShell('jdoe', 80, 24)
+            $Run = Start-TmPump -Pair $P -Shell $Shell -Idle 60 -Max 0 -Warn 0
+            Send-TmText -Client $P.Client -Text ('{"type":"ping","pad":"' + ('x' * 20000) + '"}')
+            $Done = $Run.Handle.AsyncWaitHandle.WaitOne(5000)
+            $Reason = @($Run.PS.EndInvoke($Run.Handle))[0]
+            $P.Bridge.Close($Reason, 2000); $P.Bridge.Dispose(); $Run.PS.Dispose()
+            $Done -and $Reason -eq 'protocol-error'
+        }
+    } finally {
+        try { Stop-MapperTerminalSessions -TimeoutSeconds 3 } catch {}
+        try { $TmL.Listener.Stop(); $TmL.Listener.Close() } catch {}
+    }
+    Test-Case "terminal wiring: WebServer.ps1 registers the route after the gate and stops the sessions on shutdown" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Gate = $Web.IndexOf('$Rejection = Get-MapperRequestRejection')
+        $Route = $Web.IndexOf('Invoke-MapperTerminalRoute -Context $Context')
+        $Gate -gt 0 -and $Route -gt $Gate -and $Web -match 'Stop-MapperTerminalSessions' -and $Web -match '\. \(Join-Path \$PSScriptRoot "WebTerminal\.ps1"\)'
+    }
+} finally {
+    $script:MapperTerminalTransportCommand, $script:MapperTerminalSessionFunctions = $TmBefore
+    try { Stop-MapperTerminalSessions -TimeoutSeconds 2 } catch {}
+    $script:MapperTerminalSnapshotCache = @{ Key = $null; Devices = @{} }
+    Remove-Item -LiteralPath $TmRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

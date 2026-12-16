@@ -14,6 +14,8 @@
 . (Join-Path $PSScriptRoot "WebChanges.ps1")
 # The Logs list's viewer: pages of a log, as written or anonymized (/api/logs/view).
 . (Join-Path $PSScriptRoot "WebLogs.ps1")
+# The in-browser SSH terminal (/api/terminal/check, the /api/terminal/ws WebSocket).
+. (Join-Path $PSScriptRoot "WebTerminal.ps1")
 
 $script:ContentTypes = @{
     ".html" = "text/html; charset=utf-8"
@@ -2247,6 +2249,8 @@ function Start-MapperWebServer {
                         $Body = Read-WebRequestBody -Request $Request -MaxBytes $script:MaxSaveConfigBodyBytes
                         Invoke-SaveConfigAction -Response $Response -Body $Body -ConfigPath $ConfigPath
                     }
+                } elseif (Invoke-MapperTerminalRoute -Context $Context -Port $Port -SnapshotDir $SnapshotDir -AllowedScopes $script:AllowedScopes -ApiToken $script:MapperApiToken -DebugLogPath $script:DebugLogPath) {
+                    # Answered or upgraded: /api/terminal/check, /api/terminal/ws (lib\WebTerminal.ps1).
                 } elseif (Invoke-MapperChangesRoute -Request $Request -Response $Response -Port $Port -SnapshotDir $SnapshotDir) {
                     # Answered: /api/changes, /api/changes/latest-stamp, /api/changes/<name> (lib\WebChanges.ps1).
                 } elseif (Invoke-MapperScheduleRoute -Request $Request -Response $Response -Port $Port) {
@@ -2296,6 +2300,7 @@ function Start-MapperWebServer {
         } catch {}
 
         # Independently try/catch'd: one unrelated resource throwing must not leak the rest.
+        try { Stop-MapperTerminalSessions } catch { Write-MapperDebugLog "SHUTDOWN ERROR [terminal sessions] $_" }
         try { $Listener.Stop() } catch { Write-MapperDebugLog "SHUTDOWN ERROR [Listener.Stop] $_" }
         try { $Listener.Close() } catch { Write-MapperDebugLog "SHUTDOWN ERROR [Listener.Close] $_" }
         # Ctrl+C must not hang. PowerShell.Stop() is synchronous and cannot interrupt a worker parked in

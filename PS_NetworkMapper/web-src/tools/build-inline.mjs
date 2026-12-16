@@ -92,6 +92,32 @@ function inlineLocalFile(src, wrap) {
     return wrap(filePath);
 }
 
+// Lazy bundles: <script type="text/x-psnm-lazy" data-bundle="entry.mjs"></script> becomes that entry
+// bundled with its node_modules imports (esbuild, IIFE, minified), still under the inert type so the
+// browser neither parses nor runs it until the page evaluates it on first use (terminal.js does this
+// for xterm.js). Escaped here: the minify pass below skips non-JS types.
+const LAZY_TYPE = 'text/x-psnm-lazy';
+let bundledCount = 0;
+html = html.replace(SCRIPT_TAG_RE, (fullMatch, attrs) => {
+    const entry = getAttr(attrs, 'data-bundle');
+    if (entry === null) return fullMatch;
+    if ((getAttr(attrs, 'type') || '').trim().toLowerCase() !== LAZY_TYPE) {
+        console.error(`ERROR: <script data-bundle="${entry}"> must have type="${LAZY_TYPE}".`);
+        process.exit(1);
+    }
+    const result = esbuild.buildSync({
+        entryPoints: [resolve(dirname(htmlPath), entry)], bundle: true, format: 'iife', minify: true, write: false,
+        legalComments: 'eof', target: 'es2020', logLevel: 'silent',
+    });
+    const code = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+    if (/<!--|<script/i.test(code)) {
+        console.error(`ERROR: the bundle of ${entry} contains "<!--" or "<script", which would change how the HTML parser ends its <script> element.`);
+        process.exit(1);
+    }
+    bundledCount++;
+    return `<script ${removeAttr(attrs, 'data-bundle')}>${code}</script>`;
+});
+
 let output = html.replace(SCRIPT_TAG_RE, (fullMatch, attrs) => {
     const src = getAttr(attrs, 'src');
     if (src === null) return fullMatch; // no src - e.g. an inline <script> block, untouched
@@ -179,7 +205,7 @@ mkdirSync(buildDir, { recursive: true });
 writeFileSync(outPath, output, 'utf8');
 
 const outBytes = Buffer.byteLength(output, 'utf8');
-console.log(`Inlined ${inlinedCount} file(s), minified ${minifiedScripts} script(s) and ${minifiedStyles} style block(s), into ${outPath} (${(outBytes / 1024).toFixed(0)} KiB)`);
+console.log(`Inlined ${inlinedCount} file(s), bundled ${bundledCount} lazy script(s), minified ${minifiedScripts} script(s) and ${minifiedStyles} style block(s), into ${outPath} (${(outBytes / 1024).toFixed(0)} KiB)`);
 if (skipped.length > 0) {
     console.log(`Skipped ${skipped.length} missing file(s) (tag dropped, same as a 404'd src/href today): ${skipped.join(', ')}`);
 }

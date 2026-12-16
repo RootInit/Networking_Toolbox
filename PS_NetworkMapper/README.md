@@ -367,6 +367,92 @@ doubling with each further miss (up to 15 minutes). Every miss is logged as
 as the other passwords). The page is never cached and cannot be framed. `-DisableApiToken` (no session
 token at all) is unchanged: there is nothing to sign in to.
 
+### Terminal
+
+The device panel's **Open terminal** button (and the **SSH** button on each search result) opens an
+SSH session to that switch inside the viewer: a dock over the bottom of the Diagram/Map with tabs,
+split panes, search and a read-only command palette. There is no right-click menu on the Diagram or
+Map, so those two are the entry points. **Launch SSH Session** (a separate `ssh.exe` window) is
+unchanged.
+
+You sign in with **your own switch account**. The pane asks for the username and password; they go
+to the mapper once, in the session's first frame, are used for that SSH login and are never stored or
+logged. The tab keeps them in memory (only) so that Reconnect, a split and a second tab to the same
+switch do not ask again; a refused login drops them. Every session shows a notice: own account,
+audited, commands can change the switch.
+
+- **Tabs and panes:** a tab per switch, split side by side or stacked (up to 4 panes, each its own
+  session); a green dot marks a background tab with new output. Drag the top edge to resize the dock;
+  Minimize, Full screen, and Pop out (the session moves to its own window without asking again).
+- **Keys:** Ctrl+Shift+F search (highlighted, with a match count, case and regex options),
+  Ctrl+Shift+P command palette, Ctrl+Shift+C / Ctrl+Shift+V copy and paste, right-click pastes,
+  copy on select (Settings), Ctrl+= / Ctrl+- / Ctrl+0 font size.
+- **Paste guard:** a paste with a line break is shown first (each line would run as a command), with
+  *Paste and run*, *Paste as one line* and *Cancel*.
+- **Command palette:** read-only `show` commands (`show interfaces terse`, `show lldp neighbors`,
+  `show log messages | last 50`, ...). A pick is typed at the prompt **without Enter**.
+- **Configuration mode:** detected from the prompt (`#` and `[edit]` versus `>`); the status bar and
+  the pane turn amber and say *Configuration mode*.
+- **Status bar:** switch name and IP, state, signed-in user, round-trip latency, session timer.
+- **Downloads:** the scrollback as text, and (with *Record new sessions* in the terminal's Settings)
+  an asciicast v2 recording of the **switch's output only**, never your keystrokes. The recording
+  stays in the browser until you download it (capped at 32 MB per session); the server stores no
+  session content at all.
+- **Settings** (per browser): font, size, cursor style and blink, scrollback (1,000-200,000 lines,
+  default 10,000), copy on select, screen-reader mode, recording, WebGL rendering.
+- Clickable links, Unicode 11 widths, WebGL rendering with a DOM fallback (a split tab uses the DOM
+  renderer), keyboard-reachable tabs (arrow keys, Delete closes) and a polite live region for state
+  changes.
+
+**How it works.** The browser opens a WebSocket to `/api/terminal/ws?device=<ip>`
+(`lib/WebTerminal.ps1`). The upgrade passes the same gate as every API call (loopback, session
+cookie, Host header) plus a required same-origin `Origin` header; the switch must be inside Allowed
+Scopes and in the newest snapshot (or listed in `AllowedDevices`, below). Binary frames carry the
+terminal bytes both ways; JSON text frames carry `hello`, `start`, `status`, `hostkey`, `connected`,
+`notice`, `error`, `closed`, and from the browser `resize`, `ping` and `close`. Each session runs in
+its own runspace, never on the accept loop, with a bounded send queue (backpressure toward the switch
+when the browser falls behind).
+
+The SSH client is [SSH.NET](https://github.com/sshnet/SSH.NET) **2024.1.0** (MIT), vendored in
+`lib/vendor/sshnet/` with its licenses: a real PTY (`xterm-256color`) and window-change on resize, on
+Windows PowerShell 5.1 (the `net462` build plus three Microsoft support DLLs) and PowerShell 7 (the
+`netstandard2.0` build). Every DLL's SHA-256 is pinned in `lib/WebTerminal.ps1` and checked before it
+is loaded; a mismatch refuses the terminal (`library-error`), nothing else. Server WebSockets need
+Windows 8 / Server 2012 or later; on older Windows the terminal says so and Launch SSH Session still
+works.
+
+**Host keys** are trust on first use, per switch IP, in `Terminal_known_hosts` beside
+`Configuration.json` (`<ip> <algorithm> <base64 key>`). A different key **blocks** the connection and
+the pane shows the stored and presented SHA256 fingerprints; only ticking *I checked...* and
+*Accept new key and connect* replaces it, and only for exactly the fingerprint shown.
+
+**Audit:** `TerminalLog/terminal-audit.jsonl`, one JSON line per event: `start` and `end` (web user
+and session id, client IP, switch IP and name, switch user, start/end time, duration, bytes each way,
+end reason), `hostkey-new` / `-replaced` / `-changed`, and `refused` upgrades. Never keystrokes,
+output or passwords. The debug log gets one `TERMINAL START` / `TERMINAL END` line per session.
+
+**Limits** live in an optional `TerminalSettings.json` beside `Configuration.json` (the Settings page
+rewrites `Configuration.json` from its own form, so they are kept apart). Bad values keep the default
+and are reported by `/api/terminal/check`:
+
+```json
+{ "IdleTimeoutMinutes": 30, "MaxSessionHours": 8, "MaxSessionsPerUser": 4, "MaxSessions": 12,
+  "SshPort": 22, "ConnectTimeoutSeconds": 20, "AllowedDevices": ["192.0.2.10"] }
+```
+
+A warning frame comes 60 s before the idle timeout and 5 minutes before the maximum length.
+
+**Credential seam (for named accounts).** Three functions in `lib/WebTerminal.ps1` are the only
+place that knows where a switch login comes from: `Get-MapperTerminalWebSession` (who is asking:
+`User`, `UserKey`, `WebSessionId`, `ClientIP`), `Get-MapperTerminalCredentialMode` (`prompt` today,
+`account` once accounts hold their own ISE credentials; in `account` mode the browser sends no
+password) and `Get-MapperTerminalCredential` (returns `UserName` and a `SecureString` `Password`, or
+nothing). Their contract is in the file's header.
+
+Not yet verified: a real Junos switch (the tests use a Junos-like shell behind OpenSSH) and a real
+Windows browser session; Windows PowerShell 5.1 loading and the http.sys WebSocket path are covered
+by CI's unit tests only.
+
 ### Sharing logs safely
 
 When you need help from an AI assistant, a forum or a vendor, share an **anonymized** copy of the logs,
@@ -1198,6 +1284,10 @@ plan — is the entire reason this exists.
 - `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
 - `lib/LogAnonymizer.ps1`, `lib/Export-AnonymizedLogs.ps1` — the console's `anonymize` command and its
   standalone twin: anonymized log exports for sharing, written to `AnonymizedLogs/`.
+- `lib/WebTerminal.ps1`, `lib/WebTerminalBridge.ps1`, `lib/vendor/sshnet/` — the in-browser
+  [terminal](#terminal): the WebSocket route, the SSH bridge (C#, compiled at first use) and the pinned
+  SSH.NET build; the viewer side is `web-src/terminal.js` and `web-src/terminal-state.js`.
+  `Terminal_known_hosts`, `TerminalLog/` and `TerminalSettings.json` are its runtime files (git-ignored).
 - `lib/WebLogs.ps1` — the log viewer's pages (`/api/logs/view`, the paged `/api/logs/anonymized`) and
   its per-log anonymized cache.
 - `lib/` — crawl engine, SSH/Junos helpers, web server, and the built single-file
@@ -1217,7 +1307,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (824 tests)
+node --test test/*.test.mjs                                   # the JS test suite (837 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that

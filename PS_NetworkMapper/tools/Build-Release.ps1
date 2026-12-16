@@ -5,7 +5,8 @@
 .DESCRIPTION
     A release ships what an operator runs, nothing else: Start-NetworkMapper.ps1,
     Register-MapperSchedule.ps1 (the scheduled-task helper for unattended crawls), the standalone
-    Anonymize-Log.ps1, README.md, and lib\ (every *.ps1 plus the built Network_Visualizer.html).
+    Anonymize-Log.ps1, README.md, and lib\ (every *.ps1, the built Network_Visualizer.html, and the
+    vendored SSH.NET DLLs and licenses under lib\vendor\).
     web-src\, tools\, docs\ and the test suites stay in the repository.
 
     Checks before the zip is written, any one of which stops the build:
@@ -47,6 +48,15 @@ foreach ($Top in @('README.md', 'Start-NetworkMapper.ps1', 'Register-MapperSched
 $Files.Add('lib/Network_Visualizer.html')
 foreach ($Lib in (Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Filter '*.ps1' -File | Sort-Object Name)) {
     $Files.Add('lib/' + $Lib.Name)
+}
+# Vendored third-party binaries (lib\vendor\sshnet: SSH.NET for the in-browser terminal) with their
+# licenses. lib\WebTerminal.ps1 checks each DLL's pinned SHA-256 before loading it.
+$VendorRoot = Join-Path $Root 'lib/vendor'
+if (Test-Path -LiteralPath $VendorRoot) {
+    $LibPrefix = (Join-Path $Root 'lib').Length + 1
+    foreach ($V in (Get-ChildItem -LiteralPath $VendorRoot -Recurse -File | Sort-Object FullName)) {
+        $Files.Add('lib/' + $V.FullName.Substring($LibPrefix).Replace('\', '/'))
+    }
 }
 
 $Problems = [System.Collections.Generic.List[string]]::new()

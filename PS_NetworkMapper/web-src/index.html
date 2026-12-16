@@ -21,6 +21,8 @@
     <script type="text/javascript" src="vendor/oui-data.js"></script>
 
     <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+    <!-- The in-browser terminal (terminal.js); the xterm.js code itself is the lazy bundle at the end. -->
+    <link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
 
     <style>
         :root {
@@ -602,11 +604,11 @@
         .drawer-header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
         .drawer-header h2 { color: white; margin: 0; font-size: 1.2rem; }
         .close-btn { cursor: pointer; font-size: 1.5rem; font-weight: bold; line-height: 1; transition: 0.2s;}
-        #rescanBtn, #pingBtn, #copyConnectBtn, #printReportBtn { width: auto; margin: 0; padding: 6px 12px; font-size: 0.75rem; background: rgba(255,255,255,0.15); border: 1px solid rgba(255,255,255,0.4); }
+        #rescanBtn, #pingBtn, #copyConnectBtn, #terminalBtn, #printReportBtn { width: auto; margin: 0; padding: 6px 12px; font-size: 0.75rem; background: rgba(255,255,255,0.15); border: 1px solid rgba(255,255,255,0.4); }
         #pingResult { font-size: 0.78rem; font-weight: bold; padding: 4px 8px; border-radius: 4px; }
         #pingResult.green { background: rgba(39,174,96,0.25); color: #eafaf1; }
         #pingResult.red { background: rgba(231,76,60,0.25); color: #fdecea; }
-        #rescanBtn:hover, #pingBtn:hover, #copyConnectBtn:hover, #printReportBtn:hover { background: rgba(255,255,255,0.28); }
+        #rescanBtn:hover, #pingBtn:hover, #copyConnectBtn:hover, #terminalBtn:hover, #printReportBtn:hover { background: rgba(255,255,255,0.28); }
         #rescanBtn:disabled, #pingBtn:disabled { opacity: 0.6; cursor: default; }
         .close-btn:hover { color: #ff6b6b; }
 
@@ -1057,6 +1059,94 @@
         .cmp-param-label { display: block; font-size: 0.72rem; font-weight: bold; color: var(--text-muted); margin: 4px 0 2px 22px; }
         .cmp-check-edit textarea { margin: 0 0 2px 22px; width: calc(100% - 22px); font-family: monospace; font-size: 0.76rem; box-sizing: border-box; }
         /* ===== end Compliance ===== */
+
+        /* ---- In-browser SSH terminal (terminal.js): a dock over the bottom of the center panel ---- */
+        #terminal-dock { position: absolute; left: 0; right: 0; bottom: 0; height: 45%; min-height: 120px; z-index: 950; display: flex; flex-direction: column;
+            background: #14161a; border-top: 2px solid var(--border); box-shadow: 0 -4px 14px rgba(0,0,0,0.35); color: var(--text); font-size: 0.8rem; }
+        #terminal-dock.minimized { height: auto !important; min-height: 0; }
+        #terminal-dock.minimized .term-body, #terminal-dock.minimized .term-search, #terminal-dock.minimized .term-status, #terminal-dock.minimized .term-resize { display: none; }
+        #terminal-dock.config { border-top-color: #d9a400; }
+        #terminal-dock:fullscreen { height: 100% !important; }
+        body.psnm-terminal-popout > :not(#terminal-dock) { display: none !important; }
+        body.psnm-terminal-popout #terminal-dock { position: fixed; inset: 0; height: auto !important; border-top: none; }
+        #terminal-dock button { width: auto; margin: 0; padding: 3px 8px; font-size: 0.75rem; font-weight: 600; background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border); border-radius: 3px; }
+        #terminal-dock button:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
+        #terminal-dock button:focus-visible, #terminal-dock [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+        #terminal-dock button.secondary { background: transparent; }
+        #terminal-dock button.danger { background: #8e2a20; border-color: #c0392b; color: #fff; }
+        #terminal-dock button.danger:disabled { opacity: 0.5; cursor: not-allowed; }
+        .term-resize { height: 5px; margin-top: -3px; cursor: ns-resize; flex: none; }
+        .term-resize:hover, .term-resize:focus { background: var(--accent); }
+        .term-toolbar { display: flex; align-items: stretch; gap: 8px; padding: 3px 6px 0; background: var(--panel-bg); border-bottom: 1px solid var(--border); flex: none; }
+        .term-tabs { display: flex; gap: 2px; flex: 1 1 auto; overflow-x: auto; min-width: 0; }
+        .term-tab { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-bottom: none; border-radius: 4px 4px 0 0; cursor: pointer; white-space: nowrap; color: var(--text-muted); background: rgba(255,255,255,0.03); }
+        .term-tab.active { background: #14161a; color: var(--text); border-color: var(--accent); }
+        .term-tab-dot { width: 7px; height: 7px; border-radius: 50%; background: transparent; flex: none; }
+        .term-tab.activity .term-tab-dot { background: #6fcf97; }
+        .term-tab.config .term-tab-label { color: #f0c040; }
+        .term-tab-close { padding: 0 3px; border-radius: 3px; color: var(--text-muted); }
+        .term-tab-close:hover { background: rgba(255,255,255,0.15); color: var(--text); }
+        .term-tools { display: flex; gap: 3px; align-items: center; flex: none; padding-bottom: 3px; }
+        .term-search { display: none; gap: 6px; align-items: center; padding: 4px 8px; background: var(--subtle-bg); border-bottom: 1px solid var(--border); flex: none; }
+        .term-search.open { display: flex; }
+        .term-search input[type="search"] { width: 260px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 3px; }
+        .term-search label { display: flex; align-items: center; gap: 2px; color: var(--text-muted); }
+        .term-search-count { color: var(--text-muted); min-width: 70px; }
+        .term-body { flex: 1 1 auto; position: relative; min-height: 0; }
+        .term-tab-panel { position: absolute; inset: 0; display: none; gap: 2px; background: var(--border); }
+        .term-tab-panel.active { display: flex; flex-direction: row; }
+        .term-tab-panel.active.vertical { flex-direction: column; }
+        .term-pane { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; background: #14161a; border: 1px solid transparent; }
+        .term-pane.focused { border-color: var(--accent); }
+        .term-pane.config-mode { border-color: #d9a400; }
+        .term-host { position: absolute; inset: 4px 2px 2px 6px; }
+        .term-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(10,12,16,0.72); z-index: 5; overflow: auto; }
+        .term-overlay[hidden] { display: none; }
+        .term-dialog { max-width: min(560px, 92%); background: var(--panel-bg); border: 1px solid var(--border); border-radius: 6px; padding: 14px 18px; box-shadow: 0 4px 18px rgba(0,0,0,0.5); font-size: 0.85rem; line-height: 1.45; }
+        .term-dialog h3 { margin: 0 0 8px; font-size: 1rem; color: var(--heading); }
+        .term-dialog p { margin: 6px 0; }
+        .term-dialog.danger { border: 2px solid #c0392b; }
+        .term-dialog.danger h3 { color: var(--danger-text); }
+        .term-dialog-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+        #terminal-dock .term-dialog-actions button { padding: 5px 12px; font-size: 0.8rem; }
+        .term-notice { background: var(--warn-bg); color: var(--warn-text); border-radius: 4px; padding: 8px 10px; margin-bottom: 10px; }
+        .term-login label { display: flex; flex-direction: column; gap: 2px; margin: 6px 0; color: var(--text-muted); }
+        .term-login input { padding: 5px 7px; border: 1px solid var(--border); border-radius: 3px; font-size: 0.85rem; }
+        .term-fp { font-family: Consolas, monospace; font-size: 0.75rem; color: var(--text-dim); word-break: break-all; }
+        .term-fp-list { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 8px 0; font-size: 0.8rem; }
+        .term-fp-list dt { color: var(--text-muted); }
+        .term-fp-list dd { margin: 0; font-family: Consolas, monospace; word-break: break-all; }
+        .term-check { display: flex; gap: 6px; align-items: flex-start; margin: 8px 0; }
+        .term-check input { width: auto; flex: none; margin: 3px 0 0; }
+        .term-paste-preview { max-height: 180px; overflow: auto; background: #0e1014; border: 1px solid var(--border); padding: 6px 8px; font-size: 0.75rem; white-space: pre; margin: 6px 0; }
+        .term-status { display: flex; gap: 14px; align-items: center; padding: 3px 10px; background: var(--panel-bg); border-top: 1px solid var(--border); color: var(--text-muted); flex: none; white-space: nowrap; overflow: hidden; }
+        #terminal-dock.config .term-status { background: #5c4600; color: #ffe8a3; }
+        .term-st-name { color: var(--text); font-weight: 600; }
+        #terminal-dock.config .term-st-name { color: #fff; }
+        .term-st-state.s-connected { color: var(--success-text); }
+        .term-st-state.s-error, .term-st-state.s-hostkey-changed { color: var(--danger-text); }
+        .term-st-state.flash { color: var(--warn-text); }
+        #terminal-dock.config .term-st-state { color: #fff; }
+        .term-st-mode.config { background: #d9a400; color: #1a1400; font-weight: 700; padding: 1px 8px; border-radius: 3px; }
+        .term-st-rec { color: #e8796c; font-weight: 700; }
+        .term-st-timer { margin-left: auto; font-variant-numeric: tabular-nums; }
+        .term-palette { display: none; position: absolute; inset: 0; z-index: 20; background: rgba(10,12,16,0.55); padding-top: 30px; justify-content: center; align-items: flex-start; }
+        .term-palette.open { display: flex; flex-direction: column; align-items: center; }
+        .term-palette input { width: min(620px, 92%); padding: 7px 10px; font-size: 0.9rem; border: 1px solid var(--accent); border-radius: 4px 4px 0 0; box-sizing: border-box; }
+        .term-palette ul { list-style: none; margin: 0; padding: 0; width: min(620px, 92%); max-height: 50%; overflow: auto; background: var(--panel-bg); border: 1px solid var(--border); border-top: none; box-sizing: border-box; }
+        .term-palette li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 10px; cursor: pointer; }
+        .term-palette li code { color: var(--text); font-family: Consolas, monospace; }
+        .term-palette li span { color: var(--text-muted); font-size: 0.75rem; }
+        .term-palette li.active { background: var(--hover-accent-bg); }
+        .term-palette li.empty { color: var(--text-muted); cursor: default; }
+        .term-palette-foot { width: min(620px, 92%); padding: 5px 10px; background: var(--subtle-bg); color: var(--text-muted); font-size: 0.72rem; box-sizing: border-box; border: 1px solid var(--border); border-top: none; }
+        .term-settings { display: none; position: absolute; right: 8px; top: 34px; z-index: 21; width: 300px; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.5); }
+        .term-settings.open { display: block; }
+        .term-settings h3 { margin: 0 0 8px; font-size: 0.9rem; color: var(--heading); }
+        .term-set-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 5px 0; }
+        .term-set-row select, .term-set-row input[type="number"] { width: 130px; padding: 2px 4px; }
+        .term-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+        .search-result .sr-terminal { float: right; margin: 0 0 0 6px; padding: 1px 6px; font-size: 0.7rem; width: auto; background: transparent; color: var(--accent); border: 1px solid var(--accent); border-radius: 3px; }
     </style>
 </head>
 <body>
@@ -1370,6 +1460,7 @@
                 <button type="button" id="rescanBtn" onclick="window.rescanDevice()" title="Re-run the diagnostic scan for just this device, without a full fleet crawl">Re-scan</button>
                 <button type="button" id="pingBtn" onclick="window.pingDevice()" title="Send a quick ICMP ping to this device's management IP to check reachability">Ping</button>
                 <button type="button" id="copyConnectBtn" onclick="window.copyConnectCommand()" title="Launch an interactive SSH session to this device via the local webserver">Launch SSH Session</button>
+                <button type="button" id="terminalBtn" onclick="window.openDeviceTerminal()" title="Open an SSH terminal to this device in this page (your own switch login; audited)">Open terminal</button>
                 <button type="button" id="printReportBtn" onclick="window.printDeviceReport()" title="Open a printable report for this device in a new tab">Print Report</button>
                 <!-- Readout beside its own button: the shared #status-text is easy to miss here. -->
                 <span id="pingResult"></span>
@@ -1802,6 +1893,12 @@
     <script src="export-svg.js"></script>
     <script src="export-drawio.js"></script>
     <script src="export.js"></script>
+    <!-- In-browser SSH terminal: the dock (terminal.js), its pure model (terminal-state.js), and xterm.js
+         as an inert bundle that tools/build-inline.mjs fills from terminal-vendor.mjs; terminal.js
+         evaluates it when the first terminal opens. -->
+    <script src="terminal-state.js"></script>
+    <script src="terminal.js"></script>
+    <script type="text/x-psnm-lazy" id="psnm-xterm-bundle" data-bundle="terminal-vendor.mjs"></script>
     <script src="app.js"></script>
 </body>
 </html>

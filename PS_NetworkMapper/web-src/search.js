@@ -168,6 +168,7 @@ window.performGlobalSearch = function() {
             line1Html: `${esc(m.deviceIp)}${hostname}${snapshotTag}`,
             line2Html: `${esc(SEARCH_FIELD_LABELS[m.field])}: <b>${esc(m.value)}</b>${m.port ? ` <span class="sr-port">on ${esc(window.normalizePort(m.port))}</span>` : ''}`,
             onClick: () => window.goToSearchResult(m.deviceIp, SEARCH_FIELD_TABS[m.field], m.snapshotIndex, searchResultFocus(m)),
+            terminal: { ip: m.deviceIp, name: device && device.Hostname ? device.Hostname : '' },
         };
     });
 
@@ -182,7 +183,8 @@ function searchResultFocus(m) {
 }
 
 // Shared .search-result renderer for global search, dashboard drill-downs and drawer.js's compare
-// search. Callers pass pre-escaped line1Html/line2Html. opts: targetId, headerText, emptyText.
+// search. Callers pass pre-escaped line1Html/line2Html, and optionally terminal: {ip, name} for an
+// "SSH" button that opens the in-browser terminal (terminal.js). opts: targetId, headerText, emptyText.
 window.renderResultsList = function(rows, opts) {
     opts = opts || {};
     var resultsEl = document.getElementById(opts.targetId || 'searchResults');
@@ -198,7 +200,19 @@ window.renderResultsList = function(rows, opts) {
             <div class="sr-device">${r.line1Html}</div>
             ${r.line2Html ? `<div class="sr-match">${r.line2Html}</div>` : ''}
         </div>`).join('');
-        Array.from(resultsEl.querySelectorAll('.search-result')).forEach((el, idx) => { el.onclick = rows[idx].onClick; });
+        Array.from(resultsEl.querySelectorAll('.search-result')).forEach((el, idx) => {
+            el.onclick = rows[idx].onClick;
+            var t = rows[idx].terminal;
+            if (t && window.PsnmTerminal) {
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'sr-terminal';
+                b.textContent = 'SSH';
+                b.title = 'Open a terminal to ' + t.ip;
+                b.onclick = function(ev) { ev.stopPropagation(); window.PsnmTerminal.open(t.ip, t.name); };
+                el.querySelector('.sr-device').prepend(b);
+            }
+        });
     }
 
     if (opts.headerText) {

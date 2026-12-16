@@ -65,3 +65,9 @@ PS_NetworkMapper/**/UnattendedSecrets.json
 PS_NetworkMapper/**/UnattendedLogs/
 PS_NetworkMapper/Network_Maps/ChangeReport_*.md
 PS_NetworkMapper/Network_Maps/ChangeReport_*.json
+
+# In-browser SSH terminal (lib/WebTerminal.ps1): the audit log names users, switches and client IPs
+# (never content); the TOFU host-key store and the local settings are per-install state.
+PS_NetworkMapper/**/TerminalLog/
+PS_NetworkMapper/**/Terminal_known_hosts
+PS_NetworkMapper/**/TerminalSettings.json
