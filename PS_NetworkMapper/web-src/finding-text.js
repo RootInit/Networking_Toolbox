@@ -268,6 +268,45 @@
             return 'Virtual-chassis member' + (members.length === 1 ? ' ' : 's ') + joinWords(members)
                 + (members.length === 1 ? ' is' : ' are') + ' configured but not present, so its ports are offline.';
         },
+        'env-fan-failed': function (f, e) {
+            var fans = list(e.fans);
+            if (!fans.length) return null;
+            var first = fans[0];
+            var what = { Failed: 'has failed', Check: 'needs checking (the switch reports Check)', Absent: 'is missing (the switch reports it Absent)' }[first.status]
+                || 'reports ' + lowerWord(first.status);
+            return 'Fan ' + first.item + ' ' + what + (fans.length > 1 ? ', and ' + plural(fans.length - 1, 'more fan') + ' too' : '')
+                + '. With a fan down the switch can overheat.';
+        },
+        'env-psu-failed': function (f, e) {
+            var psus = list(e.psus);
+            if (!psus.length) return null;
+            var first = psus[0];
+            var what = first.reason === 'removed'
+                ? 'is no longer installed (it was ' + (first.previously === 'OK' ? 'OK' : lowerWord(first.previously)) + ' at the previous scan)'
+                : first.status === 'Failed' ? 'has failed' : 'needs checking (the switch reports Check)';
+            return 'Power supply ' + first.item + ' ' + what + (psus.length > 1 ? ', and ' + plural(psus.length - 1, 'more power supply', 'more power supplies') + ' too' : '')
+                + ', so the switch has lost its power redundancy.';
+        },
+        'env-temperature-high': function (f, e) {
+            var sensors = list(e.sensors);
+            if (!sensors.length) return null;
+            var worst = sensors.slice().sort(function (a, b) { return (b.level === 'critical') - (a.level === 'critical') || (b.temperatureC || 0) - (a.temperatureC || 0); })[0];
+            var reading = isNum(worst.temperatureC) ? ' is at ' + num(worst.temperatureC) + ' C' : '';
+            var limit = worst.level === 'critical' ? worst.criticalAt : worst.warnAt;
+            var against = isNum(worst.temperatureC) && isNum(limit) && worst.temperatureC >= limit
+                ? ', at or above the ' + (worst.level === 'critical' ? 'critical' : 'warning') + ' level of ' + num(limit) + ' C' : '';
+            var own = worst.status === 'Check' || worst.status === 'Failed' ? ' and the switch itself reports it as ' + worst.status : '';
+            if (!reading && !own) own = ' is reported as ' + lowerWord(worst.status);
+            return 'Temperature sensor ' + worst.item + reading + against + own
+                + (sensors.length > 1 ? ' (' + plural(sensors.length - 1, 'more sensor') + ' over a threshold)' : '') + '.';
+        },
+        'env-stack-member-missing': function (f, e) {
+            var members = list(e.members);
+            if (!members.length) return null;
+            return 'Virtual-chassis member' + (members.length === 1 ? ' ' : 's ') + joinWords(members)
+                + (members.length === 1 ? ' is' : ' are') + ' present but report' + (members.length === 1 ? 's' : '')
+                + ' no temperatures, fans or power supplies, so ' + (members.length === 1 ? 'its' : 'their') + ' health cannot be seen.';
+        },
         'stp-port-not-converged': function (f, e) {
             var s = list(e.scopes)[0] || {};
             var word = { LRN: 'learning', LST: 'listening' }[String(s.state).toUpperCase()] || lowerWord(s.state);
@@ -493,6 +532,10 @@
         model: 'Model', version: 'Junos version', target: 'Target version', targetPattern: 'Target applies to',
         minimum: 'Minimum version', status: 'Firmware status', versions: 'Versions found', check: 'Baseline check',
         problem: 'Problem', found: 'Configuration lines found', expected: 'Expected', note: 'Note',
+        // Chassis environment.
+        fans: 'Fans', psus: 'Power supplies', sensors: 'Temperature sensors', membersWithReadings: 'Members with readings',
+        item: 'Item', member: 'Member', temperatureC: 'Temperature (C)', level: 'Level', kind: 'Sensor kind',
+        warnAt: 'Warn at (C)', criticalAt: 'Critical at (C)', reason: 'Reason', previously: 'At the previous scan',
     };
     var BASIS_WORDS = {
         increased: 'rising since the previous scan', unchanged: 'no change since the previous scan',
@@ -546,7 +589,7 @@
         DOT1X: 'show dot1x interface detail', LLDP: 'show lldp neighbors detail', VLANS: 'show vlans extensive',
         MAC_TABLE: 'show ethernet-switching table', ARP_TABLE: 'show arp', UPTIME: 'show system uptime',
         ALARMS: 'show chassis alarms', ROUTING_ENGINE: 'show chassis routing-engine', CONFIG: 'show configuration',
-        INTERFACES_EXT: 'show interfaces extensive',
+        INTERFACES_EXT: 'show interfaces extensive', ENVIRONMENT: 'show chassis environment',
     };
     var SCAN_WORDS = {
         AuthFailed: 'the switch could not be scanned (login failed)',
@@ -573,6 +616,7 @@
         VlanName: 'VLAN names', LocalAddress: 'interface addresses', IP: 'client addresses', Tagged: 'VLAN tagging',
         ManagementIP: 'neighbour management address',
         Configuration: 'configuration', JunosVersion: 'Junos version',
+        Environment: 'temperature, fan and power-supply readings',
     };
 
     function fieldWord(path) {
@@ -604,6 +648,12 @@
         }
         if (bare === 'Device.Configuration.Unreadable') {
             return 'The setting this check reads is redacted in the captured configuration, so it could not be compared.';
+        }
+        if (bare === 'Device.Environment.Refused') {
+            return 'The switch refused "show chassis environment" (check the login class), so its temperatures, fans and power supplies are not known.';
+        }
+        if (bare === 'Device.Environment[]') {
+            return 'The switch answered "show chassis environment", but no temperature, fan or power supply could be read from it.';
         }
         if (/^Device\.StackMembers\[\]\.JunosVersion$/.test(bare)) {
             return 'The virtual-chassis members\' own Junos versions were not captured (the scan records one version per switch).';

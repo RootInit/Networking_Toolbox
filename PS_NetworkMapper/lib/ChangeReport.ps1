@@ -236,6 +236,159 @@ function Get-MapperCrLinks {
     return $Links
 }
 
+# ------------------------------------------------------------------------------------------------
+# Chassis environment ("show chassis environment", ConvertFrom-JunosChassisEnvironment rows)
+# ------------------------------------------------------------------------------------------------
+
+# Approximate temperature thresholds per sensor kind, in degrees C. The viewer's Settings > Health
+# thresholds edits the same keys (settings.envChipWarnC, ...) and its rules use the same defaults
+# (web-src/environment.js); a switch's own Status of Check or Failed always wins over these.
+$script:MapperEnvDefaultThresholds = [ordered]@{
+    envChipWarnC = 75; envChipCriticalC = 85
+    envInletWarnC = 40; envInletCriticalC = 50
+    envOtherWarnC = 65; envOtherCriticalC = 75
+}
+
+# The thresholds to use: the defaults, with any numeric value from -Settings (Configuration.json's
+# settings object) laid over them. -SnapshotDir: read settings from the Configuration.json next to the
+# Network_Maps folder (best effort; the defaults stand when it cannot be read).
+function Get-MapperEnvironmentThresholds {
+    param($Settings, [string]$SnapshotDir)
+    $Out = @{}
+    foreach ($K in $script:MapperEnvDefaultThresholds.Keys) { $Out[$K] = [double]$script:MapperEnvDefaultThresholds[$K] }
+    if ($null -eq $Settings -and $SnapshotDir) {
+        try {
+            $Cfg = Join-Path (Split-Path -Parent $SnapshotDir) 'Configuration.json'
+            if (Test-Path -LiteralPath $Cfg -PathType Leaf) {
+                $Parsed = (Get-Content -LiteralPath $Cfg -Raw -Encoding UTF8) | ConvertFrom-Json
+                if ($null -ne $Parsed) { $Settings = $Parsed.settings }
+            }
+        } catch { $Settings = $null }
+    }
+    if ($null -ne $Settings) {
+        foreach ($K in @($Out.Keys)) {
+            $V = $null
+            if ($Settings -is [System.Collections.IDictionary]) {
+                $Has = $false
+                if ($null -ne $Settings.PSObject.Methods['ContainsKey']) { $Has = $Settings.ContainsKey($K) } else { $Has = $Settings.Contains($K) }
+                if ($Has) { $V = $Settings[$K] }
+            }
+            elseif ($Settings.PSObject.Properties[$K]) { $V = $Settings.$K }
+            $D = 0.0
+            if ($null -ne $V -and [double]::TryParse([string]$V, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$D)) { $Out[$K] = $D }
+        }
+    }
+    return $Out
+}
+
+# 'chip' (CPU, ASIC, PFE, PHY), 'inlet' (inlet, intake, ambient, front) or 'other', from a sensor's item
+# name. The same patterns as web-src/environment.js's sensorKind.
+function Get-MapperEnvSensorKind {
+    param([string]$Item)
+    if ($Item -match '(?i)cpu|asic|pfe|chip|phy|\bsoc\b|fpga|bcm|broadcom|tomahawk|trident|routing engine|\bre\s*\d|\bmac\b|forwarding|processor') { return 'chip' }
+    if ($Item -match '(?i)inlet|intake|ambient|air\s*in|\bfront\b') { return 'inlet' }
+    return 'other'
+}
+
+# A temperature row's level: 'critical', 'warning', 'ok' or 'unknown'. The switch's own Status wins
+# when it says Failed (critical) or Check (at least warning); otherwise the reading against the
+# thresholds for its sensor kind.
+function Get-MapperEnvTempLevel {
+    param($Row, [hashtable]$Thresholds)
+    if ($null -eq $Thresholds) { $Thresholds = Get-MapperEnvironmentThresholds }
+    $Status = [string]$Row.Status
+    $Level = 'unknown'
+    $T = $Row.TemperatureC
+    if ($null -ne $T -and [string]$T -ne '') {
+        $C = [double]$T
+        $Kind = Get-MapperEnvSensorKind -Item ([string]$Row.Item)
+        $Pre = @{ chip = 'envChip'; inlet = 'envInlet'; other = 'envOther' }[$Kind]
+        if ($C -ge [double]$Thresholds["${Pre}CriticalC"]) { $Level = 'critical' }
+        elseif ($C -ge [double]$Thresholds["${Pre}WarnC"]) { $Level = 'warning' }
+        else { $Level = 'ok' }
+    } elseif ($Status -eq 'OK') { $Level = 'ok' }
+    if ($Status -eq 'Failed') { return 'critical' }
+    if ($Status -eq 'Check' -and $Level -ne 'critical') { return 'warning' }
+    return $Level
+}
+
+function Get-MapperCrEnvLevelRank {
+    param([string]$Level)
+    switch ($Level) { 'critical' { return 2 } 'warning' { return 1 } }
+    return 0
+}
+
+# Fan / power-supply and temperature changes of one device between two snapshots, as problems. Only
+# devices whose environment was read both times are compared (a first reading is the baseline).
+function Compare-MapperCrEnvironment {
+    param($Old, $New, [string]$Name, [string]$Ip, [hashtable]$Thresholds, $Problems)
+    $ORows = @(ConvertTo-MapperCrList $Old.Environment)
+    $NRows = @(ConvertTo-MapperCrList $New.Environment)
+    if ($ORows.Count -eq 0 -or $NRows.Count -eq 0) { return }
+    $OByKey = @{}
+    foreach ($R in $ORows) { $K = "$([string]$R.Class)|$([string]$R.Item)"; if (-not $OByKey.ContainsKey($K)) { $OByKey[$K] = $R } }
+    $Bad = @('Failed', 'Check', 'Absent')
+    foreach ($R in $NRows) {
+        $Class = [string]$R.Class
+        $Item = [string]$R.Item
+        $K = "$Class|$Item"
+        $Was = $null
+        if ($OByKey.ContainsKey($K)) { $Was = $OByKey[$K] }
+        $Now = [string]$R.Status
+        if ($Class -eq 'Fans' -or $Class -eq 'Power') {
+            $WasStatus = $null
+            if ($null -ne $Was) { $WasStatus = [string]$Was.Status }
+            $What = 'Fan'
+            if ($Class -eq 'Power') { $What = 'Power supply' }
+            $Slug = 'fan'
+            if ($Class -eq 'Power') { $Slug = 'psu' }
+            $NowBad = $Bad -contains $Now
+            $WasBad = ($null -ne $WasStatus) -and ($Bad -contains $WasStatus)
+            if ($NowBad -and -not $WasBad) {
+                # A power-supply slot that was empty before and is empty now is not news; one listed for
+                # the first time as Absent (no earlier row) is not either.
+                if ($Now -eq 'Absent' -and $null -eq $Was) { continue }
+                $Sev = 'warning'
+                if ($Now -eq 'Failed') { $Sev = 'error' }
+                $Code = "env-$Slug-failed"
+                if ($Now -eq 'Absent') { $Code = "env-$Slug-absent" }
+                $Before = ''
+                if ($WasStatus) { $Before = " (was $WasStatus)" }
+                $Problems.Add((New-MapperCrProblem $Sev $Code $Name $Ip $null "$What $Item is now $Now$Before."))
+            } elseif ($WasBad -and -not $NowBad -and $Now) {
+                $Problems.Add((New-MapperCrProblem 'info' "env-$Slug-recovered" $Name $Ip $null "$What $Item is $Now again (was $WasStatus)."))
+            }
+            continue
+        }
+        if ($Class -eq 'Temp') {
+            $NL = Get-MapperEnvTempLevel -Row $R -Thresholds $Thresholds
+            if ($NL -eq 'unknown') { continue }
+            $OL = 'ok'
+            if ($null -ne $Was) { $OL = Get-MapperEnvTempLevel -Row $Was -Thresholds $Thresholds }
+            if ($OL -eq 'unknown') { continue }
+            $Reading = ''
+            if ($null -ne $R.TemperatureC -and [string]$R.TemperatureC -ne '') { $Reading = " at $([double]$R.TemperatureC) C" }
+            $Own = ''
+            if ($Now -eq 'Check' -or $Now -eq 'Failed') { $Own = "; the switch reports it as $Now" }
+            if ((Get-MapperCrEnvLevelRank $NL) -gt (Get-MapperCrEnvLevelRank $OL)) {
+                $Sev = 'warning'
+                if ($NL -eq 'critical') { $Sev = 'error' }
+                # Said the way it happened: over a threshold, or put in Check/Failed by the switch below them.
+                $ByReading = Get-MapperEnvTempLevel -Row @{ Item = $Item; Status = 'OK'; TemperatureC = $R.TemperatureC } -Thresholds $Thresholds
+                if ($Own -and (Get-MapperCrEnvLevelRank $ByReading) -lt (Get-MapperCrEnvLevelRank $NL)) {
+                    $Below = ''
+                    if ($Reading) { $Below = ', below the configured thresholds' }
+                    $Problems.Add((New-MapperCrProblem $Sev 'env-temp-high' $Name $Ip $null "Temperature sensor $Item is now reported as $Now by the switch$Reading$Below."))
+                } else {
+                    $Problems.Add((New-MapperCrProblem $Sev 'env-temp-high' $Name $Ip $null "Temperature sensor $Item is now$Reading, above the $NL threshold$Own."))
+                }
+            } elseif ((Get-MapperCrEnvLevelRank $NL) -lt (Get-MapperCrEnvLevelRank $OL)) {
+                $Problems.Add((New-MapperCrProblem 'info' 'env-temp-normal' $Name $Ip $null "Temperature sensor $Item is back below the $OL threshold$Reading."))
+            }
+        }
+    }
+}
+
 function New-MapperCrProblem {
     param([string]$Severity, [string]$Code, [string]$Device, [string]$Ip, [string]$Port, [string]$Message)
     return [ordered]@{ severity = $Severity; code = $Code; device = $Device; ip = $Ip; port = $Port; message = $Message }
@@ -255,7 +408,7 @@ function Get-MapperCrSeverityRank {
 # report then says so instead of claiming a first run). -CrawlInfo: @{ Aborted; AbortReason } from the
 # crawl that wrote -Current, when known.
 # -Mode quick: -Current is a quick check merged over -Previous (lib\QuickCheck.ps1). A quick check
-# refreshes port, alarm, virtual-chassis, STP and LLDP-presence state only and carries everything else
+# refreshes port, alarm, environment, virtual-chassis, STP and LLDP-presence state only and carries everything else
 # over, so only what it can see is reported: ports and links down, error-disabled ports, new alarms,
 # missing virtual-chassis members, STP blocking, LLDP links gone - and a switch that stopped answering
 # the quick check. Devices added or removed, scan status, configuration, Junos version and new links
@@ -266,9 +419,13 @@ function New-MapperChangeReport {
         [Parameter(Mandatory = $true)]$Current,
         [string]$PreviousError,
         [hashtable]$CrawlInfo,
-        [ValidateSet('crawl', 'quick')][string]$Mode = 'crawl'
+        [ValidateSet('crawl', 'quick')][string]$Mode = 'crawl',
+        # Temperature thresholds for the environment changes (Get-MapperEnvironmentThresholds); the
+        # approximate defaults when not given.
+        [hashtable]$EnvironmentThresholds
     )
     $Quick = ($Mode -eq 'quick')
+    if ($null -eq $EnvironmentThresholds) { $EnvironmentThresholds = Get-MapperEnvironmentThresholds }
     $Old = Get-MapperCrIndex $Previous
     $New = Get-MapperCrIndex $Current
     $FirstRun = ($null -eq $Previous)
@@ -419,6 +576,10 @@ function New-MapperChangeReport {
                 $Sev = $(if ([string]$A.Class -match '(?i)major') { 'error' } else { 'warning' })
                 $Problems.Add((New-MapperCrProblem $Sev 'alarm-new' $Name $Ip $null "New chassis alarm [$([string]$A.Class)] $([string]$A.Description)."))
             }
+
+            # chassis environment: fans and power supplies failing or recovering, temperatures crossing
+            # a threshold (both modes: the quick check reads the environment too)
+            Compare-MapperCrEnvironment -Old $O -New $N -Name $Name -Ip $Ip -Thresholds $EnvironmentThresholds -Problems $Problems
 
             # STP root, collected fleet-wide below
             $ORoots = @{}
@@ -703,7 +864,8 @@ function Write-MapperCrawlChangeReport {
         catch { $PrevErr = "$(Split-Path -Leaf $PreviousFile.FullName): $($_.Exception.Message)" }
     }
     $Current = @{ Topology = $Topology; ScanTimestamp = [string]$Result.ScanTimestampIso; Path = [string]$Result.OutputFile }
-    $Report = New-MapperChangeReport -Previous $Prev -Current $Current -PreviousError $PrevErr -CrawlInfo @{ Aborted = [bool]$Result.Aborted; AbortReason = [string]$Result.AbortReason }
+    $Report = New-MapperChangeReport -Previous $Prev -Current $Current -PreviousError $PrevErr -CrawlInfo @{ Aborted = [bool]$Result.Aborted; AbortReason = [string]$Result.AbortReason } `
+        -EnvironmentThresholds (Get-MapperEnvironmentThresholds -SnapshotDir $SnapshotDir)
     $Files = $null
     if (-not $OnlyNotable -or $Report.notable -or $Report.firstRun) {
         $Files = Write-MapperChangeReportFiles -Report $Report -Directory $SnapshotDir -Stamp (Get-MapperSnapshotStamp -Path ([string]$Result.OutputFile))

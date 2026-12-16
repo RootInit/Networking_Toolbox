@@ -5888,7 +5888,7 @@ try {
     Test-Case "the sections after the refused PoE command are still parsed" {
         $N = $PoeRun1.Node
         $N.Configuration -eq 'set system host-name SW9' -and $N.Uptime -ne 'Unknown' -and $N.MasterMemoryUtilization -eq '40%' -and
-            @($N.SectionsAttempted | Where-Object { $_ -ne 'COMMIT' }).Count -eq @(Get-JunosBatchSectionKeys).Count -and @($N.Interfaces).Count -eq 2
+            @($N.SectionsAttempted | Where-Object { @(Get-JunosOptionalSectionKeys) -notcontains $_ }).Count -eq @(Get-JunosBatchSectionKeys).Count -and @($N.Interfaces).Count -eq 2
     }
     Test-Case "the refusal is logged as one plain line, not as an error" {
         # Case-sensitive: the TIMING line names the POE section whenever it is among the slowest three,
@@ -7907,10 +7907,10 @@ Test-Case "batch plan: LLDP right after 'show version', then 'show system commit
         (@((Get-JunosBatchPlan -SkipConfig).Phase2) -join '|') -eq 'show interfaces extensive|quit' -and
         @((Get-JunosBatchPlan -SkipPoe).Phase1) -notcontains 'show poe interface' -and @($P.Phase1) -contains 'show poe interface'
 }
-Test-Case "every command of the plan maps to a section key, and together they are the batch keys plus COMMIT" {
+Test-Case "every command of the plan maps to a section key, and together they are the batch keys plus the optional COMMIT and ENVIRONMENT" {
     $P = Get-JunosBatchPlan
     $Keys = @(@($P.Phase1) + @($P.Phase2) | ForEach-Object { Get-JunosSectionKeyForCommand -Command $_ } | Where-Object { $_ })
-    $Want = @(@(Get-JunosBatchSectionKeys) + 'COMMIT' | Sort-Object)
+    $Want = @(@(Get-JunosBatchSectionKeys) + @(Get-JunosOptionalSectionKeys) | Sort-Object)
     ((@($Keys | Sort-Object) -join ',') -eq ($Want -join ',')) -and $null -eq (Get-JunosSectionKeyForCommand -Command 'quit')
 }
 $CommitText = "{master:0}`n0   2026-12-10 10:00:00 UTC by admin via cli`n1   2026-12-09 09:00:00 UTC by netops via netconf`n    nightly`n"
@@ -8622,15 +8622,15 @@ Write-Host "`n--- 32. Quick check: status refresh between crawls (batch, merge, 
 . (Join-Path $LibDir 'FleetCrawl.ps1')
 
 # --- The quick batch and its parse.
-Test-Case "quick batch plan: setup lines, terse, alarms, virtual-chassis, STP, brief LLDP, quit - nothing else" {
+Test-Case "quick batch plan: setup lines, terse, alarms, chassis environment, virtual-chassis, STP, brief LLDP, quit - nothing else" {
     $P = Get-JunosBatchPlan -Quick
-    (@($P.Phase1) -join '|') -eq 'set cli screen-length 0|set cli screen-width 0|show interfaces terse|show chassis alarms|show virtual-chassis|show spanning-tree interface|show lldp neighbors' -and
+    (@($P.Phase1) -join '|') -eq 'set cli screen-length 0|set cli screen-width 0|show interfaces terse|show chassis alarms|show chassis environment|show virtual-chassis|show spanning-tree interface|show lldp neighbors' -and
         (@($P.Phase2) -join '|') -eq 'quit'
 }
-Test-Case "every quick command maps to a quick section key, and the quick keys are exactly those" {
+Test-Case "every quick command maps to a quick section key, and the quick keys are exactly those (required plus the optional ENVIRONMENT)" {
     $P = Get-JunosBatchPlan -Quick
     $Keys = @(@($P.Phase1) + @($P.Phase2) | ForEach-Object { Get-JunosSectionKeyForCommand -Command $_ } | Where-Object { $_ } | Sort-Object)
-    ($Keys -join ',') -eq ((@(Get-JunosBatchSectionKeys -Quick) | Sort-Object) -join ',') -and (Get-JunosSectionKeyForCommand -Command 'show lldp neighbors detail') -eq 'LLDP'
+    ($Keys -join ',') -eq ((@(Get-JunosBatchSectionKeys -Quick) + @(Get-JunosOptionalSectionKeys -Quick) | Sort-Object) -join ',') -and (Get-JunosSectionKeyForCommand -Command 'show lldp neighbors detail') -eq 'LLDP'
 }
 $QcLldpBrief = @'
 Local Interface    Parent Interface    Chassis Id          Port info          System Name
@@ -9224,6 +9224,7 @@ function New-FcBodies {
     $B['show arp no-resolve expiration-time'] = "MAC Address       Address         Interface                Flags    TTE`nf8:0d:ac:11:22:33 10.44.0.50      irb.10 [ge-0/0/1.0]      none     1157`nTotal entries: 1"
     $B['show system uptime'] = "fpc0:`n--------------------------------------------------------------------------`nCurrent time: 2026-12-15 10:00:00 UTC`nSystem booted: 2026-12-01 10:00:00 UTC (2w0d 00:00 ago)`nLast configured: 2026-12-10 10:00:00 UTC (5d 00:00 ago) by netops`n`nfpc1:`n--------------------------------------------------------------------------`nCurrent time: 2026-12-15 10:00:00 UTC`nSystem booted: 2026-12-01 10:00:00 UTC (2w0d 00:00 ago)"
     $B['show chassis alarms'] = 'No alarms currently active'
+    $B['show chassis environment'] = "Class Item                           Status     Measurement`nPower FPC 0 Power Supply 0           OK`n      FPC 1 Power Supply 0           OK`nTemp  FPC 0 GEPHY Front Left         OK         27 degrees C / 80 degrees F`n      FPC 0 CPU                      OK         45 degrees C / 113 degrees F`n      FPC 1 GEPHY Front Left         OK         28 degrees C / 82 degrees F`n      FPC 1 CPU                      OK         44 degrees C / 111 degrees F`nFans  FPC 0 Fan Tray 0 Fan 0         OK         Spinning at normal speed`n      FPC 1 Fan Tray 0 Fan 0         OK         Spinning at normal speed"
     $B['show chassis routing-engine'] = "Routing Engine status:`nSlot 0:`n    Current state                  Master`n    Memory utilization          35 percent`n    Idle                        75 percent"
     $B['show configuration | display set'] = "set system host-name fc-acc01`nset snmp community FcS3cretComm authorization read-only`nset vlans DATA vlan-id 10"
     $B['show interfaces extensive'] = "Physical interface: ge-0/0/1, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 1514, Link-mode: Full-duplex, Speed: 1000mbps`n  Last flapped   : Never`n`nPhysical interface: xe-0/1/0, Enabled, Physical link is Up`n  Link-level type: Ethernet, MTU: 9216, Speed: 10Gbps`n  Last flapped   : Never"
@@ -9319,7 +9320,7 @@ try {
     # --- Verdicts from fixture captures, without a session.
     $FcGood = Get-MapperFieldCheckAnalysis -Full (New-FcResult -Bodies (Get-FcBodies)) -Quick (New-FcResult -Bodies (Get-FcBodies -Quick) -Quick)
     Test-Case "field check verdicts: a complete fixture capture passes every section and cross-check (VC members, interface and STP states, LLDP brief vs detail)" {
-        $FcGood.Findings -eq 0 -and $FcGood.Counts.pass -eq @($FcGood.Rows).Count -and @($FcGood.Rows).Count -eq 31 -and
+        $FcGood.Findings -eq 0 -and $FcGood.Counts.pass -eq @($FcGood.Rows).Count -and @($FcGood.Rows).Count -eq 34 -and
             (Get-FcRow $FcGood 'full' 'COMMIT').Detail -match 'newest commit 2026-12-10 10:00:00 UTC by netops via cli' -and
             (Get-FcRow $FcGood 'full' 'VERSION (members)').Detail -eq 'fpc0 21.4R3-S5.4, fpc1 21.4R3-S5.4' -and
             (Get-FcRow $FcGood 'full' 'STP').Detail -match '1 inconsistent' -and (Get-FcRow $FcGood 'full' 'DOT1X').Detail -match '1 supplicant\(s\), detail form' -and
@@ -11106,6 +11107,218 @@ if ($LtElevated) {
     Test-Case "load test over real HTTPS (http.sys bound by Enable-MapperRemoteAccess.ps1, -Remote): the same checks pass$(if ($Lt2 -and -not $Lt2.ok) { ': ' + (@($Lt2.problems) -join '; ') } elseif (-not $Lt2) { ': ' + (($LtOut2 -split "`n" | Select-Object -Last 8) -join ' | ') })" {
         $LtCode2 -eq 0 -and $Lt2.ok -and $Lt2.https -and $Lt2.checks.no5xx -and $Lt2.checks.noLostUpdates -and $Lt2.requests -gt 50
     }
+}
+
+Write-Host "`n--- 38. Chassis environment: temperatures, fans and power supplies (parser, batch, quick merge, change report, field check) ---" -ForegroundColor Cyan
+
+# Synthetic outputs written from Juniper's documentation of the ELS table - no real switch's text.
+$EnvEx2300 = @'
+Class Item                           Status     Measurement
+Power FPC 0 Power Supply 0           OK
+Temp  FPC 0 Sensor TopMiddle E       OK         38 degrees C / 100 degrees F
+      FPC 0 Sensor TopRight I        OK         34 degrees C / 93 degrees F
+      FPC 0 CPU                      OK         51 degrees C / 123 degrees F
+Fans  FPC 0 Fan 1                    OK         Spinning at normal speed
+      FPC 0 Fan 2                    OK         Spinning at normal speed
+'@
+$EnvEx4300Vc = @'
+{master:0}
+Class Item                           Status     Measurement
+Power FPC 0 Power Supply 0           OK
+      FPC 0 Power Supply 1           Absent
+      FPC 1 Power Supply 0           OK
+      FPC 1 Power Supply 1           OK
+Temp  FPC 0 GEPHY Front Left         OK         27 degrees C / 80 degrees F
+      FPC 0 CPU                      Check      88 degrees C / 190 degrees F
+      FPC 1 GEPHY Front Left         OK         28 degrees C / 82 degrees F
+      FPC 1 CPU                      OK         46 degrees C / 114 degrees F
+Fans  FPC 0 Fan Tray 0 Fan 0         OK         Spinning at normal speed
+      FPC 0 Fan Tray 1 Fan 0         Failed
+      FPC 1 Fan Tray 0 Fan 0         OK         Spinning at 5160 RPM
+      FPC 1 Fan Tray 1 Fan 0         OK         Spinning at normal speed
+'@
+$EnvBlocks = @'
+fpc0:
+--------------------------------------------------------------------------
+Class Item                           Status     Measurement
+Power Power Supply 0                 OK         120 W
+      Power Supply 1                 Absent
+Temp  CPU Sensor                     OK         44 degrees C / 111 degrees F
+
+fpc1:
+--------------------------------------------------------------------------
+Class Item                           Status     Measurement
+Power Power Supply 0                 OK
+Temp  CPU Sensor                     OK         41 degrees C / 105 degrees F
+'@
+$EnvWrapped = @'
+Class Item                           Status     Measurement
+Temp  FPC 0 Switch ASIC Junction Temperature Sensor
+                                     Check      71 degrees C / 159 degrees F
+      FPC 0 Intake Air Sensor        OK
+                                                44 degrees C / 111 degrees F
+Fans  FPC 0 Fan Tray 0 Fan 0         OK         Spinning at normal speed
+'@
+function Get-EnvRow { param($Rows, [string]$Item) @($Rows | Where-Object { $_.Item -eq $Item })[0] }
+
+Test-Case "environment parser: a single EX2300 - power, three temperatures and two fans, the class carried down its group" {
+    $R = @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx2300)
+    $Cpu = Get-EnvRow $R 'FPC 0 CPU'
+    $R.Count -eq 6 -and @($R | Where-Object { $_.Class -eq 'Temp' }).Count -eq 3 -and @($R | Where-Object { $_.Class -eq 'Fans' }).Count -eq 2 -and
+        @($R | Where-Object { $_.Class -eq 'Power' }).Count -eq 1 -and $Cpu.TemperatureC -eq 51 -and $Cpu.Status -eq 'OK' -and $Cpu.Member -eq 0 -and
+        (Get-EnvRow $R 'FPC 0 Fan 1').Measurement -eq 'Spinning at normal speed' -and $null -eq (Get-EnvRow $R 'FPC 0 Power Supply 0').Measurement
+}
+Test-Case "environment parser: an EX4300 virtual chassis of two members - every item names its member; RPM read" {
+    $R = @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx4300Vc)
+    $R.Count -eq 12 -and ((@($R | ForEach-Object { $_.Member } | Sort-Object -Unique)) -join ',') -eq '0,1' -and
+        @($R | Where-Object { $_.Member -eq 1 }).Count -eq 6 -and (Get-EnvRow $R 'FPC 1 Fan Tray 0 Fan 0').Rpm -eq 5160 -and
+        (Get-EnvRow $R 'FPC 1 CPU').TemperatureC -eq 46
+}
+Test-Case "environment parser: a failed fan is Failed (with no measurement), in class Fans" {
+    $F = Get-EnvRow @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx4300Vc) 'FPC 0 Fan Tray 1 Fan 0'
+    $F.Class -eq 'Fans' -and $F.Status -eq 'Failed' -and $null -eq $F.Measurement -and $null -eq $F.Rpm -and
+        (ConvertTo-JunosEnvironmentStatus 'Faulty') -eq 'Failed' -and (ConvertTo-JunosEnvironmentStatus 'Offline') -eq 'Failed'
+}
+Test-Case "environment parser: an absent power supply is Absent; 'Empty' and 'Not present' read the same" {
+    $P = Get-EnvRow @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx4300Vc) 'FPC 0 Power Supply 1'
+    $P.Class -eq 'Power' -and $P.Status -eq 'Absent' -and $null -eq $P.Watts -and
+        (ConvertTo-JunosEnvironmentStatus 'Empty') -eq 'Absent' -and (ConvertTo-JunosEnvironmentStatus 'Not  present') -eq 'Absent'
+}
+Test-Case "environment parser: a temperature the switch puts in Check keeps Check and its reading" {
+    $T = Get-EnvRow @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx4300Vc) 'FPC 0 CPU'
+    $T.Class -eq 'Temp' -and $T.Status -eq 'Check' -and $T.TemperatureC -eq 88 -and $T.Measurement -eq '88 degrees C / 190 degrees F'
+}
+Test-Case "environment parser: wrapped lines - a long item with its status on the next line, a measurement on a line of its own" {
+    $R = @(ConvertFrom-JunosChassisEnvironment -Text $EnvWrapped)
+    $A = Get-EnvRow $R 'FPC 0 Switch ASIC Junction Temperature Sensor'; $I = Get-EnvRow $R 'FPC 0 Intake Air Sensor'
+    $R.Count -eq 3 -and $A.Status -eq 'Check' -and $A.TemperatureC -eq 71 -and $A.Class -eq 'Temp' -and $I.Status -eq 'OK' -and $I.TemperatureC -eq 44
+}
+Test-Case "environment parser: per-member fpcN: blocks prefix the member onto the item; a wattage is read" {
+    $R = @(ConvertFrom-JunosChassisEnvironment -Text $EnvBlocks)
+    $R.Count -eq 5 -and (Get-EnvRow $R 'FPC 0 Power Supply 0').Watts -eq 120 -and (Get-EnvRow $R 'FPC 0 Power Supply 1').Status -eq 'Absent' -and
+        (Get-EnvRow $R 'FPC 1 CPU Sensor').Member -eq 1 -and (Get-EnvRow $R 'FPC 1 CPU Sensor').TemperatureC -eq 41
+}
+Test-Case "environment parser: empty output, 'error: command is not valid' and a syntax error are each no rows" {
+    @(ConvertFrom-JunosChassisEnvironment -Text '').Count -eq 0 -and @(ConvertFrom-JunosChassisEnvironment -Text $null).Count -eq 0 -and
+        @(ConvertFrom-JunosChassisEnvironment -Text "error: command is not valid on the ex2300-24t").Count -eq 0 -and
+        @(ConvertFrom-JunosChassisEnvironment -Text "                         ^`nsyntax error, expecting <command>.").Count -eq 0 -and
+        @(ConvertFrom-JunosChassisEnvironment -Text "Class Item                           Status     Measurement").Count -eq 0
+}
+
+# --- Collection: in both batches, never required.
+Test-Case "environment batch: 'show chassis environment' is in the full batch (after alarms) and in the quick batch; it maps to ENVIRONMENT" {
+    $F = @((Get-JunosBatchPlan).Phase1); $Q = @((Get-JunosBatchPlan -Quick).Phase1)
+    $F -contains 'show chassis environment' -and $Q -contains 'show chassis environment' -and
+        [array]::IndexOf($F, 'show chassis environment') -eq ([array]::IndexOf($F, 'show chassis alarms') + 1) -and
+        (Get-JunosSectionKeyForCommand -Command 'show chassis environment') -eq 'ENVIRONMENT' -and
+        @((Get-JunosBatchPlan -SkipPoe -SkipConfig).Phase1) -contains 'show chassis environment'
+}
+Test-Case "environment batch: ENVIRONMENT is optional - never among the keys whose absence makes a scan end early" {
+    @(Get-JunosBatchSectionKeys) -notcontains 'ENVIRONMENT' -and @(Get-JunosBatchSectionKeys -Quick) -notcontains 'ENVIRONMENT' -and
+        @(Get-JunosOptionalSectionKeys) -contains 'ENVIRONMENT' -and @(Get-JunosOptionalSectionKeys -Quick) -contains 'ENVIRONMENT'
+}
+function New-EnvQuickBodies {
+    param($EnvBody)
+    $B = New-QcBodies
+    $O = [ordered]@{}
+    foreach ($K in $B.Keys) {
+        $O[$K] = $B[$K]
+        if ($K -eq 'show chassis alarms' -and $null -ne $EnvBody) { $O['show chassis environment'] = $EnvBody }
+    }
+    return $O
+}
+Test-Case "environment batch: a quick capture with no environment answer, or a refused one, is still Ok (not Partial) with no rows" {
+    $N1 = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-EnvQuickBodies $null)) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $N2 = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-EnvQuickBodies "error: command is not valid on the qfx5100-48s-6q")) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $N1.ScanStatus -eq 'Ok' -and @($N1.Environment).Count -eq 0 -and $N2.ScanStatus -eq 'Ok' -and @($N2.Environment).Count -eq 0 -and
+        @($N2.SectionsAttempted) -contains 'ENVIRONMENT' -and $N2.SectionErrors.ContainsKey('ENVIRONMENT')
+}
+Test-Case "environment batch: a full capture's environment is on the device record as Environment; one cut off before it is still Ok" {
+    $Full = New-TestJunosCapture -Bodies (Get-FcBodies) -Prompt 'admin@fc-acc01>' -Marker '{master:0}'
+    $N = ConvertFrom-JunosCapture -RawOutput $Full -TargetIP '10.44.0.1' -ExitCode 0
+    $NoEnv = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (Get-FcBodies -Override @{ 'show chassis environment' = $null }) -Prompt 'admin@fc-acc01>' -Marker '{master:0}') -TargetIP '10.44.0.1' -ExitCode 0
+    $N.ScanStatus -eq 'Ok' -and @($N.Environment).Count -eq 8 -and @($N.SectionsCaptured) -contains 'ENVIRONMENT' -and
+        $NoEnv.ScanStatus -eq 'Ok' -and @($NoEnv.Environment).Count -eq 0 -and (New-JunosNodeData -TargetIP '1.2.3.4').ContainsKey('Environment')
+}
+
+# --- Quick merge.
+Test-Case "environment merge: a quick check's readings replace the crawl's; SectionsCaptured gains ENVIRONMENT; a refusal leaves the crawl's alone" {
+    $Base = New-QcBaseNode
+    $Base.Environment = @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx2300)
+    $Base.SectionsCaptured = @('ALARMS', 'VERSION'); $Base.SectionErrors = @{ ENVIRONMENT = 'error: x' }
+    $Q = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-EnvQuickBodies $EnvEx4300Vc)) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $M = Merge-MapperQuickNode -Base $Base -Quick $Q
+    $Base2 = New-QcBaseNode
+    $Base2.Environment = @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx2300)
+    $Q2 = ConvertFrom-JunosCapture -RawOutput (New-TestJunosCapture -Bodies (New-EnvQuickBodies "error: command is not valid")) -TargetIP '10.33.0.1' -ExitCode 0 -Quick
+    $M2 = Merge-MapperQuickNode -Base $Base2 -Quick $Q2
+    @($M.Environment).Count -eq 12 -and @($M.SectionsCaptured) -contains 'ENVIRONMENT' -and -not $M.SectionErrors.ContainsKey('ENVIRONMENT') -and
+        @($M2.Environment).Count -eq 6
+}
+
+# --- Change report, crawl and quick.
+function New-EnvSnap {
+    param([string]$Stamp, $Rows)
+    $N = New-CrNode '10.60.0.1' 'env-sw1'
+    $N.Environment = @($Rows)
+    return New-CrSnap $Stamp @($N)
+}
+function New-EnvRowT { param([string]$Class, [string]$Item, [string]$Status = 'OK', $C) return @{ Class = $Class; Item = $Item; Member = 0; Status = $Status; TemperatureC = $C } }
+$EnvOld = New-EnvSnap '2026-12-15_100000' @(
+    (New-EnvRowT 'Fans' 'FPC 0 Fan Tray 0 Fan 0'), (New-EnvRowT 'Fans' 'FPC 0 Fan Tray 1 Fan 0' 'Failed'),
+    (New-EnvRowT 'Power' 'FPC 0 Power Supply 0'), (New-EnvRowT 'Power' 'FPC 0 Power Supply 1'),
+    (New-EnvRowT 'Temp' 'FPC 0 CPU' 'OK' 60), (New-EnvRowT 'Temp' 'FPC 0 Intake Air Sensor' 'OK' 35), (New-EnvRowT 'Temp' 'FPC 0 Sensor TopRight' 'OK' 70))
+$EnvNew = New-EnvSnap '2026-12-15_103000' @(
+    (New-EnvRowT 'Fans' 'FPC 0 Fan Tray 0 Fan 0' 'Failed'), (New-EnvRowT 'Fans' 'FPC 0 Fan Tray 1 Fan 0'),
+    (New-EnvRowT 'Power' 'FPC 0 Power Supply 0'), (New-EnvRowT 'Power' 'FPC 0 Power Supply 1' 'Absent'), (New-EnvRowT 'Power' 'FPC 0 Power Supply 2' 'Absent'),
+    (New-EnvRowT 'Temp' 'FPC 0 CPU' 'OK' 86), (New-EnvRowT 'Temp' 'FPC 0 Intake Air Sensor' 'OK' 42), (New-EnvRowT 'Temp' 'FPC 0 Sensor TopRight' 'OK' 60))
+function Get-EnvProblems { param($Report, [string]$Code) @($Report.problems | Where-Object { $_.code -eq $Code }) }
+foreach ($EnvMode in @('crawl', 'quick')) {
+    $EnvRep = New-MapperChangeReport -Previous $EnvOld -Current $EnvNew -Mode $EnvMode
+    Test-Case "environment change report ($EnvMode): a fan newly Failed is an error, the one back to OK a recovery, a removed power supply a warning; a never-present slot is not news" {
+        $F = @(Get-EnvProblems $EnvRep 'env-fan-failed'); $R = @(Get-EnvProblems $EnvRep 'env-fan-recovered'); $P = @(Get-EnvProblems $EnvRep 'env-psu-absent')
+        $F.Count -eq 1 -and $F[0].severity -eq 'error' -and $F[0].message -match 'Fan Tray 0 Fan 0 is now Failed \(was OK\)' -and
+            $R.Count -eq 1 -and $R[0].severity -eq 'info' -and $R[0].message -match 'Fan Tray 1 Fan 0' -and
+            $P.Count -eq 1 -and $P[0].severity -eq 'warning' -and $P[0].message -match 'Power Supply 1' -and $P[0].device -eq 'env-sw1'
+    }
+    Test-Case "environment change report ($EnvMode): a temperature crossing its threshold (chip 85 critical, inlet 40 warning) is reported; one cooling down is info" {
+        $H = @(Get-EnvProblems $EnvRep 'env-temp-high'); $Cool = @(Get-EnvProblems $EnvRep 'env-temp-normal')
+        $Cpu = @($H | Where-Object { $_.message -match 'CPU' })[0]; $In = @($H | Where-Object { $_.message -match 'Intake' })[0]
+        $H.Count -eq 2 -and $Cpu.severity -eq 'error' -and $Cpu.message -match 'at 86 C, above the critical threshold' -and
+            $In.severity -eq 'warning' -and $In.message -match 'above the warning threshold' -and
+            $Cool.Count -eq 1 -and $Cool[0].message -match 'Sensor TopRight is back below the warning threshold'
+    }
+}
+Test-Case "environment change report: thresholds from Settings move the line; the switch's own Check wins; no rows on either side is no change" {
+    $T = Get-MapperEnvironmentThresholds -Settings @{ envChipWarnC = 90; envChipCriticalC = 95 }
+    $R1 = New-MapperChangeReport -Previous $EnvOld -Current $EnvNew -EnvironmentThresholds $T
+    $Chk = New-EnvSnap '2026-12-15_110000' @((New-EnvRowT 'Temp' 'FPC 0 CPU' 'Check' 50))
+    $R2 = New-MapperChangeReport -Previous (New-EnvSnap '2026-12-15_100000' @((New-EnvRowT 'Temp' 'FPC 0 CPU' 'OK' 50))) -Current $Chk
+    $R3 = New-MapperChangeReport -Previous (New-EnvSnap '2026-12-15_100000' @()) -Current $EnvNew
+    @(Get-EnvProblems $R1 'env-temp-high' | Where-Object { $_.message -match 'CPU' }).Count -eq 0 -and $T.envInletWarnC -eq 40 -and
+        @(Get-EnvProblems $R2 'env-temp-high').Count -eq 1 -and @(Get-EnvProblems $R2 'env-temp-high')[0].message -match 'reported as Check by the switch at 50 C, below the configured thresholds' -and
+        @($R3.problems | Where-Object { $_.code -like 'env-*' }).Count -eq 0 -and
+        (Get-MapperEnvSensorKind 'FPC 0 CPU') -eq 'chip' -and (Get-MapperEnvSensorKind 'FPC 0 Intake Air Sensor') -eq 'inlet' -and (Get-MapperEnvSensorKind 'FPC 0 Sensor TopRight I') -eq 'other'
+}
+
+# --- Field check verdict.
+Test-Case "environment field check: parser and text agree (pass), a line the parser dropped (mismatch), a present member with no rows (mismatch), a refusal (empty)" {
+    $Node = @{ Environment = @(ConvertFrom-JunosChassisEnvironment -Text $EnvEx4300Vc); StackMembers = @(@{ FPC = '0'; Status = 'Prsnt' }, @{ FPC = '1'; Status = 'Prsnt' }) }
+    $Ok = Test-MapperFieldCheckSection -Key 'ENVIRONMENT' -Text $EnvEx4300Vc -Node $Node
+    $Short = @{ Environment = @($Node.Environment | Select-Object -First 11); StackMembers = $Node.StackMembers }
+    $Bad = Test-MapperFieldCheckSection -Key 'ENVIRONMENT' -Text $EnvEx4300Vc -Node $Short
+    $One = @{ Environment = @($Node.Environment | Where-Object { $_.Member -eq 0 }); StackMembers = $Node.StackMembers }
+    $OneText = (($EnvEx4300Vc -split "`n") | Where-Object { $_ -notmatch 'FPC 1' }) -join "`n"
+    $Miss = Test-MapperFieldCheckSection -Key 'ENVIRONMENT' -Text $OneText -Node $One
+    $Ref = Test-MapperFieldCheckSection -Key 'ENVIRONMENT' -Text 'error: command is not valid' -Node @{ Environment = @() }
+    $Ok.Count -eq 12 -and -not $Ok.Verdict -and $Ok.Detail -match '12 item\(s\) read of 12 status line\(s\)' -and $Ok.Detail -match 'hottest FPC 0 CPU 88 C' -and
+        $Ok.Detail -match 'not OK: ' -and $Bad.Verdict -eq 'mismatch' -and $Miss.Verdict -eq 'mismatch' -and $Miss.Detail -match 'no rows for present member\(s\) fpc1' -and
+        $Ref.Count -eq 0
+}
+Test-Case "environment field check: in a full run, the ENVIRONMENT rows of both batches and the quick-vs-full cross-check pass" {
+    (Get-FcRow $FcGood 'full' 'ENVIRONMENT').Verdict -eq 'pass' -and (Get-FcRow $FcGood 'quick' 'ENVIRONMENT').Verdict -eq 'pass' -and
+        (Get-FcRow $FcGood 'quick vs full' 'Chassis environment').Verdict -eq 'pass' -and
+        (Get-FcRow $FcGood 'full' 'ENVIRONMENT').Parser -eq 'ConvertFrom-JunosChassisEnvironment'
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan

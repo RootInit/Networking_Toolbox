@@ -634,7 +634,8 @@ const persistenceSrc = fs.readFileSync(new URL('../persistence.js', import.meta.
 function settingsEnv({ loadedSettings = {}, editorForm = null } = {}) {
     const ids = ['setting-cpuWarnPct', 'setting-cpuCriticalPct', 'setting-memWarnPct', 'setting-memCriticalPct', 'setting-crawlAgeFreshMin',
         'setting-crawlAgeStaleMin', 'setting-recentRebootMin', 'clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius',
-        'setting-lastUsedFloorFrameBytes', 'setting-lastUsedFloorPps'];
+        'setting-lastUsedFloorFrameBytes', 'setting-lastUsedFloorPps', 'setting-envChipWarnC', 'setting-envChipCriticalC',
+        'setting-envInletWarnC', 'setting-envInletCriticalC', 'setting-envOtherWarnC', 'setting-envOtherCriticalC'];
     const elements = { 'setting-junosUsername': { value: '' }, 'setting-junosPassword': { value: '' }, 'settings-status': { textContent: '', style: {} } };
     for (const id of ids) elements[id] = { value: '50' };
     const document = { documentElement: { setAttribute() {}, getAttribute() {} }, getElementById: id => elements[id] || null, addEventListener() {} };

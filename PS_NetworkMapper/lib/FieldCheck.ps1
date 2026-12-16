@@ -77,6 +77,45 @@ function Get-MapperFieldCheckCommandMap {
     return $Map
 }
 
+# Every section key one batch can produce, in the order the batch sends them: the required keys
+# (Get-JunosBatchSectionKeys) and the optional ones (Get-JunosOptionalSectionKeys: COMMIT, ENVIRONMENT).
+function Get-MapperFieldCheckSectionOrder {
+    param([switch]$Quick)
+    $Out = [System.Collections.Generic.List[string]]::new()
+    $P = Get-JunosBatchPlan -Quick:$Quick
+    foreach ($C in @(@($P.Phase1) + @($P.Phase2))) {
+        $K = Get-JunosSectionKeyForCommand -Command $C
+        if ($K -and -not $Out.Contains($K)) { $Out.Add($K) }
+    }
+    return $Out.ToArray()
+}
+
+# "show chassis environment" read against its own text: the rows the parser kept against the lines
+# that carry a status word, and the temperatures it read against the "degrees C" readings printed.
+function Get-MapperFieldCheckEnvironmentCounts {
+    param([AllowNull()][string]$Text, $Node)
+    $Rows = @(Get-MapperFieldCheckList $Node.Environment)
+    $RawRows = 0; $RawTemps = 0
+    foreach ($L in ([string]$Text -split "`r?`n")) {
+        if ($L -match '(?i)^\s*Class\s+Item\b') { continue }
+        if ($L -match '(?i)(?:^|\s)(?:OK|Check|Failed|Failure|Fault|Faulty|Absent|Empty|Not\s+present|Testing|Present|Unknown|Offline|Online)(?:\s|$)') { $RawRows++ }
+        if ($L -match '(?i)-?\d+(?:\.\d+)?\s*(?:degrees?|deg\.?)\s*C\b') { $RawTemps++ }
+    }
+    $Temps = @($Rows | Where-Object { $_.Class -eq 'Temp' })
+    $WithC = @($Temps | Where-Object { $null -ne $_.TemperatureC })
+    $Fans = @($Rows | Where-Object { $_.Class -eq 'Fans' }).Count
+    $Psus = @($Rows | Where-Object { $_.Class -eq 'Power' }).Count
+    $NotOk = @($Rows | Where-Object { $_.Status -and $_.Status -ne 'OK' } | ForEach-Object { "$($_.Item) $($_.Status)" })
+    $Hottest = $null
+    foreach ($T in $WithC) { if ($null -eq $Hottest -or [double]$T.TemperatureC -gt [double]$Hottest.TemperatureC) { $Hottest = $T } }
+    $Members = @($Rows | Where-Object { $null -ne $_.Member } | ForEach-Object { [string]$_.Member } | Sort-Object -Unique)
+    $Present = @(Get-MapperFieldCheckList $Node.StackMembers | Where-Object { $_.Status -eq 'Prsnt' } | ForEach-Object { [string]$_.FPC })
+    $NoRows = @()
+    if ($Present.Count -gt 1 -and $Rows.Count -gt 0) { $NoRows = @($Present | Where-Object { $Members -notcontains $_ } | ForEach-Object { "fpc$_" }) }
+    return @{ Rows = $Rows.Count; RawRows = $RawRows; Temps = $Temps.Count; WithC = $WithC.Count; RawTemps = $RawTemps; Fans = $Fans; Psus = $Psus
+              NotOk = $NotOk; Hottest = $Hottest; Members = $Members; NoRows = $NoRows }
+}
+
 function New-MapperFieldCheckRow {
     param([string]$Batch, [string]$Section, [string]$Command, [string]$Parser, [string]$Verdict, [string]$Detail, $Seconds, [string]$RawKey)
     return [ordered]@{ Batch = $Batch; Section = $Section; Command = $Command; Parser = $Parser; Verdict = $Verdict; Detail = $Detail; Seconds = $Seconds; RawKey = $RawKey }
@@ -210,6 +249,17 @@ function Test-MapperFieldCheckSection {
             $N = @(([string]$Node.Configuration) -split "`n").Count
             return @{ Count = $N; Detail = "$N line(s), ConfigSource $($Node.ConfigSource) (the text is never put in this report)" }
         }
+        'ENVIRONMENT' {
+            $E = Get-MapperFieldCheckEnvironmentCounts -Text $Text -Node $Node
+            $D = "$($E.Rows) item(s) read of $($E.RawRows) status line(s): $($E.Temps) temperature(s) ($($E.WithC) with a reading, $($E.RawTemps) 'degrees C' printed), $($E.Fans) fan(s), $($E.Psus) power suppl(ies)"
+            if ($E.Hottest) { $D = "$D; hottest $($E.Hottest.Item) $([double]$E.Hottest.TemperatureC) C" }
+            if ($E.Members.Count -gt 0) { $D = "$D; member(s) $((@($E.Members | ForEach-Object { "fpc$_" })) -join ', ')" }
+            if ($E.NotOk.Count -gt 0) { $D = "$D; not OK: $(Format-MapperFieldCheckSample $E.NotOk)" }
+            if ($E.Rows -eq 0) { return @{ Count = 0; Detail = "no item read from $($E.RawRows) status line(s)" } }
+            if ($E.Rows -ne $E.RawRows -or $E.WithC -ne $E.RawTemps) { return @{ Count = $E.Rows; Verdict = 'mismatch'; Detail = "$D - the parser and the text disagree" } }
+            if ($E.NoRows.Count -gt 0) { return @{ Count = $E.Rows; Verdict = 'mismatch'; Detail = "$D; no rows for present member(s) $($E.NoRows -join ', ')" } }
+            return @{ Count = $E.Rows; Detail = $D }
+        }
         'LLDP_BRIEF' {
             $R = @(Get-MapperFieldCheckList $Node.LldpBrief)
             if ($R.Count -eq 0 -and [string]$Text -notmatch $Port) { return @{ Count = 1; Detail = 'no neighbour rows' } }
@@ -232,8 +282,7 @@ function Get-MapperFieldCheckSectionRows {
     $Seconds = $Node.SectionSeconds
     if ($null -eq $Seconds) { $Seconds = @{} }
     $Cmds = Get-MapperFieldCheckCommandMap -Quick:$Quick
-    $Keys = @(Get-JunosBatchSectionKeys -Quick:$Quick)
-    if (-not $Quick) { $Keys = @($Keys[0], $Keys[1], 'COMMIT') + @($Keys | Select-Object -Skip 2) }
+    $Keys = @(Get-MapperFieldCheckSectionOrder -Quick:$Quick)
     foreach ($K in $Keys) {
         $Cmd = [string]$Cmds[$K]
         $Sec = $null
@@ -275,7 +324,7 @@ function Get-MapperFieldCheckParserName {
         STP_BRIDGE = 'ConvertFrom-JunosStpBridge'; POE = 'ConvertFrom-JunosPoeInterface'; DOT1X = 'ConvertFrom-JunosDot1xInterface'; VLANS = 'ConvertFrom-JunosVlanTable'
         MAC_TABLE = 'ConvertFrom-JunosMacTable'; ARP_TABLE = 'ConvertFrom-JunosCapture (ARP)'; UPTIME = 'ConvertFrom-JunosSystemUptime'; ALARMS = 'ConvertFrom-JunosCapture (alarms)'
         ROUTING_ENGINE = 'ConvertFrom-JunosCapture (RE health)'; CONFIG = 'ConvertFrom-JunosCapture (configuration)'; INTERFACES_EXT = 'ConvertFrom-JunosInterfaceExtensive'
-        LLDP_BRIEF = 'ConvertFrom-JunosLldpBrief'
+        LLDP_BRIEF = 'ConvertFrom-JunosLldpBrief'; ENVIRONMENT = 'ConvertFrom-JunosChassisEnvironment'
     }
     if ($Names.ContainsKey($Key)) { return $Names[$Key] }
     return ''
@@ -369,6 +418,18 @@ function Get-MapperFieldCheckCrossRows {
         $FAl = @(Get-MapperFieldCheckList $F.Alarms).Count; $QAl = @(Get-MapperFieldCheckList $Q.Alarms).Count
         if ($FAl -ne $QAl) { $Rows.Add((New-MapperFieldCheckRow $B 'Chassis alarms' '' 'ConvertFrom-JunosCapture (alarms)' 'mismatch' "full $FAl, quick $QAl" $null 'ALARMS')) }
         else { $Rows.Add((New-MapperFieldCheckRow $B 'Chassis alarms' '' 'ConvertFrom-JunosCapture (alarms)' 'pass' "$FAl in both" $null '')) }
+    }
+    if (& $Need 'ENVIRONMENT' 'ENVIRONMENT' 'Chassis environment' 'ConvertFrom-JunosChassisEnvironment') {
+        # Readings move between two logins; the item set and every status should not.
+        $Fe = @(Get-MapperFieldCheckList $F.Environment | ForEach-Object { "$($_.Item) $($_.Status)" } | Sort-Object)
+        $Qe = @(Get-MapperFieldCheckList $Q.Environment | ForEach-Object { "$($_.Item) $($_.Status)" } | Sort-Object)
+        $OnlyF = @($Fe | Where-Object { $Qe -notcontains $_ }); $OnlyQ = @($Qe | Where-Object { $Fe -notcontains $_ })
+        if ($OnlyF.Count -gt 0 -or $OnlyQ.Count -gt 0) {
+            $D = "full $($Fe.Count) item(s), quick $($Qe.Count)"
+            if ($OnlyF.Count -gt 0) { $D = "$D; only in full: $(Format-MapperFieldCheckSample $OnlyF)" }
+            if ($OnlyQ.Count -gt 0) { $D = "$D; only in quick: $(Format-MapperFieldCheckSample $OnlyQ)" }
+            $Rows.Add((New-MapperFieldCheckRow $B 'Chassis environment' '' 'ConvertFrom-JunosChassisEnvironment' 'mismatch' "$D. Rerun if a fan or power supply changed between the two logins." $null 'ENVIRONMENT'))
+        } else { $Rows.Add((New-MapperFieldCheckRow $B 'Chassis environment' '' 'ConvertFrom-JunosChassisEnvironment' 'pass' "$($Fe.Count) item(s), the same status in both" $null '')) }
     }
     if (& $Need 'LLDP' 'LLDP_BRIEF' 'LLDP brief vs detail' 'ConvertFrom-JunosLldpBrief') {
         $FDict = Split-JunosCaptureSections -RawOutput ([string]$Full.Capture.RawOutput)
@@ -563,7 +624,7 @@ function Format-MapperFieldCheckMarkdown {
     $FS = $Analysis.Full.Node.SectionSeconds; $QS = $Analysis.Quick.Node.SectionSeconds
     if ($null -eq $FS) { $FS = @{} }
     if ($null -eq $QS) { $QS = @{} }
-    $Order = @(@('VERSION', 'LLDP', 'COMMIT') + @(Get-JunosBatchSectionKeys | Select-Object -Skip 2) + @('LLDP_BRIEF'))
+    $Order = @(@(Get-MapperFieldCheckSectionOrder) + @('LLDP_BRIEF'))
     foreach ($K in $Order) {
         if (-not $FS.ContainsKey($K) -and -not $QS.ContainsKey($K)) { continue }
         $A = ''; $B = ''

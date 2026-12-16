@@ -317,6 +317,8 @@ function Invoke-FleetCrawl {
             # Nothing was asked, so nothing is known about PoE either.
             PoeCapability = 'Unknown'; PoeSkipped = $null; PoeEvidence = $null
             CommitInfo = $null; ConfigSource = $null; SectionSeconds = @{}; ScanSeconds = $null
+            # No "show chassis environment" was asked either.
+            Environment = @()
             ScanStatus = $Status
             ScanError  = $ScanErrorText
         }

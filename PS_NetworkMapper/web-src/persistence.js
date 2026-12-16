@@ -12,6 +12,11 @@ var DEFAULT_SETTINGS = {
     // port-last-used-spec.md section 10.4: the rate floor is calibrated on one fleet, so it is a setting
     // and not a constant. Mirrors port-last-used.js's DEFAULTS.
     lastUsedFloorFrameBytes: 128, lastUsedFloorPps: 0.5,
+    // Chassis temperatures (degrees C), approximate: environment.js DEFAULT_THRESHOLDS and
+    // ChangeReport.ps1's $script:MapperEnvDefaultThresholds carry the same numbers.
+    envChipWarnC: 75, envChipCriticalC: 85,
+    envInletWarnC: 40, envInletCriticalC: 50,
+    envOtherWarnC: 65, envOtherCriticalC: 75,
 };
 // Layout inputs are named by the bare key; threshold inputs carry a `setting-` prefix.
 var LAYOUT_SETTING_KEYS = ['clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius'];
@@ -28,6 +33,9 @@ var SETTING_FIELD_LABELS = {
     clusterThreshold: 'Max children before grouping', nodeSpacing: 'Branch spacing (px)',
     leafSpacing: 'Leaf spacing (px)', minRadius: 'Minimum branch radius (px)',
     lastUsedFloorFrameBytes: 'Port "in use" floor: mean frame (bytes)', lastUsedFloorPps: 'Port "in use" floor: packets per second',
+    envChipWarnC: 'CPU / ASIC temperature warn (C)', envChipCriticalC: 'CPU / ASIC temperature critical (C)',
+    envInletWarnC: 'Inlet temperature warn (C)', envInletCriticalC: 'Inlet temperature critical (C)',
+    envOtherWarnC: 'Other sensor temperature warn (C)', envOtherCriticalC: 'Other sensor temperature critical (C)',
 };
 
 // The Settings tab's own message line, so a refusal shows where the Save button was clicked; the

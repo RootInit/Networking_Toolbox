@@ -703,8 +703,9 @@ the `show system commit` line on older EX releases, the `(Bpdu-Incon)` marker in
 `show spanning-tree interface`, the column layout of `show lldp neighbors` and how it shortens long
 names, `show virtual-chassis` on a standalone switch (`NotPrsnt` rows), the per-member versions in the
 `fpcN:` blocks of `show version`, the `show dot1x interface detail` stanzas, the second half of the batch
-typed after the commit check, the early LLDP hand-off behind `{master:N}` prompts, and the ways a switch
-echoes `show poe interface`. The field check tells you, for one switch of yours, whether they read it
+typed after the commit check, the early LLDP hand-off behind `{master:N}` prompts, the ways a switch
+echoes `show poe interface`, and the `show chassis environment` table (rows read against the status
+lines printed, temperatures against the "degrees C" readings, and a row for every present VC member). The field check tells you, for one switch of yours, whether they read it
 correctly:
 
 ```powershell
@@ -758,7 +759,7 @@ the bottom:
 | Section | What is in it |
 |---|---|
 | Switch login & scope | Username, password, Allowed Scopes. Crawl speed and modes are start-up options (`-MaxConcurrent`, `-ColdStart`, `-FullCrawl`), not settings. |
-| Health thresholds | RE CPU / memory warn and critical, crawl-age cutoffs, "recently rebooted", the port "in use" floor. |
+| Health thresholds | RE CPU / memory warn and critical, crawl-age cutoffs, "recently rebooted", the port "in use" floor, and the [chassis temperature](#chassis-environment) warn and critical levels. |
 | Compliance | Firmware targets and the config baseline checks. |
 | Scheduled crawls & quick checks | The in-process schedule and quick checks, then the Windows scheduled tasks list. |
 | Logs & privacy | The Logs list: **View** (the log viewer, with its **Anonymize** button) and **Anonymized copy** for each log. |
@@ -1167,7 +1168,7 @@ Per device, the batch runs `show version`, `lldp neighbors detail`, `system comm
 `chassis hardware`, `route 0/0 exact`, `interfaces terse`, `interfaces descriptions`,
 `spanning-tree interface`, `spanning-tree bridge`, `poe interface`, `dot1x interface detail`,
 `vlans extensive`, `ethernet-switching table`, `arp no-resolve`, `system uptime`, `chassis alarms`,
-`chassis routing-engine`, `configuration | display set` (unless reused, see below), and
+`chassis environment`, `chassis routing-engine`, `configuration | display set` (unless reused, see below), and
 `interfaces extensive` — read-only, in one session, capped at 120 s.
 
 ### Faster recrawls
@@ -1187,18 +1188,53 @@ Web-triggered and `-Unattended` crawls follow the same rules. The snapshot's `Cr
 mode, total time and the five slowest switches, which the end-of-crawl summary also prints. Every
 switch records per-section timings (`SectionSeconds`). `-MaxConcurrent` now defaults to 50.
 
+### Chassis environment
+
+Every crawl and every quick check also sends `show chassis environment`: one read-only command that
+works on EX2300/3400/4300/4600 and QFX, standalone or virtual chassis (the members are in the item
+names). The switch answers from values it already holds, so it adds well under a second. It is
+optional: a switch that refuses it, or a session that ends before it, is never called *Partial*.
+Each device gets `Environment`, one row per temperature sensor, fan and power supply (class, item,
+member, status, reading).
+
+- **Device panel > Environment:** temperatures with a bar against the thresholds, fans and power supplies
+  with status pills, the hottest sensor and the problems named at the top.
+- **Diagnostics:** a failed fan (error; *Check* or *Absent* is a warning); a failed power supply, or one
+  that was present in the previous scan and is now absent on a model with two slots (a second slot that
+  was never filled is not a problem); a temperature over its warning or critical level; and a present VC
+  member that reports no readings while the others do. When the command was refused or not captured,
+  they say *could not check* and why.
+- **Change reports** (crawl and quick check): a fan or power supply turning Failed/Check/Absent or coming
+  back, and a temperature crossing a threshold either way.
+- **Map > Layers > Temperature & fan/PSU alerts** (off by default): each rack, or group of racks, is
+  ringed in the colour of its hottest sensor, the reading is shown when it is over a threshold, and a
+  mark flags failed fans and power supplies.
+
+The thresholds are in **Settings > Health thresholds**. The defaults are **approximate**, from
+Juniper's published operating ranges rather than measured on your switches; adjust them to your fleet.
+The switch's own *Check* or *Failed* status always counts, whatever the thresholds say.
+
+| Sensor kind | Matched by name | Warn | Critical |
+|---|---|---|---|
+| CPU / ASIC | CPU, ASIC, PFE, PHY, ... | 75 C | 85 C |
+| Inlet / ambient | Intake, Inlet, Ambient, Front | 40 C | 50 C |
+| Other | everything else | 65 C | 75 C |
+
+The parser was written from Juniper's documentation, not from your switches; run
+[`fieldcheck`](#checking-a-real-switch) once to confirm it reads yours.
+
 ### Quick checks between crawls
 
 A crawl takes minutes; a quick check takes seconds and keeps the viewer's *status* current between
 crawls without SNMP or syslog. It checks only the switches the newest snapshot scanned `Ok` (inside
-the Allowed Scopes; no discovery), `-MaxConcurrent` at a time, with one SSH session per switch and five
-commands: `show interfaces terse`, `show chassis alarms`, `show virtual-chassis`,
+the Allowed Scopes; no discovery), `-MaxConcurrent` at a time, with one SSH session per switch and six
+commands: `show interfaces terse`, `show chassis alarms`, `show chassis environment`, `show virtual-chassis`,
 `show spanning-tree interface` and `show lldp neighbors`. Expect 20-40 seconds for 350 switches at the
 default 50 at a time (each switch answers in 3-5 s); one switch is given up on after 40 s.
 
 - **It updates, it does not replace.** The result, `NetworkMap_<time>_quick.json`, is the newest
   snapshot with each answering switch's port up/down and admin state, err-disabled ports, chassis
-  alarms, virtual-chassis member presence, STP port state and role, and which LLDP neighbours are
+  alarms, [temperatures, fans and power supplies](#chassis-environment), virtual-chassis member presence, STP port state and role, and which LLDP neighbours are
   still there laid over it. Everything else (configuration, version, clients, MAC/ARP, counters,
   `ScanStatus`) is carried over. A switch that does not answer keeps its previous data; its
   `QuickCheckStatus` says why, and every checked switch gets `QuickCheckedAt`.
@@ -1208,8 +1244,9 @@ default 50 at a time (each switch answers in 3-5 s); one switch is given up on a
   from) and the base's `LastFullAt`, so a quick check never counts toward the daily full crawl. The next
   warm crawl starts from it like from any snapshot (the configuration and commit record it reuses are
   carried over together, so nothing is skipped by mistake).
-- **Changes:** links that went down, ports that became err-disabled, new alarms, missing VC members and
-  newly blocking STP ports are written to `ChangeReport_<time>_quick.md` / `.json`, only when there is
+- **Changes:** links that went down, ports that became err-disabled, new alarms, missing VC members,
+  newly blocking STP ports, a fan or power supply that failed or went missing (and came back), and a
+  temperature crossing its threshold are written to `ChangeReport_<time>_quick.md` / `.json`, only when there is
   something to report, and ports that came back up. Configuration, version and "device removed" are
   left to the crawls. The viewer's [Change history](#change-history-analysis--change-history) shows them live.
 - **Retention:** quick snapshots older than the newest crawl are deleted, and of the newer ones only
@@ -1467,10 +1504,12 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (883 tests)
+node --test test/*.test.mjs                                   # the JS test suite (899 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side.
+`.\Run-Tests.ps1` covers the PowerShell side (1267 tests).
+`node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
+and hot sensors to the newest snapshot.

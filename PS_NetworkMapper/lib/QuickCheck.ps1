@@ -8,12 +8,13 @@
 #     or one that died, has none) and checks only the devices that snapshot scanned Ok, inside the
 #     Allowed Scopes. No discovery, no BFS, no retry - the next check is minutes away.
 #   - One SSH session per switch, MaxConcurrent at a time, with the quick batch (Get-JunosBatchPlan
-#     -Quick): interfaces terse, chassis alarms, virtual-chassis, spanning-tree interface, the brief
+#     -Quick): interfaces terse, chassis alarms, chassis environment, virtual-chassis, spanning-tree interface, the brief
 #     LLDP table. The worker is the crawl's own (Get-JunosNodeData.ps1 -Quick) and the parse is the
 #     crawl's own (ConvertFrom-JunosCapture -Quick).
 #   - MERGES rather than replaces: the new snapshot is the base with, per device that answered, the
 #     quick fields laid over it (Merge-MapperQuickNode): interface admin/link state, STP port state and
-#     role, BPDU errors STP reports, chassis alarms, virtual-chassis member presence and status, and
+#     role, BPDU errors STP reports, chassis alarms, the chassis environment (temperatures, fans, power
+#     supplies), virtual-chassis member presence and status, and
 #     which LLDP neighbours are still there. Everything else - configuration, commit record, version,
 #     clients, MAC/ARP tables, counters, CaptureTimestamp, ScanStatus - is carried over unchanged.
 #     A device that does not answer keeps all of its previous data; QuickCheckStatus says why.
@@ -250,6 +251,31 @@ function Merge-MapperQuickNode {
 
     if (Test-MapperQcSectionOk $Quick 'ALARMS') { Set-MapperQcField $Base 'Alarms' @($Quick.Alarms | Where-Object { $null -ne $_ }) }
 
+    # Chassis environment: every temperature, fan and power-supply row from "show chassis environment",
+    # replacing the crawl's. A refused or missing section leaves the base's rows (and its section
+    # record) alone. When the base never had the section (it was refused then, or the crawl predates
+    # it), the section is now recorded as captured, so the rules read the quick check's rows.
+    if ((Test-MapperQcSectionOk $Quick 'ENVIRONMENT') -and @($Quick.Environment | Where-Object { $null -ne $_ }).Count -gt 0) {
+        Set-MapperQcField $Base 'Environment' @($Quick.Environment | Where-Object { $null -ne $_ })
+        $Fields = @{}
+        foreach ($Name in @('SectionsCaptured', 'SectionsAttempted')) {
+            $List = @(ConvertTo-MapperQcList (Get-JunosPoeHintField $Base $Name) | ForEach-Object { [string]$_ })
+            if ($List -notcontains 'ENVIRONMENT') { $Fields[$Name] = @(@($List) + 'ENVIRONMENT' | Sort-Object) }
+        }
+        $Errs = Get-JunosPoeHintField $Base 'SectionErrors'
+        if ($null -ne $Errs) {
+            if ($Errs -is [System.Collections.IDictionary]) {
+                # ContainsKey where there is one: 5.1's Dictionary[string,object] only has Contains as an
+                # explicit interface member, which PowerShell cannot call.
+                $HasErr = $false
+                if ($null -ne $Errs.PSObject.Methods['ContainsKey']) { $HasErr = $Errs.ContainsKey('ENVIRONMENT') } else { $HasErr = $Errs.Contains('ENVIRONMENT') }
+                if ($HasErr) { [void]$Errs.Remove('ENVIRONMENT') }
+            }
+            elseif ($Errs.PSObject.Properties['ENVIRONMENT']) { $Errs.PSObject.Properties.Remove('ENVIRONMENT') }
+        }
+        if ($Fields.Count -gt 0) { Set-MapperQcField $Base -Values $Fields }
+    }
+
     # Virtual-chassis members: presence, status and role from "show virtual-chassis"; the model, serial
     # and per-member Junos version the crawl read stay with the member they belong to. A standalone
     # switch that lists no members keeps its base record (read from "show chassis hardware").
@@ -298,7 +324,7 @@ function New-MapperQuickCompareCopy {
         $Ifs = foreach ($I in (ConvertTo-MapperQcList (Get-JunosPoeHintField $N 'Interfaces'))) {
             Get-MapperQcFields $I @('Port', 'Admin', 'Link', 'STP', 'Bundle', 'BpduError', 'LoopDetectPduError', 'EthernetSwitchingError')
         }
-        $Copy = Get-MapperQcFields $N @('DeviceIP', 'Hostname', 'ScanStatus', 'QuickCheckStatus', 'QuickCheckError', 'Neighbors', 'Alarms', 'StackMembers', 'StpBridge')
+        $Copy = Get-MapperQcFields $N @('DeviceIP', 'Hostname', 'ScanStatus', 'QuickCheckStatus', 'QuickCheckError', 'Neighbors', 'Alarms', 'StackMembers', 'StpBridge', 'Environment')
         $Copy.Interfaces = @($Ifs)
         $Copy
     }
@@ -597,7 +623,8 @@ function Invoke-FleetQuickCheck {
     if ($Result.OutputFile) {
         try {
             $Report = New-MapperChangeReport -Mode quick -Previous @{ Topology = $Before; ScanTimestamp = $Base.ScanTimestamp; Path = $Base.Path } `
-                -Current @{ Topology = $Topology; ScanTimestamp = $StartedIso; Path = $OutputFile } -CrawlInfo @{ Aborted = $Result.Aborted; AbortReason = $Result.AbortReason }
+                -Current @{ Topology = $Topology; ScanTimestamp = $StartedIso; Path = $OutputFile } -CrawlInfo @{ Aborted = $Result.Aborted; AbortReason = $Result.AbortReason } `
+                -EnvironmentThresholds (Get-MapperEnvironmentThresholds -SnapshotDir $SnapshotDir)
             $Result.Report = $Report
             if ($Report.notable) { $Result.ReportFiles = Write-MapperChangeReportFiles -Report $Report -Directory $SnapshotDir -Stamp "$($Stamp)_quick" }
             Write-QcLog "QUICK CHANGES: $($Report.headline)"

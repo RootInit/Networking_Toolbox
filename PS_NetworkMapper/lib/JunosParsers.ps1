@@ -1546,6 +1546,163 @@ function ConvertFrom-JunosChassisHardware {
     return $Items.ToArray()
 }
 
+# "show chassis environment": the chassis's temperatures, fans and power supplies.
+#
+# Written from Juniper's documentation, not from a captured switch (the field check confirms it on a
+# real one). The ELS form on EX2300/3400/4300/4600 and QFX5100/5110/5120 is one table with the class
+# printed only on the first row of each group, and the virtual chassis's members in the item name:
+#
+#   Class Item                           Status     Measurement
+#   Power FPC 0 Power Supply 0           OK
+#         FPC 0 Power Supply 1           Absent
+#   Temp  FPC 0 CPU Sensor               OK         51 degrees C / 123 degrees F
+#   Fans  FPC 0 Fan Tray 0 Fan 0         OK         Spinning at normal speed
+#
+# Read tolerantly rather than by column offsets, because releases differ: the class repeated on every
+# row, "Fan"/"Temperature"/"PEM" for the class names, an item name too long for its column pushing the
+# status and measurement onto the next line (or the measurement alone onto the next line), an RPM or a
+# wattage in the measurement, and on some releases one "fpcN:" block per member whose items do not name
+# the member (they are prefixed "FPC N " here, so every item stays unique across the chassis).
+#
+# One row per item: @{ Class (Temp, Fans, Power, or the class as printed); Item; Member (the FPC number,
+# $null when the item names none); Status (OK, Check, Failed, Absent, Testing, Present, ... as
+# normalised by ConvertTo-JunosEnvironmentStatus); TemperatureC; Rpm; Watts (each $null when the row
+# shows none); Measurement (the text as printed, $null when empty) }. An empty output, a refused command
+# ("error: command is not valid", a syntax error) or a header with no rows is an empty result.
+$Script:JunosEnvironmentStatusPattern = '(?<status>OK|Check|Failed|Failure|Fault|Faulty|Absent|Empty|Not[ \t]+present|Testing|Present|Unknown|Offline|Online)'
+
+function ConvertTo-JunosEnvironmentStatus {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $T = ($Text -replace '\s+', ' ').Trim()
+    switch -Regex ($T) {
+        '(?i)^ok$' { return 'OK' }
+        '(?i)^check$' { return 'Check' }
+        '(?i)^(?:failed|failure|fault|faulty)$' { return 'Failed' }
+        '(?i)^(?:absent|empty|not present)$' { return 'Absent' }
+        '(?i)^testing$' { return 'Testing' }
+        '(?i)^present$' { return 'Present' }
+        '(?i)^online$' { return 'OK' }
+        '(?i)^offline$' { return 'Failed' }
+        '(?i)^unknown$' { return 'Unknown' }
+    }
+    return $T
+}
+
+function ConvertTo-JunosEnvironmentClass {
+    param([AllowNull()][string]$Class, [string]$Item, [AllowNull()][string]$Measurement)
+    if ($Class) {
+        switch -Regex ($Class) {
+            '(?i)^temp' { return 'Temp' }
+            '(?i)^(?:fans?|cooling|blowers?)$' { return 'Fans' }
+            '(?i)^(?:power|pem|psu|power supply)$' { return 'Power' }
+        }
+        return $Class
+    }
+    # No class column on this row and none above it: inferred from the item and what it measured.
+    if ($Item -match '(?i)\b(?:power supply|psu|pem)\b') { return 'Power' }
+    if ($Item -match '(?i)\bfan\b' -and $Item -notmatch '(?i)\bsensor\b') { return 'Fans' }
+    if ($Measurement -match '(?i)degrees|\bdeg\b') { return 'Temp' }
+    if ($Item -match '(?i)\bfan\b') { return 'Fans' }
+    return 'Unknown'
+}
+
+function New-JunosEnvironmentRow {
+    param([AllowNull()][string]$Class, [string]$Item, [AllowNull()][string]$Status, [AllowNull()][string]$Measurement, [AllowNull()]$ContextMember)
+    $Item = ($Item -replace '\s+', ' ').Trim()
+    $Meas = $null
+    if (-not [string]::IsNullOrWhiteSpace($Measurement)) { $Meas = ($Measurement -replace '\s+', ' ').Trim() }
+    $Member = $null
+    $Mm = [regex]::Match($Item, '(?i)^(?:FPC|Member)\s*(?<n>\d+)\b')
+    if ($Mm.Success) {
+        $Member = [int]$Mm.Groups['n'].Value
+    } elseif ($null -ne $ContextMember) {
+        $Member = [int]$ContextMember
+        $Item = "FPC $Member $Item"
+    }
+    $TempC = $null; $Rpm = $null; $Watts = $null
+    if ($Meas) {
+        $Inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $T = [regex]::Match($Meas, '(?i)(?<c>-?\d+(?:\.\d+)?)\s*(?:degrees?|deg\.?)\s*C\b')
+        if (-not $T.Success) { $T = [regex]::Match($Meas, '(?i)(?<c>-?\d+(?:\.\d+)?)\s*C\s*/\s*-?\d+(?:\.\d+)?\s*F\b') }
+        if ($T.Success) { $TempC = [double]::Parse($T.Groups['c'].Value, $Inv) }
+        $R = [regex]::Match($Meas, '(?i)(?<r>\d+)\s*RPM\b')
+        if ($R.Success) { $Rpm = [int]$R.Groups['r'].Value }
+        $W = [regex]::Match($Meas, '(?i)(?<w>\d+(?:\.\d+)?)\s*(?:W|Watts?)\b')
+        if ($W.Success) { $Watts = [double]::Parse($W.Groups['w'].Value, $Inv) }
+    }
+    return [PSCustomObject]@{
+        Class = (ConvertTo-JunosEnvironmentClass -Class $Class -Item $Item -Measurement $Meas)
+        Item = $Item; Member = $Member; Status = (ConvertTo-JunosEnvironmentStatus -Text $Status)
+        TemperatureC = $TempC; Rpm = $Rpm; Watts = $Watts; Measurement = $Meas
+    }
+}
+
+function ConvertFrom-JunosChassisEnvironment {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    $Rows = New-JunosList
+    $St = $Script:JunosEnvironmentStatusPattern
+    # A row: the item, then a status word standing on its own, then whatever was measured.
+    $RowRx = "^(?<item>\S.*?)\s+$St(?=\s|$)\s*(?<meas>.*)$"
+    # A wrapped row's second line: the status (and measurement) with no item in front of it.
+    $TailRx = "^$St(?=\s|$)\s*(?<meas>.*)$"
+    # A wrapped measurement on a line of its own.
+    $MeasRx = '(?i)^(?:-?\d+(?:\.\d+)?\s*(?:degrees?|deg\.?)\s*C\b.*|-?\d+\s*C\s*/\s*-?\d+\s*F\b.*|Spinning\b.*|\d+\s*RPM\b.*|\d+(?:\.\d+)?\s*(?:W|Watts?)\b.*)$'
+    # Not "Power Supply 0" or "Fan Tray 0" printed at column 0 by a release without the class column.
+    $ClassRx = '(?i)^(?<cls>Power|Temp|Temperature|Fans?|Cooling|Blowers?|PEM|PSU|Misc|Bus)(?!\S)(?!\s+(?:Supply|Supplies|Tray|Sensor|Module)\b)(?:\s+(?<rest>\S.*))?$'
+    $Class = $null; $Context = $null; $Pending = $null; $Last = $null
+    foreach ($Raw in ($Text -split "`r?`n")) {
+        $Line = $Raw.TrimEnd()
+        if ([string]::IsNullOrWhiteSpace($Line)) { continue }
+        $Trim = $Line.Trim()
+        if ($Trim -match '^\{[^{}]*\}$' -or $Trim -match '^-{3,}$' -or $Trim -match '^\^') { continue }
+        if ($Trim -match '(?i)^(?:error:|syntax error|unknown command|permission denied)') { continue }
+        if ($Trim -match '(?i)^Class\s+Item\b') { continue }
+        $Fpc = [regex]::Match($Trim, '(?i)^fpc(?<n>\d+):$')
+        if ($Fpc.Success) { $Context = [int]$Fpc.Groups['n'].Value; $Class = $null; $Pending = $null; continue }
+        $Body = $Trim
+        # The class column is filled only where a group starts (and on every row on some releases): a
+        # known class word at the very start of the line, with the item after it.
+        if ($Line -notmatch '^\s') {
+            $Cm = [regex]::Match($Trim, $ClassRx)
+            if ($Cm.Success) {
+                $Class = $Cm.Groups['cls'].Value
+                if (-not $Cm.Groups['rest'].Success) { $Pending = $null; continue }
+                $Body = $Cm.Groups['rest'].Value.Trim()
+                $Pending = $null
+            }
+        }
+        if ($null -ne $Pending) {
+            $Tm = [regex]::Match($Body, $TailRx, 'IgnoreCase')
+            if ($Tm.Success) {
+                $Last = New-JunosEnvironmentRow -Class $Pending.Class -Item $Pending.Item -Status $Tm.Groups['status'].Value -Measurement $Tm.Groups['meas'].Value -ContextMember $Context
+                $Rows.Add($Last); $Pending = $null
+                continue
+            }
+        }
+        if ($null -ne $Last -and $Body -match $MeasRx -and -not $Last.Measurement) {
+            # The measurement of the row above, wrapped onto a line of its own.
+            $Fresh = New-JunosEnvironmentRow -Class $Class -Item $Last.Item -Status $Last.Status -Measurement $Body -ContextMember $null
+            $Last.Measurement = $Fresh.Measurement; $Last.TemperatureC = $Fresh.TemperatureC; $Last.Rpm = $Fresh.Rpm; $Last.Watts = $Fresh.Watts
+            if ($Last.Class -eq 'Unknown') { $Last.Class = $Fresh.Class }
+            continue
+        }
+        $Rm = [regex]::Match($Body, $RowRx, 'IgnoreCase')
+        if ($Rm.Success) {
+            $Item = $Rm.Groups['item'].Value
+            if ($null -ne $Pending) { $Item = "$($Pending.Item) $Item"; $Pending = $null }
+            $Last = New-JunosEnvironmentRow -Class $Class -Item $Item -Status $Rm.Groups['status'].Value -Measurement $Rm.Groups['meas'].Value -ContextMember $Context
+            $Rows.Add($Last)
+            continue
+        }
+        # An item whose status wrapped onto the next line (or the first half of a wrapped item name).
+        if ($null -ne $Pending) { $Pending.Item = "$($Pending.Item) $Body" }
+        else { $Pending = @{ Class = $Class; Item = $Body } }
+    }
+    return $Rows.ToArray()
+}
+
 # R2. The "Organization Info" stanzas of an LLDP neighbour block.
 #
 # These carry the 802.3 TLVs - MAC/PHY Configuration/Status, Maximum Frame Size, MDI Power, Link
@@ -1841,8 +1998,8 @@ function ConvertFrom-JunosSystemUptime {
 
 # Every section key the batch asks for, in batch order (Get-JunosBatchPlan). A key missing from
 # SectionsAttempted means its command was never echoed back - the session ended before reaching it.
-# COMMIT is not listed: it only feeds the next crawl's configuration decision, and a release that
-# refuses or omits it is not a session that ended early.
+# COMMIT and ENVIRONMENT are not listed (Get-JunosOptionalSectionKeys): a release that refuses or omits
+# either is not a session that ended early.
 function Get-JunosBatchSectionKeys {
     # -Quick: the quick check's batch (Get-JunosBatchPlan -Quick), in its order.
     param([switch]$Quick)
@@ -1852,6 +2009,16 @@ function Get-JunosBatchSectionKeys {
         'STP', 'STP_BRIDGE', 'POE', 'DOT1X', 'VLANS', 'MAC_TABLE', 'ARP_TABLE',
         'UPTIME', 'ALARMS', 'ROUTING_ENGINE', 'CONFIG', 'INTERFACES_EXT'
     )
+}
+
+# Sections the batch asks for that are NOT required: a release that refuses or omits one is never a
+# session that ended early, so they are left out of Get-JunosBatchSectionKeys (and so out of the
+# truncation verdict). COMMIT only feeds the next crawl's configuration decision; ENVIRONMENT ("show
+# chassis environment") is monitoring data that a release or a login class may not offer.
+function Get-JunosOptionalSectionKeys {
+    param([switch]$Quick)
+    if ($Quick) { return @('ENVIRONMENT') }
+    return @('COMMIT', 'ENVIRONMENT')
 }
 
 # The node every scan returns, before any output is read. FleetCrawl.ps1's New-PlaceholderNodeLocal
@@ -1925,6 +2092,10 @@ function New-JunosNodeData {
         ConfigSource = $null
         # Seconds each section took to arrive (section key -> seconds), and the whole session's seconds.
         SectionSeconds = @{}; ScanSeconds = $null
+        # "show chassis environment" (ConvertFrom-JunosChassisEnvironment): one row per temperature
+        # sensor, fan and power supply, with its member, status and reading. Empty when the section is
+        # absent or was refused; SectionsCaptured / SectionErrors say which.
+        Environment = @()
     }
 }
 
@@ -1935,15 +2106,24 @@ function New-JunosNodeData {
 # timeout costs the least.
 #
 # -Quick is the quick check's batch (lib\QuickCheck.ps1): the status a monitoring pass needs and nothing
-# else - port up/down, chassis alarms, virtual-chassis members, spanning-tree port states and which LLDP
-# neighbours are still there (the brief table, far cheaper on the switch than the detail form). It is
+# else - port up/down, chassis alarms, the chassis environment (temperatures, fans, power supplies),
+# virtual-chassis members, spanning-tree port states and which LLDP neighbours are still there (the
+# brief table, far cheaper on the switch than the detail form).
+#
+# "show chassis environment" rather than "show chassis environment fpc" or "pem": the plain form is the
+# one every EX (2300/3400/4300/4600) and QFX release answers, it covers all three classes in one
+# table, and on a virtual chassis it lists every member (the FPC number is in each item name). The fpc
+# form is a per-member detail view whose layout differs by platform, and "pem" does not exist on the
+# fixed-configuration EX models. It reads chassisd's cached sensor values (no hardware poll), prints a
+# few dozen lines per member, and so is cheap enough for the quick check. It is not required (see
+# Get-JunosOptionalSectionKeys): a refusal or an absence never marks the scan Partial. It is
 # all written at once (Phase2 is only the quit): there is no configuration decision to wait for.
 function Get-JunosBatchPlan {
     param([switch]$SkipPoe, [switch]$SkipConfig, [switch]$Quick)
     if ($Quick) {
         return @{
             Phase1 = @('set cli screen-length 0', 'set cli screen-width 0', 'show interfaces terse', 'show chassis alarms',
-                       'show virtual-chassis', 'show spanning-tree interface', 'show lldp neighbors')
+                       'show chassis environment', 'show virtual-chassis', 'show spanning-tree interface', 'show lldp neighbors')
             Phase2 = @('quit')
         }
     }
@@ -1960,7 +2140,7 @@ function Get-JunosBatchPlan {
     if (-not $SkipPoe) { $Phase1.Add('show poe interface') }
     foreach ($C in @('show dot1x interface detail', 'show vlans extensive', 'show ethernet-switching table',
                      'show arp no-resolve expiration-time', 'show system uptime', 'show chassis alarms',
-                     'show chassis routing-engine')) { $Phase1.Add($C) }
+                     'show chassis environment', 'show chassis routing-engine')) { $Phase1.Add($C) }
     $Phase2 = [System.Collections.Generic.List[string]]::new()
     if (-not $SkipConfig) { $Phase2.Add('show configuration | display set') }
     $Phase2.Add('show interfaces extensive')
@@ -2111,6 +2291,7 @@ function Split-JunosCaptureSections {
         elseif ($Sec -match '^(?i)system commit\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["COMMIT"] = $Matches.content }
         elseif ($Sec -match '^(?i)system uptime\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["UPTIME"] = $Matches.content }
         elseif ($Sec -match '^(?i)chassis alarms\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ALARMS"] = $Matches.content }
+        elseif ($Sec -match '^(?i)chassis environment\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ENVIRONMENT"] = $Matches.content }
         elseif ($Sec -match '^(?i)chassis routing-engine\b[^\r\n]*[\r\n]+(?<content>(?s).*)$') { $DataDict["ROUTING_ENGINE"] = $Matches.content }
         # The trailing prompt match is anchored to end-of-stream (`\z`), not literal "quit": that covers
         # a timeout mid-config and stops a login banner's prompt-shaped text from false-matching.
@@ -2335,6 +2516,9 @@ function ConvertFrom-JunosCapture {
         $NodeData.LastConfigured = $Matches.cfg.Trim()
         $NodeData.LastConfiguredBy = $Matches.user.Trim()
     }
+
+    # Every row, refusal or not: a refused command parses to nothing, and SectionErrors says why.
+    $NodeData.Environment = @(ConvertFrom-JunosChassisEnvironment -Text $DataDict["ENVIRONMENT"])
 
     if ($DataDict["ALARMS"] -notmatch "(?i)no alarms currently active") {
         $AlarmList = New-JunosList

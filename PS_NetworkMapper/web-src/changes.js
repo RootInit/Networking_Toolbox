@@ -101,6 +101,11 @@
         'quick-check-failed': 'Check that the switch still answers SSH. The next crawl reads it in full.',
         'device-not-scanned': 'Check that the switch is up and answers SSH from this computer.',
         'alarm-new': 'The Alarms tab lists the switch\'s active alarms.',
+        'env-fan-failed': 'A failed fan lets the switch overheat. Replace the fan or fan tray; the Environment tab shows the rest.',
+        'env-psu-failed': 'Check the power cord and the circuit, then replace the power supply if it stays failed.',
+        'env-fan-absent': 'A fan slot that had a fan is now empty. Refit it, or check it was removed on purpose.',
+        'env-psu-absent': 'A power supply that was there is gone: the switch now runs on one. Check the cord and the supply.',
+        'env-temp-high': 'Check the closet\'s cooling and airflow, and the fans on the Environment tab.',
     };
 
     function itemFromProblem(p) {

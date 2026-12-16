@@ -613,13 +613,52 @@ window.applyMapLayers = function (changed) {
     if (panel && activeCenterView === 'map') panel.style.display = mapLayerOn('map.unplaced') ? 'block' : 'none';
     if (ids.indexOf('map.health') !== -1) window.renderMapMarkers();
     if (ids.indexOf('map.focus') !== -1) { mapFocusKey = '?'; applyMapFocus(); }
+    applyMapEnvironment();
     scheduleMapLabels();
     if (mapLayersPanel) {
-        var counts = Object.assign({ 'map.unplaced': mapUnplacedCount }, mapLinkCounts);
+        var counts = Object.assign({ 'map.unplaced': mapUnplacedCount, 'map.environment': mapEnvAlertCount || '' }, mapLinkCounts);
         ['link.trunk', 'link.access', 'link.unknown', 'link.blocked', 'link.degraded', 'link.down'].forEach(function (id) { counts[id] = counts[id] || 0; });
         mapLayersPanel.setCounts(counts);
     }
 };
+
+// The environment overlay (Layers > "Temperature & fan/PSU alerts", off by default): a halo per rack
+// in its hottest sensor's colour and a mark for a failed fan or power supply (map-environment.js).
+var mapEnvLayer = null;
+var mapEnvDeviceByIp = new Map();
+var mapEnvAlertCount = 0;
+// One overlay entry per marker drawn: a lone rack, or a group bubble standing for several racks (its
+// hottest sensor and every failure inside it), at the marker's own position.
+function mapEnvShownRacks() {
+    var out = [];
+    mapShown.forEach(function (marker) {
+        var racks = marker._bubble ? marker._bubble.racks : (marker._rackState ? [marker._rackState.rack] : []);
+        if (!racks.length) return;
+        var at = marker.getLatLng();
+        var devices = [];
+        racks.forEach(function (r) { r.devices.forEach(function (d) { var rec = mapEnvDeviceByIp.get(String(d.ip)); if (rec) devices.push(rec); }); });
+        out.push({ key: marker._bubble ? marker._bubble.id : racks[0].key, lat: at.lat, lng: at.lng, devices: devices });
+    });
+    return out;
+}
+function applyMapEnvironment() {
+    if (!leafletMap || !window.PsnmMapEnvironment || typeof L === 'undefined') return;
+    if (!mapEnvLayer) mapEnvLayer = L.layerGroup([]).addTo(leafletMap);
+    mapEnvLayer.clearLayers();
+    var settings = typeof window.loadSettings === 'function' ? window.loadSettings() : null;
+    // A power supply counts as removed only against the same switch in the crawl before this one.
+    var prevByIp = null;
+    try {
+        var snap = (typeof loadedSnapshots !== 'undefined' && loadedSnapshots) ? loadedSnapshots[activeSnapshotIndex] : null;
+        var prev = snap && typeof previousSnapshotOf === 'function' ? previousSnapshotOf(snap) : null;
+        if (prev) prevByIp = new Map(window.asArray(prev.topology).filter(function (d) { return d && d.DeviceIP; }).map(function (d) { return [String(d.DeviceIP), d]; }));
+    } catch (err) { prevByIp = null; }
+    var entries = window.PsnmMapEnvironment.aggregate(mapEnvShownRacks(), settings,
+        function (device) { return prevByIp ? (prevByIp.get(String(device.DeviceIP)) || null) : null; });
+    mapEnvAlertCount = window.PsnmMapEnvironment.alertCount(entries);
+    if (!(mapLayersPanel && mapLayersPanel.on('map.environment'))) return;
+    window.PsnmMapEnvironment.draw(L, mapEnvLayer, entries, document);
+}
 
 // Puts the drawn lines and their badges in their layers. Problems draw on top of plain links, the
 // path on top of all. A bundle is built from shown kinds only, so a hidden kind never comes back
@@ -721,6 +760,8 @@ window.renderMapMarkers = function(opts) {
     if (window.mapEdgeLayer) { leafletMap.removeLayer(window.mapEdgeLayer); window.mapEdgeLayer = null; }
     if (mapBadgeLayer) { leafletMap.removeLayer(mapBadgeLayer); mapBadgeLayer = null; }
     if (mapLegLayer) { leafletMap.removeLayer(mapLegLayer); mapLegLayer = null; }
+    if (mapEnvLayer) mapEnvLayer.clearLayers();
+    mapEnvDeviceByIp = new Map();
     mapFocusKey = ''; mapFocusRackKeys = null;
     leafletMap.getContainer().classList.remove('map-focus');
     // Every marker is rebuilt below, so a prior arming points at an object no longer on the map.
@@ -910,6 +951,8 @@ window.renderMapMarkers = function(opts) {
     mapLegLayer = L.layerGroup([]).addTo(leafletMap);
     window.mapEdgeLayer = L.layerGroup([]).addTo(leafletMap);
     mapBadgeLayer = L.layerGroup([]).addTo(leafletMap);
+    // The environment overlay reads each placed device's own record (map-environment.js).
+    mapEnvDeviceByIp = deviceByIpLocal;
 
     maybeFitBoundsToMarkers();
     // Groups the racks for this zoom, draws them and their links.
@@ -1041,6 +1084,7 @@ function applyClusters() {
     if (hoveredRackKey && !keep.has(hoveredRackKey) && !mapRackByKey.has(hoveredRackKey)) hoveredRackKey = null;
     mapDisplayOf = displayOf;
     mapShown = shown;
+    applyMapEnvironment();
     drawMapLegs(res.fanned, z);
     rebuildMapEdges();
     fileMapEdges();

@@ -19,7 +19,27 @@ window.switchTab = function(tabId) {
     if (currentSelectedNodeData) {
         if (tabId === 'tab-neighbors') window.renderNeighbors();
         if (tabId === 'tab-interfaces') window.renderInterfaces();
+        if (tabId === 'tab-environment') window.renderEnvironment();
     }
+};
+
+// The Environment tab: temperatures with bars against the Settings thresholds, fans and power supplies
+// with status pills (environment.js builds it with textContent only).
+window.renderEnvironment = function() {
+    var box = document.getElementById('environment-content');
+    if (!box || !window.PsnmEnvironment) return;
+    var settings = typeof window.loadSettings === 'function' ? window.loadSettings() : null;
+    // The same switch in the crawl before this one, as the rules read it (a removed power supply).
+    var previous = null;
+    try {
+        var snap = (typeof loadedSnapshots !== 'undefined' && loadedSnapshots) ? loadedSnapshots[activeSnapshotIndex] : null;
+        var prevSnap = snap && typeof previousSnapshotOf === 'function' ? previousSnapshotOf(snap) : null;
+        if (prevSnap && currentSelectedNodeData) {
+            var ip = String(currentSelectedNodeData.DeviceIP);
+            previous = window.asArray(prevSnap.topology).filter(function (d) { return d && String(d.DeviceIP) === ip; })[0] || null;
+        }
+    } catch (err) { previous = null; }
+    window.PsnmEnvironment.renderTable(box, currentSelectedNodeData || null, settings, document, previous);
 };
 
 // SSH quick-connect via Start-Process. Only viable because the server is localhost-only.
@@ -440,6 +460,8 @@ window.openRightDrawer = function(ip) {
         var interfacesTbody = document.getElementById('interfaces-tbody');
         if (interfacesTbody) interfacesTbody.innerHTML = `<tr><td colspan="4" style="text-align:center;">No interfaces were recorded for this device (it was not scanned, or "show interfaces" returned nothing).</td></tr>`;
         if (typeof window.renderChassisView === 'function') window.renderChassisView(null, null);
+        var envBox = document.getElementById('environment-content');
+        if (envBox) envBox.textContent = 'No environment readings: this device was not scanned.';
         if (window.PsnmChanges) window.PsnmChanges.renderDrawerSection(String(ip));
         var configContent = document.getElementById('config-content');
         if (configContent) configContent.textContent = 'No configuration backup available for this device.';
@@ -456,6 +478,7 @@ window.openRightDrawer = function(ip) {
 
     window.renderSummary();
     window.renderStack();
+    window.renderEnvironment();
     window.renderNeighbors();
     window.renderInterfaces();
     window.renderConfig();

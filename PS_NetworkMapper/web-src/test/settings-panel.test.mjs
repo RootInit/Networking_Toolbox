@@ -193,7 +193,8 @@ test('the settings page names the real start-up options and no removed setting',
 function settingsEnv({ values = {}, loadedSettings = {}, schedule = null, withPanel = true } = {}) {
     const ids = ['setting-cpuWarnPct', 'setting-cpuCriticalPct', 'setting-memWarnPct', 'setting-memCriticalPct', 'setting-crawlAgeFreshMin',
         'setting-crawlAgeStaleMin', 'setting-recentRebootMin', 'clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius',
-        'setting-lastUsedFloorFrameBytes', 'setting-lastUsedFloorPps'];
+        'setting-lastUsedFloorFrameBytes', 'setting-lastUsedFloorPps', 'setting-envChipWarnC', 'setting-envChipCriticalC',
+        'setting-envInletWarnC', 'setting-envInletCriticalC', 'setting-envOtherWarnC', 'setting-envOtherCriticalC'];
     const elements = { 'setting-junosUsername': { value: '' }, 'setting-junosPassword': { value: '' }, 'settings-status': { textContent: '', style: {} },
         'setting-allowedScopes': { value: '10.1.\n192.0.2.' } };
     for (const id of ids) elements[id] = { value: '50' };
@@ -231,6 +232,7 @@ test('validateSettingsValues is pure: good values pass, each bad one names its o
     const env = settingsEnv();
     const good = { cpuWarnPct: '70', cpuCriticalPct: '90', memWarnPct: '75', memCriticalPct: '90', crawlAgeFreshMin: '60', crawlAgeStaleMin: '1440',
         recentRebootMin: '60', clusterThreshold: '50', nodeSpacing: '350', leafSpacing: '250', minRadius: '250', lastUsedFloorFrameBytes: '128', lastUsedFloorPps: '0.5',
+        envChipWarnC: '75', envChipCriticalC: '85', envInletWarnC: '40', envInletCriticalC: '50', envOtherWarnC: '65', envOtherCriticalC: '75',
         allowedScopes: '10.\n192.168.1.' };
     assert.deepEqual(env.window.validateSettingsValues(good), []);
     const bad = env.window.validateSettingsValues({ ...good, clusterThreshold: '1', lastUsedFloorPps: 'abc', allowedScopes: 'ten.' });

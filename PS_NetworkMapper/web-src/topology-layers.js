@@ -49,6 +49,9 @@
         { id: 'map.health',    section: 'display', label: 'Health stripe and dot' },
         { id: 'map.focus',     section: 'display', label: 'Dim non-neighbours on hover' },
         { id: 'map.unplaced',  section: 'display', label: 'Unplaced-devices panel' },
+        // Off until asked for: a temperature halo per rack from its hottest sensor, and fan/PSU alert
+        // icons (map-environment.js). defaultOn: false keeps it off on a first visit and after Reset.
+        { id: 'map.environment', section: 'display', label: 'Temperature and fan/PSU alerts', defaultOn: false },
     ];
     // Not a checkbox: auto (by zoom, the default) | full | compact.
     var RACK_DETAIL_VALUES = ['auto', 'full', 'compact'];
@@ -62,7 +65,7 @@
     function ids(spec) { return spec.map(function (l) { return l.id; }); }
     function allOn(spec) {
         var out = {};
-        spec.forEach(function (l) { out[l.id] = true; });
+        spec.forEach(function (l) { out[l.id] = l.defaultOn !== false; });
         return out;
     }
 

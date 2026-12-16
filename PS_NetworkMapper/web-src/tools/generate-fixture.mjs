@@ -29,10 +29,12 @@ const USAGE = `Usage: node tools/generate-fixture.mjs [options]
   --snapshots <n>    successive daily crawls of one fleet (default 3)
   --faults <n>       deliberate faults injected per snapshot, with a manifest (default 0)
   --stp rstp|vstp    spanning-tree mode (default rstp)
+  --env-faults <n>   chassis-environment faults in the newest snapshot: failed fans, a removed
+                     power supply, hot or Check sensors (default 0)
   --now              stamp the newest snapshot as a scan that just ran
   -h, --help         print this help and exit
 `;
-const VALUE_FLAGS = ['--out', '--devices', '--seed', '--snapshots', '--faults', '--stp'];
+const VALUE_FLAGS = ['--out', '--devices', '--seed', '--snapshots', '--faults', '--stp', '--env-faults'];
 const BARE_FLAGS = ['--now'];
 if (argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(USAGE);
@@ -72,6 +74,11 @@ if (STP_MODE !== 'rstp' && STP_MODE !== 'vstp') throw new Error(`--stp must be r
 // How many deliberate faults to inject per snapshot. Zero by default: a fault has to be described by a
 // manifest to be worth anything, and a consumer that does not read one is better off with a clean fleet.
 const FAULT_COUNT = Math.max(0, parseInt(flag('faults', '0'), 10));
+// Chassis-environment faults (a failed fan, a removed power supply, a hot or Check sensor), placed in
+// the newest snapshot only so the snapshots before it are the healthy history a "removed" reads
+// against. Zero by default, and drawn from their own PRNG, so the default fleet is byte-for-byte the
+// one a run without this option writes.
+const ENV_FAULT_COUNT = Math.max(0, parseInt(flag('env-faults', '0'), 10));
 
 // mulberry32: a fixture must be reproducible from --seed alone, so never reach for Math.random().
 function makeRng(seed) {
@@ -344,6 +351,8 @@ function blankNode(deviceIp) {
         UptimeSeconds: null, FpcUptimes: [],
         // The commit record and configuration source the next crawl reads, and per-section timings.
         CommitInfo: null, ConfigSource: null, SectionSeconds: {}, ScanSeconds: null,
+        // "show chassis environment": temperatures, fans and power supplies, one row per item.
+        Environment: [],
     };
 }
 
@@ -353,7 +362,7 @@ function blankNode(deviceIp) {
 const CAPTURE_SECTIONS = [
     'VERSION', 'VIRTUAL_CHASSIS', 'CHASSIS_HARDWARE', 'ROUTE', 'INTERFACES_TERSE',
     'INTERFACES_DESC', 'STP', 'STP_BRIDGE', 'POE', 'DOT1X', 'LLDP', 'VLANS', 'MAC_TABLE', 'ARP_TABLE',
-    'UPTIME', 'ALARMS', 'ROUTING_ENGINE', 'CONFIG', 'INTERFACES_EXT',
+    'UPTIME', 'ALARMS', 'ENVIRONMENT', 'ROUTING_ENGINE', 'CONFIG', 'INTERFACES_EXT',
 ];
 
 // Dropping a section has to drop what that section supplies, or the fixture asserts a state no real
@@ -417,6 +426,9 @@ const SECTION_SUPPLIES = {
     // the field's section is declared in one place. What separates the two states is SectionsCaptured,
     // which is why every guard reads that first.
     ALARMS: (node) => { node.Alarms = []; },
+    // Optional in the batch (a refusal never makes a scan Partial), but what it supplies still leaves
+    // with it.
+    ENVIRONMENT: (node) => { node.Environment = []; },
     // Second in the batch and never lost to truncation, so this too is a declaration rather than a
     // state the generator produces: the member table is what "show virtual-chassis" supplies.
     VIRTUAL_CHASSIS: (node) => { node.StackMembers = []; },
@@ -471,6 +483,37 @@ function managementGateway(deviceIp) {
     return `${String(deviceIp).split('.').slice(0, 3).join('.')}.1`;
 }
 
+// "show chassis environment" as the parser records it: per member, a few temperatures, fans and power
+// supplies, all healthy. Drawn from a PRNG of its own, seeded from the device and the day, so adding it
+// moved nothing else in the fixture.
+function envRng(deviceIp, scanTime) {
+    let h = (SEED ^ 0x5EED1E57) >>> 0;
+    for (const ch of `${deviceIp}|${scanTime.toISOString().slice(0, 10)}`) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+    return makeRng(h);
+}
+const envPsuSlots = (model) => (/^(ex4300|ex4400|ex4600|ex4650|ex3400|qfx)/i.test(String(model || '')) ? 2 : 1);
+function healthyEnvironment(node, scanTime) {
+    const rng = envRng(node.DeviceIP, scanTime);
+    const between = (lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
+    const rows = [];
+    const temp = (item, member, c) => rows.push({ Class: 'Temp', Item: item, Member: member, Status: 'OK', TemperatureC: c, Rpm: null, Watts: null,
+        Measurement: `${c} degrees C / ${Math.round(c * 9 / 5 + 32)} degrees F` });
+    for (const m of node.StackMembers || []) {
+        if (String(m.Status || 'Prsnt') !== 'Prsnt') continue;
+        const fpc = parseInt(m.FPC, 10);
+        for (let p = 0; p < envPsuSlots(m.Model); p++) {
+            rows.push({ Class: 'Power', Item: `FPC ${fpc} Power Supply ${p}`, Member: fpc, Status: 'OK', TemperatureC: null, Rpm: null, Watts: null, Measurement: null });
+        }
+        temp(`FPC ${fpc} Intake Air Sensor`, fpc, between(23, 32));
+        temp(`FPC ${fpc} GEPHY Front Left`, fpc, between(30, 44));
+        temp(`FPC ${fpc} CPU`, fpc, between(40, 58));
+        for (let f = 0; f < 2; f++) {
+            rows.push({ Class: 'Fans', Item: `FPC ${fpc} Fan Tray ${f} Fan 0`, Member: fpc, Status: 'OK', TemperatureC: null, Rpm: null, Watts: null, Measurement: 'Spinning at normal speed' });
+        }
+    }
+    return rows;
+}
+
 function stampCapture(node, scanTime, fpcBooted) {
     // A fleet crawl spans minutes and scanTime is when the snapshot was written, so each device was
     // read somewhere in the window before it. That spread is the whole point of R12: one
@@ -489,6 +532,7 @@ function stampCapture(node, scanTime, fpcBooted) {
     const master = node.FpcUptimes.find((_, i) => (node.StackMembers || [])[i].IsMaster) || node.FpcUptimes[0] || null;
     node.UptimeSeconds = master ? master.UptimeSeconds : null;
     node.MacTable = buildMacTable(node);
+    node.Environment = healthyEnvironment(node, scanTime);
     // R9. Every scanned device reached its gateway, so the route parsed; "Unparsed" is the state a
     // parser bug produces, not something a healthy fixture should claim.
     // The next hop sits on the subnet the device holds its own address on, which is what lets it ARP
@@ -3543,6 +3587,40 @@ function injectFaults(fleet, snapshotIndex, count) {
     return manifest;
 }
 
+// --env-faults: chassis-environment faults on distinct switches, one kind after another. Their own
+// PRNG, never rnd(), for the same reason as injectFaults.
+const ENV_FAULT_KINDS = ['fan-failed', 'psu-removed', 'temp-critical', 'temp-check', 'inlet-warning'];
+function injectEnvironmentFaults(fleet, count) {
+    const rng = makeRng((Math.imul(SEED, 0x2545F491) ^ 0xE1F0E1F0) >>> 0);
+    const used = new Set();
+    const out = [];
+    const rowsOf = (d, cls) => (d.Environment || []).filter(r => r.Class === cls);
+    for (let n = 0; n < count; n++) {
+        const kind = ENV_FAULT_KINDS[n % ENV_FAULT_KINDS.length];
+        const fits = fleet.filter(d => d.ScanStatus === 'Ok' && !used.has(d.DeviceIP) && (d.Environment || []).length
+            && (kind !== 'psu-removed' || rowsOf(d, 'Power').some(r => / Power Supply 1$/.test(r.Item))));
+        if (!fits.length) continue;
+        const d = fPick(rng, fits);
+        used.add(d.DeviceIP);
+        let row = null;
+        if (kind === 'fan-failed') {
+            row = fPick(rng, rowsOf(d, 'Fans'));
+            Object.assign(row, { Status: 'Failed', Measurement: null });
+        } else if (kind === 'psu-removed') {
+            row = rowsOf(d, 'Power').find(r => / Power Supply 1$/.test(r.Item));
+            Object.assign(row, { Status: 'Absent' });
+        } else {
+            const want = kind === 'inlet-warning' ? /Intake/ : (kind === 'temp-check' ? /GEPHY/ : /CPU$/);
+            row = rowsOf(d, 'Temp').find(r => want.test(r.Item));
+            const c = kind === 'temp-critical' ? fInt(rng, 88, 93) : (kind === 'temp-check' ? fInt(rng, 55, 60) : fInt(rng, 42, 47));
+            Object.assign(row, { TemperatureC: c, Measurement: `${c} degrees C / ${Math.round(c * 9 / 5 + 32)} degrees F` });
+            if (kind === 'temp-check') row.Status = 'Check';
+        }
+        out.push({ kind, deviceIp: d.DeviceIP, hostname: d.Hostname, item: row.Item });
+    }
+    return out;
+}
+
 fs.mkdirSync(OUT_DIR, { recursive: true });
 const written = [];
 for (let i = 0; i < SNAPSHOT_COUNT; i++) {
@@ -3566,6 +3644,7 @@ for (let i = 0; i < SNAPSHOT_COUNT; i++) {
     // into one and then blanking it would be the same fiction the other way round.
     applyTransitLearning(fleet);
     const manifest = injectFaults(fleet, i, FAULT_COUNT);
+    const envFaults = ENV_FAULT_COUNT && i === SNAPSHOT_COUNT - 1 ? injectEnvironmentFaults(fleet, ENV_FAULT_COUNT) : [];
     fs.writeFileSync(mapPath, JSON.stringify({ Topology: fleet, ScanTimestamp: scanTime.toISOString() }));
     // Not NetworkMap_*: both loaders match /^NetworkMap_.*\.json$/, so a manifest named after its map
     // would be offered as a snapshot to open.
@@ -3576,6 +3655,8 @@ for (let i = 0; i < SNAPSHOT_COUNT; i++) {
     fs.writeFileSync(manifestPath, JSON.stringify({
         Map: path.basename(mapPath), ScanTimestamp: scanTime.toISOString(),
         Seed: SEED, Requested: FAULT_COUNT, Faults: manifest,
+        // Only with --env-faults, so the default manifest is unchanged.
+        ...(ENV_FAULT_COUNT ? { EnvironmentFaults: envFaults } : {}),
     }, null, 2));
     written.push({ mapPath, fleet, tree, manifest });
 }

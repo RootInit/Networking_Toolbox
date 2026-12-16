@@ -453,7 +453,16 @@ function diagnosticsCached(snapshot) {
     if (!snapshot) return false;
     var cached = diagnosticsCache.get(snapshot);
     return !!(cached && cached.allowedScopes.join(',') === allowedScopesNow().join(',')
-        && cachedPrevious(cached) === previousSnapshotOf(snapshot) && cached.compliance === complianceSignatureNow());
+        && cachedPrevious(cached) === previousSnapshotOf(snapshot) && cached.compliance === complianceSignatureNow()
+        && cached.environment === environmentSignatureNow());
+}
+
+// The temperature thresholds (Settings > Health thresholds) the environment rules read.
+function environmentSettingsNow() {
+    return typeof window.loadSettings === 'function' ? window.loadSettings() : null;
+}
+function environmentSignatureNow() {
+    return window.PsnmEnvironment ? window.PsnmEnvironment.signature(environmentSettingsNow()) : '';
 }
 
 function diagnosticsFor(snapshot) {
@@ -466,17 +475,19 @@ function diagnosticsFor(snapshot) {
     // And on the snapshot before it: loading an earlier capture turns a cumulative error counter from
     // "nonzero since the last clear" into "rising since then", which is a different severity.
     var complianceSig = complianceSignatureNow();
+    var environmentSig = environmentSignatureNow();
     if (cached && cached.allowedScopes.join(',') === scopes.join(',') && cachedPrevious(cached) === previous
-        && cached.compliance === complianceSig) return cached;
+        && cached.compliance === complianceSig && cached.environment === environmentSig) return cached;
     var result = window.Rules.evaluate(
         { Topology: snapshot.topology, ScanTimestamp: snapshot.scanTimestamp },
         {
             records: false, allowedScopes: scopes.length ? scopes : null,
             compliance: window.Compliance ? complianceNow() : null,
             previous: previous ? { Topology: previous.topology, ScanTimestamp: previous.scanTimestamp } : null,
+            environment: environmentSettingsNow(),
         });
     var bundle = {
-        result: result, graph: result.graph, allowedScopes: scopes, compliance: complianceSig,
+        result: result, graph: result.graph, allowedScopes: scopes, compliance: complianceSig, environment: environmentSig,
         // Weakly: a strong reference made each crawl's cached evaluation hold the crawl before it, so
         // every crawl a long-open page ever loaded stayed in memory after it was dropped from the list.
         previousRef: previous ? new WeakRef(previous) : null,

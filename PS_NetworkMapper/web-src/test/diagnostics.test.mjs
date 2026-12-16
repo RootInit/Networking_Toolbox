@@ -582,6 +582,8 @@ test('a cached evaluation does not keep the crawl before it alive', async () => 
         pick(/function allowedScopesNow\(\)[\s\S]*?\n\}/),
         pick(/function complianceSignatureNow\(\)[\s\S]*?\n\}/),
         pick(/function complianceNow\(\)[\s\S]*?\n\}/),
+        pick(/function environmentSettingsNow\(\)[\s\S]*?\n\}/),
+        pick(/function environmentSignatureNow\(\)[\s\S]*?\n\}/),
         pick(/var COLLECTED = \{\};/),
         pick(/function cachedPrevious\(bundle\)[\s\S]*?\n\}/),
         pick(/function diagnosticsCached\(snapshot\)[\s\S]*?\n\}/),

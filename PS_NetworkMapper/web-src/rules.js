@@ -96,6 +96,8 @@ var FIELD_SECTION = {
     // Device-level.
     Neighbors: 'LLDP', MedNeighbors: 'LLDP', MacTable: 'MAC_TABLE', ArpEntries: 'ARP_TABLE',
     Uptime: 'UPTIME', Alarms: 'ALARMS', Configuration: 'CONFIG',
+    // "show chassis environment": temperatures, fans and power supplies, one row each.
+    Environment: 'ENVIRONMENT',
     // P1. The relative uptime, master and per member: what the boot age is read from, because the
     // absolute Uptime stamp carries a zone abbreviation Date.parse rejects outside a few US zones.
     UptimeSeconds: 'UPTIME', FpcUptimes: 'UPTIME',
@@ -1758,6 +1760,50 @@ function absentMembers(ctx) {
         .map(function (member) { return { fpc: member.FPC, status: member.Status, role: member.Role, serial: member.Serial }; });
 }
 
+// ---- Chassis environment ("show chassis environment", Device.Environment). What a row means - the
+// sensor kinds, the approximate thresholds, the power-supply slots per model - is environment.js's, so
+// the rules, the drawer table and the map overlay read it one way.
+var EnvironmentModule = (typeof module !== 'undefined' && module.exports) ? require('./environment.js') : null;
+function environmentLib() {
+    return EnvironmentModule || (typeof window !== 'undefined' ? window.PsnmEnvironment : null);
+}
+function envThresholds(ctx) {
+    return (ctx.fleet.options && ctx.fleet.options.environment) || environmentLib().DEFAULT_THRESHOLDS;
+}
+function envRows(ctx) { return asList(ctx.device.Environment); }
+function envOfClass(ctx, cls) { return envRows(ctx).filter(function (row) { return row && row.Class === cls; }); }
+// A rule reading the environment has no subject when the switch reports nothing of that class (a
+// fanless EX2300-C has no fans) - but only once the section arrived, or truncation would hide itself.
+function envSubject(ctx, cls) {
+    return !hasSection(ctx, 'ENVIRONMENT') || envRows(ctx).length === 0 || envOfClass(ctx, cls).length > 0;
+}
+// The section arrived, was not refused, and held rows: otherwise NOT_EVALUATED, with which of the three.
+function envGap(ctx) {
+    var gap = needDevice(ctx, 'Environment');
+    if (gap) return gap;
+    var errors = ctx.device.SectionErrors;
+    if (errors && typeof errors === 'object' && errors.ENVIRONMENT) return 'Device.Environment.Refused';
+    if (!envRows(ctx).length) return 'Device.Environment[]';
+    return null;
+}
+function envSummary(ctx) {
+    return memoOf(ctx, 'environment', function () { return environmentLib().summarize(ctx.device, envThresholds(ctx)); });
+}
+function badFans(ctx) {
+    return envSummary(ctx).failedFans.map(function (f) { return { item: f.item, member: f.member, status: f.status, measurement: f.measurement }; });
+}
+function badPsus(ctx) {
+    return memoOf(ctx, 'environment-psu', function () {
+        var history = ctx.facts.history;
+        return environmentLib().psuFindings(ctx.device, history ? history.device : null);
+    });
+}
+function hotSensors(ctx) {
+    return envSummary(ctx).hotSensors.map(function (t) {
+        return { item: t.item, member: t.member, temperatureC: t.c, status: t.status, level: t.level, kind: t.kind, warnAt: t.warn, criticalAt: t.critical };
+    });
+}
+
 // ---- Readers for the reworked L1 rules.
 
 var UNMANAGED_SEGMENT_MIN_MACS = 5;
@@ -2457,6 +2503,58 @@ var RULES = [
     },
 
     // -----------------------------------------------------------------------------------------------
+    // Chassis environment ("show chassis environment"). Read every crawl and every quick check, so a
+    // fan that stops is on screen within minutes.
+    {
+        id: 'env-fan-failed', layer: 'L1', severity: 'error', scope: 'device',
+        title: 'A fan has failed',
+        hint: 'Run \'show chassis environment\' and \'show chassis alarms\' on the switch, check the fan tray is seated, and replace the fan or tray before the switch overheats.',
+        only: function (ctx) { return envSubject(ctx, 'Fans'); },
+        guard: envGap,
+        when: function (ctx) { return badFans(ctx).length > 0; },
+        // Failed is an outage in the making; Check and Absent (a tray pulled) are a warning.
+        severityOf: function (ctx) { return badFans(ctx).some(function (f) { return f.status === 'Failed'; }) ? 'error' : 'warning'; },
+        datum: 'Device.Environment[].Status',
+        evidence: function (ctx) { return { fans: badFans(ctx) }; },
+    },
+    {
+        id: 'env-psu-failed', layer: 'L1', severity: 'error', scope: 'device',
+        title: 'A power supply has failed or was removed',
+        hint: 'Run \'show chassis environment\' on the switch, check the power cord and the feed it is on, and reseat or replace the power supply.',
+        only: function (ctx) { return envSubject(ctx, 'Power'); },
+        guard: envGap,
+        when: function (ctx) { return badPsus(ctx).length > 0; },
+        severityOf: function (ctx) { return badPsus(ctx).some(function (p) { return p.status === 'Failed'; }) ? 'error' : 'warning'; },
+        datum: 'Device.Environment[].Status',
+        evidence: function (ctx) { return { psus: badPsus(ctx) }; },
+    },
+    {
+        id: 'env-temperature-high', layer: 'L1', severity: 'error', scope: 'device',
+        title: 'A temperature is above its threshold',
+        hint: 'Check the closet\'s cooling and airflow (blocked vents, a failed fan, the room temperature), then \'show chassis environment\'. The thresholds are approximate; adjust them in Settings > Health thresholds.',
+        only: function (ctx) { return envSubject(ctx, 'Temp'); },
+        guard: envGap,
+        when: function (ctx) { return hotSensors(ctx).length > 0; },
+        severityOf: function (ctx) { return hotSensors(ctx).some(function (t) { return t.level === 'critical'; }) ? 'error' : 'warning'; },
+        datum: 'Device.Environment[].TemperatureC',
+        evidence: function (ctx) { return { sensors: hotSensors(ctx) }; },
+    },
+    {
+        id: 'env-stack-member-missing', layer: 'L1', severity: 'warning', scope: 'device',
+        title: 'A stack member reports no temperatures, fans or power supplies',
+        hint: 'Run \'show chassis environment\' on the stack: a member missing from it may have lost its connection to the master, or its sensors may have failed.',
+        only: function (ctx) {
+            return asList(ctx.device.StackMembers).filter(function (m) { return lower(m.Status) === 'prsnt'; }).length > 1;
+        },
+        guard: function (ctx) { return firstGap(needDevice(ctx, 'StackMembers'), envGap(ctx)); },
+        when: function (ctx) { return environmentLib().missingMembers(ctx.device).length > 0; },
+        datum: 'Device.Environment[].Member',
+        evidence: function (ctx) {
+            return { members: environmentLib().missingMembers(ctx.device), membersWithReadings: envSummary(ctx).members };
+        },
+    },
+
+    // -----------------------------------------------------------------------------------------------
     // L2 switching (section 3, item 13).
     {
         // F9. A port mid-transition is neither forwarding nor blocking, and a path computer reading only
@@ -3152,6 +3250,9 @@ function evaluate(input, options) {
         // Opt-in: without a `compliance` option no compliance rule has a subject, so a caller that asks
         // only about the network (the test oracles, the agent export) is not handed policy findings.
         compliance: opts.compliance && complianceLib() ? complianceLib().normalizeSettings(opts.compliance) : null,
+        // Temperature thresholds for the environment rules (environment.js thresholdsFrom): Settings >
+        // Health thresholds, or the approximate defaults.
+        environment: environmentLib() ? environmentLib().thresholdsFrom(opts.environment || null) : null,
     };
     fleet.hasHistory = attachHistory(devices, factsByIp, opts.previous);
     var subjects = buildSubjects(devices, factsByIp, graph, fleet);

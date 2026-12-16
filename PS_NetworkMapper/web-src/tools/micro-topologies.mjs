@@ -24,7 +24,7 @@ export const STP_PRECEDENCE = { BLK: 5, LST: 4, LRN: 3, FWD: 2, DIS: 1 };
 export const CAPTURE_SECTIONS = [
     'VERSION', 'VIRTUAL_CHASSIS', 'CHASSIS_HARDWARE', 'ROUTE', 'INTERFACES_TERSE',
     'INTERFACES_DESC', 'STP', 'STP_BRIDGE', 'POE', 'DOT1X', 'LLDP', 'VLANS', 'MAC_TABLE', 'ARP_TABLE',
-    'UPTIME', 'ALARMS', 'ROUTING_ENGINE', 'CONFIG', 'INTERFACES_EXT',
+    'UPTIME', 'ALARMS', 'ENVIRONMENT', 'ROUTING_ENGINE', 'CONFIG', 'INTERFACES_EXT',
 ];
 
 export function microRow(port, extra = {}) {
@@ -75,6 +75,13 @@ export function microNode(deviceIp, hostname, { ports = [], members = 1, model =
             PartNumber: '650-059857', Serial: m.Serial, Description: m.Model,
         })),
         LogicalUnits: [{ Parent: 'vme', Unit: 0, Family: 'inet', LocalAddress: `${deviceIp}/24`, Remote: null, Admin: 'up', Link: 'up' }],
+        // A healthy chassis: per member one power supply, two temperatures and a fan.
+        Environment: stack.flatMap(m => [
+            { Class: 'Power', Item: `FPC ${m.FPC} Power Supply 0`, Member: Number(m.FPC), Status: 'OK', TemperatureC: null, Rpm: null, Watts: null, Measurement: null },
+            { Class: 'Temp', Item: `FPC ${m.FPC} Intake Air Sensor`, Member: Number(m.FPC), Status: 'OK', TemperatureC: 27, Rpm: null, Watts: null, Measurement: '27 degrees C / 81 degrees F' },
+            { Class: 'Temp', Item: `FPC ${m.FPC} CPU`, Member: Number(m.FPC), Status: 'OK', TemperatureC: 48, Rpm: null, Watts: null, Measurement: '48 degrees C / 118 degrees F' },
+            { Class: 'Fans', Item: `FPC ${m.FPC} Fan Tray 0 Fan 0`, Member: Number(m.FPC), Status: 'OK', TemperatureC: null, Rpm: null, Watts: null, Measurement: 'Spinning at normal speed' },
+        ]),
         ...extra,
     };
 }
@@ -399,7 +406,7 @@ function unscannedWaypoint() {
         Configuration: 'Unknown', ScanStatus: 'Timeout',
         ScanError: `ssh: connect to host ${b.DeviceIP} port 22: Connection timed out`,
         SectionsCaptured: [], CaptureTimestamp: null, MacTable: [], DefaultRoute: {},
-        ChassisInventory: [], LogicalUnits: [], Vlans: [],
+        ChassisInventory: [], LogicalUnits: [], Vlans: [], Environment: [],
     };
     return {
         name: 'unscanned-waypoint',

@@ -519,7 +519,9 @@ const EXT_DEPENDENT = RULES.filter(rule => rule.layer === 'L1').map(rule => rule
         'dot1x-held', 'dot1x-auth-failed', 'dot1x-unauthenticated-traffic',
         'dot1x-fallback-vlan', 'poe-draw-at-limit', 'dot1x-authentication-outage',
         // Chassis scope: neither reads a port at all.
-        'chassis-alarm-active', 'stack-member-not-present'].indexOf(id) === -1);
+        'chassis-alarm-active', 'stack-member-not-present',
+        // Chassis environment: temperatures, fans and power supplies, no port either.
+        'env-fan-failed', 'env-psu-failed', 'env-temperature-high', 'env-stack-member-missing'].indexOf(id) === -1);
 const NO_EXT_DEPENDENCE = RULES.map(rule => rule.id).filter(id => EXT_DEPENDENT.indexOf(id) === -1);
 
 test('no rule lets a truncated extensive section pass as "not a subject"', () => {
@@ -1120,7 +1122,10 @@ const located = (finding) => `${finding.ruleId} ${finding.deviceIp} ${finding.po
 // (`remote-fault` had none while the parser did not store the detected values; it has one again.)
 // The compliance rules (rules.js COMPLIANCE_RULES) judge the operator's policy, not a fault, and run
 // only when evaluate() is given a `compliance` option; test/compliance.test.mjs covers them.
-const NO_INJECTOR = ['trunk-carries-unused-vlans'].concat(RULES.filter(rule => rule.category).map(rule => rule.id));
+// The environment rules' faults come from the generator's own --env-faults option (environment.test.mjs),
+// not from the --faults manifest this oracle reads.
+const NO_INJECTOR = ['trunk-carries-unused-vlans'].concat(RULES.filter(rule => rule.category).map(rule => rule.id),
+    RULES.filter(rule => /^env-/.test(rule.id)).map(rule => rule.id));
 
 test('one injector per rule, and the manifest says which rule each fault is for', () => {
     const promised = new Set(faulted.faults.flatMap(m => m.Faults)
