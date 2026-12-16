@@ -388,7 +388,7 @@
         var logsBlock = byId('logs-panel');
         if (logsBlock && logsBlock.parentElement) {
             logsBlock.parentElement.setAttribute('data-search-unit', '1');
-            logsBlock.parentElement.setAttribute('data-keywords', 'logs debug log anonymized copy download share ai assistant');
+            logsBlock.parentElement.setAttribute('data-keywords', 'logs debug log view viewer anonymize anonymized copy download share ai assistant tail follow');
         }
         // Help text is read with its control.
         toArray(root.querySelectorAll('.settings-row')).forEach(function (row, i) {

@@ -225,8 +225,6 @@ function Invoke-MapperUnattendedRun {
 
     $Started = Get-Date
     $Stamp = $Started.ToString('yyyy-MM-dd_HHmmss', $Ci)
-    # The process-wide switch is put back as it was at the end (a test, or a caller that runs on).
-    $PrivacyBefore = Get-MapperLogPrivacyActivePath
     $Out = @{ ExitCode = $script:MapperUnattendedExit.ConfigError; SummaryPath = $null; Report = $null; ReportFiles = $null; SnapshotFile = $null }
     $Lines = [System.Collections.Generic.List[string]]::new()
     $Secrets = [System.Collections.Generic.List[string]]::new()
@@ -256,11 +254,6 @@ function Invoke-MapperUnattendedRun {
         $Cfg = Read-MapperConfigForUnattended -ConfigPath $ConfigPath
         if ($Cfg.Error) { throw [System.ArgumentException]::new($Cfg.Error) }
         $Parsed = $Cfg.Parsed
-        # "Anonymize logs" (lib\LogPrivacy.ps1) for this run: its logs, summary and reports.
-        if ($Parsed -and (Get-MapperAnonymizeLogsSetting $Parsed.settings)) {
-            $null = Set-MapperLogPrivacy -ProjectRoot $ScriptDir -Enabled $true
-            & $Note 'Anonymize logs is on: the logs, this summary and the reports are written anonymized.' 'DarkGray'
-        }
         $User = [string]$SV.JunosUsername; $Pass = [string]$SV.JunosPassword
         if ((-not $User -or -not $Pass) -and $Parsed -and $Parsed.credentials) {
             $User = [string]$Parsed.credentials.username; $Pass = [string]$Parsed.credentials.password
@@ -371,18 +364,15 @@ function Invoke-MapperUnattendedRun {
         $Out.SummaryPath = Join-Path $RunLogDir "$($Prefix)_$Stamp.log"
         $Suffix = 1
         while (Test-Path -LiteralPath $Out.SummaryPath) { $Suffix++; $Out.SummaryPath = Join-Path $RunLogDir "$($Prefix)_${Stamp}_$Suffix.log" }
-        $SummaryText = (($Scrubbed -join "`r`n") + "`r`n")
-        if (Test-MapperLogPrivacyEnabled) { $SummaryText = ConvertTo-MapperPrivateText -Text $SummaryText -SecretValues $Secrets.ToArray() }
-        [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Out.SummaryPath), $SummaryText, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Out.SummaryPath), (($Scrubbed -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
         $Old = @(Get-ChildItem -LiteralPath $RunLogDir -File -Filter "$($Prefix)_*.log" | Sort-Object -Property Name -Descending | Select-Object -Skip $Keep)
         foreach ($F in $Old) { Remove-Item -LiteralPath $F.FullName -Force -ErrorAction SilentlyContinue }
     } catch { Write-Warning "Could not write the run summary in ${RunLogDir}: $_" }
     if ($DebugLogPath) {
         try {
             if (Get-Command -Name Add-JunosLogText -ErrorAction SilentlyContinue) { Add-JunosLogText -Path $DebugLogPath -Lines @($Scrubbed | ForEach-Object { "UNATTENDED: $_" }) }
-            elseif (-not (Test-MapperLogPrivacyEnabled)) { [System.IO.File]::AppendAllText((Resolve-PathForDotNetIo -Path $DebugLogPath), ((@($Scrubbed | ForEach-Object { "UNATTENDED: $_" }) -join "`r`n") + "`r`n")) }
+            else { [System.IO.File]::AppendAllText((Resolve-PathForDotNetIo -Path $DebugLogPath), ((@($Scrubbed | ForEach-Object { "UNATTENDED: $_" }) -join "`r`n") + "`r`n")) }
         } catch {}
     }
-    if ((Get-MapperLogPrivacyActivePath) -ne $PrivacyBefore) { [System.Environment]::SetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP', $(if ($PrivacyBefore) { $PrivacyBefore } else { $null })) }
     return $Out
 }

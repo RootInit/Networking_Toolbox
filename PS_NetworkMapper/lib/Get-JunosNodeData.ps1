@@ -69,21 +69,8 @@ function Save-RawDump {
     if (-not (Test-Path -LiteralPath $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
     $RawLogPath = Join-Path $DumpDir "Raw_$TargetIP.txt"
     $RedactedOutput = $RawOutput -replace '(?ms)(^.*?>\s*show\s+configuration\s*\|\s*display\s+set[^\r\n]*[\r\n]+).*?(?=[\r\n]+(?:\{[^}]+\}[\r\n]+)?\S+@\S+[>#]|\z)', '$1[CONFIGURATION REDACTED - not written to RawDumps by design; see the Configuration field in NetworkMap output]'
-    if (Test-MapperLogPrivacyEnabled) { return (Save-PrivateRawDump -Name "Raw_$TargetIP.txt" -Text $RedactedOutput -DumpDir $DumpDir) }
     $RedactedOutput | Out-File -LiteralPath $RawLogPath -Force -Encoding utf8
     return $RawLogPath
-}
-
-# "Anonymize logs" on (lib\LogPrivacy.ps1): the dump and its file name (Raw_<ip>.txt) are anonymized
-# before they are written; when that fails nothing is written.
-function Save-PrivateRawDump {
-    param([string]$Name, [string]$Text, [string]$DumpDir)
-    try {
-        $Safe = ConvertTo-MapperPrivateText -Text $Text -SecretValues @($Password)
-        $Path = Join-Path $DumpDir (ConvertTo-MapperPrivateFileName -Name $Name)
-        [System.IO.File]::WriteAllText($Path, [string]$Safe, (New-Object System.Text.UTF8Encoding($false)))
-        return $Path
-    } catch { return $null }
 }
 
 # No redaction needed - ssh's stderr carries no secrets, but its known-hosts line proves a handshake.
@@ -92,7 +79,6 @@ function Save-RawErrDump {
     $DumpDir = if ($DebugLogPath) { Join-Path (Split-Path -Parent $DebugLogPath) "RawDumps" } else { Join-Path $PWD "RawDumps" }
     if (-not (Test-Path -LiteralPath $DumpDir)) { New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null }
     $RawErrLogPath = Join-Path $DumpDir "RawErr_$TargetIP.txt"
-    if (Test-MapperLogPrivacyEnabled) { return (Save-PrivateRawDump -Name "RawErr_$TargetIP.txt" -Text $ErrOutput -DumpDir $DumpDir) }
     $ErrOutput | Out-File -LiteralPath $RawErrLogPath -Force -Encoding utf8
     return $RawErrLogPath
 }

@@ -222,7 +222,7 @@ try {
     $Users = @([Environment]::UserName)
     $Hosts = @($env:COMPUTERNAME, $env:USERDOMAIN)
     if ($Snap) {
-        Register-LogAnonymizerSeed -Map $PseudoMap -Topology $Snap.Topology -SnapshotJson $Snap.Json -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt
+        Register-LogAnonymizerSnapshotSeed -Map $PseudoMap -Json $Snap.Json -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt
         $Snap = $null
     } else {
         Register-LogAnonymizerSeed -Map $PseudoMap -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt

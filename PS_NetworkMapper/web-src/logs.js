@@ -1,4 +1,5 @@
-// The Settings page's "Logs" list (Logs & privacy section): lists the logs the mapper wrote (GET /api/logs, WebServer.ps1) and
+// The Settings page's "Logs" list (Logs & privacy section): lists the logs the mapper wrote (GET /api/logs, WebServer.ps1),
+// opens one in the log viewer (View, log-viewer.js: as written, or anonymized with its Anonymize button) and
 // downloads an anonymized copy of one (GET /api/logs/anonymized?name=...), made on the server by the
 // same engine as the console's `anonymize` command. Shown only when the page is served by the local
 // server and the server answers /api/logs - not on a page opened from disk. Self-contained: it starts itself, and hooks the Settings tab button to
@@ -13,13 +14,13 @@
         'raw-dump': 'Raw switch output (-Log)',
         'change-log': 'Change audit log',
         'diag-dump': 'Diagnostics dump',
+        'change-report': 'Change report',
+        'field-check': 'Field check report',
     };
 
-    var ANON_ON_NOTE = 'Anonymize logs is on: these logs are already written anonymized. An anonymized copy runs them through '
-        + 'the leak check again, with the same stand-ins.';
-
-    var NOTE = 'Anonymized copies swap IPs, MACs, host names, users, serials, descriptions and locations for '
-        + 'consistent stand-ins and remove secrets; the key that reverses them stays in AnonymizedLogs - never share it.';
+    var NOTE = 'View opens a log as written; its Anonymize button shows a copy that swaps IPs, MACs, host names, users, '
+        + 'serials, descriptions and locations for consistent stand-ins and removes secrets. Anonymized copy downloads the '
+        + 'whole log that way; the key that reverses it stays in AnonymizedLogs - never share it.';
 
     function formatSize(bytes) {
         var n = Number(bytes);
@@ -87,6 +88,12 @@
             var meta = [kindLabel(log.kind), formatSize(log.size), formatModified(log.modified)].filter(Boolean).join(' - ');
             info.appendChild(el('div', { className: 'logs-meta' }, meta));
             row.appendChild(info);
+            var view = el('button', { type: 'button', className: 'logs-view-btn' }, 'View');
+            view.title = 'Open ' + log.name + ' in the log viewer (the newest lines; Anonymize there for a copy safe to share)';
+            view.addEventListener('click', function () {
+                if (window.PsnmLogViewer) window.PsnmLogViewer.open(log.name, { kind: log.kind });
+            });
+            row.appendChild(view);
             var btn = el('button', { type: 'button', className: 'logs-anon-btn' }, 'Anonymized copy');
             if (log.tooLarge) {
                 btn.disabled = true;
@@ -141,8 +148,6 @@
             }
             var data = await resp.json();
             panel.style.display = '';
-            var mode = panel.querySelector('#logs-mode');
-            if (mode) { mode.textContent = data.anonymizeLogs === true ? ANON_ON_NOTE : ''; mode.hidden = data.anonymizeLogs !== true; }
             render(panel, Array.isArray(data.logs) ? data.logs : []);
             return true;
         } catch (e) {
@@ -155,9 +160,6 @@
         panel.textContent = '';
         panel.appendChild(el('div', { className: 'logs-title' }, 'Logs'));
         panel.appendChild(el('p', { className: 'logs-note' }, NOTE + ' This list acts at once; it is not part of Save.'));
-        var mode = el('p', { className: 'logs-mode', id: 'logs-mode' });
-        mode.hidden = true;
-        panel.appendChild(mode);
         var bar = el('div', { className: 'logs-bar' });
         var reload = el('button', { type: 'button', id: 'logs-refresh-btn' }, 'Refresh list');
         reload.addEventListener('click', function () { setStatus(panel, ''); refresh(panel); });
@@ -181,7 +183,7 @@
 
     window.PsnmLogs = {
         init: init, refresh: refresh, render: render, formatSize: formatSize, kindLabel: kindLabel,
-        downloadName: downloadName, anonymizedUrl: anonymizedUrl, NOTE: NOTE, ANON_ON_NOTE: ANON_ON_NOTE,
+        downloadName: downloadName, anonymizedUrl: anonymizedUrl, NOTE: NOTE,
     };
 
     if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {

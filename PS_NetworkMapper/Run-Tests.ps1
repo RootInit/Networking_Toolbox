@@ -3434,6 +3434,19 @@ try {
             $No = Invoke-AgLiveRequest -Path '/api/logs' -Headers @{ Origin = "http://localhost:$AgPort" }
             $R.Status -eq 200 -and $R.Body -match '"name":"Mapper_Debug.log"' -and $No.Status -eq 403
         }
+        Test-Case "live logs: /api/logs/view and the paged /api/logs/anonymized need the token and the same origin, then page Mapper_Debug.log" {
+            $Good = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
+            $View = Invoke-AgLiveRequest -Path '/api/logs/view?name=Mapper_Debug.log&tail=5' -Headers $Good
+            $NoTok = Invoke-AgLiveRequest -Path '/api/logs/view?name=Mapper_Debug.log&tail=5' -Headers @{ Origin = "http://localhost:$AgPort" }
+            $NoOrigin = Invoke-AgLiveRequest -Path '/api/logs/view?name=Mapper_Debug.log&tail=5' -Headers @{ 'X-PSNM-Token' = $AgToken }
+            $Cross = Invoke-AgLiveRequest -Path '/api/logs/anonymized?name=Mapper_Debug.log&tail=5' -Headers @{ Origin = 'http://evil.example'; 'X-PSNM-Token' = $AgToken }
+            $Bad = Invoke-AgLiveRequest -Path '/api/logs/view?name=..%2FConfiguration.json&tail=5' -Headers $Good
+            $Anon = Invoke-AgLiveRequest -Path '/api/logs/anonymized?name=Mapper_Debug.log&tail=5' -Headers $Good
+            $J = $View.Body | ConvertFrom-Json
+            $A = $Anon.Body | ConvertFrom-Json
+            $View.Status -eq 200 -and @($J.lines).Count -ge 1 -and $J.anonymized -eq $false -and $NoTok.Status -eq 403 -and $NoOrigin.Status -eq 403 -and
+                $Cross.Status -eq 403 -and $Bad.Status -eq 404 -and $Anon.Status -eq 200 -and $A.anonymized -eq $true -and $A.gen -ge 1
+        }
         Test-Case "live gate: a declared body over the cap is refused with 413 before any handler reads it" {
             $Big = [System.Text.Encoding]::ASCII.GetBytes('{"ip":"' + ('a' * (1MB + 10)) + '"}')
             $H = @{ Origin = "http://localhost:$AgPort"; 'X-PSNM-Token' = $AgToken }
@@ -8964,270 +8977,244 @@ try {
 }
 
 # ================================================================================================
-# "Anonymize logs" (settings.anonymizeLogs, lib\LogPrivacy.ps1): logs and AI-facing reports written
-# already anonymized with one stable, local pseudonym map; snapshots and the viewer's data stay real.
+# Logs are saved as written (the "Anonymize logs" setting is gone); the Logs list's viewer pages a
+# log as written or anonymized (lib\WebLogs.ps1: /api/logs/view, the paged /api/logs/anonymized).
 # ================================================================================================
-Write-Host "`n--- 35. Anonymize logs (LogPrivacy.ps1: written anonymized, stable map, leak check, setting) ---" -ForegroundColor Cyan
+Write-Host "`n--- 35. Logs saved as written; the log viewer (WebLogs.ps1: pages, anonymized pages, cache) ---" -ForegroundColor Cyan
 . (Join-Path $LibDir 'AgentExport.ps1')
-$LpEnvBefore = [System.Environment]::GetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP')
-$LpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_logprivacy_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-$LpMaps = Join-Path $LpRoot 'Network_Maps'
-New-Item -ItemType Directory -Path $LpMaps -Force | Out-Null
-$LpServerBefore = @($script:DebugLogPath, $script:MapperConsoleSnapshotDir, $script:MapperChangeLogDir, $script:MapperConsoleDumpDir)
-$script:DebugLogPath = Join-Path $LpRoot 'Mapper_Debug.log'
-$script:MapperChangeLogDir = Join-Path $LpRoot 'ChangeLog'
-$script:MapperConsoleDumpDir = Join-Path $LpRoot 'AgentDumps'
+$LvRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_logview_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$LvMaps = Join-Path $LvRoot 'Network_Maps'
+New-Item -ItemType Directory -Path $LvMaps -Force | Out-Null
+$LvServerBefore = @($script:DebugLogPath, $script:MapperConsoleSnapshotDir, $script:MapperChangeLogDir, $script:MapperConsoleDumpDir, $script:JunosUsername, $script:JunosPassword, $script:AgentContextLocations)
+$LvLimitsBefore = @($script:MapperLogPageMaxBytes, $script:MapperLogAnonViewMaxBytes)
+$script:DebugLogPath = Join-Path $LvRoot 'Mapper_Debug.log'
+$script:MapperConsoleSnapshotDir = $LvMaps
+$script:MapperChangeLogDir = Join-Path $LvRoot 'ChangeLog'
+$script:MapperConsoleDumpDir = Join-Path $LvRoot 'AgentDumps'
+$script:JunosUsername = 'netops-svc'
+$script:JunosPassword = 'Sw1tchPa55!'
+$script:AgentContextLocations = $LaLocations
+function New-LvResponse { [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new() } }
+function Get-LvPage {
+    param([string]$Name, [string]$Query, [switch]$Anonymized)
+    $R = New-LvResponse
+    $Q = '?name=' + [uri]::EscapeDataString($Name) + $Query
+    if ($Anonymized) { Invoke-GetLogPageAction -Response $R -Name $Name -Query $Q -Anonymized } else { Invoke-GetLogPageAction -Response $R -Name $Name -Query $Q }
+    $Text = [System.Text.Encoding]::UTF8.GetString($R.OutputStream.ToArray())
+    $J = $null
+    try { $J = $Text | ConvertFrom-Json } catch {}
+    return @{ Status = $R.StatusCode; Json = $J; Text = $Text; Headers = $R.Headers }
+}
+$LvReal = @('10.40.1.10', 'uw-mor-acc01', '10.40.2.10', 'uw-lan-acc02', 'PE3714100218', '28:8a:1c:aa:00:05', 'Dean office printer', 'jsmith', 'netops-svc', 'Sw1tchPa55')
+function Test-LvNoReal { param([string]$Text) @($LvReal | Where-Object { $Text.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -eq 0 }
 try {
-    # The real values every check below looks for.
-    $LpReal = @('10.40.1.10', 'uw-mor-acc01', '10.40.2.10', 'uw-lan-acc02', 'PE3714100218', '28:8a:1c:aa:00:05', 'Dean office printer', 'jsmith')
-    $LpSnapPath = Join-Path $LpMaps 'NetworkMap_2026-12-01_000000.json'
-    [System.IO.File]::WriteAllText($LpSnapPath, $LaSnapJson)
-    $LpSnapBytes = [System.IO.File]::ReadAllBytes($LpSnapPath)
-    function Test-LpNoReal { param([string]$Text) @($LpReal | Where-Object { $Text.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -eq 0 }
-    function New-LpResponse { [PSCustomObject]@{ StatusCode = 0; ContentType = ''; ContentLength64 = 0; OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new() } }
-    $LpLine = 'crawl 10.40.1.10 uw-mor-acc01 serial PE3714100218 port 28:8a:1c:aa:00:05 "Dean office printer" by jsmith'
-
-    Test-Case "anonymize logs: the setting is on only for a JSON true, from a hashtable or a parsed config" {
-        (Get-MapperAnonymizeLogsSetting @{ anonymizeLogs = $true }) -and -not (Get-MapperAnonymizeLogsSetting @{ anonymizeLogs = 'true' }) -and
-            -not (Get-MapperAnonymizeLogsSetting @{ anonymizeLogs = 1 }) -and -not (Get-MapperAnonymizeLogsSetting @{}) -and -not (Get-MapperAnonymizeLogsSetting $null) -and
-            (Get-MapperAnonymizeLogsSetting ('{"anonymizeLogs":true}' | ConvertFrom-Json)) -and -not (Get-MapperAnonymizeLogsSetting ('{"anonymizeLogs":false}' | ConvertFrom-Json))
-    }
-
-    # ---- the setting persists through /api/save-config and is applied live ----
-    $LpCfg = Join-Path $LpRoot 'Configuration.json'
-    $script:MapperConsoleSnapshotDir = $LpMaps
-    $LpOn = New-MockResponse
-    Invoke-SaveConfigAction -Response $LpOn -ConfigPath $LpCfg -Body '{"devices":[],"settings":{"anonymizeLogs":true}}'
-    $LpMapPath = Get-MapperLogPrivacyMapPath -ProjectRoot $LpRoot
-    Test-Case "anonymize logs: saving true writes it to Configuration.json and turns it on at once, with the map in LogPseudonyms" {
-        $LpOn.StatusCode -eq 200 -and (Get-Content -LiteralPath $LpCfg -Raw | ConvertFrom-Json).settings.anonymizeLogs -eq $true -and
-            (Test-MapperLogPrivacyEnabled) -and (Get-MapperLogPrivacyActivePath) -eq [System.IO.Path]::GetFullPath($LpMapPath) -and
-            (Split-Path -Leaf (Split-Path -Parent $LpMapPath)) -eq 'LogPseudonyms' -and $LpMapPath -like '*.anon-map.jsonl' -and (Test-Path -LiteralPath $LpMapPath)
-    }
-    $LpBad = New-MockResponse
-    Invoke-SaveConfigAction -Response $LpBad -ConfigPath $LpCfg -Body '{"devices":[],"settings":{"anonymizeLogs":"yes"}}'
-    Test-Case "anonymize logs: anything but true or false is refused (400) and the saved value stays" {
-        $LpBad.StatusCode -eq 400 -and (Get-MockResponseText $LpBad) -match 'Anonymize logs must be on or off' -and
-            (Get-Content -LiteralPath $LpCfg -Raw | ConvertFrom-Json).settings.anonymizeLogs -eq $true -and (Test-MapperLogPrivacyEnabled)
-    }
-    # The save started the seed in the background; wait for it, then make sure (idempotent per snapshot).
-    if ($script:MapperLogPrivacyFillJob) { [void]$script:MapperLogPrivacyFillJob.Handle.AsyncWaitHandle.WaitOne(120000) }
-    [void](Update-MapperLogPrivacySeed -SnapshotPath $LpSnapPath -Locations $LaLocations -Usernames @('netops-svc'))
-    Test-Case "anonymize logs: turning it on seeds the map from the newest snapshot (once, saved locations again) without holding up the save" {
-        $Entries = @(Read-MapperLogPrivacyEntries -Path $LpMapPath)
-        $Text = [System.IO.File]::ReadAllText($LpMapPath)
-        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
-        $Lp = Get-Content -LiteralPath (Join-Path $LibDir 'LogPrivacy.ps1') -Raw
-        @($Entries | Where-Object { $_.real -eq '10.40.1.10' }).Count -eq 1 -and ([regex]::Matches($Text, '"seeded":"NetworkMap_2026-12-01_000000\.json"')).Count -eq 1 -and
-            $Web -match 'Start-MapperLogPrivacyFillJob -SnapshotDir' -and $Lp -match '\$Handle = \$PS\.BeginInvoke\(\)\s*\} catch \{\s*\$PS\.Dispose\(\)\s*\$Runspace\.Dispose\(\)'
-    }
-
-    # ---- every log type is written anonymized ----
-    $LpDebug = Join-Path $LpRoot 'Mapper_Debug.log'
-    $LpScan = Join-Path $LpMaps 'ScanNetwork_Debug.log'
-    $LpQuick = Join-Path $LpMaps 'QuickCheck_Debug.log'
-    foreach ($F in @($LpDebug, $LpScan, $LpQuick)) { Add-JunosLogText -Path $F -Lines @("[2026-12-01 10:00:00] $LpLine") }
-    Test-Case "anonymize logs: Mapper_Debug.log, ScanNetwork_Debug.log and QuickCheck_Debug.log get stand-ins, never the real values" {
-        $T = @($LpDebug, $LpScan, $LpQuick | ForEach-Object { [System.IO.File]::ReadAllText($_) })
-        @($T | Where-Object { -not (Test-LpNoReal $_) }).Count -eq 0 -and @($T | Where-Object { $_ -notmatch 'crawl 198\.18\.\d+\.\d+ ' }).Count -eq 0 -and $T[0] -match '\[2026-12-01 10:00:00\]'
-    }
-    Test-Case "anonymize logs: the same switch gets the same stand-in in every file" {
-        $Tok = @($LpDebug, $LpScan, $LpQuick | ForEach-Object { [regex]::Match([System.IO.File]::ReadAllText($_), 'crawl (\S+) (\S+) ').Value })
-        $Tok[0] -and $Tok[0] -eq $Tok[1] -and $Tok[1] -eq $Tok[2]
-    }
-    # A second process (an unattended run, a scheduled task) reads the same map file and must agree.
-    $LpChildLog = Join-Path $LpMaps 'child.log'
-    $LpEngine = (Get-Process -Id $PID).Path
-    $LpChild = "`$env:PSNM_ANONYMIZE_LOGS_MAP = '$([System.IO.Path]::GetFullPath($LpMapPath))'; . '$(Join-Path $LibDir 'SshHelpers.ps1')'; Add-JunosLogText -Path '$LpChildLog' -Lines @('$LpLine')"
-    # -EncodedCommand: Windows PowerShell 5.1 strips embedded double quotes from a native -Command argument.
-    & $LpEngine -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($LpChild))) 2>&1 | Out-Null
-    Test-Case "anonymize logs: another process writing with the same map gives the same stand-ins (stable per install)" {
-        $Child = [System.IO.File]::ReadAllText($LpChildLog)
-        $Mine = [regex]::Match([System.IO.File]::ReadAllText($LpDebug), 'crawl (\S+) (\S+) serial (\S+)').Value
-        (Test-LpNoReal $Child) -and $Mine -and $Child.Contains($Mine)
-    }
-    Test-Case "anonymize logs: a fresh load of the map in this process (new runspace state) keeps the stand-ins" {
-        [System.AppDomain]::CurrentDomain.SetData('PSNM.LogPrivacy|' + ([System.IO.Path]::GetFullPath($LpMapPath)).ToUpperInvariant(), $null)
-        $Again = ConvertTo-MapperPrivateText -Text $LpLine
-        $Mine = [regex]::Match([System.IO.File]::ReadAllText($LpDebug), 'crawl (\S+) (\S+) serial (\S+)').Value
-        $Again.Contains($Mine) -and (Test-LpNoReal $Again)
-    }
-
-    # Raw switch output (-Log): the worker's own Save-PrivateRawDump, lifted out of Get-JunosNodeData.ps1.
-    $LpAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $LibDir 'Get-JunosNodeData.ps1'), [ref]$null, [ref]$null)
-    $LpFn = $LpAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Save-PrivateRawDump' }, $true) | Select-Object -First 1
-    . ([scriptblock]::Create($LpFn.Extent.Text))
-    $Password = 'Sw1tchPa55!'
-    $LpRawDir = Join-Path $LpRoot 'RawDumps'
-    New-Item -ItemType Directory -Path $LpRawDir -Force | Out-Null
-    $LpRawPath = Save-PrivateRawDump -Name 'Raw_10.40.1.10.txt' -Text "uw-mor-acc01> show lldp`n$LpLine`nset system root-authentication plain-text-password Sw1tchPa55!" -DumpDir $LpRawDir
-    Test-Case "anonymize logs: a raw switch dump is written with an anonymized name and body, the switch password removed" {
-        $Body = [System.IO.File]::ReadAllText($LpRawPath)
-        (Split-Path -Leaf $LpRawPath) -match '^Raw_198\.18\.\d+\.\d+\.txt$' -and (Test-LpNoReal $Body) -and $Body -notmatch 'Sw1tchPa55' -and
-            -not (Test-Path -LiteralPath (Join-Path $LpRawDir 'Raw_10.40.1.10.txt'))
-    }
-    Test-Case "anonymize logs: the worker, unattended runs and change dumps route through the private writers when it is on" {
-        $W = Get-Content -LiteralPath (Join-Path $LibDir 'Get-JunosNodeData.ps1') -Raw
-        $U = Get-Content -LiteralPath (Join-Path $LibDir 'Unattended.ps1') -Raw
-        $J = Get-Content -LiteralPath (Join-Path $LibDir 'JunosChange.ps1') -Raw
-        $W -match 'if \(Test-MapperLogPrivacyEnabled\) \{ return \(Save-PrivateRawDump -Name "RawErr_\$TargetIP\.txt"' -and
-            $U -match 'if \(Test-MapperLogPrivacyEnabled\) \{ \$SummaryText = ConvertTo-MapperPrivateText -Text \$SummaryText' -and
-            $U -match '\$PrivacyBefore = Get-MapperLogPrivacyActivePath' -and $J -match 'Write-MapperPrivateFile'
-    }
-
-    # ---- AI-facing reports ----
-    $LpCtx = Join-Path $LpRoot 'AgentContext.md'
-    Write-AgentContextFile -Topology $LaTopology -SnapshotFile 'NetworkMap_2026-12-01_000000.json' -ScanTimestamp '2026-12-01T00:00:00Z' -Locations $LaLocations -Path $LpCtx -SnapshotDir $LpMaps | Out-Null
-    Test-Case "anonymize logs: AgentContext.md is written already anonymized" {
-        $T = [System.IO.File]::ReadAllText($LpCtx)
-        $T.Length -gt 200 -and (Test-LpNoReal $T) -and $T -notmatch 'Morrison Hall'
-    }
-    $LpDump = Join-Path $LpRoot 'AgentDumps\dump_1.json'
-    $LpW = Write-MapperPrivateFile -Path $LpDump -Text ($LaTopology | ConvertTo-Json -Depth 20)
-    Test-Case "anonymize logs: a diagnostics dump is written anonymized and its leak check is clean" {
-        (Test-LpNoReal ([System.IO.File]::ReadAllText($LpDump))) -and [int]$LpW.Leaks.Total -eq 0
-    }
-    Test-Case "anonymize logs: the leak check refuses to write a report that still holds a real value" {
-        $Orig = ${function:ConvertTo-MapperPrivateText}
-        try {
-            ${function:ConvertTo-MapperPrivateText} = { param([string]$Text, [string]$Path, [string[]]$SecretValues) $Text }
-            $Threw = $null
-            try { [void](Write-MapperPrivateFile -Path (Join-Path $LpRoot 'AgentDumps\leaky.json') -Text "switch $LpLine") } catch { $Threw = $_.Exception.Message }
-        } finally { ${function:ConvertTo-MapperPrivateText} = $Orig }
-        $Threw -match 'leak check of leaky\.json found \d+ value' -and -not (Test-Path -LiteralPath (Join-Path $LpRoot 'AgentDumps\leaky.json'))
-    }
-    $LpCrDir = Join-Path $LpRoot 'cr'
-    New-Item -ItemType Directory -Path $LpCrDir -Force | Out-Null
-    # A crawl seeds its own snapshot before the report is written; the same here for the report's switches.
-    [void](Invoke-MapperLogPrivacyLocked -Path (Get-MapperLogPrivacyActivePath) -Script { param($State) Register-LogAnonymizerSeed -Map $State.Map -Topology @($CrNew.Topology) })
-    $LpCr = Write-MapperChangeReportFiles -Report $CrReport -Directory $LpCrDir -Stamp '2026-12-01_000000'
-    Test-Case "anonymize logs: ChangeReport .md is anonymized for sharing, the .json the viewer reads stays real" {
-        $Md = [System.IO.File]::ReadAllText($LpCr.Markdown)
-        $Js = [System.IO.File]::ReadAllText($LpCr.Json)
-        $Md -notmatch '10\.50\.0\.1\b' -and $Md -notmatch 'core-1' -and $Js -match '10\.50\.0\.1' -and $Js -match 'core-1' -and -not $LpCr.MarkdownError
-    }
-    $LpFcDir = Join-Path $LpRoot 'fc'
-    $LpFc = Write-MapperFieldCheckReport -Analysis $FcGood -Directory $LpFcDir -Username 'netops-svc' -Password $FcPassword -Now ([datetime]'2026-12-01T10:00:00')
-    Test-Case "anonymize logs: FieldCheck writes only the anonymized copy" {
-        $Files = @(Get-ChildItem -LiteralPath $LpFcDir -File)
-        $Real = [string]$FcGood.Facts.Hostname
-        $Files.Count -eq 1 -and $Files[0].Name -like '*_anonymized.md' -and $null -eq $LpFc.ReportPath -and $LpFc.AnonymizedPath -and -not $LpFc.Error -and
-            ([System.IO.File]::ReadAllText($Files[0].FullName)).IndexOf($Real, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $Files[0].Name.IndexOf($Real, [StringComparison]::OrdinalIgnoreCase) -lt 0
-    }
-
-    # ---- after a crawl: snapshots stay real, older log text is swept ----
-    [System.IO.File]::AppendAllText($LpScan, "[2026-12-01 10:05:00] written before the setting: $LpLine`n")
-    $LpAfter = Invoke-MapperLogPrivacyAfterCrawl -SnapshotPath $LpSnapPath -DebugLogPath $LpScan -SnapshotDir $LpMaps -Locations $LaLocations -Usernames @('netops-svc')
-    Test-Case "anonymize logs: after a crawl the logs are swept and leak-checked, and the snapshot is left byte for byte" {
-        $Now = [System.IO.File]::ReadAllBytes($LpSnapPath)
-        (Test-LpNoReal ([System.IO.File]::ReadAllText($LpScan))) -and [string]$LpAfter -match '^LOG PRIVACY:' -and
-            [Convert]::ToBase64String($Now) -eq [Convert]::ToBase64String($LpSnapBytes) -and ([System.IO.File]::ReadAllText($LpSnapPath)).Contains('uw-mor-acc01')
-    }
-
-    # ---- the seed in the background: lines logged meanwhile are re-anonymized once it is done ----
-    $LpFull = [System.IO.Path]::GetFullPath($LpMapPath)
-    $LpBgDir = Join-Path $LpRoot 'bg'
-    New-Item -ItemType Directory -Path $LpBgDir -Force | Out-Null
-    # Names only this snapshot knows, and only nested (an LLDP neighbour, a port description): no pattern catches them.
-    [System.IO.File]::WriteAllText((Join-Path $LpBgDir 'NetworkMap_2026-12-02_000000.json'),
-        '{"Topology":[{"DeviceIP":"10.77.0.5","Hostname":"bg-core-77","Interfaces":[{"Name":"ge-0/0/1","Description":"Rm 4411 badge reader"}],"Neighbors":[{"LocalPort":"ge-0/0/2","Hostname":"closet77-ap-north","ManagementIP":"10.77.0.9"}]}],"ScanTimestamp":"2026-12-02T00:00:00Z"}')
-    $LpBgLog = Join-Path $LpRoot 'bg.log'
-    Add-JunosLogText -Path $LpBgLog -Lines @('before: nothing private here')
-    $LpBgBefore = [System.IO.File]::ReadAllText($LpBgLog)
-    [void](Invoke-MapperLogPrivacyLocked -Path $LpFull -StateOnly -Script { param($State) $State.FillPending++ })
-    Add-JunosLogText -Path $LpBgLog -Lines @('during: neighbour closet77-ap-north on "Rm 4411 badge reader"')
-    $LpBgDuring = [System.IO.File]::ReadAllText($LpBgLog)
-    Invoke-MapperLogPrivacyFill -Path $LpFull -SnapshotDir $LpBgDir -Usernames @('netops-svc')
-    Add-JunosLogText -Path $LpBgLog -Lines @('after: closet77-ap-north')
-    Test-Case "anonymize logs: a line logged while the seed ran in the background is re-anonymized when it is done, the lines before it untouched" {
-        $Now = [System.IO.File]::ReadAllText($LpBgLog)
-        $LpBgDuring.Contains('closet77-ap-north') -and $Now.StartsWith($LpBgBefore) -and $Now -notmatch 'closet77|Rm 4411' -and
-            $Now -match 'during: neighbour host-\d+ on "DESC-\d+"' -and $Now -match 'after: host-\d+' -and (Get-MapperLogPrivacyState -Path $LpFull).FillPending -eq 0
-    }
-    Test-Case "anonymize logs: the background seed says so in Mapper_Debug.log, with the post-check's leak check" {
-        [System.IO.File]::ReadAllText($LpDebug) -match "LOG PRIVACY: the newest snapshot's names were registered in the background \([0-9.]+ s\); 1 log\(s\) written meanwhile were re-anonymized with them, leak check clean\."
-    }
-    Test-Case "anonymize logs: startup hands the seed to the background, except for a one-shot -FieldCheck" {
-        $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
-        $Start -match "if \(\`$PSBoundParameters\.ContainsKey\('FieldCheck'\)\) \{\s*#[^\n]*\n\s*\[void\]\(Update-MapperLogPrivacySeedFromNewest" -and
-            $Start -match 'try \{ Start-MapperLogPrivacyFillJob -SnapshotDir \$SnapshotDir'
-    }
-
-    # ---- seed timing on a generated 350-switch fleet (web-src\tools\generate-fixture.mjs) ----
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-        Write-Host "SKIPPED: the 350-switch seed timing needs node to generate its fixture" -ForegroundColor Yellow
-    } else {
-        $LtRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_seedtiming_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        $LtMaps = Join-Path $LtRoot 'Network_Maps'
-        New-Item -ItemType Directory -Path $LtMaps -Force | Out-Null
-        try {
-            # The generator reports on stderr, which Windows PowerShell 5.1 turns into a terminating error under 'Stop'.
-            $LtEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try { & node (Join-Path (Join-Path (Join-Path $ProjectRoot 'web-src') 'tools') 'generate-fixture.mjs') --devices 350 --snapshots 1 --out $LtMaps 2>&1 | Out-Null }
-            finally { $ErrorActionPreference = $LtEap }
-            $LtSnap = @(Get-AgentSnapshotFiles -SnapshotDir $LtMaps) | Select-Object -First 1
-            # The first switch's host name; an FQDN is registered by its first label (the domain gets its own token).
-            $LtFirst = [regex]::Match([System.IO.File]::ReadAllText($LtSnap.FullName), '"Hostname"\s*:\s*"([^".]+)').Groups[1].Value
-            $null = Set-MapperLogPrivacy -ProjectRoot $LtRoot -Enabled $true
-            $LtClock = [System.Diagnostics.Stopwatch]::StartNew()
-            Start-MapperLogPrivacyFillJob -SnapshotDir $LtMaps -Locations @() -Usernames @('netops-svc')
-            $LtStartMs = $LtClock.ElapsedMilliseconds
-            $LtDone = $script:MapperLogPrivacyFillJob.Handle.AsyncWaitHandle.WaitOne(600000)
-            $LtFillS = [Math]::Round($LtClock.Elapsed.TotalSeconds, 1)
-            $LtClock.Restart()
-            $LtAgain = Update-MapperLogPrivacySeedFromNewest -SnapshotDir $LtMaps -Usernames @('netops-svc')
-            $LtAgainMs = $LtClock.ElapsedMilliseconds
-            $LtEntries = @(Read-MapperLogPrivacyEntries -Path (Get-MapperLogPrivacyActivePath))
-            Write-Host "  seed timing, 350 switches ($([Math]::Round($LtSnap.Length / 1MB)) MB snapshot): startup $LtStartMs ms, background fill $LtFillS s, again $LtAgainMs ms, $($LtEntries.Count) map entries" -ForegroundColor DarkGray
-            Test-Case "seed timing (350-switch fixture): startup hands the seed to the background in under 2 s" { $LtSnap -and $LtStartMs -lt 2000 }
-            Test-Case "seed timing (350-switch fixture): the background seed finishes inside 3 minutes (the old seed took about as long on 120 switches) and registers every switch, first in topology order" {
-                $LtDone -and $LtFillS -lt 180 -and @($LtEntries | Where-Object { $_.category -eq 'switch' }).Count -ge 350 -and
-                    @($LtEntries | Where-Object { $_.pseudonym -eq 'sw-0001' -and $_.real -eq $LtFirst }).Count -eq 1 -and $LtEntries.Count -gt 30000
-            }
-            Test-Case "seed timing (350-switch fixture): an already seeded snapshot costs under 2 s and registers nothing" { $LtAgain -eq $false -and $LtAgainMs -lt 2000 }
-        } finally {
-            $null = Set-MapperLogPrivacy -ProjectRoot $LpRoot -Enabled $true
-            Remove-Item -LiteralPath $LtRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    # ---- the map never leaves: not a log, not an export input ----
-    Test-Case "anonymize logs: the map is not in the Logs list, cannot be fetched by name, and an export skips it" {
-        $Catalog = Get-MapperLogCatalog -ProjectRoot $LpRoot
-        $Notes = [System.Collections.Generic.List[string]]::new()
-        $Inputs = Get-LogAnonInputFiles -Path @($LpMapPath) -ProjectRoot $LpRoot -Notes $Notes
-        $Resp = New-LpResponse
-        $script:MapperConsoleSnapshotDir = $LpMaps
-        Invoke-GetAnonymizedLogAction -Response $Resp -Name 'LogPseudonyms/LogPseudonyms.anon-map.jsonl'
-        @($Catalog | Where-Object { $_.Name -match 'LogPseudonyms|anon-map' }).Count -eq 0 -and @($Catalog | Where-Object { $_.Name -eq 'Mapper_Debug.log' }).Count -eq 1 -and
-            @($Catalog | Where-Object { $_.Name -eq 'Network_Maps/QuickCheck_Debug.log' }).Count -eq 1 -and
-            @($Inputs | Where-Object { $_ }).Count -eq 0 -and ($Notes -join ' ') -match 'Skipped \(an anonymization output\)' -and $Resp.StatusCode -eq 404 -and
-            (Test-LogAnonMapFile $LpMapPath) -and -not (Test-LogAnonMapFile $LpDebug)
-    }
-    Test-Case "anonymize logs: the map folder is gitignored and the Logs API reports the mode" {
+    # ---- the setting is gone: logs and reports are written as they are ----
+    Test-Case "logs saved as written: lib\LogPrivacy.ps1, its map folder and every write-time hook are gone" {
+        $Lib = @(Get-ChildItem -LiteralPath $LibDir -Filter '*.ps1' -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
         $Gi = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $ProjectRoot) '.gitignore') -Raw
-        $Resp = New-LpResponse
-        Invoke-GetLogsAction -Response $Resp
-        $Gi -match '(?m)^PS_NetworkMapper/\*\*/LogPseudonyms/$' -and $Gi -match '(?m)^\*\.anon-map\.jsonl$' -and ((Get-MockResponseText $Resp) | ConvertFrom-Json).anonymizeLogs -eq $true
+        $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+        -not (Test-Path -LiteralPath (Join-Path $LibDir 'LogPrivacy.ps1')) -and $Lib -notmatch 'MapperLogPrivacy|PSNM_ANONYMIZE_LOGS_MAP|LogPseudonyms|anonymizeLogs|Write-MapperPrivateFile' -and
+            $Start -notmatch 'LogPrivacy|anonymizeLogs' -and $Gi -notmatch 'LogPseudonyms|anon-map\.jsonl'
+    }
+    $LvCfg = Join-Path $LvRoot 'Configuration.json'
+    $LvSave = New-MockResponse
+    Invoke-SaveConfigAction -Response $LvSave -ConfigPath $LvCfg -Body '{"devices":[],"settings":{"anonymizeLogs":true,"cpuWarnPct":70}}'
+    $LvLine = 'crawl 10.40.1.10 uw-mor-acc01 serial PE3714100218 port 28:8a:1c:aa:00:05 "Dean office printer" by jsmith'
+    Add-JunosLogText -Path $script:DebugLogPath -Lines @("[2026-12-01 10:00:00] $LvLine")
+    Test-Case "logs saved as written: a leftover settings.anonymizeLogs is an unknown key - saved, ignored - and the log line is written as is" {
+        $LvSave.StatusCode -eq 200 -and (Get-Content -LiteralPath $LvCfg -Raw | ConvertFrom-Json).settings.cpuWarnPct -eq 70 -and
+            ([System.IO.File]::ReadAllText($script:DebugLogPath)).Contains($LvLine)
+    }
+    $LvCtx = Join-Path $LvRoot 'AgentContext.md'
+    Write-AgentContextFile -Topology $LaTopology -SnapshotFile 'NetworkMap_2026-12-01_000000.json' -ScanTimestamp '2026-12-01T00:00:00Z' -Locations $LaLocations -Path $LvCtx -SnapshotDir $LvMaps | Out-Null
+    $LvCr = Write-MapperChangeReportFiles -Report $CrReport -Directory $LvMaps -Stamp '2026-12-01_000000'
+    $LvFc = Write-MapperFieldCheckReport -Analysis $FcGood -Directory $LvMaps -Username 'netops-svc' -Password $FcPassword -Now ([datetime]'2026-12-01T10:00:00')
+    Test-Case "logs saved as written: AgentContext.md and the ChangeReport .md hold the real names again" {
+        ([System.IO.File]::ReadAllText($LvCtx)).Contains('uw-mor-acc01') -and ([System.IO.File]::ReadAllText($LvCr.Markdown)) -match '10\.50\.0\.1\b' -and
+            ([System.IO.File]::ReadAllText($LvCr.Markdown)) -match 'core-1'
+    }
+    Test-Case "logs saved as written: FieldCheck writes the real report and the anonymized copy beside it" {
+        $Real = [string]$FcGood.Facts.Hostname
+        $LvFc.ReportPath -and (Test-Path -LiteralPath $LvFc.ReportPath) -and $LvFc.AnonymizedPath -and (Test-Path -LiteralPath $LvFc.AnonymizedPath) -and
+            ([System.IO.File]::ReadAllText($LvFc.ReportPath)).Contains($Real) -and ([System.IO.File]::ReadAllText($LvFc.AnonymizedPath)).IndexOf($Real, [StringComparison]::OrdinalIgnoreCase) -lt 0
+    }
+    Test-Case "the fast snapshot seed (Register-LogAnonymizerSnapshotSeed) registers exactly what the full-text seed does" {
+        $A = New-LogPseudonymMap
+        Register-LogAnonymizerSnapshotSeed -Map $A -Json $LaSnapJson -Locations $LaLocations -Usernames @('netops-svc')
+        $B = New-LogPseudonymMap
+        Register-LogAnonymizerSeed -Map $B -Topology $LaTopology -SnapshotJson $LaSnapJson -Locations $LaLocations -Usernames @('netops-svc')
+        $Ka = @($A.Entries | ForEach-Object { "$($_.category)|$($_.real)|$($_.pseudonym)" } | Sort-Object)
+        $Kb = @($B.Entries | ForEach-Object { "$($_.category)|$($_.real)|$($_.pseudonym)" } | Sort-Object)
+        $Ka.Count -gt 10 -and ($Ka -join "`n") -ceq ($Kb -join "`n") -and @($A.Entries | Where-Object { $_.pseudonym -eq 'sw-0001' })[0].real -match '^uw-mor-acc01'
     }
 
-    # ---- turning it off ----
-    $LpOff = New-MockResponse
-    Invoke-SaveConfigAction -Response $LpOff -ConfigPath $LpCfg -Body '{"devices":[],"settings":{"anonymizeLogs":false}}'
-    $LpPlain = Join-Path $LpRoot 'plain.log'
-    Add-JunosLogText -Path $LpPlain -Lines @($LpLine)
-    Test-Case "anonymize logs: off again writes full logs, and the map stays on disk for next time" {
-        $LpOff.StatusCode -eq 200 -and -not (Test-MapperLogPrivacyEnabled) -and ([System.IO.File]::ReadAllText($LpPlain)).Contains('uw-mor-acc01') -and (Test-Path -LiteralPath $LpMapPath)
+    # ---- the catalog: reports are viewable logs too ----
+    $LvCatalog = Get-MapperServerLogCatalog
+    Test-Case "logs list: ChangeReport .md and FieldCheck reports are listed (not the FieldCheck _anonymized copy, not the report JSON)" {
+        $Names = @($LvCatalog | ForEach-Object { $_.Name })
+        $Fc = 'Network_Maps/' + (Split-Path -Leaf $LvFc.ReportPath)
+        $Names -contains 'Network_Maps/ChangeReport_2026-12-01_000000.md' -and $Names -contains $Fc -and
+            @($Names | Where-Object { $_ -match '_anonymized\.md$|ChangeReport_.*\.json$|NetworkMap_' }).Count -eq 0 -and
+            @($LvCatalog | Where-Object { $_.Name -eq $Fc })[0].Kind -eq 'field-check' -and @($LvCatalog | Where-Object { $_.Name -like '*ChangeReport_*' })[0].Kind -eq 'change-report'
+    }
+    $LvCrPage = Get-LvPage -Name 'Network_Maps/ChangeReport_2026-12-01_000000.md' -Query '&tail=50'
+    Test-Case "viewer: a change report opens in the viewer like a log" {
+        $LvCrPage.Status -eq 200 -and ($LvCrPage.Json.lines -join "`n") -match 'core-1' -and $LvCrPage.Json.kind -eq 'change-report'
+    }
+
+    # ---- paging the log as written ----
+    $LvLines = [System.Collections.Generic.List[string]]::new()
+    for ($I = 1; $I -le 30; $I++) { $LvLines.Add("[2026-12-01 10:00:$('{0:D2}' -f $I)] line $I ue$([char]0x00FC) $([char]0x65E5)$([char]0x672C) uw-mor-acc01") }
+    $LvLog = Join-Path $LvRoot 'Mapper_Debug.log'
+    # A BOM (Out-File utf8 on 5.1) and CRLF line ends, as Windows writers leave them.
+    [System.IO.File]::WriteAllText($LvLog, (($LvLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+    $LvT = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=10'
+    $LvB1 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&tail=10&before=$($LvT.Json.start)"
+    $LvB2 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&tail=10&before=$($LvB1.Json.start)"
+    Test-Case "viewer tail: the last N lines, numbered, with no CR, and the offset to page back from" {
+        $LvT.Status -eq 200 -and @($LvT.Json.lines).Count -eq 10 -and $LvT.Json.lines[0] -ceq $LvLines[20] -and $LvT.Json.lines[9] -ceq $LvLines[29] -and
+            $LvT.Json.firstLine -eq 21 -and $LvT.Json.hasEarlier -eq $true -and $LvT.Json.partial -eq $false -and $LvT.Json.anonymized -eq $false -and
+            $LvT.Json.end -eq (Get-Item -LiteralPath $LvLog).Length -and $LvT.Json.lines[9] -notmatch "`r" -and
+            $LvT.Headers['Cache-Control'] -match 'no-store' -and $LvT.Headers['X-Content-Type-Options'] -eq 'nosniff'
+    }
+    Test-Case "viewer paging: before=<start> gives the lines just before, to the first one, multi-byte characters intact and the BOM gone" {
+        @($LvB1.Json.lines).Count -eq 10 -and $LvB1.Json.lines[0] -ceq $LvLines[10] -and $LvB1.Json.end -eq $LvT.Json.start -and
+            @($LvB2.Json.lines).Count -eq 10 -and $LvB2.Json.lines[0] -ceq $LvLines[0] -and $LvB2.Json.start -eq 0 -and $LvB2.Json.hasEarlier -eq $false -and
+            (@($LvB2.Json.lines) + @($LvB1.Json.lines) + @($LvT.Json.lines)) -join "`n" -ceq ($LvLines -join "`n")
+    }
+    $LvA0 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&after=$($LvT.Json.end)"
+    [System.IO.File]::AppendAllText($LvLog, "line 31`r`nline 32`nline 33 half")
+    $LvA1 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&after=$($LvT.Json.end)"
+    [System.IO.File]::AppendAllText($LvLog, " written`n")
+    $LvA2 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&after=$($LvA1.Json.end)"
+    Test-Case "viewer follow: after=<end> brings what was appended; a line still being written comes as partial, then again whole" {
+        @($LvA0.Json.lines).Count -eq 0 -and $LvA0.Json.end -eq $LvT.Json.end -and
+            (@($LvA1.Json.lines) -join '|') -ceq 'line 31|line 32|line 33 half' -and $LvA1.Json.partial -eq $true -and
+            $LvA1.Json.end -eq ($LvT.Json.end + "line 31`r`nline 32`n".Length) -and
+            (@($LvA2.Json.lines) -join '|') -ceq 'line 33 half written' -and $LvA2.Json.partial -eq $false -and $LvA2.Json.end -eq (Get-Item -LiteralPath $LvLog).Length
+    }
+    $LvT2 = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=3'
+    Test-Case "viewer line numbers: the line count follows the appended lines" { $LvT2.Json.firstLine -eq 31 -and $LvT2.Json.lines[2] -ceq 'line 33 half written' }
+    [System.IO.File]::WriteAllText($LvLog, "fresh start`n")
+    $LvCut = Get-LvPage -Name 'Mapper_Debug.log' -Query "&after=$($LvA2.Json.end)"
+    $LvCutT = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=5'
+    Test-Case "viewer follow: a log that was cut or replaced answers reset, and its tail is counted afresh" {
+        $LvCut.Status -eq 200 -and $LvCut.Json.reset -eq $true -and (@($LvCutT.Json.lines) -join '|') -eq 'fresh start' -and $LvCutT.Json.firstLine -eq 1
+    }
+    [System.IO.File]::WriteAllText($LvLog, (($LvLines -join "`n") + "`n"))
+    $script:MapperLogPageMaxBytes = 300
+    try {
+        $LvCapT = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=5000'
+        $LvCapA = Get-LvPage -Name 'Mapper_Debug.log' -Query '&after=0'
+    } finally { $script:MapperLogPageMaxBytes = $LvLimitsBefore[0] }
+    Test-Case "viewer size cap: a page never holds more than the cap - whole lines only, the rest a page away (more / hasEarlier)" {
+        $Bytes = [System.Text.Encoding]::UTF8.GetByteCount((@($LvCapT.Json.lines) -join "`n") + "`n")
+        $Bytes -le 300 -and @($LvCapT.Json.lines).Count -ge 1 -and $LvCapT.Json.lines[-1] -ceq $LvLines[29] -and $LvCapT.Json.hasEarlier -eq $true -and
+            $LvCapA.Json.more -eq $true -and $LvCapA.Json.lines[0] -ceq $LvLines[0] -and $LvCapA.Json.end -le 300 -and $LvCapA.Json.partial -eq $false
+    }
+
+    # ---- name validation, parameters, gate ----
+    Test-Case "viewer names: traversal, absolute, case-changed, unlisted and padded names are 404; no name or a long one is 400" {
+        $Bad = @('../Configuration.json', '..\Mapper_Debug.log', 'Network_Maps/../Mapper_Debug.log', 'mapper_debug.log', (Join-Path $LvRoot 'Mapper_Debug.log'),
+            '/etc/passwd', 'C:\Windows\win.ini', 'Configuration.json', 'Network_Maps/NetworkMap_2026-12-01_000000.json', 'Mapper_Debug.log ', 'AgentContext.md')
+        $Codes = foreach ($N in $Bad) { (Get-LvPage -Name $N -Query '&tail=5').Status; (Get-LvPage -Name $N -Query '&tail=5' -Anonymized).Status }
+        $None = New-LvResponse; Invoke-GetLogPageAction -Response $None -Name '' -Query '?tail=5'
+        $Long = New-LvResponse; Invoke-GetLogPageAction -Response $Long -Name ('a' * 401) -Query '?tail=5'
+        @($Codes | Where-Object { $_ -ne 404 }).Count -eq 0 -and $None.StatusCode -eq 400 -and $Long.StatusCode -eq 400
+    }
+    Test-Case "viewer parameters: tail 1..5000, whole-number offsets, not before and after together - anything else is 400" {
+        $Codes = foreach ($Q in @('&tail=0', '&tail=5001', '&tail=abc', '&tail=-1', '&before=-5', '&after=1e3', '&before=1&after=2', '&after=0x10', '&gen=x&after=0')) { (Get-LvPage -Name 'Mapper_Debug.log' -Query $Q).Status }
+        @($Codes | Where-Object { $_ -ne 400 }).Count -eq 0 -and (Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=5000').Status -eq 200 -and
+            -not (Get-MapperLogPageRequest -Query '?name=Mapper_Debug.log').Paged -and (Get-MapperLogPageRequest -Query '?name=x&after=5').Paged
+    }
+    Test-Case "viewer routes: behind the gate (session token) and the same-origin check, and the anonymized download is unchanged without paging" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Web -match '\$Request\.Url\.AbsolutePath -eq "/api/logs/view"\) \{\s*if \(-not \(Test-SameOriginRequest' -and
+            $Web -match '\$Request\.Url\.AbsolutePath -eq "/api/logs/anonymized"\) \{\s*if \(-not \(Test-SameOriginRequest[\s\S]{0,700}\.Paged\) \{ Invoke-GetLogPageAction[^\n]*-Anonymized \}\s*else \{ Invoke-GetAnonymizedLogAction' -and
+            (Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/logs/view?name=Mapper_Debug.log&tail=5') -Port 8787 -ApiToken $GateToken).Reason -eq 'no-token' -and
+            (Get-MapperRequestRejection -Request (New-GateRequest -Path '/api/logs/anonymized?name=Mapper_Debug.log&tail=5') -Port 8787 -ApiToken $GateToken).Reason -eq 'no-token'
+    }
+
+    # ---- anonymized pages ----
+    [System.IO.File]::WriteAllText((Join-Path $LvMaps 'NetworkMap_2026-12-01_000000.json'), $LaSnapJson)
+    $LvAnonLines = [System.Collections.Generic.List[string]]::new()
+    for ($I = 1; $I -le 40; $I++) { $LvAnonLines.Add("[2026-12-01 11:00:$('{0:D2}' -f ($I % 60))] #$I crawl 10.40.1.10 uw-mor-acc01 neighbour uw-lan-acc02 10.40.2.10 serial PE3714100218 port 28:8a:1c:aa:00:05 by netops-svc") }
+    $LvAnonLines[3] = '[2026-12-01 11:00:04] #4 the account mkallas was refused on 10.40.1.10'
+    [System.IO.File]::WriteAllText($LvLog, (($LvAnonLines -join "`n") + "`n"))
+    $LvX = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=10' -Anonymized
+    $LvXb = Get-LvPage -Name 'Mapper_Debug.log' -Query "&tail=40&before=$($LvX.Json.start)&gen=$($LvX.Json.gen)" -Anonymized
+    $LvKey = [System.IO.Path]::GetFullPath($LvLog).ToUpperInvariant()
+    $LvView1 = $script:MapperLogAnonViews[$LvKey]
+    Test-Case "viewer anonymized: the tail has stand-ins for every real value, with its generation, a clean leak check and the line numbers" {
+        $All = (@($LvX.Json.lines) -join "`n")
+        $LvX.Status -eq 200 -and $LvX.Json.anonymized -eq $true -and @($LvX.Json.lines).Count -eq 10 -and (Test-LvNoReal $All) -and
+            $All -match '#40 crawl 198\.18\.\d+\.\d+ sw-0001' -and $LvX.Json.gen -ge 1 -and $LvX.Json.leaks -eq 0 -and $LvX.Json.firstLine -eq 31 -and
+            $LvX.Json.clipped -eq $false -and $LvX.Json.seeded -eq $true -and $LvX.Headers['Cache-Control'] -match 'no-store' -and
+            ([System.IO.File]::ReadAllText($LvLog)).Contains('uw-mor-acc01')
+    }
+    Test-Case "viewer anonymized paging: earlier pages use the very same stand-ins (one mapping per log), back to the first line" {
+        $Tok = { param($L) [regex]::Match($L, 'crawl (\S+) (\S+) neighbour (\S+) (\S+) serial (\S+) port (\S+) by (\S+)').Value }
+        $First = & $Tok $LvXb.Json.lines[0]
+        $Last = & $Tok $LvX.Json.lines[9]
+        $LvXb.Status -eq 200 -and @($LvXb.Json.lines).Count -eq 30 -and $LvXb.Json.lines[0] -match '#1 ' -and $LvXb.Json.hasEarlier -eq $false -and
+            $First -and $First -ceq $Last -and (Test-LvNoReal (@($LvXb.Json.lines) -join "`n"))
+    }
+    $LvView1.Marker = 'cached'
+    $LvX2 = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=10' -Anonymized
+    Test-Case "viewer anonymized cache: an unchanged log (same size and time) is served from the cache, not anonymized again" {
+        $script:MapperLogAnonViews[$LvKey].Marker -eq 'cached' -and $LvX2.Json.gen -eq $LvX.Json.gen -and (@($LvX2.Json.lines) -join "`n") -ceq (@($LvX.Json.lines) -join "`n")
+    }
+    $LvDoneBefore = $LvView1.Done
+    [System.IO.File]::AppendAllText($LvLog, "[2026-12-01 11:01:00] #41 appended: uw-lan-acc02 at 10.40.2.10 again`n")
+    $LvX3 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&after=$($LvX.Json.end)&gen=$($LvX.Json.gen)" -Anonymized
+    $LvView3 = $script:MapperLogAnonViews[$LvKey]
+    Test-Case "viewer anonymized cache: an append is noticed (size and time), and only the new line is anonymized - with the same mapping" {
+        $Old = [regex]::Match($LvX.Json.lines[9], 'neighbour (\S+) (\S+) ')
+        $LvX3.Status -eq 200 -and @($LvX3.Json.lines).Count -eq 1 -and $LvX3.Json.gen -eq $LvX.Json.gen -and $LvX3.Json.reset -eq $false -and
+            $LvX3.Json.lines[0] -ceq "[2026-12-01 11:01:00] #41 appended: $($Old.Groups[1].Value) at $($Old.Groups[2].Value) again" -and
+            [object]::ReferenceEquals($LvView3, $LvView1) -and $LvView3.Marker -eq 'cached' -and $LvView3.Done -gt $LvDoneBefore
+    }
+    # A name only a new line reveals ("user mkallas"): the earlier mention of it must not stay real.
+    [System.IO.File]::AppendAllText($LvLog, "[2026-12-01 11:02:00] #42 login user: mkallas from 10.40.1.10`n")
+    $LvX4 = Get-LvPage -Name 'Mapper_Debug.log' -Query "&after=$($LvX3.Json.end)&gen=$($LvX.Json.gen)" -Anonymized
+    $LvX5 = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=50' -Anonymized
+    Test-Case "viewer anonymized: a name learned from an appended line is replaced in the lines already done too - a new generation, and old offsets answer reset" {
+        $All = @($LvX5.Json.lines) -join "`n"
+        $LvX4.Json.reset -eq $true -and $LvX4.Json.gen -gt $LvX.Json.gen -and $LvX5.Json.gen -eq $LvX4.Json.gen -and
+            $All -notmatch 'mkallas' -and $All -match '#4 the account USER-\d+ was refused' -and $All -match '#42 login user: USER-\d+' -and (Test-LvNoReal $All)
+    }
+    [System.IO.File]::WriteAllText($LvLog, "[2026-12-01 12:00:00] new log for uw-mor-acc01`n")
+    $LvX6 = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=10' -Anonymized
+    Test-Case "viewer anonymized cache: a log that was replaced is anonymized afresh (a new generation)" {
+        (@($LvX6.Json.lines) -join '|') -match '^\[2026-12-01 12:00:00\] new log for sw-0001$' -and $LvX6.Json.gen -gt $LvX5.Json.gen -and
+            $script:MapperLogAnonViews[$LvKey].Marker -ne 'cached'
+    }
+    $script:MapperLogAnonViewMaxBytes = 2KB
+    try {
+        [System.IO.File]::WriteAllText($LvLog, (($LvAnonLines -join "`n") + "`n"))
+        $LvClip = Get-LvPage -Name 'Mapper_Debug.log' -Query '&tail=5000' -Anonymized
+    } finally { $script:MapperLogAnonViewMaxBytes = $LvLimitsBefore[1] }
+    Test-Case "viewer anonymized size cap: only the newest part of a large log is anonymized, at a line start, and the reply says so" {
+        $Size = (Get-Item -LiteralPath $LvLog).Length
+        $LvClip.Status -eq 200 -and $LvClip.Json.clipped -eq $true -and $LvClip.Json.clippedFrom -gt 0 -and $LvClip.Json.clippedFrom -ge ($Size - 2KB) -and
+            @($LvClip.Json.lines).Count -lt 40 -and $LvClip.Json.lines[0] -match '^\[2026-12-01 11:00:\d\d\] #\d+ ' -and $LvClip.Json.lines[-1] -match '#40 ' -and
+            (Test-LvNoReal (@($LvClip.Json.lines) -join "`n"))
+    }
+    $LvRawDir = Join-Path $LvRoot 'RawDumps'
+    New-Item -ItemType Directory -Path $LvRawDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $LvRawDir 'Raw_10.40.1.10.txt'), "uw-mor-acc01> show version`nset system root-authentication plain-text-password Sw1tchPa55!`n")
+    $LvRaw = Get-LvPage -Name 'RawDumps/Raw_10.40.1.10.txt' -Query '&tail=10' -Anonymized
+    Test-Case "viewer anonymized: a raw dump's switch password is removed and its other logs keep their own consistent copy" {
+        $All = @($LvRaw.Json.lines) -join "`n"
+        $LvRaw.Status -eq 200 -and (Test-LvNoReal $All) -and $All -match 'sw-0001> show version' -and
+            $script:MapperLogAnonViews.Count -ge 2 -and $script:MapperLogAnonViews.Count -le $script:MapperLogAnonViewLimit
     }
 } finally {
-    [System.Environment]::SetEnvironmentVariable('PSNM_ANONYMIZE_LOGS_MAP', $LpEnvBefore)
-    $script:DebugLogPath, $script:MapperConsoleSnapshotDir, $script:MapperChangeLogDir, $script:MapperConsoleDumpDir = $LpServerBefore
-    if ($script:MapperLogPrivacyFillJob) {
-        try { [void]$script:MapperLogPrivacyFillJob.Handle.AsyncWaitHandle.WaitOne(60000); $script:MapperLogPrivacyFillJob.PS.Dispose(); $script:MapperLogPrivacyFillJob.Runspace.Dispose() } catch {}
-        $script:MapperLogPrivacyFillJob = $null
-    }
-    Remove-Item -LiteralPath $LpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    $script:DebugLogPath, $script:MapperConsoleSnapshotDir, $script:MapperChangeLogDir, $script:MapperConsoleDumpDir, $script:JunosUsername, $script:JunosPassword, $script:AgentContextLocations = $LvServerBefore
+    $script:MapperLogPageMaxBytes, $script:MapperLogAnonViewMaxBytes = $LvLimitsBefore
+    $script:MapperLogAnonViews = @{}
+    $script:MapperLogAnonBase = $null
+    Remove-Item -LiteralPath $LvRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan

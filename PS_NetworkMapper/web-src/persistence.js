@@ -111,10 +111,6 @@ window.populateSettingsInputs = function() {
     // switch is filled in from the diagram's root.
     if (window.PsnmSchedule) window.PsnmSchedule.populateScheduleForm(settings.schedule, null, window.PsnmSchedule.suggestedIp());
 
-    // Settings > Logs & privacy. Off unless the configuration says exactly true.
-    var anonEl = document.getElementById('setting-anonymizeLogs');
-    if (anonEl) anonEl.checked = settings.anonymizeLogs === true;
-
     // Programmatic el.value doesn't fire the layout inputs' onchange, so re-layout is triggered by
     // hand - only on a real change, since this runs twice per tab-open.
     var layoutChanged = LAYOUT_SETTING_KEYS.some(function (key, i) {
@@ -201,12 +197,6 @@ window.saveSettingsPanel = async function() {
     }
     if (schedule.value !== undefined) settings.schedule = schedule.value;
 
-    // Settings > Logs & privacy: always written as a boolean. Without the checkbox (a test stub) the stored
-    // choice is carried over.
-    var anonEl = document.getElementById('setting-anonymizeLogs');
-    if (anonEl) settings.anonymizeLogs = !!anonEl.checked;
-    else if (typeof priorForSchedule.anonymizeLogs === 'boolean') settings.anonymizeLogs = priorForSchedule.anonymizeLogs;
-
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');
     window.setLoadedCredentials({
@@ -225,11 +215,6 @@ window.saveSettingsPanel = async function() {
         if (complianceTab && complianceTab.classList.contains('active') && typeof window.renderCompliance === 'function') window.renderCompliance();
         if (window.PsnmSchedule) window.PsnmSchedule.refreshStatus();
         if (window.PsnmSettings) window.PsnmSettings.markClean();
-        // The server applies the Anonymize logs choice at once; the Logs list says which way it is now.
-        if (window.PsnmLogs && typeof window.PsnmLogs.refresh === 'function') {
-            var logsPanel = document.getElementById('logs-panel');
-            if (logsPanel && logsPanel.style.display !== 'none') window.PsnmLogs.refresh(logsPanel);
-        }
         settingsMessage("Settings saved.", "green");
     } else {
         // saveConfiguration wrote the detailed reason to #mapStatusNote, which is on the Map view;

@@ -12,6 +12,8 @@
 . (Join-Path $PSScriptRoot "WebSchedule.ps1")
 # The Analysis dashboard's Change history: the change report routes (/api/changes...).
 . (Join-Path $PSScriptRoot "WebChanges.ps1")
+# The Logs list's viewer: pages of a log, as written or anonymized (/api/logs/view).
+. (Join-Path $PSScriptRoot "WebLogs.ps1")
 
 $script:ContentTypes = @{
     ".html" = "text/html; charset=utf-8"
@@ -1230,7 +1232,8 @@ function Invoke-GetConfigAction {
 
 # ------------------------------------------------------------------------------------------------
 # The viewer's Logs panel: the logs this mapper wrote (Get-MapperLogCatalog, lib\LogAnonymizer.ps1)
-# and an anonymized copy of one, made by the same engine as the console's `anonymize`. A file is
+# and an anonymized copy of one, made by the same engine as the console's `anonymize`; its viewer's
+# pages (as written and anonymized) are in lib\WebLogs.ps1. A file is
 # named only by its catalog name and must match a listed entry exactly: no path is ever built from
 # the request, so "..\", absolute paths and anything outside the fixed log places are 404.
 # ------------------------------------------------------------------------------------------------
@@ -1256,7 +1259,7 @@ function Invoke-GetLogsAction {
             @{ name = $E.Name; size = $E.Size; modified = $E.Modified.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture); kind = $E.Kind; tooLarge = ($E.Size -gt $script:MaxAnonymizeLogBytes) }
         })
         $Response.Headers.Add('Cache-Control', 'no-store')
-        Send-WebJson -Response $Response -StatusCode 200 -Object @{ logs = $List; maxBytes = $script:MaxAnonymizeLogBytes; anonymizeLogs = (Test-MapperLogPrivacyEnabled) }
+        Send-WebJson -Response $Response -StatusCode 200 -Object @{ logs = $List; maxBytes = $script:MaxAnonymizeLogBytes }
     } catch {
         if ($script:WebResponseStarted) { Write-MapperDebugLog "GET-LOGS ABORTED Client disconnected mid-response: $_"; return }
         Write-MapperDebugLog "GET-LOGS ERROR $_"
@@ -1439,16 +1442,6 @@ function Invoke-SaveConfigAction {
         }
     }
 
-    # "Anonymize logs" (settings.anonymizeLogs, lib\LogPrivacy.ps1): true or false; absent means off.
-    $NewAnonymizeLogs = $false
-    if ($null -ne $Parsed.settings -and $Parsed.settings.PSObject.Properties['anonymizeLogs']) {
-        if ($Parsed.settings.anonymizeLogs -isnot [bool]) {
-            Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Anonymize logs must be on or off (true or false). Nothing was saved." }
-            return
-        }
-        $NewAnonymizeLogs = [bool]$Parsed.settings.anonymizeLogs
-    }
-
     # Scheduled crawls (settings.schedule): validated and normalized here, applied live after the
     # write. A settings object without the key means the schedule is off.
     $NewSchedule = $null
@@ -1483,7 +1476,6 @@ function Invoke-SaveConfigAction {
         # Locations only, for the AI agent context written after the next web-triggered scan.
         $script:AgentContextLocations = @($Parsed.devices)
         if ($null -ne $NewSchedule) { Set-MapperScheduleConfig -Schedule $NewSchedule }
-        Set-MapperServerLogPrivacy -Enabled $NewAnonymizeLogs -ConfigPath $ConfigPath -Locations @($Parsed.devices)
 
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = "saved" }
     } catch {
@@ -1493,27 +1485,6 @@ function Invoke-SaveConfigAction {
         }
         Write-MapperDebugLog "SAVE-CONFIG ERROR [$ConfigPath] Failed to save configuration: $_"
         Send-WebJson -Response $Response -StatusCode 500 -Object @{ error = "Could not save the settings to $($ConfigPath): $_ (is the file read-only or open in another program?). The previous settings are unchanged." }
-    }
-}
-
-# Applies "Anonymize logs" live after a save. Turned on: the newest snapshot's names are registered in
-# the background (Start-MapperLogPrivacyFillJob, lib\LogPrivacy.ps1), so the Save request does not wait
-# for a large fleet; what is logged meanwhile is re-anonymized once they are. Never throws: the save succeeded.
-function Set-MapperServerLogPrivacy {
-    param([bool]$Enabled, [string]$ConfigPath, $Locations)
-    try {
-        $Was = Test-MapperLogPrivacyEnabled
-        $Root = Split-Path -Parent ([System.IO.Path]::GetFullPath($ConfigPath))
-        $null = Set-MapperLogPrivacy -ProjectRoot $Root -Enabled $Enabled
-        if ($Enabled -and -not $Was) {
-            Write-Host "`n[Settings] Anonymize logs is on: logs and AI reports are written anonymized from now on. The key is in $(Join-Path $Root 'LogPseudonyms') - never share it." -ForegroundColor DarkGray
-            Start-MapperLogPrivacyFillJob -SnapshotDir $script:MapperConsoleSnapshotDir -Locations $Locations -Usernames @($script:JunosUsername)
-        } elseif ($Was -and -not $Enabled) {
-            Write-Host "`n[Settings] Anonymize logs is off: logs are written in full again." -ForegroundColor DarkGray
-        }
-        if ($Enabled -ne $Was) { Write-MapperDebugLog "LOG PRIVACY: Anonymize logs turned $(if ($Enabled) { 'on' } else { 'off' }) from the viewer." }
-    } catch {
-        Write-MapperDebugLog "LOG PRIVACY ERROR applying the setting: $_"
     }
 }
 
@@ -2157,7 +2128,16 @@ function Start-MapperWebServer {
                         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
                     } else {
                         $LogName = Get-QueryParam -Query $Request.Url.Query -Name "name"
-                        Invoke-GetAnonymizedLogAction -Response $Response -Name $LogName
+                        # tail/before/after: a page for the viewer (lib\WebLogs.ps1); without them, the download.
+                        if ((Get-MapperLogPageRequest -Query $Request.Url.Query).Paged) { Invoke-GetLogPageAction -Response $Response -Name $LogName -Query $Request.Url.Query -Anonymized }
+                        else { Invoke-GetAnonymizedLogAction -Response $Response -Name $LogName }
+                    }
+                } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq "/api/logs/view") {
+                    if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {
+                        Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
+                    } else {
+                        $LogName = Get-QueryParam -Query $Request.Url.Query -Name "name"
+                        Invoke-GetLogPageAction -Response $Response -Name $LogName -Query $Request.Url.Query
                     }
                 } elseif ($Request.HttpMethod -eq "POST" -and $Request.Url.AbsolutePath -eq "/api/connect") {
                     if (-not (Test-SameOriginRequest -Request $Request -Port $Port)) {

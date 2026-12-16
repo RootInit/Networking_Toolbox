@@ -398,13 +398,43 @@ the committed file differs from a fresh build.
 
 **From the viewer:** **Settings > Logs & privacy** has a **Logs** list (when the page is served by the running
 mapper). It lists the logs the mapper wrote - `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`
-(the fleet crawl's debug log), `RawDumps\Raw_<ip>.txt` (with `-Log`), the `ChangeLog\` audit log and
-`AgentDumps\` diag dumps - and an **Anonymized copy** button on each downloads `<name>_anonymized.<ext>`,
-made by the same engine (seeded from the newest snapshot, leak-checked; a copy that fails the leak
-check is refused, not sent). The pseudonym map stays on this computer in `AnonymizedLogs\`. Only files
-in that list can be fetched (by their listed name; no paths), and logs over 64 MB are left to the
-console. The API behind it is `GET /api/logs` and `GET /api/logs/anonymized?name=<listed name>`, both
-behind the session token.
+(the fleet crawl's debug log), `Network_Maps\QuickCheck_Debug.log`, `RawDumps\Raw_<ip>.txt` (with `-Log`),
+the `ChangeLog\` audit log, `AgentDumps\` diag dumps, and the `ChangeReport_<time>.md` and
+`FieldCheck_<host>_<time>.md` reports in `Network_Maps` - with two buttons on each:
+
+- **View** opens the log in the viewer (below), as it was written.
+- **Anonymized copy** downloads the whole log as `<name>_anonymized.<ext>`, made by the same engine
+  (seeded from the newest snapshot, leak-checked; a copy that fails the leak check is refused, not
+  sent). The pseudonym map stays on this computer in `AnonymizedLogs\`; logs over 64 MB are left to
+  the console.
+
+Logs are always saved as they happen, with the real names in them; nothing in the mapper rewrites them.
+Anonymizing is something you do when you share one.
+
+**The log viewer** is a dark, monospace pane over the page. It opens on the last 2000 lines (**Load
+earlier** pages back), with a **Filter** box that highlights what it matches (and, with *Only matching*,
+hides the other lines), **Wrap**, **Line numbers** and **Follow**, which checks for new lines every 3 s
+while the log grows. **Anonymize** switches the pane to the anonymized copy - a green banner reads
+*Showing anonymized copy - safe to share* - and back to the real log (an amber banner says it holds
+real names). Each log keeps one mapping while you page, follow and switch back and forth, so
+`sw-0003` is the same switch on every page. **Copy** and **Download what I'm viewing** export exactly
+the lines shown - the filter applied, anonymized or not. When the leak check flags something in the
+anonymized copy, the banner turns red and Copy and Download are off. Log text is shown as text only:
+escape sequences are removed and control characters shown as symbols, so a log line cannot inject
+markup, recolour the pane or reorder text.
+
+On the server (`lib\WebLogs.ps1`), a page is read straight from the file (shared, so the mapper goes on
+writing) and is at most 1 MB. The anonymized copy of a log is made once and kept, keyed on the log's size
+and time: lines appended since are anonymized on their own with the same mapping, so Follow stays cheap.
+If a new line reveals a name the earlier lines also hold (a user after `user:`), the earlier part is
+anonymized again and the viewer reloads. Only the newest 4 MB of a larger log is anonymized in the
+viewer, and the banner says so; use **Anonymized copy** or the console for all of it. The first
+anonymized view seeds its map from the newest snapshot, which takes a few seconds on a large fleet.
+
+Only files in the list can be fetched (by their listed name; no paths). The API is `GET /api/logs`,
+`GET /api/logs/view?name=<listed name>&tail=N` (or `&before=<offset>` / `&after=<offset>`) and
+`GET /api/logs/anonymized?name=<listed name>` (the download; with `tail`, `before` or `after`, the same
+pages anonymized), all behind the session token and the same-origin check, never cached.
 
 **From the console:** `anonymize <log name>` converts one existing log, named as the Logs panel lists it
 (`anonymize ScanNetwork_Debug.log`, `anonymize Raw_10.40.1.10.txt`, `anonymize ChangeLog/changes.jsonl`).
@@ -474,40 +504,6 @@ Independently of the export, the session's passwords, the switch login in its `u
 askpass/credential temp-file paths are scrubbed from `Mapper_Debug.log` and the crawl log as they are
 written, and a browser error report is logged without the page URL's query string and fragment.
 
-#### Anonymize logs (write them anonymized in the first place)
-
-If switch data may never be shared with an AI assistant or leave your site in readable form, turn on
-**Settings > Logs & privacy > Anonymize logs** and click **Save** (stored as `settings.anonymizeLogs`
-in `Configuration.json`; off unless it is exactly `true`). It applies at once to the running server,
-and to unattended and scheduled runs, which read the same setting. The split is:
-
-| Written anonymized while it is on | Stays real (operational data, never meant for sharing) |
-|---|---|
-| `Mapper_Debug.log`, `Network_Maps\ScanNetwork_Debug.log`, `Network_Maps\QuickCheck_Debug.log` | Snapshots (`Network_Maps\NetworkMap_*.json`) - the viewer, diffs and the next crawl need the real addresses |
-| `RawDumps\Raw_<ip>.txt` / `RawErr_<ip>.txt` (`-Log`), including the file name | `ChangeReport_*.json` and `ChangeLog\changes.jsonl`, which the viewer's Change history reads |
-| `UnattendedLogs\Run_*` / `QuickRun_*` summaries | `Configuration.json` (login, scopes, locations) |
-| AI-facing reports: `AgentContext.md`, `AgentDumps\dump_*.json` and `change_*.json`, `ChangeReport_*.md` | What the PowerShell window shows on screen |
-| `FieldCheck_<sw-NNNN>_<time>_anonymized.md` - the real-name copy is not written at all | |
-
-Every line is anonymized as it is written, with the same engine as `Anonymize-Log.ps1`, and every
-file uses **one stable map per install**: the same switch, address or user gets the same stand-in
-(`sw-0003`, `198.18.0.7`) in every file, every run and every process, so logs from different days still
-line up. A report is leak-checked before it is written and is not written at all if the check finds a
-real value (the console and the debug log say so). The map is filled from the newest snapshot when the
-mapper starts and when the setting is turned on - in the background, so neither waits for a large
-fleet - and when a crawl starts and when it finishes. Lines logged while a background fill runs are
-anonymized with what the map already knows (addresses, MACs and serials are always caught by pattern)
-and re-anonymized and leak-checked as soon as the fill is done; a report waits for the fill. A crawl
-also re-checks its logs at the end, so anything written before a new switch's name was known is
-anonymized then.
-
-**The map** is `LogPseudonyms\LogPseudonyms.anon-map.jsonl` in the mapper folder (append-only, one
-entry per line). It is created readable by your Windows account only, is git-ignored, is never listed
-in the Logs panel or included in an `anonymize` export, and nothing in the mapper uploads it. It is
-what turns `sw-0003 ge-0/0/12` in an answer back into the real switch - keep it, never share it. With
-the setting on, `anonymize` exports and the Logs panel's anonymized copies use the same stand-ins.
-Turning the setting off writes full logs again from then on; files already written stay anonymized.
-
 ### Checking a real switch
 
 Some parsers were written from Juniper's documentation rather than from a switch this project has seen:
@@ -555,9 +551,6 @@ It writes two files to `Network_Maps`:
   with the raw text of **only** the sections that did not pass, so an AI assistant can fix the parser.
   **Upload this one.** It is only written when its leak check is clean.
 
-With [Anonymize logs](#anonymize-logs-write-them-anonymized-in-the-first-place) on, only the anonymized
-copy is written, using the install's stable map.
-
 The configuration is never included in either file, and secrets (your password, SNMP communities,
 keys, hashes) are redacted in both. The console prints a short summary and the path of the file to
 upload. `-FieldCheck` exits with **0** when everything passed, **1** when there are findings, and **2**
@@ -576,7 +569,7 @@ the bottom:
 | Health thresholds | RE CPU / memory warn and critical, crawl-age cutoffs, "recently rebooted", the port "in use" floor. |
 | Compliance | Firmware targets and the config baseline checks. |
 | Scheduled crawls & quick checks | The in-process schedule and quick checks, then the Windows scheduled tasks list. |
-| Logs & privacy | *Anonymize logs*, then the Logs list with its anonymized copies. |
+| Logs & privacy | The Logs list: **View** (the log viewer, with its **Anonymize** button) and **Anonymized copy** for each log. |
 | Diagram layout | Grouping and spacing; the diagram previews them as you type. |
 | About | Where settings are stored, what Save covers, keyboard keys. |
 
@@ -1205,6 +1198,8 @@ plan — is the entire reason this exists.
 - `ChangeLog/` — `changes.jsonl`, the append-only audit log of applied, failed and cancelled changes.
 - `lib/LogAnonymizer.ps1`, `lib/Export-AnonymizedLogs.ps1` — the console's `anonymize` command and its
   standalone twin: anonymized log exports for sharing, written to `AnonymizedLogs/`.
+- `lib/WebLogs.ps1` — the log viewer's pages (`/api/logs/view`, the paged `/api/logs/anonymized`) and
+  its per-log anonymized cache.
 - `lib/` — crawl engine, SSH/Junos helpers, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
 - `web-src/` — dev source for the visualizer. Run `node web-src/tools/build-inline.mjs` to rebuild
@@ -1222,7 +1217,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (740 tests)
+node --test test/*.test.mjs                                   # the JS test suite (789 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that

@@ -441,7 +441,7 @@ function Protect-AgentConfigText {
 }
 
 # ================================================================================================
-# From lib/LogAnonymizer.ps1 (111 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
+# From lib/LogAnonymizer.ps1 (115 statement(s); generated - edit lib/LogAnonymizer.ps1, not this copy)
 # ================================================================================================
 
 $script:LogAnonState = $null
@@ -588,8 +588,8 @@ function New-LogPseudonymMap {
         LiteralRx      = $null
         LiteralRxVersion = -1
         # Literals added since LiteralRx was last built: a short list gets its own small regex
-        # (LiteralDeltaRx) instead of a rebuild of the whole trie, so a long-lived map that learns one
-        # name at a time (lib\LogPrivacy.ps1, "Anonymize logs") stays fast.
+        # (LiteralDeltaRx) instead of a rebuild of the whole trie, so a map that keeps learning names
+        # (the web viewer's anonymized view of a growing log, lib\WebServer.ps1) stays fast.
         LiteralRecent  = [System.Collections.Generic.List[string]]::new()
         LiteralDeltaRx = $null
         LiteralRxList  = @()
@@ -1557,7 +1557,8 @@ function Register-LogAnonymizerSeed {
     $Map.Counts.Clear()
 }
 
-# Seeding a long-lived map from a big snapshot ("Anonymize logs", lib\LogPrivacy.ps1). Running every
+# Seeding a map from a big snapshot (Register-LogAnonymizerSnapshotSeed: the console's `anonymize`, the
+# web viewer's anonymized logs, Anonymize-Log.ps1 -Snapshot). Running every
 # replacement pass over the whole snapshot JSON calls a PowerShell evaluator once per MAC, IP and
 # field occurrence (about 45 s for 120 switches). Here each pattern is one native scan, every
 # distinct value is kept once, and only those are registered (Register-LogAnonSnapshotValues).
@@ -1565,6 +1566,133 @@ function Register-LogAnonymizerSeed {
 # VLANs, configuration) come from a parse of the snapshot with its bulky per-port arrays cut out.
 # Both compiled (several times faster on a snapshot), on first use: every runspace loads this file.
 $script:LogAnonSnapshotRx = $null
+
+# -Json: a snapshot's text. Returns @{ Topology (parsed nodes, bulky arrays empty); Pruned (the JSON
+# without those arrays: each switch's own free text - scan errors, alarms - for every pass); Subnets (real /24s);
+# Values (distinct @(kind, category, value): field values still JSON-escaped, then MACs, serials,
+# IPv6 and IPv4 addresses - the order Register-LogAnonymizerSeed's passes handed tokens out in) }.
+function Get-LogAnonSnapshotValues {
+    param([Parameter(Mandatory = $true)][string]$Json)
+    if (-not $script:LogAnonSnapshotRx) {
+        $script:LogAnonSnapshotRx = @{
+            Field = [regex]::new($script:LogAnonJsonFieldRx.ToString(), 'IgnoreCase, CultureInvariant, Compiled')
+            Bulk  = [regex]::new('(?<k>"(?:MacTable|Interfaces|LogicalUnits|Neighbors|ArpEntries|Clients|MedNeighbors)"\s*:\s*)\[(?>[^\[\]"]+|"(?:[^"\\]|\\.)*"|(?<o>\[)|(?<-o>\]))*(?(o)(?!))\]', 'CultureInvariant, Compiled')
+        }
+    }
+    $Rx = $script:LogAnonSnapshotRx
+    $Pruned = $Rx.Bulk.Replace($Json, '${k}[]')
+    $Parsed = $null
+    try { $Parsed = ConvertFrom-AgentJsonText -Text $Pruned } catch { $Parsed = $null }
+    if ($null -eq $Parsed) { $Parsed = ConvertFrom-AgentJsonText -Text $Json; $Pruned = $Json }
+    $Out = @{
+        Topology = @(ConvertTo-AgentList $Parsed.Topology)
+        Pruned   = $Pruned
+        Subnets  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        Values   = [System.Collections.Generic.List[string[]]]::new()
+    }
+    $Parsed = $null
+    $Seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($F in (Get-LogAnonDistinctMatches $Rx.Field $Json)) {
+        $M = $Rx.Field.Match($F)
+        $V = $M.Groups['v'].Value
+        $Cat = $script:LogAnonJsonKeyCategory[$M.Groups['k'].Value.ToLowerInvariant()]
+        if ($Cat -and $V.Length -gt 0 -and $Seen.Add("field|$Cat|$V")) { $Out.Values.Add([string[]]@('field', $Cat, $V)) }
+    }
+    $Macs = [System.Collections.Generic.List[string]]::new()
+    $Macs.AddRange((Get-LogAnonDistinctMatches $script:LogAnonMacColonRx $Json))
+    $Macs.AddRange((Get-LogAnonDistinctMatches $script:LogAnonMacDotRx $Json))
+    foreach ($M in $script:LogAnonMacBareRx.Matches($Json)) { $Macs.Add($M.Groups['v'].Value) }
+    foreach ($V in $Macs) { if ($Seen.Add('mac|' + $V)) { $Out.Values.Add([string[]]@('mac', 'mac', $V)) } }
+    foreach ($V in (Get-LogAnonDistinctMatches $script:LogAnonSerialRx $Json)) { $Out.Values.Add([string[]]@('serial', 'serial', $V)) }
+    foreach ($V in (Get-LogAnonDistinctMatches $script:LogAnonIPv6Rx $Json)) { $Out.Values.Add([string[]]@('ip6', 'ip6', $V)) }
+    foreach ($V in (Get-LogAnonDistinctMatches $script:LogAnonIPv4Rx $Json)) {
+        [void]$Out.Subnets.Add($V.Substring(0, $V.LastIndexOf('.')))
+        $Out.Values.Add([string[]]@('ip4', 'ip', $V))
+    }
+    return $Out
+}
+
+# The distinct values -Rx matches in -Text, in order of first appearance. Collected without a
+# PowerShell loop over every occurrence (member enumeration and the HashSet constructor run in .NET).
+function Get-LogAnonDistinctMatches {
+    param([regex]$Rx, [string]$Text)
+    $C = $Rx.Matches($Text)
+    if ($C.Count -eq 0) { return , [string[]]@() }
+    $Set = [System.Collections.Generic.HashSet[string]]::new([string[]]@($C.Value), [System.StringComparer]::Ordinal)
+    $Arr = [string[]]::new($Set.Count)
+    $Set.CopyTo($Arr)
+    return , $Arr
+}
+
+# Registers Get-LogAnonSnapshotValues' values -Values[-Start ..< -Start + -Count] in -Map. -Known: the
+# caller's set of values already handled (kept across snapshots); a value in it, or one the map
+# already holds, costs a lookup and nothing else. A secret-looking field value is never registered.
+function Register-LogAnonSnapshotValues {
+    param(
+        [Parameter(Mandatory = $true)]$Map,
+        [Parameter(Mandatory = $true)]$Values,
+        [int]$Start = 0,
+        [int]$Count = -1,
+        [System.Collections.Generic.HashSet[string]]$Known,
+        [hashtable]$Options = @{}
+    )
+    $Opt = Get-LogAnonOptions $Options
+    $Opt.RegisterOnly = $true
+    $KeepOui = [bool]$Opt.KeepOui
+    if ($null -eq $Known) { $Known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal) }
+    $End = $Values.Count
+    if ($Count -ge 0) { $End = [Math]::Min($End, $Start + $Count) }
+    $Prev = $script:LogAnonState
+    $script:LogAnonState = @{ Map = $Map; Opt = $Opt }
+    try {
+        for ($I = $Start; $I -lt $End; $I++) {
+            $E = $Values[$I]
+            $Kind = $E[0]
+            $V = $E[2]
+            if (-not $Known.Add($Kind + '|' + $E[1] + '|' + $V)) { continue }
+            if ($Kind -eq 'field') {
+                $Inner = ConvertFrom-LogAnonJsonString $V
+                if ($Map.Forward.ContainsKey('txt:' + $Inner.Trim()) -or $script:LogAnonHashRx.IsMatch($Inner)) { continue }
+                [void](Get-LogAnonFieldToken -Category $E[1] -Value $Inner)
+            } elseif ($Kind -eq 'mac') {
+                if ($Map.Forward.ContainsKey('mac:' + ($V -replace '[^0-9A-Fa-f]', '').ToLowerInvariant())) { continue }
+                [void](Get-LogAnonMacToken -Map $Map -Text $V -KeepOui $KeepOui)
+            } elseif ($Kind -eq 'serial') {
+                if ($Map.Forward.ContainsKey('txt:' + $V)) { continue }
+                [void](Get-LogAnonTextToken -Map $Map -Category 'serial' -Value $V)
+            } elseif ($Kind -eq 'ip6') {
+                [void](Get-LogAnonIPv6Token -Map $Map -Text $V)
+            } elseif ($Kind -eq 'ip4') {
+                if ($Map.Forward.ContainsKey('ip4:' + $V)) { continue }
+                [void](Get-LogAnonIPv4Token -Map $Map -Ip $V)
+            }
+        }
+    } finally {
+        $script:LogAnonState = $Prev
+    }
+    $Map.Counts.Clear()
+}
+
+# Seeds -Map from a snapshot's JSON text (-Json) the fast way: real /24s first, then the switches
+# (sw-NNNN in topology order), saved locations, users, host names and -Literals, each configuration
+# and the snapshot without its per-port arrays (Register-LogAnonymizerSeed), then every distinct field
+# value, MAC, serial and address of those arrays (Register-LogAnonSnapshotValues). The same values are
+# registered as Register-LogAnonymizerSeed -SnapshotJson would, in a fraction of the time.
+function Register-LogAnonymizerSnapshotSeed {
+    param(
+        [Parameter(Mandatory = $true)]$Map,
+        [Parameter(Mandatory = $true)][string]$Json,
+        $Locations,
+        [string[]]$Usernames,
+        [string[]]$Hostnames,
+        [string[]]$Literals,
+        [hashtable]$Options = @{}
+    )
+    $Seed = Get-LogAnonSnapshotValues -Json $Json
+    $Map.RealSubnets.UnionWith($Seed.Subnets)
+    Register-LogAnonymizerSeed -Map $Map -Topology $Seed.Topology -SnapshotJson ([string]$Seed.Pruned) -Locations $Locations -Usernames $Usernames -Hostnames $Hostnames -Literals $Literals -Options $Options
+    Register-LogAnonSnapshotValues -Map $Map -Values $Seed.Values -Options $Options
+}
 
 # Scans anonymized output for anything that should not be there: a real value the map knows (every
 # value that was promised to be replaced in free text), an IPv4/IPv6/MAC-shaped string that is neither
@@ -1779,12 +1907,12 @@ function Read-LogAnonFile {
     } finally { $Fs.Dispose() }
 }
 
-# One snapshot file (NetworkMap_*.json) as @{ Name; Json; Topology }.
+# One snapshot file (NetworkMap_*.json) as @{ Name; Json }: its text, for Register-LogAnonymizerSnapshotSeed
+# (which parses only what it needs - a whole 40 MB snapshot takes a while to parse).
 function Read-LogAnonSnapshotFileSeed {
     param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
-    $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text; Topology = @(ConvertTo-AgentList $Parsed.Topology) }
+    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text }
 }
 
 # ------------------------------------------------------------------------------------------------
@@ -1883,7 +2011,7 @@ try {
     $Users = @([Environment]::UserName)
     $Hosts = @($env:COMPUTERNAME, $env:USERDOMAIN)
     if ($Snap) {
-        Register-LogAnonymizerSeed -Map $PseudoMap -Topology $Snap.Topology -SnapshotJson $Snap.Json -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt
+        Register-LogAnonymizerSnapshotSeed -Map $PseudoMap -Json $Snap.Json -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt
         $Snap = $null
     } else {
         Register-LogAnonymizerSeed -Map $PseudoMap -Usernames $Users -Hostnames $Hosts -Literals $Seed -Options $Opt

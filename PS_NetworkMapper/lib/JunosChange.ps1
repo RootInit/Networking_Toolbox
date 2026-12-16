@@ -1026,9 +1026,7 @@ function Invoke-JunosChangeApproved {
                 results = @($Records)
                 next = "After a rescan of these switches (viewer: Rescan, or a new scan), type: diag -Device $(@($Devices | ForEach-Object { Format-AgentConsoleValue $_ }) -join ',')"
             }
-            # For an AI agent to verify from: anonymized when "Anonymize logs" is on (lib\LogPrivacy.ps1).
-            if ((Get-Command -Name Test-MapperLogPrivacyEnabled -ErrorAction SilentlyContinue) -and (Test-MapperLogPrivacyEnabled)) { [void](Write-MapperPrivateFile -Path $DumpPath -Text (ConvertTo-AgentJson $Dump)) }
-            else { Set-FileContentAtomic -DestinationPath $DumpPath -Content (ConvertTo-AgentJson $Dump) -Encoding utf8 }
+            Set-FileContentAtomic -DestinationPath $DumpPath -Content (ConvertTo-AgentJson $Dump) -Encoding utf8
             $Out.DumpPath = $DumpPath
         } catch { Write-Host "Could not write the change result file (change_$Id.json) to $(Get-JunosChangeDumpDir -Session $Session): $_. The change log still has the outcome." -ForegroundColor Red }
         $Store.Entries.Clear(); $Store.Version++

@@ -45,7 +45,7 @@ test('the bar holds the status line and the Reset, Cancel and Save buttons; ids 
     const ids = ['setting-junosUsername', 'setting-junosPassword', 'setting-allowedScopes', 'setting-cpuWarnPct', 'setting-cpuCriticalPct',
         'setting-memWarnPct', 'setting-memCriticalPct', 'setting-crawlAgeFreshMin', 'setting-crawlAgeStaleMin', 'setting-recentRebootMin',
         'setting-lastUsedFloorFrameBytes', 'setting-lastUsedFloorPps', 'clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius',
-        'cmp-fw-editor', 'cmp-baseline-editor', 'schedule-section', 'schedule-tasks-panel', 'setting-anonymizeLogs', 'logs-panel'];
+        'cmp-fw-editor', 'cmp-baseline-editor', 'schedule-section', 'schedule-tasks-panel', 'logs-panel'];
     for (const id of ids) assert.equal(html.split(`id="${id}"`).length, 2, id + ' exactly once');
 });
 
@@ -72,10 +72,12 @@ test('the act-at-once blocks (Windows tasks, Logs list) are marked apart from Sa
     assert.match(html, /takes effect right away - it is not part of Save or Cancel/);
 });
 
-test('the Anonymize logs help says what is and is not anonymized, and that the screen stays real', () => {
-    const help = /<p class="settings-help" id="setting-anonymizeLogs-help">([^<]+)<\/p>/.exec(html)[1];
-    for (const words of ['debug logs', 'raw switch output', 'AgentContext.md', 'FieldCheck', 'ChangeReport', 'LogPseudonyms', 'never exported',
-        'Snapshots', 'Configuration.json', 'PowerShell window shows stay real']) assert.ok(help.includes(words), words);
+test('Logs & privacy has no anonymize-at-write setting: logs are saved as written, the viewer anonymizes on demand', () => {
+    assert.doesNotMatch(html, /setting-anonymizeLogs|LogPseudonyms/);
+    const section = html.slice(html.indexOf('id="settings-section-privacy"'), html.indexOf('id="settings-section-display"'));
+    assert.match(section, /saves its logs as they happen/);
+    assert.match(section, /Anonymize button/);
+    assert.match(section, /never changed/);
 });
 
 test('dark theme only, and no new colours outside the theme variables in the settings CSS', () => {
@@ -99,7 +101,7 @@ test('filterUnits counts matches per section, and a query naming a section shows
         { section: 'access', sectionText: 'Switch login & scope', text: 'Username Optional' },
         { section: 'access', sectionText: 'Switch login & scope', text: 'Password Stored in Configuration.json' },
         { section: 'health', sectionText: 'Health thresholds', text: 'RE CPU warn / critical cpu' },
-        { section: 'privacy', sectionText: 'Logs & privacy', text: 'Anonymize logs anonymize privacy' },
+        { section: 'privacy', sectionText: 'Logs & privacy', text: 'Logs view anonymize privacy' },
     ];
     const r = S.filterUnits(units, 'password');
     assert.deepEqual(r.visible, [false, true, false, false]);
@@ -175,7 +177,7 @@ test('schedule and compliance refusals are placed beside the right field', () =>
     }
 });
 
-function settingsEnv({ values = {}, loadedSettings = {}, anonymize = null, schedule = null, withPanel = true } = {}) {
+function settingsEnv({ values = {}, loadedSettings = {}, schedule = null, withPanel = true } = {}) {
     const ids = ['setting-cpuWarnPct', 'setting-cpuCriticalPct', 'setting-memWarnPct', 'setting-memCriticalPct', 'setting-crawlAgeFreshMin',
         'setting-crawlAgeStaleMin', 'setting-recentRebootMin', 'clusterThreshold', 'nodeSpacing', 'leafSpacing', 'minRadius',
         'setting-lastUsedFloorFrameBytes', 'setting-lastUsedFloorPps'];
@@ -183,7 +185,6 @@ function settingsEnv({ values = {}, loadedSettings = {}, anonymize = null, sched
         'setting-allowedScopes': { value: '10.1.\n192.0.2.' } };
     for (const id of ids) elements[id] = { value: '50' };
     for (const [k, v] of Object.entries(values)) elements[k] = { value: v };
-    if (anonymize !== null) elements['setting-anonymizeLogs'] = { checked: anonymize };
     const document = { documentElement: { setAttribute() {}, getAttribute() {} }, getElementById: id => elements[id] || null, addEventListener() {} };
     const saved = { settings: null, saves: 0, shown: null, clean: 0 };
     const window = {
@@ -220,27 +221,14 @@ test('validateSettingsValues is pure: good values pass, each bad one names its o
     assert.deepEqual(bad.map(e => e.field), ['clusterThreshold', 'setting-lastUsedFloorPps', 'setting-allowedScopes']);
 });
 
-test('Anonymize logs is saved as a boolean, populated only from an exact true, and carried over without the checkbox', async () => {
-    const on = settingsEnv({ anonymize: true });
-    await on.window.saveSettingsPanel();
-    assert.equal(on.saved.settings.anonymizeLogs, true);
-    assert.ok(on.saved.clean >= 1, 'a good save leaves the bar clean');
-    const off = settingsEnv({ anonymize: false, loadedSettings: { anonymizeLogs: true } });
-    await off.window.saveSettingsPanel();
-    assert.equal(off.saved.settings.anonymizeLogs, false);
-    const carried = settingsEnv({ loadedSettings: { anonymizeLogs: true } });
-    await carried.window.saveSettingsPanel();
-    assert.equal(carried.saved.settings.anonymizeLogs, true);
-    const never = settingsEnv({ loadedSettings: {} });
-    await never.window.saveSettingsPanel();
-    assert.ok(!('anonymizeLogs' in never.saved.settings), 'nothing is invented for a config that never had it');
-
-    for (const [stored, expected] of [[true, true], ['true', false], [1, false], [undefined, false]]) {
-        const env = settingsEnv({ anonymize: !expected, loadedSettings: stored === undefined ? {} : { anonymizeLogs: stored } });
-        env.window.populateSettingsInputs();
-        assert.equal(env.elements['setting-anonymizeLogs'].checked, expected, String(stored));
-        assert.ok(env.saved.clean >= 1, 'populate marks the page clean');
-    }
+test('a stored settings.anonymizeLogs from an older build is an unknown key: not shown, not written back', async () => {
+    const env = settingsEnv({ loadedSettings: { anonymizeLogs: true } });
+    env.window.populateSettingsInputs();
+    assert.ok(env.saved.clean >= 1, 'populate marks the page clean');
+    await env.window.saveSettingsPanel();
+    assert.equal(env.saved.saves, 1);
+    assert.ok(env.saved.clean >= 2, 'a good save leaves the bar clean');
+    assert.ok(!('anonymizeLogs' in env.saved.settings));
 });
 
 test('without the Settings page script, Save still works and reports in the status line', async () => {

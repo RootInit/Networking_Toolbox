@@ -283,11 +283,6 @@ function Invoke-FleetCrawl {
         }
     }
     if ($DebugLogPath) { Add-JunosLogText -Path $DebugLogPath -Overwrite -Lines @("=== Fleet Crawl Debug Log - $(Get-JunosLogTimestamp) ===") }
-    # "Anonymize logs" (lib\LogPrivacy.ps1): the names the newest snapshot knows are registered before the
-    # first line is logged (once per snapshot; a no-op when the setting is off).
-    if ((Get-Command -Name Update-MapperLogPrivacySeedFromNewest -ErrorAction SilentlyContinue) -and (Test-MapperLogPrivacyEnabled)) {
-        if (Update-MapperLogPrivacySeedFromNewest -SnapshotDir $SnapshotDir -Locations $AgentContextLocations -Usernames @($Username)) { Write-DebugLogLocal 'LOG PRIVACY: names from the newest snapshot registered.' }
-    }
 
     # Single write path for init/periodic/final writes, so the ACL hardening is wired in once.
     function Write-TopologyOutputLocal {
@@ -878,12 +873,6 @@ function Invoke-FleetCrawl {
         } catch {
             Write-DebugLogLocal "FINAL WRITE FAILED: $_"
             Write-Host "`n[!] The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." -ForegroundColor Red
-        }
-
-        # "Anonymize logs": learn this crawl's names, then re-anonymize and leak-check the logs with them.
-        if ((Get-Command -Name Invoke-MapperLogPrivacyAfterCrawl -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $OutputFile -PathType Leaf)) {
-            $PrivacyNote = Invoke-MapperLogPrivacyAfterCrawl -SnapshotPath $OutputFile -DebugLogPath $DebugLogPath -SnapshotDir $SnapshotDir -Locations $AgentContextLocations -Usernames @($Username)
-            if ($PrivacyNote) { Write-DebugLogLocal $PrivacyNote; if ($PrivacyNote -match 'possible leak|failed|not checked') { Write-Host "`n[!] $PrivacyNote" -ForegroundColor Yellow } }
         }
 
         # Never allowed to fail the crawl: the snapshot is already on disk.

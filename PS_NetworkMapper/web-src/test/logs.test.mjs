@@ -94,6 +94,23 @@ test('each log gets a row with an "Anonymized copy" button; an oversized one is 
   assert.match(panel.textContent, /Mapper_Debug\.log/);
 });
 
+test('each log also gets a View button that opens it in the log viewer by its listed name', async () => {
+  const opened = [];
+  global.window.PsnmLogViewer = { open: (name, o) => { opened.push([name, o && o.kind]); } };
+  nextResponse = () => new Response(JSON.stringify({ logs: [
+    { name: 'Network_Maps/ChangeReport_2026-12-01_100000.md', size: 900 * 1024 * 1024, modified: '', kind: 'change-report', tooLarge: true },
+  ] }), { status: 200 });
+  await L.refresh(panel);
+  const view = panel.all().find(e => e.tagName === 'BUTTON' && e.textContent === 'View');
+  assert.ok(view, 'a View button');
+  assert.equal(view.disabled, false, 'a log too large to convert whole can still be viewed page by page');
+  view.click();
+  assert.deepEqual(opened, [['Network_Maps/ChangeReport_2026-12-01_100000.md', 'change-report']]);
+  assert.equal(L.kindLabel('change-report'), 'Change report');
+  assert.equal(L.kindLabel('field-check'), 'Field check report');
+  delete global.window.PsnmLogViewer;
+});
+
 test('a server without the route (404) leaves the panel hidden', async () => {
   const hidden = makeElement('div');
   hidden.style.display = 'none';

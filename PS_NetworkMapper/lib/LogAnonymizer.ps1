@@ -163,8 +163,8 @@ function New-LogPseudonymMap {
         LiteralRx      = $null
         LiteralRxVersion = -1
         # Literals added since LiteralRx was last built: a short list gets its own small regex
-        # (LiteralDeltaRx) instead of a rebuild of the whole trie, so a long-lived map that learns one
-        # name at a time (lib\LogPrivacy.ps1, "Anonymize logs") stays fast.
+        # (LiteralDeltaRx) instead of a rebuild of the whole trie, so a map that keeps learning names
+        # (the web viewer's anonymized view of a growing log, lib\WebServer.ps1) stays fast.
         LiteralRecent  = [System.Collections.Generic.List[string]]::new()
         LiteralDeltaRx = $null
         LiteralRxList  = @()
@@ -1115,7 +1115,8 @@ function Register-LogAnonymizerSeed {
     $Map.Counts.Clear()
 }
 
-# Seeding a long-lived map from a big snapshot ("Anonymize logs", lib\LogPrivacy.ps1). Running every
+# Seeding a map from a big snapshot (Register-LogAnonymizerSnapshotSeed: the console's `anonymize`, the
+# web viewer's anonymized logs, Anonymize-Log.ps1 -Snapshot). Running every
 # replacement pass over the whole snapshot JSON calls a PowerShell evaluator once per MAC, IP and
 # field occurrence (about 45 s for 120 switches). Here each pattern is one native scan, every
 # distinct value is kept once, and only those are registered (Register-LogAnonSnapshotValues).
@@ -1228,6 +1229,27 @@ function Register-LogAnonSnapshotValues {
         $script:LogAnonState = $Prev
     }
     $Map.Counts.Clear()
+}
+
+# Seeds -Map from a snapshot's JSON text (-Json) the fast way: real /24s first, then the switches
+# (sw-NNNN in topology order), saved locations, users, host names and -Literals, each configuration
+# and the snapshot without its per-port arrays (Register-LogAnonymizerSeed), then every distinct field
+# value, MAC, serial and address of those arrays (Register-LogAnonSnapshotValues). The same values are
+# registered as Register-LogAnonymizerSeed -SnapshotJson would, in a fraction of the time.
+function Register-LogAnonymizerSnapshotSeed {
+    param(
+        [Parameter(Mandatory = $true)]$Map,
+        [Parameter(Mandatory = $true)][string]$Json,
+        $Locations,
+        [string[]]$Usernames,
+        [string[]]$Hostnames,
+        [string[]]$Literals,
+        [hashtable]$Options = @{}
+    )
+    $Seed = Get-LogAnonSnapshotValues -Json $Json
+    $Map.RealSubnets.UnionWith($Seed.Subnets)
+    Register-LogAnonymizerSeed -Map $Map -Topology $Seed.Topology -SnapshotJson ([string]$Seed.Pruned) -Locations $Locations -Usernames $Usernames -Hostnames $Hostnames -Literals $Literals -Options $Options
+    Register-LogAnonSnapshotValues -Map $Map -Values $Seed.Values -Options $Options
 }
 
 # ------------------------------------------------------------------------------------------------
@@ -1439,6 +1461,27 @@ function Import-LogPseudonymMap {
     }
 }
 
+# An independent copy of -Map: what is registered or handed out in the copy never reaches -Map. The
+# web viewer seeds one map from the newest snapshot and gives each log it anonymizes its own copy, so
+# each log keeps one consistent mapping without seeding again. The built regexes are shared (they are
+# never changed, only replaced); the entries are shared too (never changed once added).
+function Copy-LogPseudonymMap {
+    param([Parameter(Mandatory = $true)]$Map)
+    $C = [ordered]@{}
+    foreach ($P in $Map.PSObject.Properties) {
+        $V = $P.Value
+        if ($V -is [System.Collections.Generic.Dictionary[string, string]]) { $V = [System.Collections.Generic.Dictionary[string, string]]::new($V, $V.Comparer) }
+        elseif ($V -is [System.Collections.Generic.Dictionary[string, int]]) { $V = [System.Collections.Generic.Dictionary[string, int]]::new($V, $V.Comparer) }
+        elseif ($V -is [System.Collections.Generic.HashSet[string]]) { $V = [System.Collections.Generic.HashSet[string]]::new($V, $V.Comparer) }
+        elseif ($V -is [System.Collections.Generic.List[object]]) { $V = [System.Collections.Generic.List[object]]::new($V) }
+        elseif ($V -is [System.Collections.Generic.List[string]]) { $V = [System.Collections.Generic.List[string]]::new($V) }
+        elseif ($V -is [hashtable]) { $V = $V.Clone() }
+        elseif ($V -is [array]) { $V = $V.Clone() }
+        $C[$P.Name] = $V
+    }
+    return [PSCustomObject]$C
+}
+
 # ------------------------------------------------------------------------------------------------
 # The export: collect logs, anonymize, leak-check, zip + README, map file
 # ------------------------------------------------------------------------------------------------
@@ -1485,13 +1528,13 @@ function Select-LogAnonLinesSince {
     return ''
 }
 
-# An anonymization map or output: an export's map_*.json, any *.anon-map.json(l), anything in an
-# AnonymizedLogs\ or LogPseudonyms\ folder (lib\LogPrivacy.ps1 keeps the "Anonymize logs" map there).
+# An anonymization map or output: an export's map_*.json, Anonymize-Log.ps1's *.anon-map.json, anything
+# in an AnonymizedLogs\ folder.
 function Test-LogAnonMapFile {
     param([string]$Path)
     $Name = [System.IO.Path]::GetFileName($Path)
-    if ($Name -match '^map_.*\.json$' -or $Name -match '\.anon-map\.jsonl?$') { return $true }
-    return ($Path -match '[\\/](?:AnonymizedLogs|LogPseudonyms)(?:[\\/]|$)')
+    if ($Name -match '^map_.*\.json$' -or $Name -match '\.anon-map\.json$') { return $true }
+    return ($Path -match '[\\/]AnonymizedLogs[\\/]')
 }
 
 # Returns a list of @{ Path; Entry; Note } - Entry is the (not yet anonymized) path inside the export.
@@ -1552,8 +1595,7 @@ function Get-LogAnonInputFiles {
         foreach ($F in @($Files)) {
             $I = $F.Item
             $Ext = $I.Extension.ToLowerInvariant()
-            # The pseudonym maps (an export's map_*.json, the "Anonymize logs" map in LogPseudonyms\) turn every
-            # token back into the real value: never an input, whatever path was asked for.
+            # A pseudonym map turns every token back into the real value: never an input, whatever path was asked for.
             if (Test-LogAnonMapFile $I.FullName) { $Notes.Add("Skipped (an anonymization output): $($F.Entry)"); continue }
             if ($script:LogAnonTextExtensions -notcontains $Ext) { $Notes.Add("Skipped (not a text log): $($F.Entry)"); continue }
             if ($I.Length -gt 200MB) { $Notes.Add("Skipped (over 200 MB): $($F.Entry)"); continue }
@@ -1568,8 +1610,10 @@ function Get-LogAnonInputFiles {
 # for naming one log to the console's `anonymize` (anonymize ScanNetwork_Debug.log). Only these fixed
 # places are looked in: Mapper_Debug.log, Network_Maps\ScanNetwork_Debug.log,
 # Network_Maps\QuickCheck_Debug.log (lib\QuickCheck.ps1), RawDumps\ and
-# Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log) and AgentDumps\
-# (diag dumps). Anonymization outputs, links and non-text files are left out. Returns a list of
+# Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log), AgentDumps\
+# (diag dumps), and the reports in Network_Maps: ChangeReport_<time>.md (lib\ChangeReport.ps1) and
+# FieldCheck_<switch>_<time>.md (lib\FieldCheck.ps1; not its _anonymized copy). Anonymization outputs,
+# links and non-text files are left out. Returns a list of
 # @{ Name; FullPath; Size; Modified; Kind }, newest first within each place. Name is the
 # project-relative name with '/' separators - the only handle the web API accepts for a file.
 function Get-MapperLogCatalog {
@@ -1592,6 +1636,8 @@ function Get-MapperLogCatalog {
         @{ Dir = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'RawDumps'); Prefix = 'Network_Maps/RawDumps'; Kind = 'raw-dump' }
         @{ Dir = (Resolve-AgentUserPath $ChangeLogDir); Prefix = 'ChangeLog'; Kind = 'change-log' }
         @{ Dir = (Resolve-AgentUserPath $DumpDir); Prefix = 'AgentDumps'; Kind = 'diag-dump' }
+        @{ Dir = (Resolve-AgentUserPath $SnapshotDir); Prefix = 'Network_Maps'; Kind = 'change-report'; Filter = 'ChangeReport_*.md'; Flat = $true }
+        @{ Dir = (Resolve-AgentUserPath $SnapshotDir); Prefix = 'Network_Maps'; Kind = 'field-check'; Filter = 'FieldCheck_*.md'; Flat = $true }
     )
     $SeenPath = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $SeenName = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -1605,7 +1651,9 @@ function Get-MapperLogCatalog {
             $DirItem = Get-Item -LiteralPath $S.Dir
             if ($DirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
             $Base = $DirItem.FullName.TrimEnd('\', '/')
-            $All = @(Get-ChildItem -LiteralPath $Base -File -Recurse -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTime -Descending | Select-Object -First $MaxPerFolder)
+            if ($S.Flat) { $All = @(Get-ChildItem -LiteralPath $Base -File -Filter $S.Filter -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '_anonymized\.md$' }) }
+            else { $All = @(Get-ChildItem -LiteralPath $Base -File -Recurse -ErrorAction SilentlyContinue) }
+            $All = @($All | Sort-Object -Property LastWriteTime -Descending | Select-Object -First $MaxPerFolder)
             $Found = foreach ($F in $All) {
                 if (-not $F.FullName.StartsWith($Base + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
                 @{ Item = $F; Name = ($S.Prefix + '/' + $F.FullName.Substring($Base.Length + 1).Replace('\', '/')) }
@@ -1637,7 +1685,7 @@ function Find-MapperLogCatalogEntry {
     return $Res
 }
 
-# Reads the newest snapshot as (JSON text, parsed topology).
+# Reads the newest snapshot as @{ Name; Json } (Read-LogAnonSnapshotFileSeed).
 function Read-LogAnonSnapshotSeed {
     param([Parameter(Mandatory = $true)][string]$SnapshotDir)
     $Files = @(Get-AgentSnapshotFiles -SnapshotDir $SnapshotDir)
@@ -1645,12 +1693,12 @@ function Read-LogAnonSnapshotSeed {
     return (Read-LogAnonSnapshotFileSeed -Path $Files[0].FullName)
 }
 
-# One snapshot file (NetworkMap_*.json) as @{ Name; Json; Topology }.
+# One snapshot file (NetworkMap_*.json) as @{ Name; Json }: its text, for Register-LogAnonymizerSnapshotSeed
+# (which parses only what it needs - a whole 40 MB snapshot takes a while to parse).
 function Read-LogAnonSnapshotFileSeed {
     param([Parameter(Mandatory = $true)][string]$Path)
     $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
-    $Parsed = ConvertFrom-AgentJsonText -Text $Text
-    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text; Topology = @(ConvertTo-AgentList $Parsed.Topology) }
+    return @{ Name = [System.IO.Path]::GetFileName($Path); Json = $Text }
 }
 
 # Configuration.json: locations, the Junos login name and password (the latter only to be removed
@@ -1726,6 +1774,65 @@ function Write-LogAnonZip {
     Move-Item -LiteralPath $Tmp -Destination $Path
 }
 
+# The map an export (or the web viewer's anonymized view of a log) starts from: the newest snapshot's
+# switches, addresses and names (Register-LogAnonymizerSnapshotSeed), the saved locations, the Junos
+# login and this computer's user and host names. -ConfigFile (Configuration.json) adds its locations,
+# login name and password; the password only joins -SecretValues, to be removed and checked for.
+# Progress and warnings go to Write-Host / Write-Warning. Returns @{ Map; Secrets (List[string]);
+# SnapshotName; Seeded }.
+function New-LogAnonymizerSeededMap {
+    param(
+        [string]$SnapshotDir,
+        [string]$ConfigFile,
+        $Locations,
+        [string[]]$Usernames,
+        [string[]]$Hostnames,
+        [string[]]$SecretValues,
+        [hashtable]$Options = @{},
+        [switch]$NoSeed
+    )
+    $Opt = $Options
+    $Secrets = [System.Collections.Generic.List[string]]::new()
+    foreach ($S in @($SecretValues)) { if ($S -and -not $Secrets.Contains([string]$S)) { $Secrets.Add([string]$S) } }
+    $Out = @{ Map = (New-LogPseudonymMap); Secrets = $Secrets; SnapshotName = $null; Seeded = $false }
+    $Map = $Out.Map
+    $UserSeeds = [System.Collections.Generic.List[string]]::new()
+    foreach ($U in @($Usernames) + @([Environment]::UserName)) { if ($U) { $UserSeeds.Add([string]$U) } }
+    $HostSeeds = [System.Collections.Generic.List[string]]::new()
+    foreach ($H in @($Hostnames) + @($env:COMPUTERNAME, $env:USERDOMAIN)) { if ($H) { $HostSeeds.Add([string]$H) } }
+    $LocationList = @()
+    if ($null -ne $Locations) { $LocationList = @(ConvertTo-AgentLocationList $Locations) }
+    if (-not $NoSeed) {
+        if ($ConfigFile) {
+            try {
+                $Cfg = Read-LogAnonConfigSeed -Path (Resolve-AgentUserPath $ConfigFile)
+                if ($Cfg.Locations.Count -gt 0) { $LocationList = $Cfg.Locations }
+                if ($Cfg.Username) { $UserSeeds.Add($Cfg.Username) }
+                if ($Cfg.Password -and -not $Secrets.Contains($Cfg.Password)) { $Secrets.Add($Cfg.Password) }
+            } catch { Write-Warning "Configuration not used for seeding ($ConfigFile): $_" }
+        }
+        try {
+            Write-Host 'Reading the newest snapshot to seed known names ...' -ForegroundColor Cyan
+            $Snap = Read-LogAnonSnapshotSeed -SnapshotDir $SnapshotDir
+            if ($Snap) {
+                Register-LogAnonymizerSnapshotSeed -Map $Map -Json $Snap.Json -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+                $Out.SnapshotName = $Snap.Name
+                $Out.Seeded = $true
+                $Snap = $null
+            } else {
+                Write-Warning "No snapshot in $SnapshotDir - names that no pattern recognizes (a bare switch name in free text) may be missed. The leak check still runs."
+                Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+            }
+        } catch {
+            Write-Warning "Snapshot not used for seeding: $_. Names that no pattern recognizes may be missed; the leak check still runs."
+            Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+        }
+    } else {
+        Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
+    }
+    return $Out
+}
+
 # Anonymizes logs into a zip (or a folder) plus README.txt, writes the map separately and refuses to
 # write anything when the leak check finds something (unless -Force). Returns @{ Ok; Error; OutPath;
 # MapPath; Files; Counts; Leaks; Seeded; Notes }. Progress goes to Write-Host; passwords are never
@@ -1752,10 +1859,7 @@ function Invoke-LogAnonymizerExport {
         [string[]]$Usernames,
         [string[]]$Hostnames,
         [string[]]$SecretValues,
-        [string]$MapFile,
-        # Pseudonym map entries to start from (the "Anonymize logs" map, lib\LogPrivacy.ps1), so a log
-        # that is already anonymized keeps its tokens and the export uses the same ones.
-        $BaseEntries
+        [string]$MapFile
     )
     $Res = @{ Ok = $false; Error = $null; OutPath = $null; MapPath = $null; Files = @(); Counts = @{}; Leaks = $null; Seeded = $false; Notes = @() }
     $Notes = [System.Collections.Generic.List[string]]::new()
@@ -1772,43 +1876,11 @@ function Invoke-LogAnonymizerExport {
     foreach ($N in $Notes) { Write-Host "  $N" -ForegroundColor DarkGray }
     if ($Inputs.Count -eq 0) { $Res.Error = 'Nothing to export: no log files found (Mapper_Debug.log, RawDumps, ChangeLog, AgentDumps). Pass -Path to choose files.'; $Res.Notes = @($Notes); return $Res }
 
-    $Map = New-LogPseudonymMap
-    if ($null -ne $BaseEntries) { Import-LogPseudonymMap -Map $Map -Entries $BaseEntries }
-    $UserSeeds = [System.Collections.Generic.List[string]]::new()
-    foreach ($U in @($Usernames) + @([Environment]::UserName)) { if ($U) { $UserSeeds.Add([string]$U) } }
-    $HostSeeds = [System.Collections.Generic.List[string]]::new()
-    foreach ($H in @($Hostnames) + @($env:COMPUTERNAME, $env:USERDOMAIN)) { if ($H) { $HostSeeds.Add([string]$H) } }
-    $LocationList = @()
-    if ($null -ne $Locations) { $LocationList = @(ConvertTo-AgentLocationList $Locations) }
-    $SnapName = $null
-    if (-not $NoSeed) {
-        if ($ConfigFile) {
-            try {
-                $Cfg = Read-LogAnonConfigSeed -Path (Resolve-AgentUserPath $ConfigFile)
-                if ($Cfg.Locations.Count -gt 0) { $LocationList = $Cfg.Locations }
-                if ($Cfg.Username) { $UserSeeds.Add($Cfg.Username) }
-                if ($Cfg.Password -and -not $Secrets.Contains($Cfg.Password)) { $Secrets.Add($Cfg.Password) }
-            } catch { Write-Warning "Configuration not used for seeding ($ConfigFile): $_" }
-        }
-        try {
-            Write-Host 'Reading the newest snapshot to seed known names ...' -ForegroundColor Cyan
-            $Snap = Read-LogAnonSnapshotSeed -SnapshotDir $SnapshotDir
-            if ($Snap) {
-                Register-LogAnonymizerSeed -Map $Map -Topology $Snap.Topology -SnapshotJson $Snap.Json -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
-                $SnapName = $Snap.Name
-                $Res.Seeded = $true
-                $Snap = $null
-            } else {
-                Write-Warning "No snapshot in $SnapshotDir - names that no pattern recognizes (a bare switch name in free text) may be missed. The leak check still runs."
-                Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
-            }
-        } catch {
-            Write-Warning "Snapshot not used for seeding: $_. Names that no pattern recognizes may be missed; the leak check still runs."
-            Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
-        }
-    } else {
-        Register-LogAnonymizerSeed -Map $Map -Locations $LocationList -Usernames $UserSeeds -Hostnames $HostSeeds -Options $Opt
-    }
+    $Seeded = New-LogAnonymizerSeededMap -SnapshotDir $SnapshotDir -ConfigFile $ConfigFile -Locations $Locations -Usernames $Usernames -Hostnames $Hostnames -SecretValues @($Secrets) -Options $Opt -NoSeed:$NoSeed
+    $Map = $Seeded.Map
+    $Secrets = $Seeded.Secrets
+    $SnapName = $Seeded.SnapshotName
+    $Res.Seeded = $Seeded.Seeded
     $Opt.SecretValues = @($Secrets)
 
     # Pass 1 registers what each file reveals (a user named after "user:" in one file is then caught
@@ -1965,9 +2037,5 @@ function Invoke-LogAnonymizerConsoleCommand {
     $Sec = @()
     if ($Session.JunosPassword) { $Sec += [string]$Session.JunosPassword }
     $A.SecretValues = $Sec
-    # "Anonymize logs" is on (lib\LogPrivacy.ps1): the logs already hold its tokens; start from its map.
-    if ((Get-Command -Name Read-MapperLogPrivacyEntries -ErrorAction SilentlyContinue) -and (Test-MapperLogPrivacyEnabled)) {
-        $A.BaseEntries = @(Read-MapperLogPrivacyEntries -Path (Get-MapperLogPrivacyActivePath))
-    }
     return (Invoke-LogAnonymizerExport @A)
 }

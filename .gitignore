@@ -55,11 +55,6 @@ PS_NetworkMapper/**/ChangeLog/
 # the real hostname/IP/MAC/user - same sensitivity as Network_Maps/.
 PS_NetworkMapper/**/AnonymizedLogs/
 
-# "Anonymize logs" (Settings > Logs & privacy, lib/LogPrivacy.ps1): the install's pseudonym map turns
-# every token in the anonymized logs back into the real host name, IP, MAC and user - never commit it.
-PS_NetworkMapper/**/LogPseudonyms/
-*.anon-map.jsonl
-
 # Release zips built by tools/Build-Release.ps1
 PS_NetworkMapper/dist/
 

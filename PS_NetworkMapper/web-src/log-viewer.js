@@ -1,0 +1,483 @@
+// The log viewer (Settings > Logs & privacy > View): one log from the Logs list, in a dark monospace
+// pane over the page. Pages come from the local server (lib/WebLogs.ps1):
+//   GET /api/logs/view?name=<n>&tail=N | &before=<offset>&tail=N | &after=<offset>
+//   GET /api/logs/anonymized?name=<n>&...   the same pages of the server's anonymized copy
+// It opens on the last 2000 lines; "Load earlier" pages back, Follow polls for what is appended. The
+// Anonymize button switches to the anonymized copy (the server keeps one consistent mapping per log)
+// and back. Copy and Download export exactly the lines shown (filter applied, anonymized or not).
+// Every log line is untrusted: it is shown with textContent only, never as HTML, after escape
+// sequences and control characters are made harmless (sanitizeLine).
+(function () {
+    'use strict';
+
+    var PAGE_LINES = 2000;
+    var MAX_LINES = 50000;
+    var FOLLOW_MS = 3000;
+    var MAX_FOLLOW_CHAIN = 5;
+
+    var ANON_BANNER = 'Showing anonymized copy - safe to share';
+    var REAL_BANNER = 'Showing the log as written - it holds real host names, addresses and users. Turn on Anonymize before you share it.';
+
+    // ANSI/VT escape sequences (CSI, OSC, other ESC-introduced ones), removed whole.
+    var ANSI_RE = /\u001b\[[0-?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[@-Z\\-_]|\u009b[0-?]*[ -\/]*[@-~]/g;
+    // What is left: C0 controls (not tab), DEL, C1 controls, and the bidi overrides that reorder text.
+    var CONTROL_RE = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+
+    // A line as the pane shows it: escape sequences removed; every other control character as its
+    // visible symbol (U+2400 block), or U+FFFD for C1 and bidi controls, so nothing can move, recolour
+    // or reorder the text around it.
+    function sanitizeLine(text) {
+        return String(text === undefined || text === null ? '' : text).replace(ANSI_RE, '').replace(CONTROL_RE, function (c) {
+            var code = c.charCodeAt(0);
+            if (code < 0x20) return String.fromCharCode(0x2400 + code);
+            if (code === 0x7f) return '␡';
+            return '�';
+        });
+    }
+
+    // [start, end) of each case-insensitive occurrence of query in text.
+    function matchRanges(text, query) {
+        var out = [];
+        var q = String(query || '').toLowerCase();
+        if (!q) return out;
+        var t = String(text).toLowerCase();
+        var i = t.indexOf(q);
+        while (i !== -1) {
+            out.push([i, i + q.length]);
+            i = t.indexOf(q, i + q.length);
+        }
+        return out;
+    }
+
+    function pageUrl(name, anonymized, opts) {
+        var base = anonymized ? '/api/logs/anonymized' : '/api/logs/view';
+        var q = '?name=' + encodeURIComponent(name);
+        opts = opts || {};
+        if (opts.after !== undefined && opts.after !== null) q += '&after=' + encodeURIComponent(String(opts.after));
+        else {
+            q += '&tail=' + encodeURIComponent(String(opts.tail || PAGE_LINES));
+            if (opts.before !== undefined && opts.before !== null) q += '&before=' + encodeURIComponent(String(opts.before));
+        }
+        if (opts.gen !== undefined && opts.gen !== null && anonymized) q += '&gen=' + encodeURIComponent(String(opts.gen));
+        return base + q;
+    }
+
+    function newState(name, anonymized) {
+        return {
+            name: name, anonymized: !!anonymized, lines: [], firstLine: null, start: 0, end: 0, gen: null,
+            partial: false, hasEarlier: false, fileSize: 0, size: 0, clipped: false, clippedFrom: null,
+            leaks: 0, seeded: true, lineClipped: false, bounds: [], trimmed: 0,
+        };
+    }
+
+    function toLines(page, first) {
+        var src = Array.isArray(page.lines) ? page.lines : [];
+        return src.map(function (t, i) { return { n: first === null || first === undefined ? null : first + i, text: sanitizeLine(t) }; });
+    }
+
+    function copyMeta(state, page) {
+        state.fileSize = Number(page.fileSize) || 0;
+        state.size = Number(page.size) || 0;
+        state.clipped = !!page.clipped;
+        state.clippedFrom = page.clippedFrom === undefined ? null : page.clippedFrom;
+        state.leaks = Number(page.leaks) || 0;
+        state.seeded = page.seeded !== false;
+        if (page.gen !== undefined && page.gen !== null) state.gen = page.gen;
+        if (page.lineClipped) state.lineClipped = true;
+    }
+
+    // The newest page replaces everything ("tail").
+    function applyTail(state, page) {
+        var first = typeof page.firstLine === 'number' ? page.firstLine : null;
+        state.lines = toLines(page, first);
+        state.firstLine = first;
+        state.start = Number(page.start) || 0;
+        state.end = Number(page.end) || 0;
+        state.partial = !!page.partial;
+        state.hasEarlier = !!page.hasEarlier;
+        state.bounds = [{ idx: 0, offset: state.start }];
+        state.trimmed = 0;
+        state.lineClipped = !!page.lineClipped;
+        copyMeta(state, page);
+        return state;
+    }
+
+    // An earlier page goes in front ("Load earlier").
+    function applyEarlier(state, page) {
+        var count = Array.isArray(page.lines) ? page.lines.length : 0;
+        var first = state.firstLine === null ? null : state.firstLine - count;
+        var add = toLines(page, first);
+        state.lines = add.concat(state.lines);
+        state.bounds = [{ idx: 0, offset: Number(page.start) || 0 }].concat(state.bounds.map(function (b) { return { idx: b.idx + count, offset: b.offset }; }));
+        state.firstLine = first;
+        state.start = Number(page.start) || 0;
+        state.hasEarlier = !!page.hasEarlier;
+        copyMeta(state, page);
+        return state;
+    }
+
+    // What was appended goes at the end ("follow"). A line that was still being written comes again,
+    // whole, so the partial one shown before is replaced. Past MAX_LINES the oldest pages are dropped
+    // (at a page start, so "Load earlier" still knows where to go on).
+    function applyFollow(state, page) {
+        if (state.partial && state.lines.length) state.lines.pop();
+        var last = state.lines.length ? state.lines[state.lines.length - 1].n : (state.firstLine === null ? null : state.firstLine - 1);
+        var next = last === null ? null : last + 1;
+        var idx = state.lines.length;
+        var add = toLines(page, next);
+        if (add.length) state.bounds.push({ idx: idx, offset: state.end });
+        state.lines = state.lines.concat(add);
+        state.end = Number(page.end) || state.end;
+        state.partial = !!page.partial;
+        if (state.firstLine === null && next !== null) state.firstLine = next;
+        copyMeta(state, page);
+        if (state.lines.length > MAX_LINES) {
+            var cut = null;
+            for (var i = 0; i < state.bounds.length; i++) {
+                if (state.bounds[i].idx > 0 && state.lines.length - state.bounds[i].idx <= MAX_LINES) { cut = state.bounds[i]; break; }
+            }
+            if (cut) {
+                state.lines = state.lines.slice(cut.idx);
+                state.bounds = state.bounds.filter(function (b) { return b.idx >= cut.idx; }).map(function (b) { return { idx: b.idx - cut.idx, offset: b.offset }; });
+                state.start = cut.offset;
+                state.hasEarlier = true;
+                state.trimmed += cut.idx;
+                state.firstLine = state.lines.length ? state.lines[0].n : state.firstLine;
+            }
+        }
+        return state;
+    }
+
+    // The lines the pane shows: all, or with a filter only those that contain it (case-insensitive).
+    function visibleLines(state, filter, onlyMatching) {
+        var q = String(filter || '');
+        if (!q || !onlyMatching) return state.lines;
+        var low = q.toLowerCase();
+        return state.lines.filter(function (l) { return l.text.toLowerCase().indexOf(low) !== -1; });
+    }
+
+    // Exactly the lines shown, as text (no line-number gutter), for Copy and Download.
+    function exportText(state, filter, onlyMatching) {
+        var lines = visibleLines(state, filter, onlyMatching);
+        if (!lines.length) return '';
+        return lines.map(function (l) { return l.text; }).join('\n') + '\n';
+    }
+
+    function exportName(name, anonymized) {
+        var leaf = String(name || 'log').split('/').pop();
+        var dot = leaf.lastIndexOf('.');
+        var base = (dot > 0 ? leaf.slice(0, dot) : leaf).replace(/[^A-Za-z0-9._-]/g, '_');
+        if (anonymized) {
+            // The real name can hold a switch's address or name (Raw_10.1.2.3.txt, FieldCheck_<switch>_...):
+            // not in an anonymized file's name.
+            base = /^(Raw|RawErr|FieldCheck)_/.test(base) ? base.replace(/_.*$/, '') : base;
+            return base + '_anonymized_view.txt';
+        }
+        return base + '_view.txt';
+    }
+
+    function formatBytes(n) {
+        n = Number(n) || 0;
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    // The status line under the toolbar.
+    function statusText(state, shownCount, filter) {
+        var parts = [];
+        var total = state.lines.length;
+        if (!total) parts.push('The log is empty.');
+        else if (state.lines[0].n !== null) {
+            var lastN = state.lines[total - 1].n;
+            parts.push('Lines ' + state.lines[0].n.toLocaleString() + '-' + lastN.toLocaleString() + (state.hasEarlier ? ' (earlier lines not loaded)' : ''));
+        } else parts.push(total.toLocaleString() + ' line(s)');
+        if (filter) parts.push(shownCount.toLocaleString() + ' match(es) for "' + filter + '"');
+        parts.push(formatBytes(state.fileSize) + ' on disk');
+        if (state.partial) parts.push('last line still being written');
+        return parts.join(' - ');
+    }
+
+    function bannerText(state) {
+        if (!state.anonymized) return { text: REAL_BANNER, tone: 'real' };
+        if (state.leaks > 0) {
+            return { text: 'Anonymized copy - but its leak check flagged ' + state.leaks + ' value(s) that may be real. Review it before you share it; Copy and Download are off.', tone: 'leak' };
+        }
+        var t = ANON_BANNER + '.';
+        if (state.clipped) t += ' Only the newest part of this large log is anonymized; its line numbers count from there.';
+        if (!state.seeded) t += ' No snapshot was found to learn switch names from - skim it before you share it.';
+        return { text: t, tone: 'anon' };
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // The pane
+
+    var ui = null;
+    var state = null;
+    var opts = { filter: '', onlyMatching: true, wrap: false, numbers: true, follow: false };
+    var seq = 0;
+    var timer = null;
+    var busy = false;
+
+    function el(tag, attrs, text) {
+        var node = document.createElement(tag);
+        if (attrs) Object.keys(attrs).forEach(function (k) {
+            if (k === 'className') node.className = attrs[k];
+            else node.setAttribute(k, attrs[k]);
+        });
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+    }
+
+    function setPressed(btn, on) {
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        if (btn.classList) btn.classList.toggle('lv-on', !!on);
+    }
+
+    function build() {
+        var root = el('div', { id: 'log-viewer', className: 'lv-root', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'lv-title' });
+        var head = el('div', { className: 'lv-head' });
+        var title = el('div', { id: 'lv-title', className: 'lv-title' });
+        var close = el('button', { type: 'button', className: 'lv-close', 'aria-label': 'Close the log viewer', title: 'Close (Esc)' }, 'Close');
+        head.appendChild(title);
+        head.appendChild(close);
+        var bar = el('div', { className: 'lv-bar' });
+        var anon = el('button', { type: 'button', className: 'lv-anon', 'aria-pressed': 'false', title: 'Show the anonymized copy: stand-ins for every IP, MAC, host name, user and serial; secrets removed' }, 'Anonymize');
+        var filter = el('input', { type: 'search', className: 'lv-filter', placeholder: 'Filter lines', 'aria-label': 'Filter lines', autocomplete: 'off', spellcheck: 'false' });
+        var onlyLabel = el('label', { className: 'lv-check' });
+        var only = el('input', { type: 'checkbox' });
+        only.checked = true;
+        onlyLabel.appendChild(only);
+        onlyLabel.appendChild(el('span', null, 'Only matching'));
+        var wrap = el('button', { type: 'button', className: 'lv-toggle', 'aria-pressed': 'false' }, 'Wrap');
+        var nums = el('button', { type: 'button', className: 'lv-toggle', 'aria-pressed': 'true' }, 'Line numbers');
+        var follow = el('button', { type: 'button', className: 'lv-toggle', 'aria-pressed': 'false', title: 'Check for new lines every ' + (FOLLOW_MS / 1000) + ' s' }, 'Follow');
+        var copy = el('button', { type: 'button', className: 'lv-act', title: 'Copy the lines shown' }, 'Copy');
+        var dl = el('button', { type: 'button', className: 'lv-act', title: 'Download the lines shown' }, 'Download what I\'m viewing');
+        [anon, filter, onlyLabel, wrap, nums, follow, copy, dl].forEach(function (n) { bar.appendChild(n); });
+        var banner = el('div', { className: 'lv-banner', role: 'status', 'aria-live': 'polite' });
+        var status = el('div', { className: 'lv-status', 'aria-live': 'polite' });
+        var earlier = el('button', { type: 'button', className: 'lv-earlier' }, 'Load earlier');
+        var pane = el('div', { className: 'lv-pane', tabindex: '0', 'aria-label': 'Log lines' });
+        var list = el('div', { className: 'lv-lines' });
+        pane.appendChild(earlier);
+        pane.appendChild(list);
+        [head, bar, banner, status, pane].forEach(function (n) { root.appendChild(n); });
+
+        close.addEventListener('click', function () { closeViewer(); });
+        anon.addEventListener('click', function () { setAnonymized(!state.anonymized); });
+        filter.addEventListener('input', function () { opts.filter = filter.value; render(); });
+        only.addEventListener('change', function () { opts.onlyMatching = !!only.checked; render(); });
+        wrap.addEventListener('click', function () { opts.wrap = !opts.wrap; render(); });
+        nums.addEventListener('click', function () { opts.numbers = !opts.numbers; render(); });
+        follow.addEventListener('click', function () { setFollow(!opts.follow); });
+        copy.addEventListener('click', function () { copyShown(); });
+        dl.addEventListener('click', function () { downloadShown(); });
+        earlier.addEventListener('click', function () { loadEarlier(); });
+        root.addEventListener('keydown', function (e) { if (e && e.key === 'Escape') closeViewer(); });
+
+        document.body.appendChild(root);
+        return { root: root, title: title, anon: anon, filter: filter, only: only, wrap: wrap, nums: nums, follow: follow, copy: copy, dl: dl, banner: banner, status: status, earlier: earlier, pane: pane, list: list };
+    }
+
+    function lineNode(line, filter) {
+        var row = el('div', { className: 'lv-line' });
+        if (opts.numbers) row.appendChild(el('span', { className: 'lv-num' }, line.n === null ? '' : String(line.n)));
+        var text = el('span', { className: 'lv-text' });
+        var ranges = matchRanges(line.text, filter);
+        if (!ranges.length) text.textContent = line.text;
+        else {
+            var at = 0;
+            ranges.forEach(function (r) {
+                if (r[0] > at) text.appendChild(el('span', null, line.text.slice(at, r[0])));
+                text.appendChild(el('mark', { className: 'lv-hit' }, line.text.slice(r[0], r[1])));
+                at = r[1];
+            });
+            if (at < line.text.length) text.appendChild(el('span', null, line.text.slice(at)));
+        }
+        row.appendChild(text);
+        return row;
+    }
+
+    function render(keepBottom) {
+        if (!ui || !state) return;
+        var pane = ui.pane;
+        var atBottom = keepBottom || (pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40);
+        ui.title.textContent = state.name;
+        ui.root.setAttribute('data-mode', state.anonymized ? 'anonymized' : 'real');
+        setPressed(ui.anon, state.anonymized);
+        ui.anon.textContent = state.anonymized ? 'Anonymize: on' : 'Anonymize';
+        setPressed(ui.wrap, opts.wrap);
+        setPressed(ui.nums, opts.numbers);
+        setPressed(ui.follow, opts.follow);
+        if (ui.list.classList) ui.list.classList.toggle('lv-wrap', opts.wrap);
+        var b = bannerText(state);
+        ui.banner.textContent = b.text;
+        ui.banner.setAttribute('data-tone', b.tone);
+        var blocked = state.anonymized && state.leaks > 0;
+        ui.copy.disabled = blocked;
+        ui.dl.disabled = blocked;
+        var shown = visibleLines(state, opts.filter, opts.onlyMatching);
+        ui.status.textContent = statusText(state, opts.filter ? visibleLines(state, opts.filter, true).length : shown.length, opts.filter);
+        ui.status.setAttribute('data-tone', '');
+        ui.earlier.style.display = state.hasEarlier ? '' : 'none';
+        ui.list.textContent = '';
+        shown.forEach(function (l) { ui.list.appendChild(lineNode(l, opts.filter)); });
+        if (atBottom) pane.scrollTop = pane.scrollHeight;
+    }
+
+    function note(text, isError) {
+        if (!ui) return;
+        ui.status.textContent = text;
+        ui.status.setAttribute('data-tone', isError ? 'error' : '');
+    }
+
+    async function fetchPage(url) {
+        var resp = await fetch(url, { cache: 'no-store' });
+        if (!resp.ok) {
+            var msg = typeof window.readApiError === 'function' ? await window.readApiError(resp) : ('HTTP ' + resp.status);
+            throw new Error(msg);
+        }
+        return resp.json();
+    }
+
+    async function loadTail() {
+        var my = ++seq;
+        busy = true;
+        note(state.anonymized ? 'Anonymizing ' + state.name + ' - the first time can take a while on a large log or fleet ...' : 'Reading ' + state.name + ' ...');
+        try {
+            var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES }));
+            if (my !== seq || !state) return false;
+            applyTail(state, page);
+            render(true);
+            return true;
+        } catch (e) {
+            if (my === seq) note('Could not ' + (state.anonymized ? 'anonymize ' : 'read ') + state.name + ': ' + (e && e.message ? e.message : e), true);
+            return false;
+        } finally {
+            if (my === seq) busy = false;
+        }
+    }
+
+    async function loadEarlier() {
+        if (!state || !state.hasEarlier || busy) return;
+        var my = ++seq;
+        busy = true;
+        var pane = ui.pane;
+        var before = pane.scrollHeight - pane.scrollTop;
+        try {
+            var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES, before: state.start, gen: state.gen }));
+            if (my !== seq || !state) return;
+            if (page.reset) { await loadTail(); return; }
+            applyEarlier(state, page);
+            render(false);
+            pane.scrollTop = pane.scrollHeight - before;
+        } catch (e) {
+            if (my === seq) note('Could not load earlier lines: ' + (e && e.message ? e.message : e), true);
+        } finally {
+            if (my === seq) busy = false;
+        }
+    }
+
+    // One follow poll: what was appended since, in as many pages as it takes (up to a few per poll).
+    async function pollOnce() {
+        if (!state || busy) return;
+        var my = ++seq;
+        busy = true;
+        try {
+            for (var i = 0; i < MAX_FOLLOW_CHAIN; i++) {
+                var page = await fetchPage(pageUrl(state.name, state.anonymized, { after: state.end, gen: state.gen }));
+                if (my !== seq || !state) return;
+                if (page.reset) { busy = false; seq++; await loadTail(); return; }
+                var had = state.lines.length;
+                applyFollow(state, page);
+                if (state.lines.length !== had || page.partial) render(false);
+                else ui.status.textContent = statusText(state, visibleLines(state, opts.filter, true).length, opts.filter);
+                if (!page.more) break;
+            }
+        } catch (e) {
+            if (my === seq) note('Follow: could not check for new lines: ' + (e && e.message ? e.message : e), true);
+        } finally {
+            if (my === seq) busy = false;
+        }
+    }
+
+    function setFollow(on) {
+        opts.follow = !!on;
+        if (timer) { clearInterval(timer); timer = null; }
+        if (opts.follow && state) {
+            timer = setInterval(pollOnce, FOLLOW_MS);
+            pollOnce();
+        }
+        render(opts.follow);
+    }
+
+    function setAnonymized(on) {
+        if (!state) return;
+        seq++;
+        busy = false;
+        var name = state.name;
+        state = newState(name, on);
+        render(true);
+        return loadTail();
+    }
+
+    function shownText() { return exportText(state, opts.filter, opts.onlyMatching); }
+
+    async function copyShown() {
+        if (!state || (state.anonymized && state.leaks > 0)) return;
+        var text = shownText();
+        var count = visibleLines(state, opts.filter, opts.onlyMatching).length;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+            else throw new Error('no clipboard');
+            note('Copied ' + count + ' line(s)' + (state.anonymized ? ' of the anonymized copy.' : ' - the log as written, with real names in it.'));
+        } catch (e) {
+            note('The browser did not allow copying; use Download instead.', true);
+        }
+    }
+
+    function downloadShown() {
+        if (!state || (state.anonymized && state.leaks > 0)) return;
+        var blob = new Blob([shownText()], { type: 'text/plain;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = el('a', { href: url, download: exportName(state.name, state.anonymized) });
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+    }
+
+    function open(name, options) {
+        if (!name) return null;
+        if (!ui) ui = build();
+        if (timer) { clearInterval(timer); timer = null; }
+        opts.follow = false;
+        seq++;
+        busy = false;
+        state = newState(name, options && options.anonymized);
+        ui.root.style.display = '';
+        render(true);
+        if (ui.pane.focus) ui.pane.focus();
+        return loadTail();
+    }
+
+    function closeViewer() {
+        if (timer) { clearInterval(timer); timer = null; }
+        opts.follow = false;
+        seq++;
+        busy = false;
+        state = null;
+        if (ui) { ui.root.style.display = 'none'; ui.list.textContent = ''; }
+    }
+
+    window.PsnmLogViewer = {
+        open: open, close: closeViewer, pollOnce: pollOnce, loadEarlier: loadEarlier, setAnonymized: setAnonymized, setFollow: setFollow,
+        sanitizeLine: sanitizeLine, matchRanges: matchRanges, pageUrl: pageUrl, newState: newState,
+        applyTail: applyTail, applyEarlier: applyEarlier, applyFollow: applyFollow, visibleLines: visibleLines,
+        exportText: exportText, exportName: exportName, statusText: statusText, bannerText: bannerText,
+        ANON_BANNER: ANON_BANNER, REAL_BANNER: REAL_BANNER, PAGE_LINES: PAGE_LINES, MAX_LINES: MAX_LINES, FOLLOW_MS: FOLLOW_MS,
+        _state: function () { return state; }, _ui: function () { return ui; }, _opts: function () { return opts; },
+    };
+})();
