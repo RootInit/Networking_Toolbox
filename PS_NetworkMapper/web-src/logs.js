@@ -15,6 +15,7 @@
         'quick-debug': 'Quick check log',
         'raw-dump': 'Raw switch output (-Log)',
         'change-log': 'Change audit log',
+        'terminal-audit': 'Terminal session audit (who opened which switch)',
         'diag-dump': 'Diagnostics dump',
         'change-report': 'Change report',
         'field-check': 'Field check report',

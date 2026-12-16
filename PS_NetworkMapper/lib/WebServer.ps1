@@ -15,6 +15,8 @@
 . (Join-Path $PSScriptRoot "WebLogs.ps1")
 # The in-browser SSH terminal (/api/terminal/check, the /api/terminal/ws WebSocket).
 . (Join-Path $PSScriptRoot "WebTerminal.ps1")
+# Its credential seam, filled in with the viewer's accounts (replaces the placeholder functions).
+. (Join-Path $PSScriptRoot "WebTerminalAccounts.ps1")
 
 # Resolves the ENGINE executable, not the host process: in the ISE, MainModule.FileName is
 # powershell_ise.exe, whose -File opens the file in the editor - yet Start-Process still succeeds,
@@ -1545,6 +1547,13 @@ function Start-MapperWebServer {
     $Shared.LaunchToken = New-MapperApiToken
     $Shared.Stopping = $false
     $Shared.ConfigState.Version = Get-MapperConfigVersion -Bytes (Read-MapperConfigBytes -ConfigPath $ConfigPath)
+    # The terminal (lib\WebTerminal.ps1): one session pool and table for every request thread, which
+    # load the terminal files and serve its two routes.
+    $Term = Initialize-MapperTerminalService -Settings @{}
+    if (-not $Term.ContainsKey('StartLock')) { $Term.StartLock = New-Object object }
+    $Shared.TerminalState = $Term
+    $Shared.WorkerInitScripts = @((Join-Path $PSScriptRoot 'WebTerminal.ps1'), (Join-Path $PSScriptRoot 'WebTerminalAccounts.ps1'))
+    $Shared.ExtraRouteFunctions = @('Invoke-MapperTerminalWorkerRoute')
 
     if ((Get-MapperAccountCount) -eq 0) {
         throw 'There are no accounts yet, so nobody could sign in. Start the mapper from Start-NetworkMapper.ps1 (it asks for the first admin), or add one with -AddAdmin.'

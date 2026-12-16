@@ -227,6 +227,31 @@ test('My account: a console-link session cannot unlock the ISE login and says ho
   assert.equal(usersSection.hidden, true);
 });
 
+test('terminal "Save as my ISE login": offered only to a session that can unlock it, posted to /api/account/ise only after the switch accepted the login', async () => {
+  A.setSession(sessionFor({}, { canUnlockIse: false }));
+  assert.equal(A.canSaveIseLogin(), false);
+  A.setSession(sessionFor());
+  assert.equal(A.canSaveIseLogin(), true);
+  calls.length = 0;
+  routes['POST /api/account/ise'] = { ok: true, session: sessionFor({ hasIse: true, iseUsername: 'jdoe' }) };
+  const r = await A.saveIseLogin('jdoe', 'Sw1tch-Pass');
+  assert.equal(r.ok, true);
+  assert.equal(calls[0].url, '/api/account/ise');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { username: 'jdoe', password: 'Sw1tch-Pass' });
+  assert.equal(window.currentSession.user.iseUsername, 'jdoe', 'the session info is refreshed');
+  routes['POST /api/account/ise'] = () => reply(409, { error: 'This session cannot store an ISE login.' });
+  const bad = await A.saveIseLogin('jdoe', 'x');
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /cannot store/);
+
+  const src = fs.readFileSync(new URL('../terminal.js', import.meta.url), 'utf8');
+  assert.match(src, /Save as my ISE login/);
+  const connected = src.slice(src.indexOf("case 'connected':"), src.indexOf("case 'pong':"));
+  assert.match(connected, /saveIseLogin\(cred\.username, cred\.password\)/, 'saved in the connected handler, after the switch accepted it');
+  assert.doesNotMatch(src.slice(0, src.indexOf("case 'connected':")), /saveIseLogin\(/, 'never before the login worked');
+  assert.match(src, /credentialMode === 'account' && !rt\.askLogin/, 'a refused saved login falls back to asking');
+});
+
 test('a forced password change (after an admin reset) covers the viewer until a new password is set', async () => {
   routes['POST /api/account/password'] = { ok: true, otherSessionsClosed: 0, session: sessionFor({ username: 'frank', displayName: 'frank', admin: false }) };
   A.setSession(sessionFor({ username: 'frank', displayName: 'frank', admin: false }, { mustChangePassword: true }));

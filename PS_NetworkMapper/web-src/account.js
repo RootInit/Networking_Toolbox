@@ -259,7 +259,7 @@
         row.appendChild(clr);
         ise.appendChild(row);
         var testIp = el('input', { type: 'text', id: 'account-ise-test-ip', placeholder: '10.1.1.5', inputmode: 'decimal', spellcheck: 'false', autocomplete: 'off' });
-        field(ise, 'Test on switch (IPv4)', testIp, 'A read-only login (show version) to check the username and password. Uses what you typed above, or the saved login.');
+        field(ise, 'Test on switch (IPv4)', testIp, 'Signs in once over the same SSH path as the terminal (nothing is run) to check the username and password. Uses what you typed above, or the saved login.');
         var test = el('button', { type: 'button', id: 'account-ise-test', className: 'account-secondary' }, 'Test login');
         ise.appendChild(test);
         var iseMsg = el('p', { id: 'account-ise-msg', role: 'status', 'aria-live': 'polite', className: 'account-msg' });
@@ -589,7 +589,16 @@
         loadSession();
     }
 
+    // The terminal's "Save as my ISE login" (web-src/terminal.js), after a typed login worked.
+    async function saveIseLogin(username, password) {
+        var r = await api('POST', '/api/account/ise', { username: username, password: password });
+        if (r.ok && r.data && r.data.session) setSession(r.data.session);
+        return { ok: r.ok, error: r.error };
+    }
+    function canSaveIseLogin() { return !!(state.session && state.session.canUnlockIse); }
+
     window.PsnmAccount = {
+        saveIseLogin: saveIseLogin, canSaveIseLogin: canSaveIseLogin,
         formatTime: formatTime, passwordChangeProblem: passwordChangeProblem, iseProblem: iseProblem, isIPv4: isIPv4,
         userStatusText: userStatusText, userActions: userActions, sessionExpiryText: sessionExpiryText, iseStatusText: iseStatusText,
         init: init, loadSession: loadSession, setSession: setSession, refreshAdmin: refreshAdmin, renderAdmin: renderAdmin,

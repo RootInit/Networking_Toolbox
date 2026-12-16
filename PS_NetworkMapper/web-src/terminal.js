@@ -517,6 +517,16 @@
             var lu = el('label', null, 'Username'); lu.appendChild(u);
             var lp = el('label', null, 'Password'); lp.appendChild(p);
             form.appendChild(lu); form.appendChild(lp);
+            // Signed-in accounts can keep this login (encrypted with their password) so the terminal
+            // stops asking; it is saved only after the switch accepted it.
+            var save = null;
+            if (window.PsnmAccount && window.PsnmAccount.canSaveIseLogin && window.PsnmAccount.canSaveIseLogin()) {
+                save = el('input', { type: 'checkbox', name: 'saveIse', id: 'term-save-ise-' + rt.pane.id });
+                var ls = el('label', { className: 'term-check', for: 'term-save-ise-' + rt.pane.id });
+                ls.appendChild(save);
+                ls.appendChild(document.createTextNode(' Save as my ISE login (used for every switch; change it under My account)'));
+                form.appendChild(ls);
+            }
             var fp = check && check.knownHostKey ? 'Known host key: ' + check.knownHostKey : 'First connection: the switch host key will be stored (trust on first use).';
             form.appendChild(el('p', { className: 'term-fp' }, fp));
             var actions = el('div', { className: 'term-dialog-actions' });
@@ -527,7 +537,7 @@
             form.onsubmit = function (ev) {
                 ev.preventDefault();
                 if (!u.value.trim() || !p.value) { (u.value.trim() ? p : u).focus(); return; }
-                var c = { username: u.value.trim(), password: p.value };
+                var c = { username: u.value.trim(), password: p.value, saveAsAccount: !!(save && save.checked) };
                 p.value = '';
                 try { sessionStorage.setItem('psnmTerminalUser', c.username); } catch (e) { /* ignore */ }
                 closeOverlay(rt);
@@ -611,7 +621,9 @@
                     return null;
                 }
                 if (r.body.device && r.body.device.name && !rt.pane.name) { rt.pane.name = r.body.device.name; renderTabs(); }
-                if (r.body.credentialMode === 'account') return { check: r.body, cred: { username: '', password: '' } };
+                // Account mode: the server uses the signed-in account's ISE login. After that login was
+                // refused, ask instead (a typed login wins over the saved one).
+                if (r.body.credentialMode === 'account' && !rt.askLogin) return { check: r.body, cred: { username: '', password: '' } };
                 if (credCache[ip]) return { check: r.body, cred: credCache[ip] };
                 return askCredentials(rt, r.body).then(function (c) { return c ? { check: r.body, cred: c } : null; });
             })
@@ -645,7 +657,7 @@
                         started = true;
                         rt.hello = msg;
                         var start = { type: 'start', cols: rt.term.cols, rows: rt.term.rows };
-                        if (msg.credentialMode !== 'account') { start.username = cred.username; start.password = cred.password; }
+                        if (cred.password) { start.username = cred.username; start.password = cred.password; }
                         if (rt.acceptKey) start.acceptHostKey = rt.acceptKey;
                         ws.send(JSON.stringify(start));
                         rt.acceptKey = null;
@@ -659,7 +671,14 @@
                     else if (msg.status === 'replaced') writeInfo(rt, 'Host key replaced as you accepted: ' + msg.algorithm + ' ' + msg.fingerprint);
                     break;
                 case 'connected':
-                    if (rt.hello && rt.hello.credentialMode !== 'account' && cred.password) credCache[rt.pane.ip] = { username: cred.username, password: cred.password };
+                    if (cred.password) credCache[rt.pane.ip] = { username: cred.username, password: cred.password };
+                    rt.askLogin = false;
+                    if (cred.saveAsAccount && window.PsnmAccount && window.PsnmAccount.saveIseLogin) {
+                        cred.saveAsAccount = false;
+                        window.PsnmAccount.saveIseLogin(cred.username, cred.password).then(function (res) {
+                            flashStatus(res.ok ? 'Saved ' + cred.username + ' as your ISE login.' : 'Your ISE login was not saved: ' + res.error);
+                        });
+                    }
                     rt.canResize = !!msg.resize;
                     rt.fingerprint = msg.fingerprint;
                     rt.connectedAt = Date.now();
@@ -678,7 +697,10 @@
                     break;
                 case 'error':
                     rt.lastError = msg;
-                    if (msg.code === 'auth-failed' || msg.code === 'no-credentials' || msg.code === 'bad-username') delete credCache[rt.pane.ip];
+                    if (msg.code === 'auth-failed' || msg.code === 'no-credentials' || msg.code === 'bad-username') {
+                        delete credCache[rt.pane.ip];
+                        if (!cred.password) rt.askLogin = true;
+                    }
                     break;
                 case 'closed':
                     rt.lastReason = msg.reason;

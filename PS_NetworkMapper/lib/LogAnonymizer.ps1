@@ -1649,7 +1649,8 @@ function Get-LogAnonInputFiles {
 # for naming one log to the console's `anonymize` (anonymize ScanNetwork_Debug.log). Only these fixed
 # places are looked in: Mapper_Debug.log, Audit.log, Network_Maps\ScanNetwork_Debug.log,
 # Network_Maps\QuickCheck_Debug.log (lib\QuickCheck.ps1), RawDumps\ and
-# Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log), AgentDumps\
+# Network_Maps\RawDumps\ (Raw_<ip>.txt with -Log), ChangeLog\ (the change audit log), TerminalLog\
+# (the terminal's session audit, terminal-audit.jsonl), AgentDumps\
 # (diag dumps), and the reports in Network_Maps: ChangeReport_<time>.md (lib\ChangeReport.ps1) and
 # FieldCheck_<switch>_<time>.md (lib\FieldCheck.ps1; not its _anonymized copy). Anonymization outputs,
 # links and non-text files are left out. Returns a list of
@@ -1676,6 +1677,9 @@ function Get-MapperLogCatalog {
         @{ Dir = (Join-Path $Root 'RawDumps'); Prefix = 'RawDumps'; Kind = 'raw-dump' }
         @{ Dir = (Join-Path (Resolve-AgentUserPath $SnapshotDir) 'RawDumps'); Prefix = 'Network_Maps/RawDumps'; Kind = 'raw-dump' }
         @{ Dir = (Resolve-AgentUserPath $ChangeLogDir); Prefix = 'ChangeLog'; Kind = 'change-log' }
+        # The in-browser terminal's audit (lib\WebTerminal.ps1): one JSON line per session event, each
+        # naming the signed-in account (webUser). Never what was typed or shown, never a password.
+        @{ Dir = (Join-Path (Split-Path -Parent (Resolve-AgentUserPath $SnapshotDir)) 'TerminalLog'); Prefix = 'TerminalLog'; Kind = 'terminal-audit' }
         @{ Dir = (Resolve-AgentUserPath $DumpDir); Prefix = 'AgentDumps'; Kind = 'diag-dump' }
         @{ Dir = (Resolve-AgentUserPath $SnapshotDir); Prefix = 'Network_Maps'; Kind = 'change-report'; Filter = 'ChangeReport_*.md'; Flat = $true }
         @{ Dir = (Resolve-AgentUserPath $SnapshotDir); Prefix = 'Network_Maps'; Kind = 'field-check'; Filter = 'FieldCheck_*.md'; Flat = $true }

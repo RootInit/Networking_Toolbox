@@ -1048,58 +1048,17 @@ function Get-MapperSessionIseCredential {
     return [PSCustomObject]@{ Username = [string]$A.ise.username; Password = $Pw }
 }
 
-# The terminal's credential seam (lib\WebTerminal.ps1): the signed-in user's own ISE login, decrypted
-# with the key held by their session. $null when they have not set one (the terminal then offers
-# "Set your ISE login" or a one-time prompt).
-function Get-MapperTerminalCredential {
-    param([Parameter(Mandatory = $true)]$Session)
-    return (Get-MapperSessionIseCredential -Session $Session)
-}
-
 # A quick read-only SSH login with the given credentials ('show version | match Hostname').
 # Returns @{ Ok; Message }. Never logs the password.
 function Test-MapperIseLogin {
     param([string]$IP, [string]$Username, [string]$Password, [int]$TimeoutSeconds = 25)
     if ($script:MapperIseTestRunner) { return (& $script:MapperIseTestRunner $IP $Username $Password) }
-    if (-not (Test-MapperIsWindows)) { return @{ Ok = $false; Message = 'The login test runs ssh.exe through Windows askpass; it is only available when the mapper runs on Windows.' } }
-    $Ask = $null
-    $Proc = $null
-    try {
-        $SshArgs = Get-JunosSshArgs -Username $Username -TargetIP $IP
-        $Ask = New-JunosAskPass -Password $Password
-        $Psi = New-Object System.Diagnostics.ProcessStartInfo
-        $Psi.FileName = 'ssh.exe'
-        $Quoted = @($SshArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
-        $Psi.Arguments = (($Quoted + @('-o', 'NumberOfPasswordPrompts=1', '"show version | match Hostname"')) -join ' ')
-        $Psi.UseShellExecute = $false
-        $Psi.RedirectStandardOutput = $true
-        $Psi.RedirectStandardError = $true
-        $Psi.RedirectStandardInput = $true
-        $Psi.CreateNoWindow = $true
-        foreach ($K in $Ask.EnvironmentVariables.Keys) { $Psi.EnvironmentVariables[$K] = $Ask.EnvironmentVariables[$K] }
-        Repair-JunosStdinEncoding
-        $Proc = [System.Diagnostics.Process]::Start($Psi)
-        $Proc.StandardInput.Close()
-        $OutTask = $Proc.StandardOutput.ReadToEndAsync()
-        $ErrTask = $Proc.StandardError.ReadToEndAsync()
-        if (-not $Proc.WaitForExit($TimeoutSeconds * 1000)) {
-            try { $Proc.Kill() } catch {}
-            return @{ Ok = $false; Message = "No answer from $IP within $TimeoutSeconds s." }
-        }
-        $Out = [string]$OutTask.Result
-        $Err = [string]$ErrTask.Result
-        if ($Proc.ExitCode -eq 0 -and $Out -match 'Hostname:\s*(\S+)') { return @{ Ok = $true; Message = "Signed in to $($Matches[1]) ($IP) as $Username." } }
-        if ($Err -match 'Permission denied') { return @{ Ok = $false; Message = "$IP refused the login: the username or password is wrong, or ISE does not allow it." } }
-        if ($Err -match 'timed out|No route|refused') { return @{ Ok = $false; Message = "Could not reach $IP over SSH." } }
-        if ($Proc.ExitCode -eq 0) { return @{ Ok = $true; Message = "Signed in to $IP as $Username." } }
-        $Line = (($Err -split "`n") | Where-Object { $_.Trim() } | Select-Object -Last 1)
-        return @{ Ok = $false; Message = "The login to $IP failed (ssh exit code $($Proc.ExitCode)): $(ConvertTo-SafeLogField -Text ([string]$Line) -MaxLength 200)" }
-    } catch {
-        return @{ Ok = $false; Message = "The login test could not run: $($_.Exception.Message)" }
-    } finally {
-        if ($Ask) { Remove-JunosAskPass -AskPassContext $Ask }
-        if ($Proc) { try { $Proc.Dispose() } catch {} }
+    # The terminal's own SSH path (SSH.NET, password then keyboard-interactive) when it is loaded, so
+    # the test says what the terminal will do (lib\WebTerminalAccounts.ps1).
+    if (Get-Command -Name Test-MapperIseLoginSshNet -CommandType Function -ErrorAction SilentlyContinue) {
+        return (Test-MapperIseLoginSshNet -IP $IP -Username $Username -Password $Password -TimeoutSeconds $TimeoutSeconds)
     }
+    return @{ Ok = $false; Message = 'The login test needs the terminal (lib\WebTerminal.ps1), which is not loaded.' }
 }
 
 # ------------------------------------------------------------------------------------------------

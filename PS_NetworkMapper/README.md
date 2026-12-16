@@ -384,7 +384,8 @@ session and is wiped at sign-out or expiry, so nobody - an admin, a copy of `Acc
 mapper itself between your sessions - can read it. Consequences: changing your web password
 re-encrypts it; an admin **reset clears it** (it cannot be recovered without your old password); and a
 session opened from the console launch link cannot unlock it (sign in with your password). **Test
-login** runs one read-only `show version` against a switch inside the Allowed Scopes.
+login** signs in once to a switch inside the Allowed Scopes over the terminal's own SSH path (SSH.NET,
+password then keyboard-interactive; nothing is run, and an unknown host key is not stored).
 
 #### Audit log
 
@@ -535,12 +536,24 @@ and are reported by `/api/terminal/check`:
 
 A warning frame comes 60 s before the idle timeout and 5 minutes before the maximum length.
 
-**Credential seam (for named accounts).** Three functions in `lib/WebTerminal.ps1` are the only
-place that knows where a switch login comes from: `Get-MapperTerminalWebSession` (who is asking:
-`User`, `UserKey`, `WebSessionId`, `ClientIP`), `Get-MapperTerminalCredentialMode` (`prompt` today,
-`account` once accounts hold their own ISE credentials; in `account` mode the browser sends no
-password) and `Get-MapperTerminalCredential` (returns `UserName` and a `SecureString` `Password`, or
-nothing). Their contract is in the file's header.
+**Whose login it uses.** The terminal runs as the signed-in account. If you saved your ISE login
+under *Settings > My account* (and signed in with your password, so this session can unlock it),
+the terminal connects with it and never asks; otherwise it asks once per switch and tab, and
+*Save as my ISE login* (shown when your session can store one) keeps the login you typed - saved
+only after the switch accepted it, encrypted under your web password like the My account form. If
+the switch refuses the saved login, the pane asks instead, and a typed login is used for that
+session. The per-user cap (`MaxSessionsPerUser`) counts each account's sessions, and every audit
+line names the account (`webUser`); `terminal.opened` is also written to `Audit.log`. Both logs are
+in the Logs panel.
+
+**Credential seam.** Three functions are the only place that knows where a switch login comes
+from; `lib/WebTerminal.ps1` has placeholders and their contract, `lib/WebTerminalAccounts.ps1` the
+accounts version: `Get-MapperTerminalWebSession` (the account: `User`, `UserKey`, `WebSessionId`,
+`ClientIP`, and for the WebSocket the account's ISE login with its password as a `SecureString` -
+never the key that decrypts it), `Get-MapperTerminalCredentialMode` (`account` when that login is
+unlocked, else `prompt`) and `Get-MapperTerminalCredential` (in the session runspace: the typed login
+if the start frame has one, else the account's). *Test my ISE login* on My account uses the same
+SSH.NET path (password, then keyboard-interactive).
 
 Not yet verified: a real Junos switch (the tests use a Junos-like shell behind OpenSSH) and a real
 Windows browser session; Windows PowerShell 5.1 loading and the http.sys WebSocket path are covered
@@ -1407,7 +1420,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (837 tests)
+node --test test/*.test.mjs                                   # the JS test suite (858 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that

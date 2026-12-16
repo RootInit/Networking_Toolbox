@@ -894,6 +894,10 @@ function Invoke-MapperRequest {
     $Response = $Context.Response
     $script:WebResponseStarted = $false
     $script:MapperRequestSession = $null
+    # The context itself, for a route that takes the connection over (the terminal's WebSocket); such a
+    # route sets MapperResponseHandedOff and the response is then not closed here.
+    $script:MapperRequestContext = $Context
+    $script:MapperResponseHandedOff = $false
     $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $Path = ''
     $Method = ''
@@ -1005,7 +1009,9 @@ function Invoke-MapperRequest {
         if ($Stopwatch.Elapsed.TotalSeconds -ge 10) {
             Write-MapperDebugLog "SLOW REQUEST [$Method $Path] took $([math]::Round($Stopwatch.Elapsed.TotalSeconds, 1))s"
         }
-        try { $Response.Close() } catch {}
+        if (-not $script:MapperResponseHandedOff) { try { $Response.Close() } catch {} }
+        $script:MapperRequestContext = $null
+        $script:MapperResponseHandedOff = $false
     }
 }
 

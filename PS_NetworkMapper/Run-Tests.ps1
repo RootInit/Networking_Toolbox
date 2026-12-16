@@ -7026,19 +7026,19 @@ try {
         $Key.Length -eq 32 -and $Rec.cipher -eq 'aes-256-cbc+hmac-sha256' -and ([Convert]::FromBase64String($Rec.iv)).Length -eq 16 -and
             $Back -ceq $LgIsePw -and $W -match 'cannot be decrypted' -and $T -match 'cannot be decrypted' -and ($Rec | ConvertTo-Json) -notmatch [regex]::Escape($LgIsePw)
     }
-    Test-Case "ISE: alice stores her ISE login over /api/account/ise; Accounts.json has the username in clear and no password; the terminal seam returns it" {
+    Test-Case "ISE: alice stores her ISE login over /api/account/ise; Accounts.json has the username in clear and no password; the session decrypts it" {
         $Set = Invoke-LgGate -Path '/api/account/ise' -Method 'POST' -Token $LgA.Token -Body (@{ username = 'alice.ise'; password = $LgIsePw } | ConvertTo-Json -Compress)
         $Text = [System.IO.File]::ReadAllText($LgAccounts)
-        $Cred = Get-MapperTerminalCredential -Session (Get-LgSession $LgA.Token)
+        $Cred = Get-MapperSessionIseCredential -Session (Get-LgSession $LgA.Token)
         $Info = (Invoke-LgGate -Path '/api/session' -Token $LgA.Token).Body | ConvertFrom-Json
         $Set.Status -eq 200 -and $Text -match '"username":\s*"alice.ise"' -and -not $Text.Contains($LgIsePw) -and
             $Cred.Username -eq 'alice.ise' -and $Cred.Password -ceq $LgIsePw -and $Info.user.hasIse -eq $true -and $Info.user.iseUsername -eq 'alice.ise'
     }
     Test-Case "ISE: another user's session cannot read it (bob has none); a session without the key (launch link with no key) is told to sign in again" {
         $B = Invoke-LgLogin -User 'bob' -Password $LgBobPw
-        $BobCred = Get-MapperTerminalCredential -Session (Get-LgSession $B.Token)
+        $BobCred = Get-MapperSessionIseCredential -Session (Get-LgSession $B.Token)
         $NoKey = New-MapperSession -Username 'alice' -ClientIp '127.0.0.1' -IseKey $null -Via 'test'
-        $E = $null; try { $null = Get-MapperTerminalCredential -Session $NoKey.Session } catch { $E = "$_" }
+        $E = $null; try { $null = Get-MapperSessionIseCredential -Session $NoKey.Session } catch { $E = "$_" }
         $null = Remove-MapperSession -TokenHash $NoKey.Session.TokenHash
         $null -eq $BobCred -and $E -match 'Sign out and sign in again'
     }
@@ -7065,7 +7065,7 @@ try {
         $NewTok = $null
         if ([string]$Ch.Cookie -match 'psnm_session_8787=([0-9a-f]{64})') { $NewTok = $Matches[1] }
         $New = Get-MapperAccount -Username 'alice'
-        $Cred = Get-MapperTerminalCredential -Session (Get-LgSession $NewTok)
+        $Cred = Get-MapperSessionIseCredential -Session (Get-LgSession $NewTok)
         $E = $null; try { $null = Unprotect-MapperIseSecret -Key $OldKey -Record $New.ise } catch { $E = "$_" }
         $NewKey = Get-MapperIseKey -Password 'Alice-New-Password-2' -Account $New
         $Ch.Status -eq 200 -and $NewTok -ne $LgA.Token -and $Cred.Password -ceq $LgIsePw -and $E -match 'cannot be decrypted' -and
@@ -9913,6 +9913,9 @@ try {
 # ================================================================================================
 Write-Host "`n--- 36. In-browser SSH terminal: upgrade gate, device checks, caps, host keys, audit, protocol ---" -ForegroundColor Cyan
 
+# The module on its own, with its placeholder credential seam (per-launch token, prompt mode). The
+# accounts seam (lib\WebTerminalAccounts.ps1, loaded by WebServer.ps1) is put back and tested after.
+. (Join-Path $LibDir 'WebTerminal.ps1')
 Initialize-MapperTerminalTypes -TypeLock $null
 
 $TmFakeSource = @'
@@ -10228,12 +10231,6 @@ try {
     Test-Case "terminal gate: the viewer's cookie, a same-origin Origin and an upgrade pass" {
         $null -eq (Test-MapperTerminalUpgradeRequest -Request (New-TmRequest) -Port 8787 -ApiToken $TmToken)
     }
-    Test-Case "terminal gate: no session cookie, or another launch's token, is refused 403 no-token" {
-        $A = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Cookie = $null }) -Port 8787 -ApiToken $TmToken
-        $B = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Cookie = "psnm_session_8787=$(New-MapperApiToken)" }) -Port 8787 -ApiToken $TmToken
-        $C = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Cookie = "psnm_session_9999=$TmToken" }) -Port 8787 -ApiToken $TmToken
-        $A.Status -eq 403 -and $A.Reason -eq 'no-token' -and $B.Reason -eq 'no-token' -and $C.Reason -eq 'no-token'
-    }
     Test-Case "terminal gate: a WebSocket from another site (cross Origin, even with the cookie) is refused 403" {
         $A = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = 'http://evil.example' }) -Port 8787 -ApiToken $TmToken
         $B = Test-MapperTerminalUpgradeRequest -Request (New-TmRequest -Headers @{ Origin = 'http://localhost:9999' }) -Port 8787 -ApiToken $TmToken
@@ -10491,7 +10488,7 @@ try {
             $Start = @($Lines | Where-Object { $_.event -eq 'start' })[0]
             $End = @($Lines | Where-Object { $_.event -eq 'end' })[0]
             $Raw = [System.IO.File]::ReadAllText($TmPaths.Audit) + [System.IO.File]::ReadAllText((Join-Path $TmRoot 'Mapper_Debug.log'))
-            $Ok = $Start.webUser -eq 'local' -and $Start.webSession -match '^web-[0-9a-f]{12}$' -and @('127.0.0.1', '::1') -contains $Start.clientIp -and $Start.device -eq '10.20.0.11' -and
+            $Ok = $Start.webUser -eq 'local' -and $Start.webSession -match '^web-' -and @('127.0.0.1', '::1') -contains $Start.clientIp -and $Start.device -eq '10.20.0.11' -and
                 $Start.deviceName -eq 'uw-uwt-dist01' -and $Start.switchUser -eq 'jdoe' -and $Start.credentialSource -eq 'prompt' -and $Start.hostKey -match '^SHA256:' -and
                 $End.endReason -eq 'user-closed' -and $End.bytesIn -gt 20 -and $End.bytesOut -gt 200000 -and $End.connected -eq $true -and $End.start -and $End.end -and
                 @($Lines | Where-Object { $_.event -eq 'hostkey-new' }).Count -eq 1 -and
@@ -10577,10 +10574,9 @@ try {
             [void](Wait-TmSessionsEnded)
             $R.Matched -and @($R.Controls)[-1].reason -eq 'handshake-timeout'
         }
-        Test-Case "terminal session: a real upgrade without the cookie or from another Origin gets an HTTP refusal, not a socket" {
-            $A = Start-TmSession -L $TmL -Token ''
+        Test-Case "terminal session: a real upgrade from another Origin gets an HTTP refusal, not a socket" {
             $B = Start-TmSession -L $TmL -Origin "http://evil.example"
-            -not $A.Connected -and -not $B.Connected -and $A.Handled -and $B.Handled -and (-not $script:MapperTerminalState -or $script:MapperTerminalState.Sessions.Count -eq 0)
+            -not $B.Connected -and $B.Handled -and (-not $script:MapperTerminalState -or $script:MapperTerminalState.Sessions.Count -eq 0)
         }
 
         # ---- the pump on its own: idle timeout, maximum duration, backpressure ----
@@ -10649,14 +10645,123 @@ try {
         try { Stop-MapperTerminalSessions -TimeoutSeconds 3 } catch {}
         try { $TmL.Listener.Stop(); $TmL.Listener.Close() } catch {}
     }
-    Test-Case "terminal wiring: WebServer.ps1 registers the route after the gate and stops the sessions on shutdown" {
+    Test-Case "terminal wiring: WebServer.ps1 loads the terminal and its accounts seam, serves it from the request threads behind the session gate, and stops the sessions on shutdown" {
         $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
-        $Gate = $Web.IndexOf('$Rejection = Get-MapperRequestRejection')
-        $Route = $Web.IndexOf('Invoke-MapperTerminalRoute -Context $Context')
-        $Gate -gt 0 -and $Route -gt $Gate -and $Web -match 'Stop-MapperTerminalSessions' -and $Web -match '\. \(Join-Path \$PSScriptRoot "WebTerminal\.ps1"\)'
+        $Core = Get-Content -LiteralPath (Join-Path $LibDir 'WebCore.ps1') -Raw
+        $Gate = $Core.IndexOf('Resolve-MapperRequestSession -Request $Request')
+        $Route = $Core.IndexOf('foreach ($F in @($S.ExtraRouteFunctions))')
+        $Gate -gt 0 -and $Route -gt $Gate -and $Web -match 'Stop-MapperTerminalSessions' -and $Web -match '\. \(Join-Path \$PSScriptRoot "WebTerminal\.ps1"\)' -and
+            $Web.IndexOf('WebTerminalAccounts.ps1') -gt $Web.IndexOf('"WebTerminal.ps1"') -and $Web -match "ExtraRouteFunctions = @\('Invoke-MapperTerminalWorkerRoute'\)" -and
+            $Web -match 'WorkerInitScripts = @\(\(Join-Path \$PSScriptRoot ''WebTerminal\.ps1''\), \(Join-Path \$PSScriptRoot ''WebTerminalAccounts\.ps1''\)\)'
+    }
+
+    # ---- the accounts seam (lib\WebTerminalAccounts.ps1): the signed-in account and its ISE login ----
+    . (Join-Path $LibDir 'WebTerminalAccounts.ps1')
+    $TaL = New-TmListener
+    $TaSaved = @{ Shared = $script:MapperShared; Keep = $script:MapperKeepTestIterations; Session = $script:MapperRequestSession }
+    try {
+        $script:MapperKeepTestIterations = $true
+        $null = Initialize-MapperWebState -Port $TaL.Port -AccountsPath (Join-Path $TmRoot 'Accounts.json') -AuditLogPath (Join-Path $TmRoot 'Audit.log')
+        $null = New-MapperAccount -Username 'alice' -Password 'Alice-Terminal-Pass-1' -Iterations 1000
+        $null = New-MapperAccount -Username 'bob' -Password 'Bob-Terminal-Pass-22' -Iterations 1000
+        $TaKey = Get-MapperIseKey -Password 'Alice-Terminal-Pass-1' -Account (Get-MapperAccount -Username 'alice')
+        Set-MapperAccountIse -Username 'alice' -Key $TaKey -IseUsername 'jdoe' -IsePassword 'Sup3r-Secret-PW!'
+        $TaAlice = New-MapperSession -Username 'alice' -ClientIp '127.0.0.1' -IseKey $TaKey -Via 'test'
+        $TaBob = New-MapperSession -Username 'bob' -ClientIp '127.0.0.1' -IseKey (Get-MapperIseKey -Password 'Bob-Terminal-Pass-22' -Account (Get-MapperAccount -Username 'bob')) -Via 'test'
+        $script:MapperTerminalSessionFunctions = @($script:MapperTerminalSessionFunctions) + @('New-TmFakeTransport')
+        function New-TaRequest { param([string]$Path) [pscustomobject]@{ Url = [uri]"http://localhost:$($TaL.Port)$Path"; RemoteEndPoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse('127.0.0.1'), 50001); Headers = @{} } }
+        Test-Case "terminal accounts seam: the web session is the signed-in account (User/UserKey = username), never the token or the key; 'account' mode once its ISE login is unlocked" {
+            $script:MapperRequestSession = $TaAlice.Session
+            $W = Get-MapperTerminalWebSession -Request (New-TaRequest '/api/terminal/check?device=10.20.0.11') -Port $TaL.Port
+            $Keyed = @($W.Values | Where-Object { $_ -is [byte[]] }).Count
+            $Flat = ($W.Keys | ForEach-Object { "$_=$($W[$_])" }) -join ';'
+            $W.User -eq 'alice' -and $W.UserKey -eq 'alice' -and $W.WebSessionId -eq ('web-' + $TaAlice.Session.Id) -and $W.ClientIP -eq '127.0.0.1' -and
+                (Get-MapperTerminalCredentialMode -Session $W) -eq 'account' -and $W.IseUsername -eq 'jdoe' -and $null -eq $W.IsePassword -and
+                $Keyed -eq 0 -and $Flat -notmatch [regex]::Escape($TaAlice.Token) -and $Flat -notmatch 'Sup3r-Secret-PW'
+        }
+        Test-Case "terminal accounts seam: only the WebSocket gets the ISE password, as a read-only SecureString; bob (no ISE login) and a session without the key are 'prompt'" {
+            $script:MapperRequestSession = $TaAlice.Session
+            $W = Get-MapperTerminalWebSession -Request (New-TaRequest '/api/terminal/ws?device=10.20.0.11') -Port $TaL.Port
+            $B = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($W.IsePassword)
+            try { $Plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($B) } finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($B) }
+            $script:MapperRequestSession = $TaBob.Session
+            $Wb = Get-MapperTerminalWebSession -Request (New-TaRequest '/api/terminal/ws?device=10.20.0.11') -Port $TaL.Port
+            $NoKey = New-MapperSession -Username 'alice' -ClientIp '127.0.0.1' -IseKey $null -Via 'test'
+            $script:MapperRequestSession = $NoKey.Session
+            $Wn = Get-MapperTerminalWebSession -Request (New-TaRequest '/api/terminal/ws?device=10.20.0.11') -Port $TaL.Port
+            $null = Remove-MapperSession -TokenHash $NoKey.Session.TokenHash
+            $script:MapperRequestSession = $null
+            $W.IsePassword -is [System.Security.SecureString] -and $W.IsePassword.IsReadOnly() -and $Plain -ceq 'Sup3r-Secret-PW!' -and
+                $Wb.User -eq 'bob' -and (Get-MapperTerminalCredentialMode -Session $Wb) -eq 'prompt' -and $null -eq $Wb.IsePassword -and
+                (Get-MapperTerminalCredentialMode -Session $Wn) -eq 'prompt' -and $null -eq $Wn.IsePassword
+        }
+        Test-Case "terminal accounts seam: Get-MapperTerminalCredential uses a typed login when the start frame has one (Source prompt), else the account's (Source account); the password leaves the frame" {
+            $Sec = ConvertTo-MapperSecureString 'acct-pw'
+            $F1 = [PsnmTerminal.FlatJson]::Parse('{"type":"start","cols":80,"rows":24,"username":"typed.user","password":"typed-pw"}')
+            $C1 = Get-MapperTerminalCredential -Session @{ StartFrame = $F1; HasAccountLogin = $true; IseUsername = 'jdoe'; IsePassword = $Sec }
+            $F2 = [PsnmTerminal.FlatJson]::Parse('{"type":"start","cols":80,"rows":24}')
+            $C2 = Get-MapperTerminalCredential -Session @{ StartFrame = $F2; HasAccountLogin = $true; IseUsername = 'jdoe'; IsePassword = $Sec }
+            $C3 = Get-MapperTerminalCredential -Session @{ StartFrame = $F2; HasAccountLogin = $false }
+            $C1.Source -eq 'prompt' -and $C1.UserName -eq 'typed.user' -and $C1.Password -is [System.Security.SecureString] -and -not $F1.ContainsKey('password') -and
+                $C2.Source -eq 'account' -and $C2.UserName -eq 'jdoe' -and [object]::ReferenceEquals($C2.Password, $Sec) -and $null -eq $C3 -and
+                $script:MapperTerminalSessionFunctions -contains 'Get-MapperTerminalCredential' -and $script:MapperTerminalSessionFunctions -contains 'Get-MapperTerminalCredentialMode'
+        }
+        Test-Case "terminal accounts seam: the per-user cap counts the account's sessions (alice full, bob still free)" {
+            [void](Wait-TmSessionsEnded)
+            $State = Initialize-MapperTerminalService -Settings @{}
+            foreach ($i in 1..4) { $State.Sessions["t-fake$i"] = [hashtable]::Synchronized(@{ Id = "t-fake$i"; UserKey = 'alice'; State = 'connected'; Handle = $null }) }
+            $Set = @{ MaxSessions = 12; MaxSessionsPerUser = 4 }
+            $A = Get-MapperTerminalCapacityProblem -UserKey 'alice' -Settings $Set
+            $Bp = Get-MapperTerminalCapacityProblem -UserKey 'bob' -Settings $Set
+            foreach ($i in 1..4) { $State.Sessions.Remove("t-fake$i") }
+            $A.Code -eq 'too-many-user-sessions' -and $null -eq $Bp
+        }
+        Test-Case "terminal accounts seam: end to end, alice's session uses her saved ISE login without asking; the audit names alice and source account, never the password" {
+            $script:MapperRequestSession = $TaAlice.Session
+            $S = Start-TmSession -L $TaL
+            $script:MapperRequestSession = $null
+            $Hello = Read-TmUntil -Client $S.Client -ControlType 'hello'
+            Send-TmText -Client $S.Client -Text '{"type":"start","cols":100,"rows":30}'
+            $Conn = Read-TmUntil -Client $S.Client -ControlType 'connected'
+            $Prompt = Read-TmUntil -Client $S.Client -Pattern 'jdoe@sw1> $'
+            Send-TmText -Client $S.Client -Text '{"type":"close","reason":"done"}'
+            $null = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            $Ended = Wait-TmSessionsEnded
+            $Lines = @(Get-TmAudit | Where-Object { $_.session -eq @($Hello.Controls)[0].session })
+            $Start = @($Lines | Where-Object { $_.event -eq 'start' })[0]
+            $Raw = [System.IO.File]::ReadAllText($TmPaths.Audit)
+            $Ok = $S.Connected -and @($Hello.Controls)[0].credentialMode -eq 'account' -and $Conn.Matched -and $Prompt.Matched -and $Ended -and
+                $Start.webUser -eq 'alice' -and $Start.webSession -eq ('web-' + $TaAlice.Session.Id) -and $Start.switchUser -eq 'jdoe' -and $Start.credentialSource -eq 'account' -and
+                @($Lines | Where-Object { $_.event -eq 'end' -and $_.webUser -eq 'alice' }).Count -eq 1 -and $Raw -notmatch 'Sup3r-Secret-PW' -and $Raw -notmatch [regex]::Escape($TaAlice.Token)
+            if (-not $Ok) { Write-Host "       hello: $(@($Hello.Controls) | ConvertTo-Json -Compress)`n       start: $($Start | ConvertTo-Json -Compress)" -ForegroundColor Yellow }
+            $Ok
+        }
+        Test-Case "terminal accounts seam: without a signed-in session (no cookie, an unknown one, or another port's) both terminal routes get 401 from the server's gate and start nothing" {
+            $H = "localhost:$($TaL.Port)"
+            $Codes = @()
+            foreach ($P in @('/api/terminal/ws?device=10.20.0.11', '/api/terminal/check?device=10.20.0.11')) {
+                $Codes += (Invoke-LgGate -Path $P -HostHeader $H -Headers @{ Origin = "http://$H" }).Status
+                $Codes += (Invoke-LgGate -Path $P -HostHeader $H -Headers @{ Origin = "http://$H"; Cookie = "$(Get-MapperSessionCookieName)=$(New-MapperApiToken)" }).Status
+                $Codes += (Invoke-LgGate -Path $P -HostHeader $H -Headers @{ Origin = "http://$H"; Cookie = "psnm_session_9999=$($TaAlice.Token)" }).Status
+            }
+            $Ok = @($Codes | Where-Object { $_ -ne 401 }).Count -eq 0 -and (-not $script:MapperTerminalState -or $script:MapperTerminalState.Sessions.Count -eq 0)
+            if (-not $Ok) { Write-Host "       codes: $($Codes -join ',')" -ForegroundColor Yellow }
+            $Ok
+        }
+        Test-Case "terminal accounts seam: the log catalog lists TerminalLog/terminal-audit.jsonl next to Audit.log" {
+            $Cat = @(Get-MapperLogCatalog -ProjectRoot $TmRoot -DebugLogPath (Join-Path $TmRoot 'Mapper_Debug.log') -SnapshotDir $TmMaps)
+            @($Cat | Where-Object { $_.Name -eq 'TerminalLog/terminal-audit.jsonl' -and $_.Kind -eq 'terminal-audit' }).Count -eq 1
+        }
+    } finally {
+        $script:MapperRequestSession = $TaSaved.Session
+        $script:MapperShared = $TaSaved.Shared
+        $script:MapperKeepTestIterations = $TaSaved.Keep
+        try { Stop-MapperTerminalSessions -TimeoutSeconds 3 } catch {}
+        try { $TaL.Listener.Stop(); $TaL.Listener.Close() } catch {}
     }
 } finally {
     $script:MapperTerminalTransportCommand, $script:MapperTerminalSessionFunctions = $TmBefore
+    . (Join-Path $LibDir 'WebTerminalAccounts.ps1')
     try { Stop-MapperTerminalSessions -TimeoutSeconds 2 } catch {}
     $script:MapperTerminalSnapshotCache = @{ Key = $null; Devices = @{} }
     Remove-Item -LiteralPath $TmRoot -Recurse -Force -ErrorAction SilentlyContinue
