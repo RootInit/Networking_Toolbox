@@ -1115,6 +1115,60 @@ Checks the fleet against your own policy, set in Settings:
 
 The tab has a sortable firmware table and a switch × check matrix; click a cell to see the configuration lines behind it (secrets are always redacted). Both export to CSV. Findings also appear in Diagnostics as "Firmware" and "Config baseline" items. Settings are stored in Configuration.json as `settings.firmwareTargets` and `settings.configBaseline`.
 
+### What if this fails? (blast radius)
+
+Right-click a switch, a stack member, a link or a LAG on the Diagram or the Map (or use **What if this
+fails?** in the device panel, the link popup, or **What if?** on a search result; the menu works from the
+keyboard too). The viewer works out what would lose its path to the core and shows it on both views:
+cut-off switches glow red, switches that keep working over a backup path glow amber, everything else is
+dimmed, and the failed element gets an X. A summary card lists the affected switches (click one to go to
+it), closets and buildings, wired clients, PoE phones / APs / cameras that would lose power, and VLANs
+cut off completely or in part, with **Copy summary** and **Zoom to affected**.
+
+How it decides:
+
+- It walks the L2 topology (LLDP links grouped into LAGs, virtual-chassis members, VLANs carried per link).
+- **The core** is the spanning-tree root bridge if the snapshot has one, else the crawl's seed switch, else
+  the most central switch; the card says which.
+- A LAG survives while one member is up, so losing one member is not an outage. A link that STP blocks
+  today counts as a backup that would unblock (it is drawn as the take-over path).
+- A virtual chassis loses only the failed member's ports; a LAG spread over two members survives.
+- A VLAN is cut off for a switch when no surviving path to the core carries it.
+- PoE devices are counted from LLDP-MED, PoE draw and the vendor of the MAC on the port.
+
+**Analysis → Single points of failure** runs every failure in the fleet (each switch, VC member and
+switch-to-switch link; 350 switches take well under a second, in slices so the page stays responsive),
+ranked by wired clients lost, then switches cut off, then PoE devices. Beside it, **Closet redundancy**
+says, for each closet, whether it is dual-homed (two upstream switches), link-redundant (two links to
+one upstream switch) or single-homed, and what single failure would cut it off. The Map's Layers panel
+has a **Redundancy badges** layer (off by default) that marks each rack the same way.
+
+### NOC wall mode
+
+**Wall mode** (top right, or open the viewer with `?wall=1`; `&cycle=60` tours the buildings every 60 s)
+turns the viewer into a full-screen status board for a NOC screen: the map with KPI tiles across the top
+(switches up / total, open alarms, err-disabled ports, links down, wired clients, PoE in use, changes in
+the last hour, time since the last update), each with an arrow against the previous snapshot, and a
+ticker of the newest changes along the bottom. Text is large and high-contrast and scales with the
+screen (1080p to 4K). It keeps the screen awake (Screen Wake Lock, with a fallback), hides the cursor
+when the mouse is idle, and honours *reduce motion* (no ticker scrolling or fly-to animations).
+
+A red **DATA STALE** banner covers the map when no new data has arrived within twice the expected
+interval (the quick-check or crawl schedule), or when the mapper server stops answering. Esc, or the
+button in the hidden top-right corner panel, leaves wall mode.
+
+**Wall displays** keep a NOC screen signed in for weeks without anyone's password on it. An admin
+adds one in **Settings → Users & sign-in → Wall displays** (name and how many days it is valid: default
+90, at most 365) and gets a one-time pairing link, good for 15 minutes. Opening that link in the wall
+screen's browser swaps it for a display cookie (`HttpOnly; SameSite=Strict`, plus `Secure` and `__Host-`
+under `-Remote`) and opens wall mode. Only a SHA-256 of the cookie is kept, in `Accounts.json`, so the
+screen survives a server restart. A display session is **read-only**: it can load the viewer and the few
+routes wall mode reads (snapshots, schedule status, change reports, settings without the saved switch
+login), and nothing else - no crawl, ping, terminal, settings, logs or admin pages (403
+`display-read-only`). It has no idle limit, only its expiry; **Remove** or **New link** ends it at once.
+Pairing, connecting and revoking are written to `Audit.log`. A user who signs in on that browser is
+themselves, not the display.
+
 ### Exporting the diagram and the map
 
 Both views have an **Export** button in the bottom-right corner. Files are made in the browser (nothing is uploaded) and named `NetworkMap_<capture time>_<what>.<ext>`.
@@ -1547,7 +1601,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (927 tests)
+node --test test/*.test.mjs                                   # the JS test suite (964 tests)
 ```
 
 `--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`
@@ -1563,6 +1617,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1267 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1283 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

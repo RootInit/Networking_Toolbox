@@ -602,8 +602,9 @@ function Read-MapperConfigBytes {
 
 # Serves Configuration.json as-is (it holds the saved switch login, which the Settings tab shows),
 # with its version in the ETag header; /api/save-config must send it back in If-Match.
+# -Redact (a wall display): the same document without the saved switch login.
 function Invoke-GetConfigAction {
-    param($Response, [string]$ConfigPath)
+    param($Response, [string]$ConfigPath, [switch]$Redact)
     try {
         $Bytes = Read-MapperConfigBytes -ConfigPath $ConfigPath
         $Response.Headers['ETag'] = Get-MapperConfigVersion -Bytes $Bytes
@@ -621,6 +622,13 @@ function Invoke-GetConfigAction {
         # Strip a UTF-8 BOM: the viewer parses the text as JSON.
         $Text = [System.Text.Encoding]::UTF8.GetString($Bytes)
         if ($Text.Length -gt 0 -and $Text[0] -eq [char]0xFEFF) { $Text = $Text.Substring(1) }
+        if ($Redact) {
+            $O = $Text | ConvertFrom-Json
+            if ($O -is [System.Management.Automation.PSCustomObject]) {
+                foreach ($K in @('credentials', 'iseCredentials')) { if ($O.PSObject.Properties[$K]) { $O.PSObject.Properties.Remove($K) } }
+                $Text = $O | ConvertTo-Json -Depth 32
+            } else { $Text = '{}' }
+        }
         Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Text)) -ContentType "application/json; charset=utf-8"
     } catch {
         if ($script:WebResponseStarted) {
@@ -915,6 +923,7 @@ function Invoke-MapperRequest {
             return
         }
         if (Invoke-MapperLaunchRedirect -Request $Request -Response $Response) { return }
+        if (Invoke-MapperDisplayPairRedirect -Request $Request -Response $Response) { return }
         $Loop = Test-MapperLoopbackRequest -Request $Request
         if ($Path -eq $script:MapperLoginPagePath -and ($Method -eq 'GET' -or $Method -eq 'HEAD')) {
             $Existing = Resolve-MapperRequestSession -Request $Request
@@ -946,6 +955,8 @@ function Invoke-MapperRequest {
         try { $Background = ([string]$Request.Headers['X-PSNM-Background'] -eq '1') } catch {}
         $Resolved = Resolve-MapperRequestSession -Request $Request -Touch:(-not $Background)
         $Session = $Resolved.Session
+        # A wall display (lib\WebAuth.ps1, "Wall displays"): read-only, and only without a user session.
+        if (-not $Session) { $Session = Resolve-MapperDisplaySession -Request $Request }
         if (-not $Session) {
             if ($Path -eq '/api/session') { [void](Invoke-MapperAccountRoute -Request $Request -Response $Response); return }
             $Why = 'You are signed out. Sign in again.'
@@ -962,6 +973,10 @@ function Invoke-MapperRequest {
             return
         }
         $script:MapperRequestSession = $Session
+        if ($Session.Kind -eq 'display' -and -not (Test-MapperDisplayRequestAllowed -Path $Path -Method $Method)) {
+            Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = 'A wall display is read-only: sign in with a user account to do this.'; reason = 'display-read-only' }
+            return
+        }
         if ($IsApi -and $Session.MustChangePassword -and $script:MapperMustChangeAllowed -notcontains $Path) {
             Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = 'Choose your own password first (My account).'; reason = 'must-change-password' }
             return
@@ -1026,7 +1041,7 @@ function Invoke-MapperSessionRoute {
         Invoke-MapperOnMainThread -Request $Request -Response $Response -Session $Session
         return
     }
-    if ($Method -eq 'GET' -and $Path -eq '/api/config') { Invoke-GetConfigAction -Response $Response -ConfigPath $S.ConfigPath; return }
+    if ($Method -eq 'GET' -and $Path -eq '/api/config') { Invoke-GetConfigAction -Response $Response -ConfigPath $S.ConfigPath -Redact:($Session.Kind -eq 'display'); return }
     if ($Method -eq 'GET' -and $Path -eq '/api/snapshots') { Invoke-GetSnapshotsAction -Response $Response -SnapshotDir $S.SnapshotDir; return }
     if (($Method -eq 'GET' -or $Method -eq 'HEAD') -and $Path -eq '/api/snapshot') {
         Invoke-GetSnapshotAction -Response $Response -SnapshotDir $S.SnapshotDir -Name (Get-QueryParam -Query $Request.Url.Query -Name 'name') -Request $Request

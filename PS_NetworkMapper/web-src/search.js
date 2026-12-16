@@ -169,6 +169,8 @@ window.performGlobalSearch = function() {
             line2Html: `${esc(SEARCH_FIELD_LABELS[m.field])}: <b>${esc(m.value)}</b>${m.port ? ` <span class="sr-port">on ${esc(window.normalizePort(m.port))}</span>` : ''}`,
             onClick: () => window.goToSearchResult(m.deviceIp, SEARCH_FIELD_TABS[m.field], m.snapshotIndex, searchResultFocus(m)),
             terminal: { ip: m.deviceIp, name: device && device.Hostname ? device.Hostname : '' },
+            // A switch-level hit (its IP, hostname, serial) in the snapshot on screen: blast-radius-view.js.
+            whatIf: SEARCH_FIELD_TABS[m.field] !== 'tab-interfaces' && m.snapshotIndex === activeSnapshotIndex ? m.deviceIp : null,
         };
     });
 
@@ -211,6 +213,17 @@ window.renderResultsList = function(rows, opts) {
                 b.title = 'Open a terminal to ' + t.ip;
                 b.onclick = function(ev) { ev.stopPropagation(); window.PsnmTerminal.open(t.ip, t.name); };
                 el.querySelector('.sr-device').prepend(b);
+            }
+            var w = rows[idx].whatIf;
+            if (w && window.BlastRadiusView) {
+                var wb = document.createElement('button');
+                wb.type = 'button';
+                wb.className = 'sr-terminal';
+                wb.textContent = 'What if?';
+                wb.title = 'What if this switch fails? (blast radius)';
+                wb.setAttribute('aria-haspopup', 'menu');
+                wb.onclick = function(ev) { ev.stopPropagation(); window.BlastRadiusView.openDeviceMenu(w, wb); };
+                el.querySelector('.sr-device').prepend(wb);
             }
         });
     }

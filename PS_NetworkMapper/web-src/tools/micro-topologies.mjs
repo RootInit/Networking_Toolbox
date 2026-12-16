@@ -622,6 +622,129 @@ export const MICRO_TOPOLOGIES = [
 
 export const byName = (name) => MICRO_TOPOLOGIES.find(t => t.name === name);
 
+// Blast radius (blast-radius.js). Kept out of MICRO_TOPOLOGIES on purpose: those thirteen are the path
+// engine's inputs and their count is asserted; these exist for "what if this fails?" and nothing else.
+// Each names the closet (building/room) its switches stand in, so closet redundancy has something to read.
+const poeOn = (watts) => ({ PoE: `ON (${watts}W)`, PoeOperStatus: 'ON', PoePowerConsumption: `${watts}W` });
+const medEndpoint = (port, name, kind, mac) => ({
+    LocalPort: port, Hostname: name, MacAddress: mac, ManagementIP: 'Unknown',
+    Description: kind === 'ap' ? 'Wireless Access Point' : 'IP Phone',
+    Capabilities: kind === 'ap' ? ['Bridge', 'WLAN Access Point'] : ['Bridge', 'Telephone'],
+});
+const rootBridge = (node, isRoot, rootIp) => {
+    node.StpBridge = [{ Scope: 'instance 0', EnabledProtocol: 'RSTP', RootId: `4096.${rootIp}`, BridgeId: `32768.${node.DeviceIP}`,
+        RootCost: isRoot ? 0 : 20000, RootPort: null, TopologyChangeCount: 0, TimeSinceLastChangeSeconds: 7200 }];
+    if (isRoot) node.StpBridge[0].BridgeId = node.StpBridge[0].RootId;
+};
+const fwd = (node, port, role) => setStp(node, port, { 'instance 0': { State: 'FWD', Role: role, Cost: 2000 } });
+const blk = (node, port) => setStp(node, port, { 'instance 0': { State: 'BLK', Role: 'ALT', Cost: 2000 } });
+
+// core - dist - acc1 (single uplink), and acc2 straight off the core. acc1 holds the only VLAN 20
+// clients, a phone, an AP and a camera, all PoE-powered.
+function blastSingleUplink() {
+    const core = microNode('10.30.20.1', 'blast-core.example.net', { ports: ['xe-0/0/0', 'xe-0/0/1'], model: 'QFX5120-48Y' });
+    const dist = microNode('10.30.20.2', 'blast-dist.example.net', { ports: ['xe-0/0/0', 'xe-0/0/1'], model: 'EX4600-40F' });
+    const acc1 = microNode('10.30.20.3', 'blast-acc1.example.net', {
+        ports: ['xe-0/1/0', microRow('ge-0/0/1'), microRow('ge-0/0/2'), microRow('ge-0/0/3', poeOn(6.1)), microRow('ge-0/0/4', poeOn(14.2)), microRow('ge-0/0/5', poeOn(4.9)), microRow('ge-0/0/6', { PoE: 'OFF (0.0W)', PoeOperStatus: 'OFF', PoePowerConsumption: '0.0W' })],
+    });
+    const acc2 = microNode('10.30.20.4', 'blast-acc2.example.net', { ports: ['xe-0/1/0', 'ge-0/0/1'] });
+    link(core, 'xe-0/0/0', dist, 'xe-0/0/0');
+    link(dist, 'xe-0/0/1', acc1, 'xe-0/1/0');
+    link(core, 'xe-0/0/1', acc2, 'xe-0/1/0');
+    rootBridge(core, true, core.DeviceIP);
+    for (const n of [dist, acc1, acc2]) rootBridge(n, false, core.DeviceIP);
+    fwd(core, 'xe-0/0/0', 'DESG'); fwd(core, 'xe-0/0/1', 'DESG');
+    fwd(dist, 'xe-0/0/0', 'ROOT'); fwd(dist, 'xe-0/0/1', 'DESG');
+    fwd(acc1, 'xe-0/1/0', 'ROOT'); fwd(acc2, 'xe-0/1/0', 'ROOT');
+    setVlans(core, [vlan('DATA', 10, ['xe-0/0/0.0', 'xe-0/0/1.0']), vlan('VOICE', 20, ['xe-0/0/0.0'])]);
+    setVlans(dist, [vlan('DATA', 10, ['xe-0/0/0.0', 'xe-0/0/1.0']), vlan('VOICE', 20, ['xe-0/0/0.0', 'xe-0/0/1.0'])]);
+    setVlans(acc1, [vlan('DATA', 10, ['xe-0/1/0.0', 'ge-0/0/1.0', 'ge-0/0/2.0', 'ge-0/0/5.0']), vlan('VOICE', 20, ['xe-0/1/0.0', 'ge-0/0/3.0', 'ge-0/0/4.0'])]);
+    setVlans(acc2, [vlan('DATA', 10, ['xe-0/1/0.0', 'ge-0/0/1.0'])]);
+    addClient(acc1, 'ge-0/0/1', { mac: 'aa:bb:00:00:20:01', tag: 10, vlanName: 'DATA' });
+    addClient(acc1, 'ge-0/0/2', { mac: 'aa:bb:00:00:20:02', tag: 10, vlanName: 'DATA' });
+    addClient(acc1, 'ge-0/0/3', { mac: 'aa:bb:00:00:20:03', tag: 20, vlanName: 'VOICE' });
+    addClient(acc1, 'ge-0/0/4', { mac: 'aa:bb:00:00:20:04', tag: 20, vlanName: 'VOICE' });
+    // The camera: no LLDP-MED, only its OUI says what it is (the tests map ac:cc:8e to a camera vendor).
+    addClient(acc1, 'ge-0/0/5', { mac: 'ac:cc:8e:00:20:05', tag: 10, vlanName: 'DATA' });
+    acc1.MedNeighbors.push(medEndpoint('ge-0/0/3', 'PHONE-101', 'phone', 'aa:bb:00:00:20:03'));
+    acc1.MedNeighbors.push(medEndpoint('ge-0/0/4', 'AP-1F-01', 'ap', 'aa:bb:00:00:20:04'));
+    addClient(acc2, 'ge-0/0/1', { mac: 'aa:bb:00:00:21:01', tag: 10, vlanName: 'DATA' });
+    addClient(acc2, 'ge-0/0/1', { mac: 'aa:bb:00:00:21:02', tag: 10, vlanName: 'DATA' });
+    return {
+        name: 'blast-single-uplink',
+        description: 'core - dist - acc1 on single uplinks, acc2 off the core. dist is a single point of failure for acc1, '
+            + 'its five clients, three PoE devices (a phone, an AP, a camera) and the whole of VLAN 20.',
+        closets: { '10.30.20.1': ['HQ', 'MDF'], '10.30.20.2': ['HQ', 'IDF-1'], '10.30.20.3': ['HQ', 'IDF-2'], '10.30.20.4': ['Annex', 'IDF-A'] },
+        snapshot: snapshot([core, dist, acc1, acc2]),
+    };
+}
+
+// Two cores and an access switch uplinked to both. RSTP blocks the uplink to core2 (ALT/BLK on the access
+// end), so it is the standby that takes over. With pruneVlan, that standby uplink does not carry VLAN 30.
+function blastDualUplink(pruneVlan) {
+    const c1 = microNode('10.30.21.1', 'blast-core1.example.net', { ports: ['xe-0/0/0', 'xe-0/0/1'], model: 'QFX5120-48Y' });
+    const c2 = microNode('10.30.21.2', 'blast-core2.example.net', { ports: ['xe-0/0/0', 'xe-0/0/1'], model: 'QFX5120-48Y' });
+    const acc = microNode('10.30.21.3', 'blast-dual-acc.example.net', { ports: ['xe-0/1/0', 'xe-0/1/1', 'ge-0/0/1', 'ge-0/0/2'] });
+    link(c1, 'xe-0/0/0', c2, 'xe-0/0/0', 'CORE');
+    link(c1, 'xe-0/0/1', acc, 'xe-0/1/0');
+    link(c2, 'xe-0/0/1', acc, 'xe-0/1/1');
+    rootBridge(c1, true, c1.DeviceIP);
+    rootBridge(c2, false, c1.DeviceIP);
+    rootBridge(acc, false, c1.DeviceIP);
+    fwd(c1, 'xe-0/0/0', 'DESG'); fwd(c1, 'xe-0/0/1', 'DESG');
+    fwd(c2, 'xe-0/0/0', 'ROOT'); fwd(c2, 'xe-0/0/1', 'DESG');
+    fwd(acc, 'xe-0/1/0', 'ROOT'); blk(acc, 'xe-0/1/1');
+    const all = (ports) => [vlan('DATA', 10, ports.map(p => `${p}.0`)), vlan('CAMS', 30, ports.map(p => `${p}.0`))];
+    setVlans(c1, all(['xe-0/0/0', 'xe-0/0/1']));
+    setVlans(c2, pruneVlan ? [vlan('DATA', 10, ['xe-0/0/0.0', 'xe-0/0/1.0']), vlan('CAMS', 30, ['xe-0/0/0.0'])] : all(['xe-0/0/0', 'xe-0/0/1']));
+    setVlans(acc, [vlan('DATA', 10, ['xe-0/1/0.0', 'xe-0/1/1.0', 'ge-0/0/1.0']), vlan('CAMS', 30, (pruneVlan ? ['xe-0/1/0.0'] : ['xe-0/1/0.0', 'xe-0/1/1.0']).concat(['ge-0/0/2.0']))]);
+    addClient(acc, 'ge-0/0/1', { mac: 'aa:bb:00:00:22:01', tag: 10, vlanName: 'DATA' });
+    addClient(acc, 'ge-0/0/2', { mac: 'aa:bb:00:00:22:02', tag: 30, vlanName: 'CAMS' });
+    addClient(acc, 'ge-0/0/2', { mac: 'aa:bb:00:00:22:03', tag: 30, vlanName: 'CAMS' });
+    return {
+        name: pruneVlan ? 'blast-dual-uplink-pruned-vlan' : 'blast-dual-uplink',
+        description: pruneVlan
+            ? 'The dual-homed access switch again, but its standby uplink does not carry VLAN 30: losing the primary '
+              + 'uplink keeps the switch reachable and isolates VLAN 30.'
+            : 'An access switch dual-homed to a core pair; STP blocks the uplink to core2, which takes over when the '
+              + 'primary uplink (or core1 itself) fails.',
+        closets: { '10.30.21.1': ['HQ', 'MDF'], '10.30.21.2': ['HQ', 'MDF-B'], '10.30.21.3': ['HQ', 'IDF-3'] },
+        primaryUplink: { a: c1.DeviceIP, b: acc.DeviceIP }, standbyUplink: { a: c2.DeviceIP, b: acc.DeviceIP },
+        snapshot: snapshot([c1, c2, acc]),
+    };
+}
+
+// A two-member virtual chassis uplinked over ae0, one member on each FPC, to an upstream root.
+function blastVcCrossMemberLag() {
+    const vc = microNode('10.30.22.10', 'blast-vc.example.net', {
+        members: 2, ports: ['ae0', 'xe-0/2/0', 'xe-1/2/0', 'ge-0/0/1', 'ge-1/0/1', microRow('ge-1/0/2', poeOn(5.5))].map(p => (typeof p === 'string' ? microRow(p) : p)),
+    });
+    const up = microNode('10.30.22.11', 'blast-vc-up.example.net', { ports: ['ae0', 'xe-0/0/0', 'xe-0/0/1'].map(p => microRow(p)), model: 'EX4600-40F' });
+    for (const [node, members] of [[vc, ['xe-0/2/0', 'xe-1/2/0']], [up, ['xe-0/0/0', 'xe-0/0/1']]]) {
+        rowOf(node, 'ae0').BundleMembers = members;
+        for (const m of members) rowOf(node, m).Bundle = 'ae0';
+    }
+    link(vc, 'xe-0/2/0', up, 'xe-0/0/0', 'LAG');
+    link(vc, 'xe-1/2/0', up, 'xe-0/0/1', 'LAG');
+    fwd(vc, 'ae0', 'ROOT'); fwd(up, 'ae0', 'DESG');
+    setVlans(vc, [vlan('DATA', 10, ['ae0.0', 'ge-0/0/1.0', 'ge-1/0/1.0']), vlan('VOICE', 20, ['ae0.0', 'ge-1/0/2.0'])]);
+    setVlans(up, [vlan('DATA', 10, ['ae0.0']), vlan('VOICE', 20, ['ae0.0'])]);
+    addClient(vc, 'ge-0/0/1', { mac: 'aa:bb:00:00:23:01', tag: 10, vlanName: 'DATA' });
+    addClient(vc, 'ge-1/0/1', { mac: 'aa:bb:00:00:23:02', tag: 10, vlanName: 'DATA' });
+    addClient(vc, 'ge-1/0/2', { mac: 'aa:bb:00:00:23:03', tag: 20, vlanName: 'VOICE' });
+    vc.MedNeighbors.push(medEndpoint('ge-1/0/2', 'PHONE-201', 'phone', 'aa:bb:00:00:23:03'));
+    return {
+        name: 'blast-vc-cross-member-lag',
+        description: 'A two-member virtual chassis whose uplink LAG has one member on each FPC: either member failing '
+            + 'takes only its own ports, never the chassis\'s uplink.',
+        closets: { '10.30.22.10': ['HQ', 'IDF-4'], '10.30.22.11': ['HQ', 'MDF'] },
+        snapshot: snapshot([vc, up]),
+    };
+}
+
+export const BLAST_TOPOLOGIES = [blastSingleUplink(), blastDualUplink(false), blastDualUplink(true), blastVcCrossMemberLag()];
+export const blastByName = (name) => BLAST_TOPOLOGIES.find(t => t.name === name);
+
 // Writable so one can be opened in the visualizer by hand; the suite imports the objects directly.
 if (process.argv[1] && import.meta.url === `file://${path.resolve(process.argv[1])}`) {
     const i = process.argv.indexOf('--out');

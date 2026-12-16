@@ -37,6 +37,12 @@ $script:MapperMaxSessionsPerUser = 10
 $script:MapperMaxSessionsTotal = 200
 $script:MapperMaxDevicesPerUser = 10
 $script:MapperDeviceCookieDays = 90
+# Wall displays (read-only, admin-made, revocable): see "Wall displays" below.
+$script:MapperDisplayDefaultDays = 90
+$script:MapperDisplayMaxDays = 365
+$script:MapperDisplayPairMinutes = 15
+$script:MapperMaxDisplays = 20
+$script:MapperDisplayNamePattern = '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}\z'
 $script:MapperLoginUserMaxFailures = 5
 $script:MapperLoginIpMaxFailures = 10
 $script:MapperLoginLockoutBaseSeconds = 30
@@ -380,6 +386,7 @@ function New-MapperEmptyAccountStore {
         version = 1
         security = [ordered]@{ idleMinutes = $script:MapperSessionIdleDefaultMinutes; absoluteHours = $script:MapperSessionAbsoluteDefaultHours }
         accounts = [System.Collections.ArrayList]::new()
+        displays = [System.Collections.ArrayList]::new()
     }
 }
 
@@ -402,12 +409,18 @@ function Read-MapperAccountStore {
         if ($R.username -notmatch $script:MapperAccountNamePattern) { continue }
         [void]$Store.accounts.Add($R)
     }
+    foreach ($D in @($J.displays)) {
+        if ($null -eq $D) { continue }
+        $R = ConvertTo-MapperDisplayRecord $D
+        if ($R.id -notmatch '^[0-9a-f]{16}\z' -or $R.name -notmatch $script:MapperDisplayNamePattern) { continue }
+        [void]$Store.displays.Add($R)
+    }
     return $Store
 }
 
 function Save-MapperAccountStore {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Store)
-    $Out = [ordered]@{ version = 1; security = $Store.security; accounts = @($Store.accounts) }
+    $Out = [ordered]@{ version = 1; security = $Store.security; accounts = @($Store.accounts); displays = @($Store.displays) }
     $Json = $Out | ConvertTo-Json -Depth 8
     Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
     Protect-MapperSecretFile -Path $Path
@@ -794,6 +807,12 @@ function New-MapperSession {
 # Why a session is no longer valid, or $null. Does not remove it.
 function Get-MapperSessionExpiry {
     param($Session, [datetime]$Now = [DateTime]::UtcNow)
+    # A wall display has no idle or session-length limit: it lasts as long as its display record
+    # (revoking the record removes the session at once), up to the expiry the admin chose.
+    if ($Session.Kind -eq 'display') {
+        if ($Now -ge $Session.DisplayExpires) { return 'the wall display reached its expiry date' }
+        return $null
+    }
     $Sec = Get-MapperSecuritySettings
     if (($Now - $Session.LastSeen).TotalMinutes -ge $Sec.IdleMinutes) { return "idle for $($Sec.IdleMinutes) minutes" }
     if (($Now - $Session.Created).TotalHours -ge $Sec.AbsoluteHours) { return "signed in for $($Sec.AbsoluteHours) hours" }
@@ -871,7 +890,7 @@ function Get-MapperSessionList {
     $Now = [DateTime]::UtcNow
     return @(foreach ($S in @($script:MapperShared.Sessions.Values)) {
         [ordered]@{
-            id = $S.Id; username = $S.Username; clientIp = $S.ClientIp; userAgent = $S.UserAgent; via = $S.Via
+            id = $S.Id; username = $S.Username; clientIp = $S.ClientIp; userAgent = $S.UserAgent; via = $S.Via; kind = $(if ($S.Kind) { [string]$S.Kind } else { 'user' })
             signedIn = $S.Created.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
             lastSeen = $S.LastSeen.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
             idleSeconds = [int]($Now - $S.LastSeen).TotalSeconds
@@ -1228,6 +1247,15 @@ function Send-MapperLoginPage {
 # ------------------------------------------------------------------------------------------------
 function Get-MapperSessionInfo {
     param($Session)
+    if ($Session.Kind -eq 'display') {
+        return [ordered]@{
+            signedIn = $true; display = $true; readOnly = $true
+            user = [ordered]@{ username = $Session.Username; displayName = $Session.DisplayName; admin = $false; hasIse = $false; iseUsername = $null; iseSetAt = $null; lastSignIn = $null }
+            mustChangePassword = $false; canUnlockIse = $false; sessionId = $Session.Id
+            expiresAt = $Session.DisplayExpires.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            remote = [bool]$script:MapperShared.Remote; passwordMinLength = $script:MapperPasswordMinLength
+        }
+    }
     $A = Get-MapperAccount -Username $Session.Username
     $Sec = Get-MapperSecuritySettings
     $Exp = $Session.Created.AddHours($Sec.AbsoluteHours)
@@ -1362,6 +1390,7 @@ function Invoke-MapperAccountRoute {
         '/api/admin/users' = 'GET,POST'; '/api/admin/users/action' = 'POST'
         '/api/admin/sessions' = 'GET'; '/api/admin/sessions/signout' = 'POST'
         '/api/admin/security' = 'GET,POST'
+        '/api/admin/displays' = 'GET,POST'; '/api/admin/displays/action' = 'POST'
     }
     if (-not $Routes.ContainsKey($Path)) { return $false }
     $Allowed = @($Routes[$Path] -split ',')
@@ -1520,6 +1549,10 @@ function Invoke-MapperAdminRoute {
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ ok = $true }
         return
     }
+    if ($Path -eq '/api/admin/displays' -or $Path -eq '/api/admin/displays/action') {
+        Invoke-MapperDisplayAdminRoute -Path $Path -Method $Method -Parsed $Parsed -Session $Session -Response $Response
+        return
+    }
     if ($Path -eq '/api/admin/security' -and $Method -eq 'GET') {
         Send-WebJson -Response $Response -StatusCode 200 -Object (Get-MapperSecurityView)
         return
@@ -1555,6 +1588,265 @@ function Get-MapperSecurityView {
         lockout = [ordered]@{ userMaxFailures = $script:MapperLoginUserMaxFailures; ipMaxFailures = $script:MapperLoginIpMaxFailures; baseSeconds = $script:MapperLoginLockoutBaseSeconds; maxSeconds = $script:MapperLoginLockoutMaxSeconds; globalMaxFailuresPerMinute = $script:MapperLoginGlobalMaxFailures }
         limits = [ordered]@{ sessionsPerUser = $script:MapperMaxSessionsPerUser; sessionsTotal = $script:MapperMaxSessionsTotal; requestsPerSession = $script:MapperShared.MaxRequestsPerSession; workers = $script:MapperShared.WorkerCount }
     }
+}
+
+# ------------------------------------------------------------------------------------------------
+# Wall displays: a NOC screen that stays signed in for weeks without anyone's password on it.
+#
+# An admin creates a display (Settings > Users > Wall displays) and gets a one-time pairing link,
+# good for $MapperDisplayPairMinutes minutes. Opening it on the wall screen's browser swaps it for a
+# long-lived, HttpOnly, SameSite=Strict display cookie (Secure and __Host- under -Remote) and opens
+# the viewer in wall mode. Only the cookie's SHA-256 is stored, in Accounts.json, so a display
+# survives a server restart. A display session is read-only: GET/HEAD of the viewer and of the few
+# read routes wall mode polls (Test-MapperDisplayRequestAllowed), and /api/config without the saved
+# switch login. It cannot crawl, ping, open a terminal, save settings or reach /api/admin. It has no
+# idle limit, only the expiry the admin set (default $MapperDisplayDefaultDays days, at most
+# $MapperDisplayMaxDays), and revoking it (or making a new pairing link) ends it at once.
+# ------------------------------------------------------------------------------------------------
+function ConvertTo-MapperDisplayRecord {
+    param($D)
+    $Get = { param($O, $N) if ($O -is [System.Collections.IDictionary]) { return $O[$N] } $P = $O.PSObject.Properties[$N]; if ($P) { return $P.Value } return $null }
+    $Hex = { param($V) $T = [string]$V; if ($T -match '^[0-9a-f]{64}\z') { return $T } return $null }
+    return [ordered]@{
+        id = [string](& $Get $D 'id'); name = [string](& $Get $D 'name')
+        tokenHash = (& $Hex (& $Get $D 'tokenHash')); pairingHash = (& $Hex (& $Get $D 'pairingHash'))
+        pairingExpires = (ConvertTo-MapperStoreTime (& $Get $D 'pairingExpires'))
+        created = (ConvertTo-MapperStoreTime (& $Get $D 'created')); createdBy = [string](& $Get $D 'createdBy')
+        expires = (ConvertTo-MapperStoreTime (& $Get $D 'expires'))
+        lastUsed = (ConvertTo-MapperStoreTime (& $Get $D 'lastUsed')); lastIp = [string](& $Get $D 'lastIp')
+    }
+}
+
+function Get-MapperDisplayStoreList {
+    param($Store)
+    if ($null -eq $Store.displays) { $Store.displays = [System.Collections.ArrayList]::new() }
+    return $Store.displays
+}
+
+function ConvertTo-MapperPublicDisplay {
+    param($D)
+    $Now = [DateTime]::UtcNow
+    $PairBy = ConvertFrom-MapperStoreTime $D.pairingExpires
+    $Exp = ConvertFrom-MapperStoreTime $D.expires
+    return [ordered]@{
+        id = $D.id; name = $D.name; created = $D.created; createdBy = $D.createdBy; expires = $D.expires
+        expired = [bool]($Exp -and $Now -ge $Exp)
+        paired = [bool]$D.tokenHash
+        pairingPending = [bool]($D.pairingHash -and $PairBy -and $Now -lt $PairBy)
+        pairingExpires = $(if ($D.pairingHash) { $D.pairingExpires } else { $null })
+        lastUsed = $D.lastUsed; lastIp = $D.lastIp
+        connected = [bool](@(foreach ($S in @($script:MapperShared.Sessions.Values)) { if ($S.DisplayId -ceq $D.id) { $S } }).Count)
+    }
+}
+
+function Get-MapperDisplayCookieName { return (Get-MapperCookieBaseName 'display') }
+
+# The read-only allowlist of a display session: the viewer's own files and the routes wall mode reads.
+function Test-MapperDisplayRequestAllowed {
+    param([string]$Path, [string]$Method)
+    if ($Method -ne 'GET' -and $Method -ne 'HEAD') { return $false }
+    $IsApi = ($Path -eq '/api' -or $Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase))
+    if (-not $IsApi) { return $true }
+    $Allowed = @('/api/session', '/api/snapshots', '/api/snapshot', '/api/config', '/api/schedule', '/api/scan-network/status', '/api/changes', '/api/changes/latest-stamp', '/api/changes/batch')
+    if ($Allowed -ccontains $Path) { return $true }
+    # One change report by name (lib\WebChanges.ps1 validates the name).
+    return ($Path -cmatch '^/api/changes/ChangeReport_[A-Za-z0-9._-]+\.json\z')
+}
+
+# Ends every session of display -Id (revoked, re-paired, or removed).
+function Remove-MapperDisplaySessions {
+    param([string]$Id, [string]$Reason = 'wall display revoked')
+    $N = 0
+    foreach ($S in @($script:MapperShared.Sessions.Values)) {
+        if ($S.DisplayId -and $S.DisplayId -ceq $Id) { if (Remove-MapperSession -TokenHash $S.TokenHash -Reason $Reason) { $N++ } }
+    }
+    return $N
+}
+
+# Creates a display; returns @{ Ok; Display; PairingToken } or @{ Ok = $false; Status; Error }.
+function New-MapperDisplay {
+    param([string]$Name, $Days, [string]$Actor)
+    $Name = ([string]$Name).Trim()
+    if ($Name -notmatch $script:MapperDisplayNamePattern) {
+        return @{ Ok = $false; Status = 400; Error = 'Name the display (1 to 40 letters, digits, spaces, ".", "_" or "-"), for example "NOC wall 1".' }
+    }
+    $D = 0
+    if ($null -eq $Days -or [string]$Days -eq '') { $D = $script:MapperDisplayDefaultDays }
+    elseif (-not [int]::TryParse([string]$Days, [ref]$D) -or $D -lt 1 -or $D -gt $script:MapperDisplayMaxDays) {
+        return @{ Ok = $false; Status = 400; Error = "Valid for: a whole number of days from 1 to $($script:MapperDisplayMaxDays)." }
+    }
+    $Pair = New-MapperApiToken
+    $R = Invoke-MapperAccountsLocked {
+        param($Store)
+        $null = Get-MapperDisplayStoreList $Store; $List = $Store.displays
+        if ($List.Count -ge $script:MapperMaxDisplays) { return @{ Ok = $false; Status = 409; Error = "There are already $($script:MapperMaxDisplays) wall displays. Remove one first." } }
+        foreach ($X in $List) { if ([string]$X.name -ieq $Name) { return @{ Ok = $false; Status = 409; Error = "There is already a wall display called '$Name'." } } }
+        $Now = [DateTime]::UtcNow
+        $Rec = [ordered]@{
+            id = (ConvertTo-MapperHex (Get-MapperRandomBytes 8)); name = $Name; tokenHash = $null
+            pairingHash = (Get-MapperSha256Hex $Pair); pairingExpires = (ConvertTo-MapperStoreTime $Now.AddMinutes($script:MapperDisplayPairMinutes))
+            created = (ConvertTo-MapperStoreTime $Now); createdBy = $Actor; expires = (ConvertTo-MapperStoreTime $Now.AddDays($D))
+            lastUsed = $null; lastIp = ''
+        }
+        [void]$List.Add($Rec)
+        Save-MapperAccounts
+        return @{ Ok = $true; Display = (ConvertTo-MapperPublicDisplay $Rec) }
+    }
+    if ($R.Ok) { $R.PairingToken = $Pair }
+    return $R
+}
+
+# 'pair' (a new one-time link; the screen paired before is signed out) or 'remove'.
+function Invoke-MapperDisplayAction {
+    param([string]$Id, [string]$Action, [string]$Actor)
+    if ($Action -cne 'pair' -and $Action -cne 'remove') { return @{ Ok = $false; Status = 400; Error = "Unknown wall display action '$Action' (pair or remove)." } }
+    $Pair = $null
+    if ($Action -eq 'pair') { $Pair = New-MapperApiToken }
+    $R = Invoke-MapperAccountsLocked {
+        param($Store)
+        $null = Get-MapperDisplayStoreList $Store; $List = $Store.displays
+        $Rec = $null
+        foreach ($X in $List) { if ([string]$X.id -ceq $Id) { $Rec = $X } }
+        if (-not $Rec) { return @{ Ok = $false; Status = 404; Error = 'That wall display is already gone.' } }
+        if ($Action -eq 'remove') {
+            $List.Remove($Rec)
+        } else {
+            $Now = [DateTime]::UtcNow
+            $Rec.tokenHash = $null
+            $Rec.pairingHash = Get-MapperSha256Hex $Pair
+            $Rec.pairingExpires = ConvertTo-MapperStoreTime $Now.AddMinutes($script:MapperDisplayPairMinutes)
+        }
+        Save-MapperAccounts
+        return @{ Ok = $true; Name = [string]$Rec.name; Display = $(if ($Action -eq 'pair') { ConvertTo-MapperPublicDisplay $Rec } else { $null }) }
+    }
+    if ($R.Ok) {
+        $R.Closed = Remove-MapperDisplaySessions -Id $Id -Reason "wall display $(if ($Action -eq 'remove') { 'removed' } else { 're-paired' }) by $Actor"
+        if ($Pair) { $R.PairingToken = $Pair }
+    }
+    return $R
+}
+
+# GET of the viewer with ?psnm_display=<one-time token>: pairs this browser as the display and opens
+# wall mode. Any address may pair (the screen is usually remote); the token is single-use and short-
+# lived. Returns $true when handled.
+function Invoke-MapperDisplayPairRedirect {
+    param($Request, $Response)
+    if ($Request.HttpMethod -ne 'GET') { return $false }
+    $Presented = Get-QueryParam -Query $Request.Url.Query -Name 'psnm_display'
+    if ($null -eq $Presented) { return $false }
+    $Path = [string]$Request.Url.AbsolutePath
+    if ($Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $Ip = Get-MapperClientIp -Request $Request
+    $Response.Headers['Cache-Control'] = 'no-store, max-age=0'
+    $Response.Headers['Referrer-Policy'] = 'no-referrer'
+    $Token = $null
+    $Rec = $null
+    if ($Presented -match '^[0-9a-f]{64}\z') {
+        $Hash = Get-MapperSha256Hex $Presented
+        $Token = New-MapperApiToken
+        $Rec = Invoke-MapperAccountsLocked {
+            param($Store)
+            $Now = [DateTime]::UtcNow
+            foreach ($X in @(Get-MapperDisplayStoreList $Store)) {
+                if (-not $X.pairingHash -or -not (Test-MapperTokenEqual -Presented $Hash -Expected $X.pairingHash)) { continue }
+                $By = ConvertFrom-MapperStoreTime $X.pairingExpires
+                $Exp = ConvertFrom-MapperStoreTime $X.expires
+                if (-not $By -or $Now -ge $By -or -not $Exp -or $Now -ge $Exp) { return $null }
+                $X.pairingHash = $null
+                $X.pairingExpires = $null
+                $X.tokenHash = Get-MapperSha256Hex $Token
+                $X.lastUsed = ConvertTo-MapperStoreTime $Now
+                $X.lastIp = $Ip
+                Save-MapperAccounts
+                return (ConvertTo-MapperDisplayRecord $X)
+            }
+            return $null
+        }
+    }
+    if (-not $Rec) {
+        Write-MapperAudit -Event 'display.pair-refused' -Ip $Ip -Detail @{ reason = 'unknown, used or expired pairing link' }
+        Send-MapperLoginPage -Response $Response -StatusCode 403 -Message 'That wall display link has already been used or has expired. Ask a mapper admin for a new one (Settings > Users > Wall displays).' -Loopback (Test-MapperLoopbackRequest -Request $Request)
+        return $true
+    }
+    $null = Remove-MapperDisplaySessions -Id $Rec.id -Reason 'wall display paired again'
+    $Seconds = [int][math]::Max(60, ((ConvertFrom-MapperStoreTime $Rec.expires) - [DateTime]::UtcNow).TotalSeconds)
+    Write-MapperAudit -Event 'display.paired' -User ('display:' + $Rec.name) -Ip $Ip -Detail @{ display = $Rec.id; expires = $Rec.expires }
+    $Response.Headers.Add('Set-Cookie', (Get-MapperCookieHeader -Name (Get-MapperDisplayCookieName) -Value $Token -MaxAgeSeconds $Seconds))
+    # A user session in the same browser would win over the display: the wall screen is the display.
+    $Response.Headers.Add('Set-Cookie', (Get-MapperCookieHeader -Name (Get-MapperSessionCookieName) -Value '' -MaxAgeSeconds 0))
+    $Response.Headers['Location'] = '/?wall=1'
+    Send-WebResponse -Response $Response -StatusCode 302 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Redirecting'))
+    return $true
+}
+
+# The display session for a request that has no user session, or $null.
+function Resolve-MapperDisplaySession {
+    param($Request)
+    $Token = Get-MapperRequestCookie -Request $Request -Name (Get-MapperDisplayCookieName)
+    if (-not $Token -or $Token -notmatch '^[0-9a-f]{64}\z') { return $null }
+    $Hash = Get-MapperSha256Hex $Token
+    $Key = 'display-' + $Hash
+    $Sessions = $script:MapperShared.Sessions
+    $S = $null
+    if ($Sessions.TryGetValue($Key, [ref]$S) -and $null -ne $S) {
+        if (Get-MapperSessionExpiry -Session $S) { $null = Remove-MapperSession -TokenHash $Key -Reason 'wall display expired'; return $null }
+        $S.LastSeen = [DateTime]::UtcNow
+        return $S
+    }
+    $Ip = Get-MapperClientIp -Request $Request
+    $Rec = Invoke-MapperAccountsLocked {
+        param($Store)
+        $Now = [DateTime]::UtcNow
+        foreach ($X in @(Get-MapperDisplayStoreList $Store)) {
+            if (-not $X.tokenHash -or -not (Test-MapperTokenEqual -Presented $Hash -Expected $X.tokenHash)) { continue }
+            $Exp = ConvertFrom-MapperStoreTime $X.expires
+            if (-not $Exp -or $Now -ge $Exp) { return $null }
+            $X.lastUsed = ConvertTo-MapperStoreTime $Now
+            $X.lastIp = $Ip
+            try { Save-MapperAccounts } catch { Write-MapperDebugLog "ACCOUNTS SAVE FAILED after wall display $($X.name) connected: $_" }
+            return (ConvertTo-MapperDisplayRecord $X)
+        }
+        return $null
+    }
+    if (-not $Rec) { return $null }
+    Clear-MapperExpiredSessions
+    if ($Sessions.Count -ge $script:MapperMaxSessionsTotal) { return $null }
+    $Now = [DateTime]::UtcNow
+    $S = [hashtable]::Synchronized(@{
+        Id = (ConvertTo-MapperHex (Get-MapperRandomBytes 8)); TokenHash = $Key; Username = ('display:' + $Rec.name); DisplayName = $Rec.name
+        Created = $Now; LastSeen = $Now; ClientIp = $Ip; UserAgent = (Get-MapperRequestUserAgent $Request); IseKey = $null; Via = 'display'
+        MustChangePassword = $false; Active = 0; Kind = 'display'; DisplayId = $Rec.id; DisplayExpires = (ConvertFrom-MapperStoreTime $Rec.expires)
+    })
+    if (-not $Sessions.TryAdd($Key, $S)) { $Existing = $null; [void]$Sessions.TryGetValue($Key, [ref]$Existing); return $Existing }
+    Write-MapperAudit -Event 'display.connected' -User $S.Username -Ip $Ip -Detail @{ display = $Rec.id; session = $S.Id }
+    return $S
+}
+
+# GET/POST /api/admin/displays and POST /api/admin/displays/action (the caller checked admin).
+function Invoke-MapperDisplayAdminRoute {
+    param([string]$Path, [string]$Method, $Parsed, $Session, $Response)
+    $Actor = $Session.Username
+    $Ip = $Session.ClientIp
+    if ($Path -eq '/api/admin/displays' -and $Method -eq 'GET') {
+        $List = Invoke-MapperAccountsLocked { param($Store) @(Get-MapperDisplayStoreList $Store | ForEach-Object { ConvertTo-MapperDisplayRecord $_ }) }
+        Send-WebJson -Response $Response -StatusCode 200 -Object @{ displays = @(foreach ($D in $List) { ConvertTo-MapperPublicDisplay $D }); defaultDays = $script:MapperDisplayDefaultDays; maxDays = $script:MapperDisplayMaxDays; pairMinutes = $script:MapperDisplayPairMinutes }
+        return
+    }
+    if ($Path -eq '/api/admin/displays') {
+        $R = New-MapperDisplay -Name ([string](Get-MapperJsonField $Parsed 'name')) -Days (Get-MapperJsonField $Parsed 'days') -Actor $Actor
+        if (-not $R.Ok) { Send-WebJson -Response $Response -StatusCode $R.Status -Object @{ error = $R.Error }; return }
+        Write-MapperAudit -Event 'display.created' -User $Actor -Ip $Ip -Target $R.Display.name -Detail @{ display = $R.Display.id; expires = $R.Display.expires }
+        Send-WebJson -Response $Response -StatusCode 201 -Object @{ ok = $true; display = $R.Display; pairingPath = ('/?psnm_display=' + $R.PairingToken); pairMinutes = $script:MapperDisplayPairMinutes }
+        return
+    }
+    $Id = [string](Get-MapperJsonField $Parsed 'id')
+    $Act = [string](Get-MapperJsonField $Parsed 'action')
+    $R = Invoke-MapperDisplayAction -Id $Id -Action $Act -Actor $Actor
+    if (-not $R.Ok) { Send-WebJson -Response $Response -StatusCode $R.Status -Object @{ error = $R.Error }; return }
+    Write-MapperAudit -Event $(if ($Act -eq 'remove') { 'display.revoked' } else { 'display.re-paired' }) -User $Actor -Ip $Ip -Target $R.Name -Detail @{ display = $Id; sessionsClosed = $R.Closed }
+    $Body = @{ ok = $true; action = $Act; id = $Id; sessionsClosed = $R.Closed }
+    if ($R.PairingToken) { $Body.pairingPath = '/?psnm_display=' + $R.PairingToken; $Body.display = $R.Display; $Body.pairMinutes = $script:MapperDisplayPairMinutes }
+    Send-WebJson -Response $Response -StatusCode 200 -Object $Body
 }
 
 # ------------------------------------------------------------------------------------------------

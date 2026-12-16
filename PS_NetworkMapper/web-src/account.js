@@ -136,7 +136,7 @@
     }
 
     // ---- state
-    var state = { session: null, users: null, sessions: null, security: null };
+    var state = { session: null, users: null, sessions: null, security: null, displays: null };
 
     function isAdmin() { return !!(state.session && state.session.user && state.session.user.admin); }
 
@@ -167,6 +167,15 @@
         if (!state.session) { bar.style.display = 'none'; return; }
         bar.style.display = '';
         var u = state.session.user;
+        if (state.session.display) {
+            // A wall display (lib/WebAuth.ps1): read-only, nothing to manage and no password to sign out of.
+            var disp = el('span', { className: 'account-who', title: 'A read-only wall display, paired by a mapper admin' });
+            disp.appendChild(el('span', { className: 'account-who-label' }, 'Wall display '));
+            disp.appendChild(el('strong', { id: 'account-who-name' }, u.displayName || u.username));
+            disp.appendChild(el('span', { className: 'account-badge' }, 'read-only'));
+            bar.appendChild(disp);
+            return;
+        }
         var who = el('span', { className: 'account-who', title: 'Signed in to the mapper as ' + u.username });
         who.appendChild(el('span', { className: 'account-who-label' }, 'Signed in as '));
         who.appendChild(el('strong', { id: 'account-who-name' }, u.displayName || u.username));
@@ -372,11 +381,12 @@
     // ---- Users & sign-in (admin)
     async function refreshAdmin() {
         if (!isAdmin()) return;
-        var r1, r2, r3;
+        var r1, r2, r3, r4;
         try {
             r1 = await api('GET', '/api/admin/users');
             r2 = await api('GET', '/api/admin/sessions');
             r3 = await api('GET', '/api/admin/security');
+            r4 = await api('GET', '/api/admin/displays');
         } catch (e) {
             line(byId('users-msg'), 'Could not reach the mapper. ' + window.requestFailureText(e), 'error');
             return;
@@ -384,6 +394,7 @@
         if (r1.ok) state.users = r1.data;
         if (r2.ok) state.sessions = r2.data;
         if (r3.ok) state.security = r3.data;
+        state.displays = r4 && r4.ok ? r4.data : null;
         renderAdmin();
         if (!r1.ok) line(byId('users-msg'), r1.error, 'error');
     }
@@ -459,7 +470,7 @@
         list.slice().sort(function (a, b) { return String(a.username).localeCompare(String(b.username)); }).forEach(function (x) {
             var tr = el('tr', { 'data-session': x.id });
             tr.appendChild(el('td', null, x.username));
-            tr.appendChild(el('td', null, x.clientIp + (x.via === 'launch-link' ? ' (console link)' : '')));
+            tr.appendChild(el('td', null, x.clientIp + (x.via === 'launch-link' ? ' (console link)' : x.via === 'display' ? ' (wall display)' : '')));
             tr.appendChild(el('td', null, formatTime(x.signedIn, now)));
             tr.appendChild(el('td', null, x.idleSeconds < 60 ? 'just now' : Math.round(x.idleSeconds / 60) + ' min ago'));
             var td = el('td', { className: 'account-actions' });
@@ -476,6 +487,8 @@
         sc.appendChild(st);
         if (!list.length) sc.appendChild(el('p', { className: 'account-help' }, 'Nobody is signed in.'));
         panel.appendChild(sc);
+
+        renderDisplays(panel, now);
 
         // Session timeouts and the sign-in rules
         var sec = state.security;
@@ -497,6 +510,112 @@
             f.addEventListener('submit', function (ev) { ev.preventDefault(); return saveSecurity(idle, abs, sbtn); });
             panel.appendChild(f);
         }
+    }
+
+    // ---- Wall displays: read-only NOC screens, paired once with a one-time link (lib/WebAuth.ps1)
+    function displayStatusText(d, nowMs) {
+        if (d.expired) return 'expired ' + formatTime(d.expires, nowMs);
+        var parts = [];
+        if (d.pairingPending) parts.push('waiting to be paired (link valid until ' + formatTime(d.pairingExpires, nowMs) + ')');
+        else if (!d.paired) parts.push('not paired');
+        else parts.push(d.connected ? 'connected' : 'paired');
+        if (d.lastUsed) parts.push('last seen ' + formatTime(d.lastUsed, nowMs) + (d.lastIp ? ' from ' + d.lastIp : ''));
+        parts.push('valid until ' + formatTime(d.expires, nowMs));
+        return parts.join(', ');
+    }
+
+    function renderDisplays(panel, now) {
+        var data = state.displays;
+        if (!data) return;
+        var card = el('div', { className: 'account-card', id: 'displays-card' });
+        card.appendChild(el('p', { className: 'account-title' }, 'Wall displays'));
+        card.appendChild(el('p', { className: 'account-help' }, 'A wall display is a NOC screen that shows the viewer in wall mode and stays signed in for weeks without anyone\'s password on it. It is read-only: it cannot crawl, ping, open a terminal, change settings or see the saved switch login. Add one, open its one-time link on the screen within '
+            + data.pairMinutes + ' minutes, and remove it here to end it at once.'));
+        var pairBox = el('div', { id: 'displays-pair', className: 'account-temp', hidden: 'hidden' });
+        card.appendChild(pairBox);
+        var list = Array.isArray(data.displays) ? data.displays : [];
+        if (list.length) {
+            var table = el('table', { className: 'account-table', id: 'displays-table' });
+            var head = el('tr');
+            ['Display', 'Status', 'Added', ''].forEach(function (h) { head.appendChild(el('th', null, h)); });
+            var thead = el('thead'); thead.appendChild(head); table.appendChild(thead);
+            var tbody = el('tbody');
+            list.forEach(function (d) {
+                var tr = el('tr', { 'data-display': d.id });
+                tr.appendChild(el('td', null, d.name));
+                tr.appendChild(el('td', { className: d.expired ? 'account-off' : '' }, displayStatusText(d, now)));
+                tr.appendChild(el('td', null, formatTime(d.created, now) + (d.createdBy ? ' by ' + d.createdBy : '')));
+                var acts = el('td', { className: 'account-actions' });
+                var pair = el('button', { type: 'button', className: 'account-small', 'data-action': 'pair', title: 'Make a new one-time link (the screen paired now is signed out)' }, 'New link');
+                pair.addEventListener('click', function () { return displayAction(d, 'pair', pair); });
+                var rm = el('button', { type: 'button', className: 'account-small account-danger', 'data-action': 'remove', title: 'Revoke: the screen is signed out at once' }, 'Remove');
+                rm.addEventListener('click', function () { return displayAction(d, 'remove', rm); });
+                acts.appendChild(pair); acts.appendChild(rm);
+                tr.appendChild(acts);
+                tbody.appendChild(tr);
+            });
+            table.appendChild(tbody);
+            card.appendChild(table);
+        }
+        var add = el('form', { className: 'account-add', id: 'displays-add-form', autocomplete: 'off' });
+        var nm = el('input', { type: 'text', id: 'displays-add-name', placeholder: 'display name, e.g. NOC wall 1', maxlength: '40', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'New wall display name' });
+        var days = el('input', { type: 'number', id: 'displays-add-days', min: '1', max: String(data.maxDays), value: String(data.defaultDays), 'aria-label': 'Valid for (days)', title: 'Valid for this many days (1 to ' + data.maxDays + ')' });
+        var addBtn = el('button', { type: 'submit', id: 'displays-add-btn' }, 'Add display');
+        add.appendChild(nm); add.appendChild(days); add.appendChild(el('span', { className: 'account-dim' }, ' days '));
+        add.appendChild(addBtn);
+        add.addEventListener('submit', function (ev) { ev.preventDefault(); return addDisplay(nm, days, addBtn); });
+        card.appendChild(add);
+        panel.appendChild(card);
+    }
+
+    function showPairing(name, path, minutes) {
+        var box = byId('displays-pair');
+        if (!box) return;
+        clear(box);
+        box.hidden = false;
+        var link = (window.location && window.location.origin ? window.location.origin : '') + path;
+        box.appendChild(el('p', null, 'One-time link for ' + name + ' - open it on the wall screen within ' + minutes + ' minutes. It works once and is shown only now:'));
+        box.appendChild(el('code', { id: 'displays-pair-value' }, link));
+        var copy = el('button', { type: 'button', className: 'account-small' }, 'Copy');
+        copy.addEventListener('click', function () {
+            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link).then(function () { copy.textContent = 'Copied'; }, function () {});
+        });
+        box.appendChild(copy);
+        var hide = el('button', { type: 'button', className: 'account-small' }, 'Hide');
+        hide.addEventListener('click', function () { clear(box); box.hidden = true; });
+        box.appendChild(hide);
+    }
+
+    async function addDisplay(nameInput, daysInput, btn) {
+        var name = nameInput.value.trim();
+        if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$/.test(name)) { line(byId('users-msg'), 'Name the display with 1 to 40 letters, digits, spaces, ".", "_" or "-".', 'error'); return; }
+        btn.disabled = true;
+        try {
+            var r = await api('POST', '/api/admin/displays', { name: name, days: Number(daysInput.value) });
+            if (!r.ok) { line(byId('users-msg'), r.error, 'error'); return; }
+            await refreshAdmin();
+            line(byId('users-msg'), 'Added the wall display ' + name + '.', 'ok');
+            showPairing(name, r.data.pairingPath, r.data.pairMinutes);
+        } catch (e) {
+            line(byId('users-msg'), 'No display was added. ' + window.requestFailureText(e), 'error');
+        } finally { btn.disabled = false; }
+    }
+
+    async function displayAction(d, action, btn) {
+        var q = action === 'remove'
+            ? 'Remove the wall display "' + d.name + '"? Its screen is signed out at once.'
+            : 'Make a new link for "' + d.name + '"? The screen paired now is signed out until the new link is opened.';
+        if (typeof window.confirm === 'function' && !window.confirm(q)) return;
+        if (btn) btn.disabled = true;
+        try {
+            var r = await api('POST', '/api/admin/displays/action', { id: d.id, action: action });
+            if (!r.ok) { line(byId('users-msg'), r.error, 'error'); return; }
+            await refreshAdmin();
+            line(byId('users-msg'), (action === 'remove' ? 'Removed the wall display ' : 'New link for ') + d.name + '.', 'ok');
+            if (r.data.pairingPath) showPairing(d.name, r.data.pairingPath, r.data.pairMinutes);
+        } catch (e) {
+            line(byId('users-msg'), 'Nothing was changed. ' + window.requestFailureText(e), 'error');
+        } finally { if (btn) btn.disabled = false; }
     }
 
     function showTemp(username, password) {
@@ -600,7 +719,7 @@
     window.PsnmAccount = {
         saveIseLogin: saveIseLogin, canSaveIseLogin: canSaveIseLogin,
         formatTime: formatTime, passwordChangeProblem: passwordChangeProblem, iseProblem: iseProblem, isIPv4: isIPv4,
-        userStatusText: userStatusText, userActions: userActions, sessionExpiryText: sessionExpiryText, iseStatusText: iseStatusText,
+        userStatusText: userStatusText, userActions: userActions, displayStatusText: displayStatusText, sessionExpiryText: sessionExpiryText, iseStatusText: iseStatusText,
         init: init, loadSession: loadSession, setSession: setSession, refreshAdmin: refreshAdmin, renderAdmin: renderAdmin,
         openSection: openSection, signOut: signOut, _state: state,
     };

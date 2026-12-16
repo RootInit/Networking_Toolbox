@@ -340,6 +340,8 @@ function nodeDimFactor(id) {
     var f = 1;
     if (vlanDimmedNodes.has(id)) f = VLAN_DIM;
     if (focusNodes && !focusNodes.has(id) && layerOn('ov.focus')) f = Math.min(f, FOCUS_DIM);
+    var blast = window.BlastRadiusView ? window.BlastRadiusView.diagramNodeAlpha(id) : null;   // blast-radius.js
+    if (blast !== null) f = Math.min(f, blast);
     return f < 1 ? f : 0;
 }
 
@@ -381,6 +383,8 @@ function edgeRowFor(id) {
         vlan: vlanEdgeTrunks ? !!vlanEdgeTrunks.get(id) : null,
         focus: (focusEdges && layerOn('ov.focus')) ? focusEdges.has(id) : null,
     });
+    var blastFocus = window.BlastRadiusView ? window.BlastRadiusView.diagramEdgeFocus(e.from, e.to) : null;
+    if (blastFocus !== null) st = TS.linkStyle(e.base, { surface: 'diagram', scale: edgeScaleStep, k: window.DeviceMarker.markerScale('diagram', edgeScaleStep).k, widthBySpeed: layerOn('ov.width'), focus: blastFocus });
     var labelColor = st.opacity < 0.5 ? 'rgba(159,176,198,0.15)' : '#9fb0c6';
     return {
         id: id, width: st.width, dashes: st.dashes,
@@ -805,6 +809,7 @@ function createNetwork() {
     });
     network.on('beforeDrawing', onBeforeDrawing);
     network.on('afterDrawing', onAfterDrawing);
+    if (window.BlastRadiusView) window.BlastRadiusView.attachDiagram(network);   // "What if this fails?"
     network.on('hoverNode', function (params) { hoverNodeId = String(params.node); labelState.dirty = true; network.redraw(); });
     network.on('blurNode', function () { hoverNodeId = null; labelState.dirty = true; network.redraw(); });
     // A dragged node moves without the view moving.

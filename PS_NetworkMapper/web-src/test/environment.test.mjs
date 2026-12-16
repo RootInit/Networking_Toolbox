@@ -302,8 +302,8 @@ test('overlay: one entry per rack with readings - its hottest sensor\'s level, f
 test('the map\'s environment layer starts off (first visit and Reset), and a stored choice is kept', () => {
     const fresh = TL.defaultState(TL.MAP_LAYERS);
     assert.equal(fresh.layers['map.environment'], false);
-    // The map's heatmaps (map-effects.js) also start off; every other layer still starts on.
-    assert.ok(TL.MAP_LAYERS.filter(l => l.id !== 'map.environment' && !/^heat\./.test(l.id)).every(l => fresh.layers[l.id] === true), 'every other layer still starts on');
+    // Layers marked defaultOn: false (environment, heatmaps, redundancy badges) start off; every other layer starts on.
+    assert.ok(TL.MAP_LAYERS.filter(l => l.defaultOn !== false).every(l => fresh.layers[l.id] === true), 'every layer not marked defaultOn: false still starts on');
     const store = { getItem: () => JSON.stringify({ layers: { 'map.environment': true } }) };
     assert.equal(TL.readState(store, TL.MAP_KEY, TL.MAP_LAYERS).layers['map.environment'], true);
     const html = fs.readFileSync(path.join(HERE, '..', 'index.html'), 'utf8');

@@ -78,6 +78,7 @@ window.initMapView = async function() {
     // preferCanvas: the edge polylines go to one <canvas> rather than hundreds of SVG paths. The racks
     // stay DOM markers: measured smooth with a 350-device campus, so there is no WebGL layer.
     leafletMap = L.map('mapview', { zoomControl: true, preferCanvas: true }).setView([0, 0], 2);
+    if (window.BlastRadiusView) window.BlastRadiusView.attachMap(leafletMap);   // blast-radius-view.js
     // The marker scale and the grouping of nearby racks follow the zoom (never a pan); the labels are
     // re-placed after any move and, throttled to one pass a frame, while a zoom is in progress.
     leafletMap.on('zoomend', function () { applyMarkerScale(); applyClusters(); restyleMapEdges(); scheduleMapLabels(); });

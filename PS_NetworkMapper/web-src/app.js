@@ -58,6 +58,7 @@ window.setActiveSnapshot = async function(index) {
     window.renderMapMarkers();
 
     if (activeCenterView === 'analysis') window.refreshAnalysisDashboard();
+    window.dispatchEvent(new CustomEvent('psnm:snapshot-activated', { detail: { index: index } }));   // blast radius, wall mode
 };
 
 window.renderSnapshotSwitcher = function() {

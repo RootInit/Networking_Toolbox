@@ -42,6 +42,7 @@ window.switchAnalysisTab = function(tabId) {
     if (tabId === 'analysis-tab-diagnostics') window.renderDiagnostics();
     if (tabId === 'analysis-tab-compliance' && typeof window.renderCompliance === 'function') window.renderCompliance();
     if (tabId === 'analysis-tab-changes' && window.PsnmChanges) window.PsnmChanges.onShown();
+    if (tabId === 'analysis-tab-spof' && window.BlastRadiusView) window.BlastRadiusView.renderReport();
 };
 
 // A finding in the device drawer links back to the rule that fired it. Best-effort by design: the

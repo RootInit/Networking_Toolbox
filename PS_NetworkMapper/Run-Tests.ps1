@@ -11079,6 +11079,197 @@ try {
     Remove-Item -LiteralPath $RaTemp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "`n--- 38. Wall displays: read-only, revocable, long-lived display sessions (WebAuth.ps1) ---" -ForegroundColor Cyan
+
+$WdTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_wall_" + [guid]::NewGuid().ToString('N'))
+$WdSaved = @{ Shared = $script:MapperShared; KeepIter = $script:MapperKeepTestIterations; DebugLogPath = $script:DebugLogPath }
+try {
+    New-Item -ItemType Directory -Path $WdTemp -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $WdTemp 'snaps') -Force | Out-Null
+    $script:DebugLogPath = Join-Path $WdTemp 'Mapper_Debug.log'
+    $WdAccounts = Join-Path $WdTemp 'Accounts.json'
+    $WdAudit = Join-Path $WdTemp 'Audit.log'
+    $WdConfig = Join-Path $WdTemp 'Configuration.json'
+    [System.IO.File]::WriteAllText($WdConfig, '{"credentials":{"username":"netops","password":"Sw1tch-Secret-77"},"allowedScopes":["10.0.0.0/8"],"schedule":{"quickCheck":true}}')
+    $null = Initialize-MapperWebState -Port 8787 -AccountsPath $WdAccounts -AuditLogPath $WdAudit
+    $script:MapperShared.ConfigPath = $WdConfig
+    $script:MapperShared.SnapshotDir = (Join-Path $WdTemp 'snaps')
+    $script:MapperKeepTestIterations = $true
+    $null = New-MapperAccount -Username 'wadmin' -Password 'Wall-Admin-Pass-1' -Admin -Iterations 1000
+    $null = New-MapperAccount -Username 'wuser' -Password 'Wall-User-Pass-22' -Iterations 1000
+    $WdAdmin = (Invoke-LgLogin -User 'wadmin' -Password 'Wall-Admin-Pass-1').Token
+    $WdUser = (Invoke-LgLogin -User 'wuser' -Password 'Wall-User-Pass-22').Token
+
+    function Invoke-WdAdmin {
+        param([string]$Path, [string]$Method = 'POST', $Body, [string]$Token = $WdAdmin)
+        $J = ''
+        if ($null -ne $Body) { $J = $Body | ConvertTo-Json -Compress }
+        $R = Invoke-LgGate -Path $Path -Method $Method -Body $J -Token $Token
+        $Data = $null
+        try { $Data = $R.Body | ConvertFrom-Json } catch {}
+        $R | Add-Member -NotePropertyName Data -NotePropertyValue $Data
+        $R
+    }
+    # A request from the wall screen: its display cookie, no user session.
+    function Invoke-WdScreen {
+        param([string]$Path, [string]$Method = 'GET', [string]$Cookie, [string]$Body = '')
+        $H = @{ Origin = 'http://localhost:8787' }
+        if ($Cookie) { $H['Cookie'] = "psnm_display_8787=$Cookie" }
+        Invoke-LgGate -Path $Path -Method $Method -Body $Body -Headers $H
+    }
+    function Get-WdPairToken { param($R) if ([string]$R.Data.pairingPath -match 'psnm_display=([0-9a-f]{64})') { return $Matches[1] }; return $null }
+    function Get-WdCookie { param($R) if ([string]$R.Cookie -match 'psnm_display_8787=([0-9a-f]{64})') { return $Matches[1] }; return $null }
+
+    $WdCreate = Invoke-WdAdmin -Path '/api/admin/displays' -Body @{ name = 'NOC wall 1'; days = 30 }
+    $WdPair = Get-WdPairToken $WdCreate
+    Test-Case "displays: an admin creates one and gets a one-time pairing link; Accounts.json keeps only hashes" {
+        $Text = [System.IO.File]::ReadAllText($WdAccounts)
+        $Store = Read-MapperAccountStore -Path $WdAccounts
+        $D = @($Store.displays)[0]
+        $WdCreate.Status -eq 201 -and $WdPair -and $WdCreate.Data.display.name -eq 'NOC wall 1' -and $WdCreate.Data.display.pairingPending -and
+            -not $WdCreate.Data.display.paired -and $Text -notmatch $WdPair -and $D.pairingHash -eq (Get-MapperSha256Hex $WdPair) -and $null -eq $D.tokenHash -and
+            ((ConvertFrom-MapperStoreTime $D.expires) - [DateTime]::UtcNow).TotalDays -gt 29.9 -and $WdCreate.Data.pairMinutes -eq 15 -and
+            [System.IO.File]::ReadAllText($WdAudit) -match 'event=display\.created target="NOC wall 1"'
+    }
+    Test-Case "displays: a bad name, a duplicate name, an out-of-range expiry and a non-admin are refused" {
+        $Bad = Invoke-WdAdmin -Path '/api/admin/displays' -Body @{ name = '<script>' }
+        $Dup = Invoke-WdAdmin -Path '/api/admin/displays' -Body @{ name = 'noc WALL 1' }
+        $Long = Invoke-WdAdmin -Path '/api/admin/displays' -Body @{ name = 'Wall 2'; days = 366 }
+        $User = Invoke-WdAdmin -Path '/api/admin/displays' -Body @{ name = 'Wall 3' } -Token $WdUser
+        $UserList = Invoke-WdAdmin -Path '/api/admin/displays' -Method 'GET' -Token $WdUser
+        $Bad.Status -eq 400 -and $Dup.Status -eq 409 -and $Long.Status -eq 400 -and $User.Status -eq 403 -and $UserList.Status -eq 403 -and
+            @((Read-MapperAccountStore -Path $WdAccounts).displays).Count -eq 1
+    }
+
+    $WdPaired = Invoke-WdScreen -Path "/?psnm_display=$WdPair"
+    $WdCookie = Get-WdCookie $WdPaired
+    Test-Case "pairing: the link sets a long-lived HttpOnly SameSite=Strict display cookie, clears a user session cookie, and opens /?wall=1" {
+        $C = @($WdPaired.Headers.GetValues('Set-Cookie'))
+        $DispC = @($C | Where-Object { $_ -match '^psnm_display_8787=' })[0]
+        $Max = 0; if ($DispC -match 'Max-Age=(\d+)') { $Max = [int]$Matches[1] }
+        $D = @((Read-MapperAccountStore -Path $WdAccounts).displays)[0]
+        $WdPaired.Status -eq 302 -and $WdPaired.Location -eq '/?wall=1' -and $WdCookie -and $WdCookie -ne $WdPair -and
+            $DispC -match 'HttpOnly' -and $DispC -match 'SameSite=Strict' -and $DispC -match 'Path=/' -and $Max -gt (29 * 86400) -and $Max -le (30 * 86400) -and
+            @($C | Where-Object { $_ -match '^psnm_session_8787=;.*Max-Age=0' }).Count -eq 1 -and
+            $D.tokenHash -eq (Get-MapperSha256Hex $WdCookie) -and $null -eq $D.pairingHash -and $WdPaired.Headers['Cache-Control'] -match 'no-store' -and
+            [System.IO.File]::ReadAllText($WdAudit) -match 'user=display:"NOC wall 1"|user="display:NOC wall 1"'
+    }
+    Test-Case "pairing: the link works once; a used, unknown or malformed link gets the sign-in page (403), never a cookie" {
+        $Again = Invoke-WdScreen -Path "/?psnm_display=$WdPair"
+        $Junk = Invoke-WdScreen -Path ('/?psnm_display=' + ('a' * 64))
+        $Short = Invoke-WdScreen -Path '/?psnm_display=abc'
+        $Again.Status -eq 403 -and $Junk.Status -eq 403 -and $Short.Status -eq 403 -and -not (Get-WdCookie $Again) -and -not (Get-WdCookie $Junk) -and
+            $Again.Body -match 'already been used or has expired' -and [System.IO.File]::ReadAllText($WdAudit) -match 'event=display\.pair-refused'
+    }
+    Test-Case "display session: /api/session says display and read-only; the viewer and the read routes are served" {
+        $S = Invoke-WdScreen -Path '/api/session' -Cookie $WdCookie
+        $Info = $S.Body | ConvertFrom-Json
+        $Snaps = Invoke-WdScreen -Path '/api/snapshots' -Cookie $WdCookie
+        $Page = Invoke-WdScreen -Path '/' -Cookie $WdCookie
+        $S.Status -eq 200 -and $Info.display -eq $true -and $Info.readOnly -eq $true -and $Info.user.admin -eq $false -and $Info.user.username -eq 'display:NOC wall 1' -and
+            $Snaps.Status -eq 200 -and $Page.Status -ne 401 -and $Page.Status -ne 403
+    }
+    Test-Case "display session: /api/config comes without the saved switch login (a user still gets it)" {
+        $Disp = Invoke-WdScreen -Path '/api/config' -Cookie $WdCookie
+        $Usr = Invoke-LgGate -Path '/api/config' -Token $WdUser
+        $Cfg = $Disp.Body | ConvertFrom-Json
+        $Disp.Status -eq 200 -and $Disp.Body -notmatch 'Sw1tch-Secret-77' -and $Disp.Body -notmatch 'netops' -and $null -eq $Cfg.credentials -and
+            $Cfg.schedule.quickCheck -eq $true -and $Usr.Body -match 'Sw1tch-Secret-77'
+    }
+    Test-Case "display session: everything that changes or reaches a switch is refused (403 display-read-only)" {
+        $Refused = @(
+            @('POST', '/api/scan-network'), @('POST', '/api/save-config'), @('POST', '/api/rescan'), @('POST', '/api/ping'), @('POST', '/api/connect'),
+            @('GET', '/api/terminal/ws'), @('GET', '/api/terminal/check'), @('GET', '/api/logs'), @('GET', '/api/admin/users'), @('GET', '/api/admin/displays'),
+            @('POST', '/api/logout'), @('POST', '/api/account/password'), @('POST', '/api/schedule'), @('POST', '/api/schedule/tasks'), @('GET', '/api/schedule/tasks'),
+            @('POST', '/api/client-error')
+        )
+        $Bad = @(foreach ($P in $Refused) {
+            $R = Invoke-WdScreen -Method $P[0] -Path $P[1] -Cookie $WdCookie -Body '{}'
+            if ($R.Status -ne 403 -or $R.Body -notmatch 'display-read-only') { "$($P[0]) $($P[1]) -> $($R.Status)" }
+        })
+        if ($Bad.Count) { Write-Host "       $($Bad -join '; ')" -ForegroundColor Yellow }
+        $Bad.Count -eq 0
+    }
+    Test-Case "display session: the read-only allowlist is exactly the wall's reads (GET/HEAD only)" {
+        (Test-MapperDisplayRequestAllowed -Path '/api/schedule' -Method 'GET') -and (Test-MapperDisplayRequestAllowed -Path '/api/changes/latest-stamp' -Method 'GET') -and
+            (Test-MapperDisplayRequestAllowed -Path '/api/changes/ChangeReport_20261216_1405_quick.json' -Method 'GET') -and
+            (Test-MapperDisplayRequestAllowed -Path '/api/scan-network/status' -Method 'GET') -and (Test-MapperDisplayRequestAllowed -Path '/index.html' -Method 'HEAD') -and
+            -not (Test-MapperDisplayRequestAllowed -Path '/api/changes/../Accounts.json' -Method 'GET') -and -not (Test-MapperDisplayRequestAllowed -Path '/api/schedule' -Method 'POST') -and
+            -not (Test-MapperDisplayRequestAllowed -Path '/api/logs/view' -Method 'GET') -and -not (Test-MapperDisplayRequestAllowed -Path '/API/SESSION' -Method 'GET')
+    }
+    Test-Case "display session: no idle or session-length limit - a week idle and a month old still works; only the display's expiry ends it" {
+        $Sess = $null; [void]$script:MapperShared.Sessions.TryGetValue('display-' + (Get-MapperSha256Hex $WdCookie), [ref]$Sess)
+        $Sess.LastSeen = [DateTime]::UtcNow.AddDays(-7)
+        $Sess.Created = [DateTime]::UtcNow.AddDays(-29)
+        Clear-MapperExpiredSessions
+        $Ok = (Invoke-WdScreen -Path '/api/session' -Cookie $WdCookie).Status
+        $Still = $null; [void]$script:MapperShared.Sessions.TryGetValue('display-' + (Get-MapperSha256Hex $WdCookie), [ref]$Still)
+        $null -ne $Sess -and $Sess.Kind -eq 'display' -and $Ok -eq 200 -and $null -ne $Still -and $Still.Id -eq $Sess.Id -and $null -eq (Get-MapperSessionExpiry -Session $Sess)
+    }
+    Test-Case "display session: an expired display record is refused even with the cookie" {
+        $script:MapperShared.Sessions.Clear()
+        Invoke-MapperAccountsLocked { param($Store) @($Store.displays)[0].expires = (ConvertTo-MapperStoreTime ([DateTime]::UtcNow.AddMinutes(-1))) } | Out-Null
+        $R = Invoke-WdScreen -Path '/api/session' -Cookie $WdCookie
+        Invoke-MapperAccountsLocked { param($Store) @($Store.displays)[0].expires = (ConvertTo-MapperStoreTime ([DateTime]::UtcNow.AddDays(30))) } | Out-Null
+        $R.Status -eq 401
+    }
+    Test-Case "display session: it survives a server restart (only the cookie's hash is stored, in Accounts.json)" {
+        Save-MapperAccounts
+        $null = Initialize-MapperWebState -Port 8787 -AccountsPath $WdAccounts -AuditLogPath $WdAudit
+        $script:MapperShared.ConfigPath = $WdConfig
+        $script:MapperShared.SnapshotDir = (Join-Path $WdTemp 'snaps')
+        $script:WdAdmin = (Invoke-LgLogin -User 'wadmin' -Password 'Wall-Admin-Pass-1').Token
+        $R = Invoke-WdScreen -Path '/api/session' -Cookie $WdCookie
+        $List = Invoke-WdAdmin -Path '/api/admin/displays' -Method 'GET' -Token $script:WdAdmin
+        $R.Status -eq 200 -and @($List.Data.displays).Count -eq 1 -and $List.Data.displays[0].paired -and $List.Data.displays[0].connected -and
+            $List.Data.displays[0].lastIp -eq '127.0.0.1' -and ($List.Body -notmatch 'tokenHash|pairingHash')
+    }
+    Test-Case "displays: a user session in the same browser wins over the display cookie (it is that user, not the display)" {
+        $H = @{ Origin = 'http://localhost:8787'; Cookie = "psnm_session_8787=$($script:WdAdmin); psnm_display_8787=$WdCookie" }
+        $R = Invoke-LgGate -Path '/api/session' -Headers $H
+        ($R.Body | ConvertFrom-Json).user.username -eq 'wadmin'
+    }
+    Test-Case "displays: the admin's sessions list shows the display; 'New link' signs the screen out until the new link is used" {
+        $Sessions = Invoke-WdAdmin -Path '/api/admin/sessions' -Method 'GET' -Token $script:WdAdmin
+        $Row = @($Sessions.Data.sessions | Where-Object { $_.kind -eq 'display' })[0]
+        $Id = (Invoke-WdAdmin -Path '/api/admin/displays' -Method 'GET' -Token $script:WdAdmin).Data.displays[0].id
+        $New = Invoke-WdAdmin -Path '/api/admin/displays/action' -Body @{ id = $Id; action = 'pair' } -Token $script:WdAdmin
+        $Old = Invoke-WdScreen -Path '/api/session' -Cookie $WdCookie
+        $Fresh = Get-WdCookie (Invoke-WdScreen -Path ('/?psnm_display=' + (Get-WdPairToken $New)))
+        $Now = Invoke-WdScreen -Path '/api/session' -Cookie $Fresh
+        $script:WdCookie = $Fresh
+        $Row.username -eq 'display:NOC wall 1' -and $Row.via -eq 'display' -and $New.Status -eq 200 -and $New.Data.sessionsClosed -eq 1 -and
+            $Old.Status -eq 401 -and $Fresh -and $Now.Status -eq 200 -and [System.IO.File]::ReadAllText($WdAudit) -match 'event=display\.re-paired'
+    }
+    Test-Case "displays: removing one revokes it at once - the screen's next request is signed out - and is audited" {
+        $Id = (Invoke-WdAdmin -Path '/api/admin/displays' -Method 'GET' -Token $script:WdAdmin).Data.displays[0].id
+        $Before = (Invoke-WdScreen -Path '/api/session' -Cookie $script:WdCookie).Status
+        $Rm = Invoke-WdAdmin -Path '/api/admin/displays/action' -Body @{ id = $Id; action = 'remove' } -Token $script:WdAdmin
+        $After = Invoke-WdScreen -Path '/api/snapshots' -Cookie $script:WdCookie
+        $Again = Invoke-WdAdmin -Path '/api/admin/displays/action' -Body @{ id = $Id; action = 'remove' } -Token $script:WdAdmin
+        $Odd = Invoke-WdAdmin -Path '/api/admin/displays/action' -Body @{ id = $Id; action = 'unlock' } -Token $script:WdAdmin
+        $Before -eq 200 -and $Rm.Status -eq 200 -and $Rm.Data.sessionsClosed -eq 1 -and $After.Status -eq 401 -and $Again.Status -eq 404 -and $Odd.Status -eq 400 -and
+            @((Read-MapperAccountStore -Path $WdAccounts).displays).Count -eq 0 -and [System.IO.File]::ReadAllText($WdAudit) -match 'event=display\.revoked'
+    }
+    Test-Case "displays: a pairing link not used within its 15 minutes is refused" {
+        $C = Invoke-WdAdmin -Path '/api/admin/displays' -Body @{ name = 'Lobby' } -Token $script:WdAdmin
+        Invoke-MapperAccountsLocked { param($Store) @($Store.displays)[0].pairingExpires = (ConvertTo-MapperStoreTime ([DateTime]::UtcNow.AddSeconds(-5))) } | Out-Null
+        $R = Invoke-WdScreen -Path ('/?psnm_display=' + (Get-WdPairToken $C))
+        $C.Status -eq 201 -and $R.Status -eq 403 -and -not (Get-WdCookie $R) -and $C.Data.display.expires -and
+            ((ConvertFrom-MapperStoreTime $C.Data.display.expires) - [DateTime]::UtcNow).TotalDays -gt 89
+    }
+    Test-Case "displays: under -Remote the display cookie is __Host- prefixed and Secure" {
+        $script:MapperShared.Remote = $true
+        try { $H = Get-MapperCookieHeader -Name (Get-MapperDisplayCookieName) -Value ('b' * 64) -MaxAgeSeconds 60 } finally { $script:MapperShared.Remote = $false }
+        $H -match '^__Host-psnm_display_8787=' -and $H -match '; Secure' -and $H -match 'HttpOnly' -and $H -match 'SameSite=Strict'
+    }
+} finally {
+    try { foreach ($WdS in @($script:MapperShared.Sessions.Values)) { Clear-MapperKey $WdS.IseKey } } catch {}
+    $script:MapperShared = $WdSaved.Shared; $script:MapperKeepTestIterations = $WdSaved.KeepIter; $script:DebugLogPath = $WdSaved.DebugLogPath
+    $script:MapperRequestSession = $null
+    Remove-Item -LiteralPath $WdTemp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # ---- the load test: a real server on loopback, many users at once (tools\Invoke-WebLoadTest.ps1)
 $LtResult = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_load_" + [guid]::NewGuid().ToString('N') + '.json')
 $LtEngine = (Get-Process -Id $PID).Path

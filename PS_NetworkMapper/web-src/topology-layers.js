@@ -62,6 +62,8 @@
         { id: 'heat.poe',      section: 'heat',    label: 'PoE power', defaultOn: false },
         { id: 'heat.free',     section: 'heat',    label: 'Free ports', defaultOn: false },
         { id: 'heat.errors',   section: 'heat',    label: 'Error growth', defaultOn: false },
+        // blast-radius-view.js: each rack's closet redundancy (dual-homed, one upstream switch, single-homed).
+        { id: 'map.redundancy', section: 'display', label: 'Redundancy badges', defaultOn: false },
     ];
     // Not a checkbox: auto (by zoom, the default) | full | compact.
     var RACK_DETAIL_VALUES = ['auto', 'full', 'compact'];
