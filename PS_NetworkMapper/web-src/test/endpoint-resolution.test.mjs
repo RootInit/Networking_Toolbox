@@ -5,11 +5,11 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import EndpointResolution from '../endpoint-resolution.js';
 import { MICRO_TOPOLOGIES, byName, ALLOWED_SCOPES } from '../tools/micro-topologies.mjs';
+import { makeTempDir } from './temp-dir.mjs';
 
 const { createResolver, resolveEndpoint } = EndpointResolution;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -176,7 +176,7 @@ test('every micro-topology resolves each of its own clients to exactly one place
 // find exactly that. A golden file could not do this - any generator edit would invalidate it.
 
 function generateFaulted() {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_resolve_'));
+    const out = makeTempDir('pnm_resolve_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, '--devices', '60', '--seed', '11',
         '--snapshots', '1', '--faults', '9'], { stdio: ['ignore', 'ignore', 'ignore'] });
     const mapName = fs.readdirSync(out).find(f => /^NetworkMap_.*\.fixture\.json$/.test(f));

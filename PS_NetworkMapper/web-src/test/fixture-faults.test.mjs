@@ -4,17 +4,17 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Rules from '../rules.js';
+import { makeTempDir } from './temp-dir.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..', '..');
 const GENERATOR = path.join(ROOT, 'web-src', 'tools', 'generate-fixture.mjs');
 
 function generate(args) {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_faults_'));
+    const out = makeTempDir('pnm_faults_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, ...args], { stdio: ['ignore', 'ignore', 'ignore'] });
     const names = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort();
     const manifests = fs.readdirSync(out).filter(f => /^FaultManifest_.*\.fixture\.json$/.test(f)).sort();

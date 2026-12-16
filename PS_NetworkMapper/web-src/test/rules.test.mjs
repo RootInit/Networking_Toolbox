@@ -11,12 +11,12 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Rules from '../rules.js';
 import L2Graph from '../l2-graph.js';
 import { byName, microNode, microRow, link, CAPTURE_SECTIONS, SCAN_TIMESTAMP } from '../tools/micro-topologies.mjs';
+import { makeTempDir } from './temp-dir.mjs';
 
 const { evaluate, RULES, OUTCOME, FIELD_SECTION, COMPARATORS, cidrContains, vridOf } = Rules;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -411,7 +411,7 @@ test('a rule may not be selected by a name no rule has', () => {
 // Fixture scale
 
 function generate(args) {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_rules_'));
+    const out = makeTempDir('pnm_rules_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, ...args], { stdio: ['ignore', 'ignore', 'ignore'] });
     const names = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort();
     const manifests = fs.readdirSync(out).filter(f => /^FaultManifest_.*\.fixture\.json$/.test(f)).sort();

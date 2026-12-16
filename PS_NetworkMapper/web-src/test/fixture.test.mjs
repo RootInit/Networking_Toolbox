@@ -2,18 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Chassis from '../chassis.js';
 import { computeNeighborEdges, buildSwitchMapNodeMeta } from '../topology-graph.js';
+import { makeTempDir } from './temp-dir.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..', '..');
 const GENERATOR = path.join(ROOT, 'web-src', 'tools', 'generate-fixture.mjs');
 
 function generate(args) {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_fixture_'));
+    const out = makeTempDir('pnm_fixture_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, ...args], { stdio: ['ignore', 'ignore', 'ignore'] });
     // Sorted by name, which for NetworkMap_<iso-ish> is chronological order.
     const names = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort();
@@ -471,7 +471,7 @@ function generateInto(parent, args) {
     assert.equal(res.status, 0, res.stderr);
     return { maps, stderr: res.stderr };
 }
-const tmpParent = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_cfg_'));
+const tmpParent = () => makeTempDir('pnm_cfg_');
 
 const readServerConfig = parent => JSON.parse(fs.readFileSync(path.join(parent, 'Configuration.json'), 'utf8'));
 

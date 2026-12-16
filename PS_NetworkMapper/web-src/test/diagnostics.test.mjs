@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import Rules from '../rules.js';
 import { byName, ALLOWED_SCOPES } from '../tools/micro-topologies.mjs';
+import { makeTempDir } from './temp-dir.mjs';
 
 const src = fs.readFileSync(new URL('../diagnostics.js', import.meta.url), 'utf8');
 
@@ -524,10 +525,9 @@ test('a typed VLAN of 0 is no VLAN given, so the panel never heads a refusal "in
 // go too, or the drawer keeps saying ACTIVE_NOW about a port the rescan just found shut.
 test('invalidateDiagnosticsCache also drops the last-used and hostname caches', async () => {
     const { execFileSync } = await import('node:child_process');
-    const os = await import('node:os');
     const path = await import('node:path');
     const PortLastUsed = (await import('../port-last-used.js')).default;
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_diag_'));
+    const out = makeTempDir('pnm_diag_');
     execFileSync(process.execPath, [new URL('../tools/generate-fixture.mjs', import.meta.url).pathname,
         '--out', out, '--devices', '12', '--snapshots', '2', '--seed', '5'], { stdio: 'ignore' });
     const loaded = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort()

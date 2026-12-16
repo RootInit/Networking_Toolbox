@@ -4,11 +4,11 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import L2Graph from '../l2-graph.js';
 import { MICRO_TOPOLOGIES, byName, ALLOWED_SCOPES, microNode, microRow, link } from '../tools/micro-topologies.mjs';
+import { makeTempDir } from './temp-dir.mjs';
 
 const { buildPortGraph, groupSharedSegments, edgesFor } = L2Graph;
 const only = (list) => { assert.equal(list.length, 1, `expected exactly one, got ${list.length}`); return list[0]; };
@@ -290,7 +290,7 @@ test('an edge half carries the tagged/untagged annotation, and absent is null ra
 // proves it on the fixture's own aggregates, which is where a consumer that keyed an edge on the member
 // port - or read the spanning tree off it - would show up.
 test('a fleet aggregate is one edge carrying both its members', () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_l2lag_'));
+    const out = makeTempDir('pnm_l2lag_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, '--devices', '60', '--seed', '5', '--snapshots', '1'],
         { stdio: ['ignore', 'ignore', 'ignore'] });
     const name = fs.readdirSync(out).find(f => /^NetworkMap_.*\.fixture\.json$/.test(f));
@@ -327,7 +327,7 @@ test('a fleet aggregate is one edge carrying both its members', () => {
 });
 
 test('the generated fixture builds a graph consistent with its own neighbour list', () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_l2_'));
+    const out = makeTempDir('pnm_l2_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, '--devices', '60', '--seed', '7', '--snapshots', '1'],
         { stdio: ['ignore', 'ignore', 'ignore'] });
     const name = fs.readdirSync(out).find(f => /^NetworkMap_.*\.fixture\.json$/.test(f));

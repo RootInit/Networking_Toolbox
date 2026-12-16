@@ -6,12 +6,12 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import L2Graph from '../l2-graph.js';
 import L2Path from '../l2-path.js';
 import { byName, ALLOWED_SCOPES } from '../tools/micro-topologies.mjs';
+import { makeTempDir } from './temp-dir.mjs';
 
 const { computePath, enumerateSimplePaths, scopeFor } = L2Path;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -300,7 +300,7 @@ test('VSTP and RSTP on one device resolve per VLAN, not per device', () => {
 // generator put every MAC only on the access port its owner was plugged into, which is a topology no
 // switch produces - and one in which this whole check has nothing to read.
 test('on the generated fleet a client is confirmed at every hop back to its switch, and a moved row is not', () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_macpath_'));
+    const out = makeTempDir('pnm_macpath_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, '--devices', '60', '--seed', '11',
         '--snapshots', '1', '--faults', '50'], { stdio: ['ignore', 'ignore', 'ignore'] });
     const mapName = fs.readdirSync(out).find(f => /^NetworkMap_.*\.fixture\.json$/.test(f));
@@ -379,7 +379,7 @@ test('on the generated fleet a client is confirmed at every hop back to its swit
 // scanned devices there is exactly one path once pruned - which makes "one path" an assertion about
 // dozens of pairs rather than about one hand-built case.
 test('on the generated fleet, a pruned VLAN leaves exactly one path between scanned devices', () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_path_'));
+    const out = makeTempDir('pnm_path_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, '--devices', '60', '--seed', '11',
         '--snapshots', '1', '--faults', '9'], { stdio: ['ignore', 'ignore', 'ignore'] });
     const mapName = fs.readdirSync(out).find(f => /^NetworkMap_.*\.fixture\.json$/.test(f));

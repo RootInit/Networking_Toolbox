@@ -5,10 +5,10 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MICRO_TOPOLOGIES, byName, ALLOWED_SCOPES, CAPTURE_SECTIONS, STP_PRECEDENCE } from '../tools/micro-topologies.mjs';
+import { makeTempDir } from './temp-dir.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..', '..');
@@ -359,7 +359,7 @@ test('a Partial node carries data and is missing the section a rule would need',
 
 // The CLI exists so one of these can be opened in the visualizer by hand.
 test('the module writes loadable snapshots when run directly', () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_micro_'));
+    const out = makeTempDir('pnm_micro_');
     execFileSync(process.execPath, [path.join(ROOT, 'web-src', 'tools', 'micro-topologies.mjs'), '--out', out],
         { stdio: ['ignore', 'ignore', 'ignore'] });
     const names = fs.readdirSync(out).sort();

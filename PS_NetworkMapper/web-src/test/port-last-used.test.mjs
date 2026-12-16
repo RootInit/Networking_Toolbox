@@ -8,10 +8,10 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PortLastUsed from '../port-last-used.js';
+import { makeTempDir } from './temp-dir.mjs';
 
 const { computeLastUsed, buildHistories, splitOnResets, STATE, UNKNOWN_REASON } = PortLastUsed;
 
@@ -404,7 +404,7 @@ test('a zero carrier-transition count discards E8 as a guard', () => {
 // ---------------------------------------------------------------------------------------------
 
 function generate(args) {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_plu_'));
+    const out = makeTempDir('pnm_plu_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, ...args], { stdio: ['ignore', 'ignore', 'ignore'] });
     const names = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort();
     return names.map(n => JSON.parse(fs.readFileSync(path.join(out, n), 'utf8')));
@@ -450,7 +450,7 @@ test('the chattering ports the fixture plants are transmitters, not active ports
 // Section 9.3's six injections are the delta oracle for the states: each manifest entry names a port
 // and the state it was planted to produce, and computeLastUsed has to agree.
 test('every planted port reports the state its manifest entry promised', () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pnm_plu_faults_'));
+    const out = makeTempDir('pnm_plu_faults_');
     execFileSync(process.execPath, [GENERATOR, '--out', out, '--devices', '60', '--seed', '5',
         '--snapshots', '2', '--faults', '50'], { stdio: ['ignore', 'ignore', 'ignore'] });
     const names = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort();
