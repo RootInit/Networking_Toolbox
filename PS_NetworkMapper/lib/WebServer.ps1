@@ -1185,7 +1185,7 @@ function Invoke-ScanNetworkStatusAction {
     param($Response)
 
     if (-not $script:PendingScanNetwork) {
-        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No network scan has been started since the server started." }
+        Send-WebJson -Response $Response -StatusCode 200 -Object @{ status = 'idle' }
         return
     }
 
@@ -1210,8 +1210,9 @@ function Invoke-ScanNetworkStatusAction {
 function Invoke-GetConfigAction {
     param($Response, [string]$ConfigPath)
 
+    # Nothing saved yet: an empty settings object, which the viewer reads as no devices, login or settings.
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "No settings saved yet. Fill in the Settings tab and save." }
+        Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('{}')) -ContentType "application/json; charset=utf-8"
         return
     }
 

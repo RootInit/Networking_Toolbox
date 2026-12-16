@@ -892,6 +892,12 @@ Test-Case "the previous scan's result is still pollable after a rejected new-sca
     $PollResponse.StatusCode -eq 200
 }
 $script:PendingScanNetwork = $null
+$IdleResponse = New-MockResponse
+Invoke-ScanNetworkStatusAction -Response $IdleResponse
+Test-Case "/api/scan-network/status with no scan since the server started is 200 {status:'idle'}, not 404" {
+    $J = Get-MockResponseText -Response $IdleResponse | ConvertFrom-Json
+    $IdleResponse.StatusCode -eq 200 -and $J.status -eq 'idle' -and @($J.PSObject.Properties).Count -eq 1
+}
 
 # --- fix 2: engine resolution, not host resolution -------------------------------------
 $EnginePath = Get-PowerShellEnginePath
@@ -6134,6 +6140,11 @@ try {
         $R = New-MockResponse
         Invoke-GetConfigAction -Response $R -ConfigPath $BrConfig
         $R.StatusCode -eq 200 -and (Get-MockResponseText -Response $R) -match 'BrConfigMarker' -and $R.Headers['Cache-Control'] -eq 'no-store'
+    }
+    Test-Case "/api/config with no saved settings is 200 with an empty object (the viewer's no-settings state), not 404" {
+        $R = New-MockResponse
+        Invoke-GetConfigAction -Response $R -ConfigPath (Join-Path $BrRoot 'NoSuchConfiguration.json')
+        $R.StatusCode -eq 200 -and (Get-MockResponseText -Response $R) -ceq '{}' -and $R.ContentType -match '^application/json' -and $R.Headers['Cache-Control'] -eq 'no-store'
     }
     $BrSnap = Join-Path $BrRoot 'Network_Maps'
     New-Item -ItemType Directory -Path $BrSnap -Force | Out-Null
