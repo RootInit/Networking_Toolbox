@@ -242,7 +242,7 @@ function Invoke-MapperUnattendedRun {
     try {
         # ---- configuration and credentials (exit 2 on any problem; nothing is crawled)
         if (-not $QuickCheck -and [string]::IsNullOrWhiteSpace($SwitchIP)) { throw [System.ArgumentException]::new('-Unattended needs -SwitchIP <seed switch address>.') }
-        if (-not $QuickCheck -and $SwitchIP -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$') { throw [System.ArgumentException]::new("-SwitchIP '$SwitchIP' is not an IP address or host name.") }
+        if (-not $QuickCheck -and $SwitchIP -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\z') { throw [System.ArgumentException]::new("-SwitchIP '$SwitchIP' is not an IP address or host name.") }
 
         $Store = $null
         try { $Store = Read-MapperUnattendedSecret -Path $SecretPath -Codec $Codec }
@@ -365,6 +365,7 @@ function Invoke-MapperUnattendedRun {
         $Suffix = 1
         while (Test-Path -LiteralPath $Out.SummaryPath) { $Suffix++; $Out.SummaryPath = Join-Path $RunLogDir "$($Prefix)_${Stamp}_$Suffix.log" }
         [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Out.SummaryPath), (($Scrubbed -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        if ((Test-MapperDpapiAvailable) -and (Get-Command -Name Protect-JunosSensitiveFileAcl -ErrorAction SilentlyContinue)) { Protect-JunosSensitiveFileAcl -Path $Out.SummaryPath }
         $Old = @(Get-ChildItem -LiteralPath $RunLogDir -File -Filter "$($Prefix)_*.log" | Sort-Object -Property Name -Descending | Select-Object -Skip $Keep)
         foreach ($F in $Old) { Remove-Item -LiteralPath $F.FullName -Force -ErrorAction SilentlyContinue }
     } catch { Write-Warning "Could not write the run summary in ${RunLogDir}: $_" }

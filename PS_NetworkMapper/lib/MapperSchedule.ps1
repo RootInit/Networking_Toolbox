@@ -10,7 +10,7 @@ $script:MapperScheduleTaskPrefix = 'PS_NetworkMapper'
 # A value safe to put on the task's command line unquoted: an IPv4 address or a DNS name.
 function Test-MapperScheduleSeed {
     param([string]$SwitchIP)
-    return ($SwitchIP -match '^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*)$')
+    return ($SwitchIP -match '^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*)\z')
 }
 
 # Quotes one Windows command-line argument (CommandLineToArgvW rules) when it needs it.
@@ -50,7 +50,7 @@ function Get-MapperScheduleTaskSpec {
         if ($FullCrawl) { throw '-QuickCheck and -FullCrawl do not go together: a quick check never crawls.' }
         if ($EveryMinutes -lt 2 -or $EveryMinutes -gt 60) { throw '-EveryMinutes must be from 2 to 60.' }
     } elseif (-not (Test-MapperScheduleSeed $SwitchIP)) { throw "-SwitchIP '$SwitchIP' is not an IPv4 address or a host name." }
-    if ($DailyAt -notmatch '^([01]?\d|2[0-3]):([0-5]\d)$') { throw "-DailyAt '$DailyAt' must be a 24-hour time like 02:30." }
+    if ($DailyAt -notmatch '^([01]?\d|2[0-3]):([0-5]\d)\z') { throw "-DailyAt '$DailyAt' must be a 24-hour time like 02:30." }
     if ($EveryHours -lt 0 -or $EveryHours -gt 24) { throw '-EveryHours must be from 1 to 24 (or 0 for once a day).' }
     if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -match '[\\/:*?"<>|]') { throw "-TaskName '$TaskName' is empty or contains a character Task Scheduler does not allow." }
     if (-not $PowerShellPath) {

@@ -145,7 +145,6 @@ function Invoke-MapperChangesRoute {
         Send-WebJson -Response $Response -StatusCode 403 -Object @{ error = $script:MapperCrossOriginError; reason = $script:MapperCrossOriginError }
         return $true
     }
-    $Response.Headers.Add('Cache-Control', 'no-store')
     if ($Path -eq '/api/changes') {
         $R = Get-MapperChangesResponse -SnapshotDir $SnapshotDir -Since (Get-QueryParam -Query $Request.Url.Query -Name 'since') -Limit (Get-QueryParam -Query $Request.Url.Query -Name 'limit')
         Send-WebJson -Response $Response -StatusCode $R.Status -Object $R.Body

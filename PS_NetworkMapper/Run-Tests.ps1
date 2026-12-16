@@ -665,7 +665,7 @@ Write-Host "`n--- 8. WebServer endpoint payload shapes ---" -ForegroundColor Cya
 function New-MockResponse {
     [PSCustomObject]@{
         StatusCode = 0; ContentType = ''; ContentLength64 = 0
-        OutputStream = [System.IO.MemoryStream]::new()
+        OutputStream = [System.IO.MemoryStream]::new(); Headers = [System.Net.WebHeaderCollection]::new()
     }
 }
 function Get-MockResponseText {
@@ -702,12 +702,22 @@ try {
     Test-Case "/api/snapshot serves the file's bytes verbatim (no re-serialization)" {
         (Get-MockResponseText -Response $FileResponse) -eq $BigBody
     }
+    Test-Case "/api/snapshot (whole configurations) is sent with Cache-Control: no-store and nosniff" {
+        $FileResponse.Headers['Cache-Control'] -eq 'no-store' -and $FileResponse.Headers['X-Content-Type-Options'] -eq 'nosniff'
+    }
 
-    # The name regex admits path separators, so assert the containment check, not just the regex.
     $TraversalResponse = New-MockResponse
     Invoke-GetSnapshotAction -Response $TraversalResponse -SnapshotDir $SnapTestDir -Name 'NetworkMap_../../../etc/NetworkMap_passwd.json'
-    Test-Case "/api/snapshot refuses a traversal name that satisfies the filename regex" {
-        $TraversalResponse.StatusCode -eq 404
+    $StreamResponse = New-MockResponse
+    Invoke-GetSnapshotAction -Response $StreamResponse -SnapshotDir $SnapTestDir -Name 'NetworkMap_2026-01-01_000000.json:x.json'
+    Test-Case "/api/snapshot refuses a name with a path separator or a stream colon before touching the disk" {
+        $TraversalResponse.StatusCode -eq 400 -and $StreamResponse.StatusCode -eq 400
+    }
+    Copy-Item -LiteralPath (Join-Path $SnapTestDir 'NetworkMap_2026-01-01_000000.json') -Destination (Join-Path $SnapTestDir 'NetworkMap_2026-01-01_000000 - Copy (2).json')
+    $CopyResponse = New-MockResponse
+    Invoke-GetSnapshotAction -Response $CopyResponse -SnapshotDir $SnapTestDir -Name 'NetworkMap_2026-01-01_000000 - Copy (2).json'
+    Test-Case "/api/snapshot serves a renamed copy that the listing offers (spaces, parentheses)" {
+        $CopyResponse.StatusCode -eq 200 -and (Get-MockResponseText -Response $CopyResponse) -eq $BigBody
     }
     $BadNameResponse = New-MockResponse
     Invoke-GetSnapshotAction -Response $BadNameResponse -SnapshotDir $SnapTestDir -Name 'Configuration.json'
@@ -898,6 +908,17 @@ try {
     Invoke-StaticFile -Response $BracketResponse -AbsolutePath '/chart[1].js' -VisualizerRoot $StaticRoot
     Test-Case "a static file whose name contains [ ] is served, not wildcard-matched into a 404" {
         $BracketResponse.StatusCode -eq 200 -and (Get-MockResponseText -Response $BracketResponse) -eq 'BRACKET-CONTENT'
+    }
+    Test-Case "fallback: an unknown /api path is a JSON 404, a POST to a page is 405, a GET of a page is served" {
+        $Api = New-MockResponse
+        Invoke-MapperFallbackRoute -Request ([PSCustomObject]@{ HttpMethod = 'GET'; Url = [uri]'http://localhost:8787/api/nope' }) -Response $Api -VisualizerRoot $StaticRoot
+        $Post = New-MockResponse
+        Invoke-MapperFallbackRoute -Request ([PSCustomObject]@{ HttpMethod = 'POST'; Url = [uri]'http://localhost:8787/a1.js' }) -Response $Post -VisualizerRoot $StaticRoot
+        $Get = New-MockResponse
+        Invoke-MapperFallbackRoute -Request ([PSCustomObject]@{ HttpMethod = 'GET'; Url = [uri]'http://localhost:8787/a1.js' }) -Response $Get -VisualizerRoot $StaticRoot
+        $Api.StatusCode -eq 404 -and $Api.ContentType -match '^application/json' -and (Get-MockResponseText -Response $Api) -match 'no API route for GET /api/nope' -and
+            $Post.StatusCode -eq 405 -and $Post.Headers['Allow'] -eq 'GET, HEAD' -and
+            $Get.StatusCode -eq 200 -and (Get-MockResponseText -Response $Get) -eq 'A1' -and $Get.Headers['X-Content-Type-Options'] -eq 'nosniff'
     }
 } finally { Remove-Item -LiteralPath $StaticRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
@@ -3318,7 +3339,7 @@ Test-Case "console: the session hands the export the server's dirs and live loca
 }
 Test-Case "WebServer: the accept loop polls the console between WaitOne slices and the start hint is printed" {
     $Web = Get-Content (Join-Path $LibDir 'WebServer.ps1') -Raw
-    $Web -match 'WaitOne\(\$PollMs\)\) \{[\s\S]{0,2500}Invoke-MapperConsolePoll -State \$ConsoleState' -and
+    $Web -match 'WaitOne\(\$PollMs\)\) \{[\s\S]{0,3000}Invoke-MapperConsolePoll -State \$ConsoleState' -and
         $Web -match "Type 'help' for the list" -and $Web -notmatch 'TreatControlCAsInput\s*=' -and
         $Web -notmatch 'Invoke-Expression'
 }
@@ -4863,6 +4884,31 @@ Test-Case "MAC: -DropOui (KeepOui = false) replaces the vendor prefix with 02:00
     $Out = ConvertTo-AnonymizedText -Text 'aa 28:8a:1c:11:22:33 bb f8:0d:ac:11:22:33' -Map $M2 -Options @{ KeepOui = $false }
     $Out -match '^aa 02:00:00:[0-9a-f:]{8} bb 02:00:00:[0-9a-f:]{8}$' -and $Out -notmatch '28:8a:1c|f8:0d:ac'
 }
+Test-Case "MAC: H3C aabb-ccdd-eeff and HP aabbcc-ddeeff are replaced in their own notation; a UUID is not a MAC" {
+    $M2 = New-LogPseudonymMap
+    $Out = ConvertTo-AnonymizedText -Text 'h3c 288a-1c11-2234 hp 288A1C-112235 id 123e4567-e89b-12d3-a456-426614174000' -Map $M2
+    $Out -match '^h3c 288a-1c[0-9a-f]{2}-[0-9a-f]{4} hp 288A1C-[0-9A-F]{6} id 123e4567-e89b-12d3-a456-426614174000$' -and $Out -notmatch '1c11-2234|112235' -and
+        (Test-AnonymizedOutput -Map $M2 -Texts @{ x = $Out }).Total -eq 0
+}
+
+# --- Junos accounts and brace-form secrets
+$LaAcctIn = "snmp {`n    community s3cr3tC {`n        authorization read-only;`n    }`n}`nsystem {`n    login {`n        user jdoe {`n            class super-user;`n        }`n    }`n}`n" +
+    "set snmp v3 usm local-engine user snmpjoe authentication-sha authentication-key ""x""`nset snmp v3 vacm security-to-group security-model usm security-name snmpjoe group g1`n" +
+    "Dec 16 10:00:01 sw1 mgd[123]: UI_LOGIN_EVENT: User 'mkowalski' login, class 'j-super-user'`nDec 16 10:00:02 sw1 mgd[123]: UI_COMMIT: User 'root' requested 'commit' operation`n" +
+    "set security ike policy p1 pre-shared-key ascii-text ""Psk3cret!""`n"
+$LaAcctMap = New-LogPseudonymMap
+$LaAcctOut = ConvertTo-AnonymizedText -Text $LaAcctIn -Map $LaAcctMap
+Test-Case "brace-form 'community <name> {' is redacted, and the leak check flags it when it is not" {
+    $LaAcctOut -notmatch 's3cr3tC' -and $LaAcctOut -match 'community "<REDACTED>" \{' -and
+        @((Test-AnonymizedOutput -Map (New-LogPseudonymMap) -Texts @{ x = "snmp {`n    community s3cr3tC {`n" }).Findings | Where-Object { $_.Category -eq 'secret-config' }).Count -eq 1
+}
+Test-Case "accounts: brace 'user <name> {', SNMPv3 usm user / security-name and syslog User '<name>' are replaced; root is kept" {
+    $LaAcctOut -notmatch 'jdoe|snmpjoe|mkowalski' -and $LaAcctOut -match 'user USER-\d+ \{' -and $LaAcctOut -match 'local-engine user USER-\d+ ' -and
+        $LaAcctOut -match 'security-name USER-\d+ group' -and $LaAcctOut -match "User 'USER-\d+' login" -and $LaAcctOut -match "User 'root' requested"
+}
+Test-Case "leak check: a redacted 'pre-shared-key ascii-text ""<REDACTED>""' is not a finding (no false positive that blocks an export)" {
+    $LaAcctOut -match 'pre-shared-key ascii-text "<REDACTED>"' -and (Test-AnonymizedOutput -Map $LaAcctMap -Texts @{ x = $LaAcctOut }).Total -eq 0
+}
 
 # --- host names, domains, e-mail, users, paths
 Test-Case "seeding: switches in the snapshot are sw-NNNN, the FQDN keeps the shape <host>.domN.example" {
@@ -5994,7 +6040,6 @@ try {
     [System.IO.File]::WriteAllText($BrConfig, '{"devices":[],"marker":"BrConfigMarker"}')
     Test-Case "[v2] folder: /api/config finds and serves the existing config (was 404, inviting an overwrite)" {
         $R = New-MockResponse
-        $R | Add-Member -NotePropertyName Headers -NotePropertyValue ([System.Net.WebHeaderCollection]::new())
         Invoke-GetConfigAction -Response $R -ConfigPath $BrConfig
         $R.StatusCode -eq 200 -and (Get-MockResponseText -Response $R) -match 'BrConfigMarker' -and $R.Headers['Cache-Control'] -eq 'no-store'
     }
@@ -7024,6 +7069,14 @@ return @{ Node = $Node; Logs = @() }
         $R.ExitCode -eq 2 -and (Split-Path -Leaf $R.SummaryPath) -match '^Run_\d{4}-\d{2}-\d{2}_\d{6}_2\.log$' -and
             @(Get-ChildItem -LiteralPath (Join-Path $SameDir 'UnattendedLogs') -File | Where-Object { [System.IO.File]::ReadAllText($_.FullName) -eq 'earlier run' }).Count -eq 3
     }
+    Test-Case "unattended: on Windows the run summary gets the current-user-only ACL (as the README promises)" {
+        $AclDir = Join-Path $UnRoot 'acl'
+        $script:UnAclCalls = @()
+        function Test-MapperDpapiAvailable { $true }
+        function Protect-JunosSensitiveFileAcl { param([string]$Path) $script:UnAclCalls += $Path }
+        $R = Invoke-MapperUnattendedRun -SwitchIP '' -ScriptDir $AclDir 6>$null
+        $R.ExitCode -eq 2 -and @($script:UnAclCalls).Count -eq 1 -and $script:UnAclCalls[0] -eq $R.SummaryPath
+    }
     Test-Case "unattended: no secret reaches the summary files, the debug log or the change reports" {
         $All = (@(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'UnattendedLogs') -File) + @(Get-ChildItem -LiteralPath (Join-Path $UnPlainDir 'Network_Maps') -File -Filter 'ChangeReport_*') |
             ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
@@ -7146,6 +7199,12 @@ Test-Case "schedule: a seed that is not an address or host name is refused (noth
 Test-Case "schedule: a bad -DailyAt is refused" -ExpectThrowMatch '24-hour time' {
     $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -DailyAt '25:00'
     $false
+}
+Test-Case "schedule: a seed or -DailyAt with a trailing newline is refused ('$' matched before a final newline)" {
+    $Bad = 0
+    try { $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP "10.0.0.1`n" } catch { $Bad++ }
+    try { $null = Get-MapperScheduleTaskSpec -ScriptDir 'C:\x' -SwitchIP '10.0.0.1' -DailyAt "02:30`n" } catch { $Bad++ }
+    $Bad -eq 2 -and -not (Test-MapperScheduleSeed "core-1`n")
 }
 Test-Case "schedule: Register-MapperSchedule.ps1 -WhatIf (and -Unregister -WhatIf) only shows the task, on any platform" {
     $Reg = Join-Path $ProjectRoot 'Register-MapperSchedule.ps1'
@@ -7705,6 +7764,11 @@ try {
         $SchedStarts.Count -eq 1 -and $script:MapperScheduleState.LastSkip.reason -match 'rescan of 10\.1\.1\.9'
     }
     $script:PendingScan = $null
+    $NextBeforeHold = $script:MapperScheduleState.NextRunAt
+    Invoke-MapperScheduleTick -Now $T10.AddMinutes(120) -Hold 6>$null
+    Test-Case "tick: while a change waits for its typed approval (-Hold) a due run neither starts nor is skipped; it waits" {
+        $SchedStarts.Count -eq 1 -and $script:MapperScheduleState.NextRunAt -eq $NextBeforeHold -and $null -eq $script:PendingScanNetwork
+    }
     $script:MapperScheduleStartScan = { param($S) return @{ Status = 400; Body = @{ error = 'No switch login is saved yet.' } } }
     Invoke-MapperScheduleTick -Now $T10.AddMinutes(120) 6>$null
     Test-Case "tick: a run the server refuses to start (no login) is shown as not started with the reason" {
@@ -7716,7 +7780,8 @@ try {
         $Sch = Get-Content -LiteralPath (Join-Path $LibDir 'WebSchedule.ps1') -Raw
         $Web -match '\$R = Start-MapperScanNetwork -StartIP \$StartIP' -and $Sch -match 'return \(Start-MapperScanNetwork -StartIP \$Schedule\.startIp' -and
             $Sch -match "-FullCrawl:\(\`$Schedule\.crawlType -eq 'full'\) -Trigger 'schedule'" -and
-            $Web -match 'Invoke-MapperScheduleTick\s+try \{\s+\$AsyncResult' -and $Web -match 'WaitOne\(\$PollMs\)\) \{\s+Invoke-MapperScheduleTick'
+            $Web -match 'Invoke-MapperScheduleTick -Hold:\(\$null -ne \$ConsoleState\.Approval\)\s+try \{\s+\$AsyncResult' -and
+            $Web -match 'WaitOne\(\$PollMs\)\) \{\s+Invoke-MapperScheduleTick -Hold:\(\$null -ne \$ConsoleState\.Approval\)'
     }
     Test-Case "tick: Start-MapperScanNetwork still refuses without a login, before touching any running scan" {
         $script:PendingScanNetwork = $SchedFakeJob

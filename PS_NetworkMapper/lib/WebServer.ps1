@@ -33,6 +33,10 @@ function Send-WebResponse {
     param($Response, [int]$StatusCode, [byte[]]$Bytes, [string]$ContentType = "text/plain; charset=utf-8")
     $Response.StatusCode = $StatusCode
     $Response.ContentType = $ContentType
+    # Snapshots, settings and logs carry switch configuration and the login: nothing is cached, and
+    # nothing is content-sniffed. The indexer, not Add: a handler may have set its own Cache-Control.
+    if (-not $Response.Headers['Cache-Control']) { $Response.Headers['Cache-Control'] = 'no-store' }
+    $Response.Headers['X-Content-Type-Options'] = 'nosniff'
     $Response.ContentLength64 = $Bytes.Length
     try {
         $script:WebResponseStarted = $true
@@ -315,7 +319,6 @@ function Invoke-MapperLaunchRedirect {
     if ($Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) { return $false }
     if (-not (Test-MapperTokenEqual -Presented $Presented -Expected $ApiToken)) { return $false }
     $Response.Headers.Add('Set-Cookie', (Get-MapperSessionCookieHeader -Port $Port -ApiToken $ApiToken))
-    $Response.Headers.Add('Cache-Control', 'no-store')
     # Always "/": echoing the request path would make "//other.host" an open redirect.
     $Response.Headers.Add('Location', '/')
     Send-WebResponse -Response $Response -StatusCode 302 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Redirecting'))
@@ -411,7 +414,6 @@ function Send-MapperLoginPage {
     $Response.Headers.Add('Cache-Control', 'no-store, max-age=0')
     $Response.Headers.Add('Pragma', 'no-cache')
     $Response.Headers.Add('X-Frame-Options', 'DENY')
-    $Response.Headers.Add('X-Content-Type-Options', 'nosniff')
     $Response.Headers.Add('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
     Send-WebResponse -Response $Response -StatusCode $StatusCode -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Html)) -ContentType 'text/html; charset=utf-8'
 }
@@ -428,7 +430,7 @@ function Invoke-MapperLoginAction {
     $Enabled = -not [string]::IsNullOrEmpty($LoginPassword)
     $Fail = {
         param([int]$Status, [string]$Text, [string]$Reason)
-        if ($IsJson) { $Response.Headers.Add('Cache-Control', 'no-store'); Send-WebJson -Response $Response -StatusCode $Status -Object @{ error = $Text; reason = $Reason } }
+        if ($IsJson) { Send-WebJson -Response $Response -StatusCode $Status -Object @{ error = $Text; reason = $Reason } }
         else { Send-MapperLoginPage -Response $Response -StatusCode $Status -LoginEnabled $Enabled -Message $Text }
     }
     if ([string]::IsNullOrEmpty($ApiToken)) {
@@ -465,7 +467,6 @@ function Invoke-MapperLoginAction {
         $script:MapperLoginState.LockedUntil = [DateTime]::MinValue
         Write-MapperDebugLog "WEB LOGIN OK from $Peer"
         $Response.Headers.Add('Set-Cookie', (Get-MapperSessionCookieHeader -Port $Port -ApiToken $ApiToken))
-        $Response.Headers.Add('Cache-Control', 'no-store')
         if ($IsJson) {
             Send-WebJson -Response $Response -StatusCode 200 -Object @{ ok = $true }
         } else {
@@ -1217,8 +1218,6 @@ function Invoke-GetConfigAction {
     try {
         # -Encoding UTF8 explicit, or 5.1 reads a BOM-less UTF-8 file as ANSI and mangles non-ASCII.
         $Raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
-        # The body holds the switch password - keep it out of proxy and browser disk caches.
-        $Response.Headers.Add("Cache-Control", "no-store")
         Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Raw)) -ContentType "application/json; charset=utf-8"
     } catch {
         if ($script:WebResponseStarted) {
@@ -1258,7 +1257,6 @@ function Invoke-GetLogsAction {
         $List = @(foreach ($E in $Catalog) {
             @{ name = $E.Name; size = $E.Size; modified = $E.Modified.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture); kind = $E.Kind; tooLarge = ($E.Size -gt $script:MaxAnonymizeLogBytes) }
         })
-        $Response.Headers.Add('Cache-Control', 'no-store')
         Send-WebJson -Response $Response -StatusCode 200 -Object @{ logs = $List; maxBytes = $script:MaxAnonymizeLogBytes }
     } catch {
         if ($script:WebResponseStarted) { Write-MapperDebugLog "GET-LOGS ABORTED Client disconnected mid-response: $_"; return }
@@ -1320,8 +1318,6 @@ function Invoke-GetAnonymizedLogAction {
         Write-MapperDebugLog "LOG ANONYMIZED [$SafeName] -> $DownloadName ($($Bytes.Length) bytes; pseudonym map AnonymizedLogs\$MapLeaf)"
         Write-Host "`n[Logs] Anonymized copy of $Name sent to the viewer. Its pseudonym map (keep it, never share it): $($Res.MapPath)" -ForegroundColor DarkGray
         $Response.Headers.Add('Content-Disposition', "attachment; filename=`"$DownloadName`"")
-        $Response.Headers.Add('Cache-Control', 'no-store')
-        $Response.Headers.Add('X-Content-Type-Options', 'nosniff')
         $Response.Headers.Add('X-PSNM-Anon-Map', "AnonymizedLogs/$MapLeaf")
         Send-WebResponse -Response $Response -StatusCode 200 -Bytes $Bytes -ContentType 'text/plain; charset=utf-8'
     } catch {
@@ -1368,15 +1364,16 @@ function Invoke-GetSnapshotsAction {
 function Invoke-GetSnapshotAction {
     param($Response, [string]$SnapshotDir, [string]$Name)
 
-    # Same filter the listing applies. \z, not $, which also matches before a trailing newline.
+    # A plain file name (a renamed copy such as "NetworkMap_x - Copy (2).json" too): no separator, no
+    # drive or stream colon. \z, not $, which also matches before a trailing newline.
     if ([string]::IsNullOrWhiteSpace($Name) -or
-        $Name -notmatch '^NetworkMap_.*\.json\z' -or
+        $Name -notmatch '^NetworkMap_[A-Za-z0-9 ._()-]+\.json\z' -or
         $Name -match '\.tmp\.json\z') {
         Send-WebJson -Response $Response -StatusCode 400 -Object @{ error = "Not a snapshot file name (expected NetworkMap_<date>.json)." }
         return
     }
 
-    # The anchored regex still admits path separators and .. segments; confine to $SnapshotDir.
+    # Confined to $SnapshotDir as well, in case the name rule above is ever loosened.
     try {
         $RootFull = [System.IO.Path]::GetFullPath($SnapshotDir)
         if (-not $RootFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $RootFull += [System.IO.Path]::DirectorySeparatorChar }
@@ -1509,6 +1506,25 @@ function Invoke-StaticFile {
     $Ext = [System.IO.Path]::GetExtension($FullPath).ToLowerInvariant()
     $CType = if ($script:ContentTypes.ContainsKey($Ext)) { $script:ContentTypes[$Ext] } else { "application/octet-stream" }
     Send-WebResponse -Response $Response -StatusCode 200 -Bytes ([System.IO.File]::ReadAllBytes($FullPath)) -ContentType $CType
+}
+
+# Whatever no route took. An unknown /api path (or a known one with the wrong method) is a JSON 404,
+# since every client parses API replies as JSON; a page is read only with GET or HEAD.
+function Invoke-MapperFallbackRoute {
+    param($Request, $Response, [string]$VisualizerRoot, [string]$SingleFileVisualizerPath)
+    $Path = [string]$Request.Url.AbsolutePath
+    $Method = [string]$Request.HttpMethod
+    if ($Path -eq '/api' -or $Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase)) {
+        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = "There is no API route for $Method $Path." }
+        return
+    }
+    if ($Method -cne 'GET' -and $Method -cne 'HEAD') {
+        $Response.Headers['Allow'] = 'GET, HEAD'
+        Send-WebResponse -Response $Response -StatusCode 405 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Method not allowed'))
+        return
+    }
+    if ($SingleFileVisualizerPath) { Invoke-SingleFileVisualizer -Response $Response -AbsolutePath $Path -SingleFileVisualizerPath $SingleFileVisualizerPath }
+    else { Invoke-StaticFile -Response $Response -AbsolutePath $Path -VisualizerRoot $VisualizerRoot }
 }
 
 # Single-file bundle mode: only "/" and "/Network_Visualizer.html" resolve, never $VisualizerRoot.
@@ -2039,11 +2055,11 @@ function Start-MapperWebServer {
           try {
             # BeginGetContext/WaitOne($PollMs), not a blocking GetContext(): a blocking call ignores Ctrl+C.
             # Once per request too: a steady stream of requests never reaches the wait slices below.
-            Invoke-MapperScheduleTick
+            Invoke-MapperScheduleTick -Hold:($null -ne $ConsoleState.Approval)
             try {
                 $AsyncResult = $Listener.BeginGetContext($null, $null)
                 while (-not $AsyncResult.AsyncWaitHandle.WaitOne($PollMs)) {
-                    Invoke-MapperScheduleTick
+                    Invoke-MapperScheduleTick -Hold:($null -ne $ConsoleState.Approval)
                     if ($script:PendingScanNetwork) {
                         $Progress = $script:PendingScanNetwork.ProgressTable
                         if ($Progress.Done) {
@@ -2107,7 +2123,6 @@ function Start-MapperWebServer {
                 } elseif ($Request.HttpMethod -eq "GET" -and $Request.Url.AbsolutePath -eq $script:MapperLoginPagePath) {
                     if (-not $script:MapperApiToken -or (Test-MapperApiToken -Request $Request -Port $Port -ApiToken $script:MapperApiToken)) {
                         # Already signed in (or no session needed): straight to the viewer.
-                        $Response.Headers.Add('Cache-Control', 'no-store')
                         $Response.Headers.Add('Location', '/')
                         Send-WebResponse -Response $Response -StatusCode 302 -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Redirecting'))
                     } else {
@@ -2224,10 +2239,8 @@ function Start-MapperWebServer {
                     # Answered: /api/changes, /api/changes/latest-stamp, /api/changes/<name> (lib\WebChanges.ps1).
                 } elseif (Invoke-MapperScheduleRoute -Request $Request -Response $Response -Port $Port) {
                     # Answered: /api/schedule, /api/schedule/tasks, /api/schedule/tasks/action (lib\WebSchedule.ps1).
-                } elseif ($SingleFileVisualizerPath) {
-                    Invoke-SingleFileVisualizer -Response $Response -AbsolutePath $Request.Url.AbsolutePath -SingleFileVisualizerPath $SingleFileVisualizerPath
                 } else {
-                    Invoke-StaticFile -Response $Response -AbsolutePath $Request.Url.AbsolutePath -VisualizerRoot $VisualizerRoot
+                    Invoke-MapperFallbackRoute -Request $Request -Response $Response -VisualizerRoot $VisualizerRoot -SingleFileVisualizerPath $SingleFileVisualizerPath
                 }
             } catch {
                 # A disconnect after the body started is a client event; a 500 would just throw again.

@@ -195,9 +195,10 @@ function Invoke-MapperScheduleStartScan {
 # Called by the accept loop between requests. Collects a finished scheduled run, then starts the next
 # crawl or quick check when one is due - or skips it, logged, while something else is running. A due
 # crawl comes first: it waits for a running quick check rather than being skipped, and a quick check
-# due at the same time is skipped for it. Never throws.
+# due at the same time is skipped for it. -Hold (a console change waiting for its typed approval)
+# keeps a due run waiting: started now, it would make that approval refuse to apply. Never throws.
 function Invoke-MapperScheduleTick {
-    param([datetime]$Now = (Get-Date))
+    param([datetime]$Now = (Get-Date), [switch]$Hold)
     $State = Get-MapperScheduleState
     try {
         $Job = $State.ActiveJob
@@ -215,7 +216,7 @@ function Invoke-MapperScheduleTick {
         }
         $CrawlDue = ($State.Schedule.enabled -and $null -ne $State.NextRunAt -and $Now -ge $State.NextRunAt)
         $QuickDue = ($State.Schedule.quickCheck -and $null -ne $State.QuickNextRunAt -and $Now -ge $State.QuickNextRunAt)
-        if (-not $CrawlDue -and -not $QuickDue) { return }
+        if ((-not $CrawlDue -and -not $QuickDue) -or $Hold) { return }
 
         $Busy = Get-MapperCrawlBusy
         if ($CrawlDue) {
@@ -536,7 +537,6 @@ function Invoke-MapperScheduleRoute {
     } else {
         $R = Invoke-MapperTaskAction -Parsed $Parsed
     }
-    $Response.Headers.Add('Cache-Control', 'no-store')
     Send-WebJson -Response $Response -StatusCode $R.Status -Object $R.Body
     return $true
 }

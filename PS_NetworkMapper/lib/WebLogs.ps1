@@ -447,8 +447,6 @@ function Invoke-GetLogPageAction {
             $Out.hasEarlier = ($Page.Start -gt 0)
             if ($Page.Clipped) { $Out.lineClipped = $true }
         }
-        $Response.Headers.Add('Cache-Control', 'no-store')
-        $Response.Headers.Add('X-Content-Type-Options', 'nosniff')
         Send-WebJson -Response $Response -StatusCode 200 -Object $Out
     } catch {
         if ($script:WebResponseStarted) { Write-MapperDebugLog "LOG VIEW ABORTED Client disconnected mid-response: $_"; return }

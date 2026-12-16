@@ -55,7 +55,8 @@ $script:LogAnonDottedRunRx = [regex]::new('(?<![0-9])(?<![0-9]\.)[0-9]{1,5}(?:\.
 $script:LogAnonDashedIpRx = [regex]::new("(?<![0-9])(?<a>$($script:LogAnonOct))(?<s>[-_])(?<b>$($script:LogAnonOct))\k<s>(?<c>$($script:LogAnonOct))\k<s>(?<d>$($script:LogAnonOct))(?![0-9])", 'CultureInvariant, Compiled')
 $script:LogAnonIPv4ExactRx = [regex]::new("^$($script:LogAnonIPv4Core)$", 'CultureInvariant')
 $script:LogAnonMacColonRx = [regex]::new('(?<![0-9A-Za-z:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![0-9A-Za-z]|[:-][0-9A-Fa-f])', 'CultureInvariant, Compiled')
-$script:LogAnonMacDotRx = [regex]::new('(?<![0-9A-Za-z.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Za-z]|\.[0-9A-Fa-f])', 'CultureInvariant, Compiled')
+# Cisco aabb.ccdd.eeff, H3C/Comware aabb-ccdd-eeff and HP ProCurve aabbcc-ddeeff.
+$script:LogAnonMacDotRx = [regex]::new('(?<![0-9A-Za-z.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Za-z]|\.[0-9A-Fa-f])|(?<![0-9A-Za-z.-])(?:[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6})(?![0-9A-Za-z]|[.-][0-9A-Fa-f])', 'CultureInvariant, Compiled')
 # A bare 12-hex string is a MAC right after a MAC-ish label - mac / mac address, also inside a longer
 # key (ChassisMac, "BaseMac":), station / Calling-Station-Id / Called-Station-Id (RADIUS, 802.1X),
 # bssid. Anywhere else it is replaced only when it is a MAC the map already knows (LogAnonMacKnownRx).
@@ -64,7 +65,7 @@ $script:LogAnonMacBareRx = [regex]::new('(?<p>(?:mac|station|bssid)(?:[ _-]?(?:a
 $script:LogAnonMacKnownRx = [regex]::new('(?<![0-9A-Za-z])(?<x>0[xX])?(?<v>[0-9A-Fa-f]{12})(?![0-9A-Za-z])', 'CultureInvariant, Compiled')
 # Leak check: a MAC in any notation (also bare, 0x and space-separated) - flagged when it is a known real one.
 $script:LogAnonMacAnyRx = [regex]::new('(?<![0-9A-Za-z])(?:0[xX])?(?:[0-9A-Fa-f]{2}(?:[:\- ]?[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})(?![0-9A-Za-z])', 'CultureInvariant, Compiled')
-$script:LogAnonMacExactRx = [regex]::new('^(?:[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})$', 'CultureInvariant')
+$script:LogAnonMacExactRx = [regex]::new('^(?:[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}|[0-9A-Fa-f]{4}([.-])[0-9A-Fa-f]{4}\2[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6})\z', 'CultureInvariant')
 # Candidates only; Get-LogAnonIPv6Token validates (8 groups or '::', at least two non-empty groups),
 # so times (10:22:33), MACs and PowerShell's [Type]::Member are never taken for addresses.
 $script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:])', 'CultureInvariant, Compiled')
@@ -477,7 +478,8 @@ function Get-LogAnonMacToken {
     }
     # Same notation and case as the original.
     $Out = $null
-    if ($Text -match '^[0-9A-Fa-f]{4}\.') { $Out = $FakeHex.Substring(0, 4) + '.' + $FakeHex.Substring(4, 4) + '.' + $FakeHex.Substring(8, 4) }
+    if ($Text -match '^[0-9A-Fa-f]{4}([.-])') { $Out = $FakeHex.Substring(0, 4) + $Matches[1] + $FakeHex.Substring(4, 4) + $Matches[1] + $FakeHex.Substring(8, 4) }
+    elseif ($Text -match '^[0-9A-Fa-f]{6}-') { $Out = $FakeHex.Substring(0, 6) + '-' + $FakeHex.Substring(6) }
     elseif ($Text -match '^[0-9A-Fa-f]{2}([:-])') { $Out = ($FakeHex -replace '(..)(?!$)', ('$1' + $Matches[1])) }
     else { $Out = $FakeHex }
     if ($Text -cmatch '[A-F]' -and $Text -cnotmatch '[a-f]') { $Out = $Out.ToUpperInvariant() }
@@ -595,7 +597,8 @@ $Qv = $script:LogAnonQv
 # Free-text contexts: @(regex, category). Order matters only where two could see the same text.
 $script:LogAnonContextRules = @(
     # Junos config, in set form (also inside a JSON string or a console 'change' line) and in braces.
-    @([regex]::new("(?<p>(?:^|[""'\s])(?:set|delete|deactivate|activate)\s[^\r\n""']*?\bdescription\s+)(?<v>$Qv)", 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
+    # (?<=..), not (?:^|..): a consumed lead character made the pattern start at every space.
+    @([regex]::new("(?<p>(?<=^|[""'\s])(?:set|delete|deactivate|activate)\s[^\r\n""']*?\bdescription\s+)(?<v>$Qv)", 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
     @([regex]::new('(?<p>^\s*description\s+)(?<v>"(?:[^"\\\r\n]|\\.)*"|[^\s;]+)(?=\s*;)', 'IgnoreCase, Multiline, CultureInvariant'), 'desc'),
     @([regex]::new("(?<p>\bsnmp\s+(?:location|contact)\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'location'),
     @([regex]::new("(?<p>\bsystem\s+location\s+(?:building|floor|rack|country-code|postal-code|lata|npa-nxx|vendor-name|altitude|latitude|longitude|hcoord|vcoord)\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'location'),
@@ -603,6 +606,10 @@ $script:LogAnonContextRules = @(
     @([regex]::new("(?<p>\bhost-name\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'host'),
     @([regex]::new("(?<p>\bdomain-(?:name|search)\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'domain'),
     @([regex]::new("(?<p>\blogin\s+user\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'user'),
+    @([regex]::new("(?<p>\busm\s+(?:local-engine|remote-engine\s+\S+)\s+user\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'user'),
+    @([regex]::new("(?<p>\bsecurity-name\s+)(?<v>$Qv)", 'IgnoreCase, CultureInvariant'), 'user'),
+    # Brace form: 'user jdoe {' under system login and snmp v3 usm.
+    @([regex]::new('(?<p>^[ \t]*user[ \t]+)(?<v>"(?:[^"\\\r\n]|\\.)*"|[A-Za-z0-9][\w.@-]*)(?=[ \t]*\{)', 'IgnoreCase, Multiline, CultureInvariant'), 'user'),
     # Junos operational output.
     @([regex]::new('(?<p>^[ \t]*Hostname:[ \t]*)(?<v>\S+)', 'IgnoreCase, Multiline, CultureInvariant'), 'host'),
     @([regex]::new('(?<p>^[ \t]*System name[ \t]*:[ \t]*)(?<v>\S[^\r\n]*?)(?=[ \t]*\r?$)', 'IgnoreCase, Multiline, CultureInvariant'), 'host'),
@@ -614,6 +621,8 @@ $script:LogAnonContextRules = @(
     @([regex]::new('(?<p>\b(?:user[ _-]?name|user|login(?:[ _-]?name)?|supplicant|LastConfiguredBy|Last[ _]configured[ _]by|operator)[ \t]*[:=][ \t]*)(?<v>[A-Za-z0-9][\w.\\@-]{0,63})', 'IgnoreCase, CultureInvariant'), 'user'),
     @([regex]::new('(?<p>\b(?:commit(?:ted)?|configured|changed|modified|updated|edited)\b[^\r\n]{0,64}?\bby[ \t]+)(?<v>[A-Za-z0-9][\w.\\@-]{0,63})', 'IgnoreCase, CultureInvariant'), 'user'),
     @([regex]::new('(?<p>\b(?:invalid[ \t]+user|for[ \t]+(?:invalid[ \t]+)?user|authenticated[ \t]+user|(?:Failed|Accepted)[ \t]+(?:password|publickey|keyboard-interactive(?:/pam)?)[ \t]+for(?:[ \t]+invalid[ \t]+user)?)[ \t]+)(?<v>[A-Za-z0-9][\w.\\@-]{0,63})', 'IgnoreCase, CultureInvariant'), 'user'),
+    # Junos syslog: UI_LOGIN_EVENT: User 'jdoe' login, UI_COMMIT: User 'jdoe' requested ...
+    @([regex]::new("(?<p>\bUser[ \t]+')(?<v>[A-Za-z0-9][\w.\\@-]{0,63})(?=')", 'CultureInvariant'), 'user'),
     @([regex]::new('(?<p>\bssh(?:\.exe)?\b[^\r\n]{0,200}?\s-l[ \t]+)(?<v>[A-Za-z0-9][\w.-]{0,31})', 'IgnoreCase, CultureInvariant'), 'user')
 )
 $script:LogAnonVlanRules = @(
@@ -656,41 +665,52 @@ function Invoke-LogAnonContextPasses {
 # Builds one regex from a set of literals as a trie: each position costs at most the length of the
 # longest common prefix, not one comparison per literal (.NET Framework does not factor alternations).
 # Greedy optional groups make the longest literal win; the boundary lookahead backtracks to a shorter
-# one. Iterative (reverse pre-order), so a long literal cannot hit the call-depth limit.
+# one. Iterative, so a long literal cannot hit the call-depth limit.
 function ConvertTo-LogAnonTriePattern {
     param([string[]]$Words)
-    $Root = @{ C = [System.Collections.Generic.SortedDictionary[char, object]]::new(); E = $false; P = '' }
-    foreach ($W in $Words) {
-        if (-not $W) { continue }
-        $Node = $Root
-        foreach ($Ch in $W.ToLowerInvariant().ToCharArray()) {
-            $Next = $null
-            if (-not $Node.C.TryGetValue($Ch, [ref]$Next)) {
-                $Next = @{ C = [System.Collections.Generic.SortedDictionary[char, object]]::new(); E = $false; P = '' }
-                $Node.C[$Ch] = $Next
-            }
-            $Node = $Next
-        }
-        $Node.E = $true
-    }
-    $Order = [System.Collections.Generic.List[object]]::new()
-    $Stack = [System.Collections.Generic.Stack[object]]::new()
-    $Stack.Push($Root)
+    $Set = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($W in $Words) { if ($W) { [void]$Set.Add($W.ToLowerInvariant()) } }
+    $W = [string[]]@($Set)
+    if ($W.Count -eq 0) { return '' }
+    # A node is a range of the sorted words that share their first D characters. A run of characters
+    # with no branch and no word ending is one step, so there are about two nodes per word.
+    $Nodes = [System.Collections.Generic.List[object]]::new()
+    $Nodes.Add(@{ Lo = 0; Hi = $W.Count; D = 0; E = $false; Kids = $null; P = '' })
+    $Stack = [System.Collections.Generic.Stack[int]]::new()
+    $Stack.Push(0)
     while ($Stack.Count -gt 0) {
-        $N = $Stack.Pop()
-        $Order.Add($N)
-        foreach ($Child in $N.C.Values) { $Stack.Push($Child) }
+        $N = $Nodes[$Stack.Pop()]
+        $D = $N.D
+        $I = $N.Lo
+        if ($W[$I].Length -eq $D) { $N.E = $true; $I++ }
+        $Kids = [System.Collections.Generic.List[object]]::new()
+        while ($I -lt $N.Hi) {
+            $Ch = $W[$I][$D]
+            $J = $I + 1
+            while ($J -lt $N.Hi -and $W[$J][$D] -ceq $Ch) { $J++ }
+            # Sorted, so the group's common prefix is that of its first and last word.
+            $First = $W[$I]; $Last = $W[$J - 1]
+            $L = $D + 1
+            $Max = [math]::Min($First.Length, $Last.Length)
+            while ($L -lt $Max -and $First[$L] -ceq $Last[$L]) { $L++ }
+            $Index = $Nodes.Count
+            $Nodes.Add(@{ Lo = $I; Hi = $J; D = $L; E = $false; Kids = $null; P = '' })
+            $Kids.Add(@([regex]::Escape($First.Substring($D, $L - $D)), $Index))
+            $Stack.Push($Index)
+            $I = $J
+        }
+        $N.Kids = $Kids
     }
-    for ($I = $Order.Count - 1; $I -ge 0; $I--) {
-        $N = $Order[$I]
-        $Parts = [System.Collections.Generic.List[string]]::new()
-        foreach ($Kv in $N.C.GetEnumerator()) { $Parts.Add([regex]::Escape([string]$Kv.Key) + $Kv.Value.P) }
-        if ($Parts.Count -eq 0) { $N.P = ''; continue }
+    # Children come after their parent in $Nodes, so backwards every child is done before its parent.
+    for ($K = $Nodes.Count - 1; $K -ge 0; $K--) {
+        $N = $Nodes[$K]
+        if ($N.Kids.Count -eq 0) { continue }
+        $Parts = [string[]]@(foreach ($Kid in $N.Kids) { $Kid[0] + $Nodes[$Kid[1]].P })
         $Inner = $Parts[0]
         if ($Parts.Count -gt 1) { $Inner = '(?:' + ($Parts -join '|') + ')' }
         if ($N.E) { $N.P = '(?:' + $Inner + ')?' } else { $N.P = $Inner }
     }
-    return $Root.P
+    return $Nodes[0].P
 }
 
 # Up to this many literals added since the last full build are matched by a second, small regex.
@@ -895,11 +915,11 @@ $script:LogAnonAtTypeRx = [regex]::new('(?<p>@type[ \t]+)(?<v>"[^"\r\n]*"|\S+)',
 # retried at every character of a long token.
 $script:LogAnonTempCredRx = [regex]::new('(?<![^\s"''<>|])[^\s"''<>|]*?(?:ssh_pass_|ssh_askpass_|junos_cred_)[\w-]+\.(?:txt|bat|json)', 'IgnoreCase, CultureInvariant')
 $script:LogAnonKvSecretRx = [regex]::new('(?<p>\b(?:password|passwd|pwd|secret|community|passphrase|api[_-]?key|token)\b[ \t]*[:=][ \t]*)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;"''}\]]+)', 'IgnoreCase, CultureInvariant')
-$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?:^|\s)-(?:Password|JunosPassword|WebPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
+$script:LogAnonCliSecretRx = [regex]::new('(?<p>(?<=^|\s)-(?:Password|JunosPassword|WebPassword)[ \t:]+)(?<v>"[^"\r\n]*"|''[^''\r\n]*''|\S+)', 'IgnoreCase, Multiline, CultureInvariant')
 $script:LogAnonBase64Rx = [regex]::new('(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])', 'CultureInvariant')
 # Lines that look like Junos configuration get the shared config redaction (Protect-AgentConfigText).
 # A JSON line ({..} or "key": ..) is left to the JSON-string pass, which keeps the escaping valid.
-$script:LogAnonConfigLineRx = [regex]::new('^(?![ \t]*[{"])(?![ \t]*\[[ \t]*[{"\]])[^\r\n]*(?:(?:^|["''\s])(?:set|delete|deactivate|activate)\s+[a-z][^\r\n]*|;[ \t]*(?:##[^\r\n]*)?)(?=\r?$)', 'Multiline, CultureInvariant')
+$script:LogAnonConfigLineRx = [regex]::new('^(?![ \t]*[{"])(?![ \t]*\[[ \t]*[{"\]])[^\r\n]*(?:(?:^|["''\s])(?:set|delete|deactivate|activate)\s+[a-z][^\r\n]*|[;{][ \t]*(?:##[^\r\n]*)?)(?=\r?$)', 'Multiline, CultureInvariant')
 # JSON strings that hold Junos configuration (a config field, a change-log command line).
 $script:LogAnonJsonConfigStringRx = [regex]::new('"(?=(?:set|delete|deactivate|activate)\s|(?:[^"\\]|\\.)*?\\n\s*(?:set|delete|deactivate|activate)\s)(?<v>(?:[^"\\]|\\.)*)"', 'CultureInvariant')
 
@@ -914,15 +934,33 @@ $script:LogAnonRedactValueEval = [System.Text.RegularExpressions.MatchEvaluator]
     return $M.Value.Substring(0, $Rel) + $Q + '<REDACTED>' + $Q + $M.Value.Substring($Rel + $M.Groups['v'].Length)
 }
 
+# Runs Protect-AgentConfigText on every configuration line. Only a line that one of its patterns
+# matches can change, so the line test runs on those lines alone, not on every line of the file.
 function Protect-LogAnonConfigLines {
     param([string]$Text)
-    $Out = $script:LogAnonConfigLineRx.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator]{
-        param($M)
-        $R = Protect-AgentConfigText $M.Value
-        if ($R -cne $M.Value) { Add-LogAnonCount $script:LogAnonState.Map 'secret' }
-        return $R
-    })
-    return $Out
+    $Starts = [System.Collections.Generic.SortedSet[int]]::new()
+    foreach ($Rx in @($script:AgentSecretValueRx, $script:AgentNtpKeyValueRx, $script:AgentHashRx)) {
+        foreach ($M in $Rx.Matches($Text)) { [void]$Starts.Add($Text.LastIndexOf([char]10, $M.Index) + 1) }
+    }
+    if ($Starts.Count -eq 0) { return $Text }
+    $Sb = [System.Text.StringBuilder]::new($Text.Length + 256)
+    $Pos = 0
+    foreach ($S in $Starts) {
+        $E = $Text.IndexOf([char]10, $S)
+        if ($E -lt 0) { $E = $Text.Length }
+        if ($E -gt $S -and $Text[$E - 1] -eq [char]13) { $E-- }
+        $Line = $Text.Substring($S, $E - $S)
+        if (-not $script:LogAnonConfigLineRx.IsMatch($Line)) { continue }
+        $R = Protect-AgentConfigText $Line
+        if ($R -ceq $Line) { continue }
+        Add-LogAnonCount $script:LogAnonState.Map 'secret'
+        # Substring, not Append(string, int, int): PowerShell binds that call to the char[] overload
+        # and copies the whole text each time.
+        [void]$Sb.Append($Text.Substring($Pos, $S - $Pos)).Append($R)
+        $Pos = $S + $Line.Length
+    }
+    [void]$Sb.Append($Text.Substring($Pos))
+    return $Sb.ToString()
 }
 
 function Protect-LogAnonSecrets {
@@ -1274,7 +1312,8 @@ function Test-AnonymizedOutput {
         @([regex]::new('\$(?:1|5|6|8|9|2[aby])\$[^\s"<]', 'CultureInvariant'), 'secret-hash'),
         @([regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY', 'CultureInvariant'), 'secret-key'),
         @([regex]::new('"(?:password|passwd|secret|community|passphrase|ciphertext|JunosPassword)"\s*:\s*"(?!<REDACTED|")', 'IgnoreCase, CultureInvariant'), 'secret-json'),
-        @([regex]::new('(?:^|(?<=["''\s]))set\s[^\r\n]*?\b(?:secret|chap-secret|shared-secret|encrypted-password|plain-text-password-value|authentication-password|privacy-password|authentication-key|privacy-key|hmac-key|community|pre-shared-key|simple-password|key-string|hello-authentication-key|passphrase|md5\s+\d+\s+key)\s+(?:(?:ascii-text|hexadecimal)\s+)?(?!\\?"<REDACTED|<REDACTED|\d+\s+type\s)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
+        @([regex]::new('(?:^|(?<=["''\s]))set\s[^\r\n]*?\b(?:secret|chap-secret|shared-secret|encrypted-password|plain-text-password-value|authentication-password|privacy-password|authentication-key|privacy-key|hmac-key|community|pre-shared-key|simple-password|key-string|hello-authentication-key|passphrase|md5\s+\d+\s+key)\s+(?>(?:(?:ascii-text|hexadecimal)\s+)?)(?!\\?"<REDACTED|<REDACTED|\d+\s+type\s)\S', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
+        @([regex]::new('^[ \t]*community[ \t]+(?!\\?"?<REDACTED)[^\s{;]+[ \t]*\{', 'IgnoreCase, Multiline, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bauthentication-key\s+\S+\s+type\s+\S+\s+value\s+(?!\\?"<REDACTED|<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-config'),
         @([regex]::new('\bAuthorization[ \t]*[:=][ \t]*(?:Basic|Bearer)[ \t]+(?!<REDACTED)\S', 'IgnoreCase, CultureInvariant'), 'secret-header')
     )
