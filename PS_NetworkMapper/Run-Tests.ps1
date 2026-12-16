@@ -9514,10 +9514,48 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.WebSockets;
 using System.Text;
+using System.Threading;
 
 namespace PsnmTest
 {
+    // Reads a client WebSocket on its own thread, as a browser does, keeping the text frames and
+    // answering the server's close. Used where the test thread is busy (server shutdown), because a
+    // server that gives up waiting aborts the connection, and Windows then drops unread data.
+    public class TextCollector
+    {
+        public readonly List<string> Texts = new List<string>();
+        readonly WebSocket _ws;
+        readonly Thread _thread;
+        public TextCollector(WebSocket ws) { _ws = ws; _thread = new Thread(Run); _thread.IsBackground = true; _thread.Start(); }
+        void Run()
+        {
+            byte[] buf = new byte[65536];
+            MemoryStream ms = new MemoryStream();
+            try
+            {
+                while (true)
+                {
+                    WebSocketReceiveResult r = _ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None).Result;
+                    if (r.MessageType == WebSocketMessageType.Close)
+                    {
+                        try { _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).Wait(2000); } catch (Exception) { }
+                        return;
+                    }
+                    ms.Write(buf, 0, r.Count);
+                    if (r.EndOfMessage)
+                    {
+                        if (r.MessageType == WebSocketMessageType.Text) { lock (Texts) { Texts.Add(Encoding.UTF8.GetString(ms.ToArray())); } }
+                        ms.SetLength(0);
+                    }
+                }
+            }
+            catch (Exception) { }
+        }
+        public string[] Wait(int timeoutMs) { _thread.Join(timeoutMs); lock (Texts) { return Texts.ToArray(); } }
+    }
+
     // A scripted switch CLI behind a Stream: what the client writes is echoed and run line by line;
     // Read blocks until there is output. "user@sw1>" / "[edit] user@sw1#".
     public class FakeShell : Stream
@@ -10047,11 +10085,16 @@ try {
             $Start = @($Lines | Where-Object { $_.event -eq 'start' })[0]
             $End = @($Lines | Where-Object { $_.event -eq 'end' })[0]
             $Raw = [System.IO.File]::ReadAllText($TmPaths.Audit) + [System.IO.File]::ReadAllText((Join-Path $TmRoot 'Mapper_Debug.log'))
-            $Start.webUser -eq 'local' -and $Start.webSession -match '^web-[0-9a-f]{12}$' -and $Start.clientIp -eq '127.0.0.1' -and $Start.device -eq '10.20.0.11' -and
+            $Ok = $Start.webUser -eq 'local' -and $Start.webSession -match '^web-[0-9a-f]{12}$' -and @('127.0.0.1', '::1') -contains $Start.clientIp -and $Start.device -eq '10.20.0.11' -and
                 $Start.deviceName -eq 'uw-uwt-dist01' -and $Start.switchUser -eq 'jdoe' -and $Start.credentialSource -eq 'prompt' -and $Start.hostKey -match '^SHA256:' -and
                 $End.endReason -eq 'user-closed' -and $End.bytesIn -gt 20 -and $End.bytesOut -gt 200000 -and $End.connected -eq $true -and $End.start -and $End.end -and
                 @($Lines | Where-Object { $_.event -eq 'hostkey-new' }).Count -eq 1 -and
                 $Raw -notmatch 'Sup3r-Secret-PW' -and $Raw -notmatch 'secret-marker' -and $Raw -notmatch 'stty' -and $Raw -notmatch [regex]::Escape($TmToken)
+            if (-not $Ok) {
+                Write-Host "       start: $($Start | ConvertTo-Json -Compress)`n       end: $($End | ConvertTo-Json -Compress)" -ForegroundColor Yellow
+                Write-Host "       password in logs: $($Raw -match 'Sup3r-Secret-PW'); typed text: $($Raw -match 'secret-marker|stty'); token: $($Raw -match [regex]::Escape($TmToken))" -ForegroundColor Yellow
+            }
+            $Ok
         }
         Test-Case "terminal session: a changed host key blocks the connection with old and new fingerprints, and the stored key stays" {
             [System.IO.File]::WriteAllText((Join-Path $TmRoot 'fake-hostkey.txt'), $K2)
@@ -10104,7 +10147,8 @@ try {
         Test-Case "terminal session: the browser closing the socket ends the session (client-closed) and frees its slot" {
             $S = Start-TmShell -L $TmL
             [void](Read-TmUntil -Client $S.Client -Pattern 'jdoe@sw1> $')
-            [void]$S.Client.CloseAsync('NormalClosure', 'bye', [System.Threading.CancellationToken]::None).Wait(5000)
+            # The server's own close may race the reply on .NET Framework; only the server side is checked.
+            try { [void]$S.Client.CloseAsync('NormalClosure', 'bye', [System.Threading.CancellationToken]::None).Wait(5000) } catch {}
             $Ended = Wait-TmSessionsEnded
             $Last = @(Get-TmAudit | Where-Object { $_.event -eq 'end' })[-1]
             $Ended -and $Last.endReason -eq 'client-closed' -and (Get-MapperTerminalSessionCounts -UserKey 'local').Total -eq 0
@@ -10112,10 +10156,11 @@ try {
         Test-Case "terminal session: Stop-MapperTerminalSessions (server shutdown) closes live sessions with server-shutdown" {
             $S = Start-TmShell -L $TmL
             [void](Read-TmUntil -Client $S.Client -Pattern 'jdoe@sw1> $')
+            $Reader = New-Object PsnmTest.TextCollector($S.Client)
             Stop-MapperTerminalSessions -TimeoutSeconds 8
-            $R = Read-TmUntil -Client $S.Client -ControlType 'closed'
+            $Closed = @($Reader.Wait(5000) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.type -eq 'closed' })
             $Last = @(Get-TmAudit | Where-Object { $_.event -eq 'end' })[-1]
-            $R.Matched -and @($R.Controls)[-1].reason -eq 'server-shutdown' -and $Last.endReason -eq 'server-shutdown' -and $null -eq $script:MapperTerminalState
+            $Closed.Count -eq 1 -and $Closed[0].reason -eq 'server-shutdown' -and $Last.endReason -eq 'server-shutdown' -and $null -eq $script:MapperTerminalState
         }
         Test-Case "terminal session: no start frame within the handshake time is handshake-timeout" {
             $script:MapperTerminalHandshakeSeconds = 2
