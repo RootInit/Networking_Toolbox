@@ -47,6 +47,11 @@ param (
     # Don't open a browser tab at startup (headless use, tests); the URL is still printed.
     [switch]$NoBrowser,
 
+    # Plain coloured lines in this window instead of the console UI (status panel, event log, progress
+    # bar, summary box). The plain lines are also used automatically where the UI cannot draw: no
+    # virtual terminal support, redirected output, the ISE, -Unattended, or a window under 80 columns.
+    [switch]$PlainConsole,
+
     # Lets the server console stage and apply switch configuration changes (change / plan / apply,
     # e.g. lines an AI assistant suggested). Off by default. Every apply prints a review and needs a
     # typed "yes"; config lines use commit confirmed; every change is logged to ChangeLog\changes.jsonl.
@@ -248,6 +253,10 @@ if ((Get-MapperAccountCount) -eq 0) {
     $LaunchAccount = Read-MapperConsoleLaunchAccount
     if ($LaunchAccount) { Set-MapperLaunchGrant -Username $LaunchAccount.Account.username -IseKey $LaunchAccount.IseKey }
 }
+
+# The console UI (lib\ConsoleUi.ps1), chosen once, after every path that exits early (-Unattended never
+# gets here and stays plain). Falls back to the plain lines by itself; -PlainConsole forces them.
+$null = Initialize-MapperConsoleUi -PlainConsole:$PlainConsole -ConsoleCommandsOff:([bool](Get-MapperConsoleInputProblem))
 
 # Console, dump and change-log options for Start-MapperWebServer.
 $WebServerExtraArgs = @{

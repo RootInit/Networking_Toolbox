@@ -5,6 +5,8 @@
 . (Join-Path $PSScriptRoot "FileHelpers.ps1")
 # Per-device PoE hints from the previous snapshot (and JunosParsers.ps1's model classifier).
 . (Join-Path $PSScriptRoot "PoeHints.ps1")
+# The console UI (progress bar, event lines, summary box); plain Write-Host unless the CLI turned it on.
+. (Join-Path $PSScriptRoot "ConsoleUi.ps1")
 # Optional: the AI agent context writer. Guarded so a missing/broken file can never stop a crawl -
 # Invoke-FleetCrawl checks for Write-AgentContextFile before using it.
 try { . (Join-Path $PSScriptRoot "AgentExport.ps1") } catch { Write-Warning "lib\AgentExport.ps1 could not be loaded, so AgentContext.md will not be written after scans (the scan itself is unaffected): $_" }
@@ -197,7 +199,8 @@ function Get-FleetCrawlSummary {
                 if ($Own.Length -gt 120) { $Own = $Own.Substring(0, 117) + '...' }
                 if ($Own) { $Reason = $Own }
             }
-            & $Add ("  {0,-30} {1,-11} {2}" -f $Who, $Help.Status, $Reason) 'Yellow'
+            # .Device: the console UI's summary box lays these out as a table.
+            $Lines.Add(@{ Text = [string]("  {0,-30} {1,-11} {2}" -f $Who, $Help.Status, $Reason); Color = 'Yellow'; Device = @{ Who = $Who; Status = [string]$Help.Status; Reason = [string]$Reason } })
         }
         if ($Bad.Count -gt $MaxListed) { & $Add "  ... and $($Bad.Count - $MaxListed) more (the viewer's dashboard lists them all)." 'Yellow' }
         & $Add '' 'White'
@@ -445,7 +448,8 @@ function Invoke-FleetCrawl {
             }
         } catch {
             Write-DebugLogLocal "ORCHESTRATOR ERROR: failed while enqueuing neighbors for ${SourceIP}: $_"
-            Write-Host "`n[!] ${SourceIP}: scanned, but its LLDP neighbours could not be added to the crawl, so switches behind it may be missing ($_)." -ForegroundColor Yellow
+            Write-MapperUiEvent -Level warn -Source 'crawl' -Text "${SourceIP}: scanned, but its LLDP neighbours could not be added to the crawl, so switches behind it may be missing ($_)." `
+                -Plain "`n[!] ${SourceIP}: scanned, but its LLDP neighbours could not be added to the crawl, so switches behind it may be missing ($_)." -PlainColor Yellow
         }
     }
 
@@ -486,6 +490,9 @@ function Invoke-FleetCrawl {
     }
     $LastWriteTime = Get-Date
     $PendingWrites = 0
+    # The progress line's failure count: nodes in $TopologyList already looked at, and how many were not Ok.
+    $FailedSeen = 0
+    $FailedCount = 0
     # Grows adaptively with the measured cost of a write - see the periodic-write block below.
     $BaseWriteIntervalSeconds = 5
     $MaxWriteIntervalSeconds = 120
@@ -547,7 +554,8 @@ function Invoke-FleetCrawl {
     try {
         # The console gets two lines; the details (concurrency, why this mode) go to the debug log.
         $SeedText = if ($CrawlInfo.SeededFromPrevious -gt 0) { ", $($CrawlInfo.SeededFromPrevious) known device(s) queued" } else { '' }
-        Write-Host "`nCrawling from $StartIP ($($CrawlMode.Mode)$SeedText). Ctrl+C stops early; scanned devices are kept." -ForegroundColor Cyan
+        Write-MapperUiEvent -Level info -Source 'crawl' -Text "Crawling from $StartIP ($($CrawlMode.Mode)$SeedText). Ctrl+C stops early; scanned devices are kept." `
+            -Plain "`nCrawling from $StartIP ($($CrawlMode.Mode)$SeedText). Ctrl+C stops early; scanned devices are kept." -PlainColor Cyan
         Write-DebugLogLocal "CRAWL START: from $StartIP, up to $MaxConcurrent at a time, mode $($CrawlMode.Mode) ($($CrawlMode.Reason))$SeedText."
 
         # Inside the try so a failure here still reaches the catch and the finally reaps the .tmp.
@@ -614,16 +622,27 @@ function Invoke-FleetCrawl {
                     $Jobs.Add([PSCustomObject]@{ PS = $PS; Handle = $Handle; IP = $NextIP; StartTime = $JobStartTime; Abandoned = $false })
                 } catch {
                     Write-DebugLogLocal "ORCHESTRATOR ERROR: failed to start job for $($NextIP): $_"
-                    Write-Host "`n[!] $($NextIP): could not start the scan for this switch (internal error: $_). It is left out of this crawl." -ForegroundColor Red
+                    Write-MapperUiEvent -Level fail -Source 'crawl' -Text "$($NextIP): could not start the scan for this switch (internal error: $_). It is left out of this crawl." `
+                        -Plain "`n[!] $($NextIP): could not start the scan for this switch (internal error: $_). It is left out of this crawl." -PlainColor Red
                     if ($PS) { try { $PS.Dispose() } catch {} }
                 }
                 $DispatchedThisIteration++
             }
 
-            Write-Host "`rScanning: $($Jobs.Count) in progress, $($Queue.Count) waiting, $($TopologyList.Count) done    " -NoNewline -ForegroundColor Cyan
+            # Devices recorded with a status other than Ok so far (each node is added once).
+            for (; $FailedSeen -lt $TopologyList.Count; $FailedSeen++) { if ([string]$TopologyList[$FailedSeen].ScanStatus -ne 'Ok') { $FailedCount++ } }
+            if (Test-MapperUiVt) {
+                Write-MapperUiProgress -Progress @{ Scanned = $TopologyList.Count; Visited = $Visited.Count; Queued = $Queue.Count; Active = $Jobs.Count
+                    Failed = $FailedCount; Elapsed = $CrawlClock.Elapsed; Note = "from $StartIP" }
+            } else {
+                Write-Host "`rScanning: $($Jobs.Count) in progress, $($Queue.Count) waiting, $($TopologyList.Count) done    " -NoNewline -ForegroundColor Cyan
+            }
             $ProgressTable.Visited = $Visited.Count
             $ProgressTable.QueueDepth = $Queue.Count
             $ProgressTable.ActiveJobs = $Jobs.Count
+            # For the server console's progress bar.
+            $ProgressTable.Scanned = $TopologyList.Count
+            $ProgressTable.Failed = $FailedCount
 
             # 2. Process Jobs (Completed OR Hung)
             $JobsToRemove = @()
@@ -635,7 +654,8 @@ function Invoke-FleetCrawl {
                     if (Request-JobRetryLocal -IP $Job.IP -Status "Timeout") {
                         Write-DebugLogLocal "RETRY: $($Job.IP): no result after $($JobAbandonSeconds) s - gave up on this attempt; it will be tried once more."
                     } else {
-                        Write-Host "`n[!] $($Job.IP): Timeout - no result after $($JobAbandonSeconds) s, so it was given up on. Recorded as Timeout." -ForegroundColor Red
+                        Write-MapperUiEvent -Level fail -Source 'crawl' -Text "$($Job.IP): Timeout - no result after $($JobAbandonSeconds) s, so it was given up on. Recorded as Timeout." `
+                            -Plain "`n[!] $($Job.IP): Timeout - no result after $($JobAbandonSeconds) s, so it was given up on. Recorded as Timeout." -PlainColor Red
                         Add-FinalNodeLocal -IP $Job.IP -Status "Timeout" `
                             -ScanErrorText "The scan of this switch did not finish within $($JobAbandonSeconds) s and was abandoned (the SSH session hung, or the switch was too slow to answer)."
                         $PendingWrites++
@@ -696,9 +716,11 @@ function Invoke-FleetCrawl {
                                 # progress line counts them and the summary lists only what needs attention.
                                 Write-DebugLogLocal "SCANNED OK: $($NodeName): $(@($Node.Neighbors).Count) LLDP neighbour(s), $(@($Node.Clients).Count) client(s)"
                             } elseif ($Node.ScanStatus -eq 'Partial') {
-                                Write-Host "`n[!] $($NodeName): Partial - $((Get-JunosScanStatusHelp -Status 'Partial').Summary)." -ForegroundColor Yellow
+                                Write-MapperUiEvent -Level warn -Source 'crawl' -Text "$($NodeName): Partial - $((Get-JunosScanStatusHelp -Status 'Partial').Summary)." `
+                                    -Plain "`n[!] $($NodeName): Partial - $((Get-JunosScanStatusHelp -Status 'Partial').Summary)." -PlainColor Yellow
                             } else {
-                                Write-Host "`n[!] $($NodeName): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary)." -ForegroundColor Red
+                                Write-MapperUiEvent -Level fail -Source 'crawl' -Text "$($NodeName): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary)." `
+                                    -Plain "`n[!] $($NodeName): $($Node.ScanStatus) - $((Get-JunosScanStatusHelp -Status $Node.ScanStatus).Summary)." -PlainColor Red
                             }
 
                             # Before the neighbor loop, so a malformed neighbor can't cost the node its data.
@@ -723,7 +745,8 @@ function Invoke-FleetCrawl {
                             if (Request-JobRetryLocal -IP $Job.IP -Status "Error") {
                                 Write-DebugLogLocal "RETRY: $($Job.IP): the scan stopped without reporting a result (internal error, details in the debug log). It will be tried once more."
                             } else {
-                                Write-Host "`n[!] $($Job.IP): Error - the scan stopped without reporting a result (internal error). See the WORKER ERROR STREAM lines for this IP in the debug log." -ForegroundColor Red
+                                Write-MapperUiEvent -Level fail -Source 'crawl' -Text "$($Job.IP): Error - the scan stopped without reporting a result (internal error). See the WORKER ERROR STREAM lines for this IP in the debug log." `
+                                    -Plain "`n[!] $($Job.IP): Error - the scan stopped without reporting a result (internal error). See the WORKER ERROR STREAM lines for this IP in the debug log." -PlainColor Red
                                 Add-FinalNodeLocal -IP $Job.IP -Status "Error" `
                                     -ScanErrorText "The scan worker stopped without reporting a result (an internal error, not a switch fault). See the WORKER ERROR STREAM lines for this IP in the debug log."
                                 $PendingWrites++
@@ -735,7 +758,8 @@ function Invoke-FleetCrawl {
                         if (Request-JobRetryLocal -IP $Job.IP -Status "Error") {
                             Write-DebugLogLocal "RETRY: $($Job.IP): the scan result could not be processed (internal error: $_). It will be tried once more."
                         } else {
-                            Write-Host "`n[!] $($Job.IP): Error - the scan result could not be processed (internal error: $_)." -ForegroundColor Red
+                            Write-MapperUiEvent -Level fail -Source 'crawl' -Text "$($Job.IP): Error - the scan result could not be processed (internal error: $_)." `
+                                -Plain "`n[!] $($Job.IP): Error - the scan result could not be processed (internal error: $_)." -PlainColor Red
                             Add-FinalNodeLocal -IP $Job.IP -Status "Error" `
                                 -ScanErrorText "The crawl could not process this switch's scan result (an internal error, not a switch fault): $_"
                             $PendingWrites++
@@ -774,8 +798,12 @@ function Invoke-FleetCrawl {
 
             if ($ConsecutiveAuthFailures -ge $AuthFailureThreshold -or $TotalAuthFailures -ge $AuthFailureThreshold) {
                 Write-DebugLogLocal "ORCHESTRATOR ABORT: consecutive=$ConsecutiveAuthFailures total=$TotalAuthFailures auth failures (threshold $AuthFailureThreshold) - aborting crawl to avoid a fleet-wide lockout."
-                Write-Host "`n[!] Stopping the crawl: $TotalAuthFailures switches rejected the login (username/password). Carrying on could lock the account out on every switch." -ForegroundColor Red
-                Write-Host "    Fix the Juniper login in the viewer's Settings tab (and check the account is not already locked), then scan again." -ForegroundColor Red
+                if (Test-MapperUiVt) {
+                    Write-MapperUiEvent -Level fail -Source 'crawl' -Text "Stopping the crawl: $TotalAuthFailures switches rejected the login (username/password). Carrying on could lock the account out on every switch. Fix the Juniper login in the viewer's Settings tab (and check the account is not already locked), then scan again."
+                } else {
+                    Write-Host "`n[!] Stopping the crawl: $TotalAuthFailures switches rejected the login (username/password). Carrying on could lock the account out on every switch." -ForegroundColor Red
+                    Write-Host "    Fix the Juniper login in the viewer's Settings tab (and check the account is not already locked), then scan again." -ForegroundColor Red
+                }
                 $WasAborted = $true
                 $AbortReason = "Stopped after $TotalAuthFailures switches rejected the login (username/password) - carrying on could lock the account out. Fix the Juniper login in Settings, then scan again."
 
@@ -822,7 +850,8 @@ function Invoke-FleetCrawl {
                     $LastWriteTime = Get-Date
                 } catch {
                     Write-DebugLogLocal "PERIODIC WRITE FAILED (will retry next cycle): $_"
-                    Write-Host "`n[!] Could not save the snapshot so far to $OutputFile ($_). Retrying shortly; the crawl continues." -ForegroundColor Yellow
+                    Write-MapperUiEvent -Level warn -Source 'crawl' -Text "Could not save the snapshot so far to $OutputFile ($_). Retrying shortly; the crawl continues." `
+                        -Plain "`n[!] Could not save the snapshot so far to $OutputFile ($_). Retrying shortly; the crawl continues." -PlainColor Yellow
                 }
                 [System.GC]::Collect()
             }
@@ -853,7 +882,8 @@ function Invoke-FleetCrawl {
             }
         } catch {
             Write-DebugLogLocal "FINAL WRITE FAILED: $_"
-            Write-Host "`n[!] The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." -ForegroundColor Red
+            Write-MapperUiEvent -Level fail -Source 'crawl' -Text "The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." `
+                -Plain "`n[!] The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." -PlainColor Red
         }
 
         # Never allowed to fail the crawl: the snapshot is already on disk.
@@ -865,8 +895,14 @@ function Invoke-FleetCrawl {
             Write-DebugLogLocal "SUMMARY FAILED (scan unaffected): $_"
             $SummaryLines = @(@{ Text = "Crawl finished: $($Visited.Count) device(s). Snapshot saved: $OutputFile"; Color = 'White' })
         }
-        Write-Host "`n"
-        foreach ($SummaryLine in $SummaryLines) { if (-not $SummaryLine.DebugOnly) { Write-Host $SummaryLine.Text -ForegroundColor $SummaryLine.Color } }
+        $SummaryCounts = $null
+        try { $SummaryCounts = Get-MapperUiCrawlCounts -Topology $TopologyList } catch {}
+        if (Test-MapperUiVt) {
+            Write-MapperUiCrawlSummary -Lines $SummaryLines -Counts $SummaryCounts
+        } else {
+            Write-Host "`n"
+            foreach ($SummaryLine in $SummaryLines) { if (-not $SummaryLine.DebugOnly) { Write-Host $SummaryLine.Text -ForegroundColor $SummaryLine.Color } }
+        }
         foreach ($SummaryLine in $SummaryLines) { if ($SummaryLine.Text) { Write-DebugLogLocal "CRAWL SUMMARY: $($SummaryLine.Text)" } }
 
         # Never allowed to fail the scan: the snapshot is already on disk, the context is a convenience.
@@ -886,18 +922,23 @@ function Invoke-FleetCrawl {
         $ProgressTable.QueueDepth = $Queue.Count
         # Before Done: the web server prints these lines once it sees Done (its crawl runs hostless).
         $ProgressTable.Summary = @($SummaryLines)
+        $ProgressTable.SummaryCounts = $SummaryCounts
+        # The status panel's 'Snapshot' result when this crawl ran in the console's own process (-SwitchIP).
+        if ($SummaryCounts) { $script:MapperUiLastCrawl = @{ Total = [int]$SummaryCounts.Total; Bad = [int]$SummaryCounts.Bad; Aborted = [bool]$WasAborted; File = $OutputFile } }
         $ProgressTable.Done = $true
         return @{ Topology = $TopologyList; ScanTimestampIso = $ScanTimestampIso; OutputFile = $OutputFile; VisitedCount = $Visited.Count; Aborted = $WasAborted; AbortReason = $AbortReason; CrawlInfo = $CrawlInfo }
     }
     catch {
         # Otherwise an unexpected throw skips the final write and leaves a web scan polling forever.
         Write-DebugLogLocal "ORCHESTRATOR FATAL: unhandled error in crawl loop: $_"
-        Write-Host "`n[!] The crawl stopped on an internal error: $_ (details in the debug log)" -ForegroundColor Red
+        Write-MapperUiEvent -Level fail -Source 'crawl' -Text "The crawl stopped on an internal error: $_ (details in the debug log)" `
+            -Plain "`n[!] The crawl stopped on an internal error: $_ (details in the debug log)" -PlainColor Red
         try {
             if ($TopologyList.Count -gt 0) {
                 Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
                 Write-TopologyOutputLocal -Topology $TopologyList -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
-                Write-Host "[!] The $($TopologyList.Count) device(s) scanned before the error were saved to $OutputFile." -ForegroundColor Yellow
+                Write-MapperUiEvent -Level warn -Source 'crawl' -Text "The $($TopologyList.Count) device(s) scanned before the error were saved to $OutputFile." `
+                    -Plain "[!] The $($TopologyList.Count) device(s) scanned before the error were saved to $OutputFile." -PlainColor Yellow
             }
         } catch {
             Write-DebugLogLocal "ORCHESTRATOR FATAL: emergency salvage write also failed: $_"

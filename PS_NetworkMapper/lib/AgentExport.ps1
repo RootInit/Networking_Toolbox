@@ -3211,6 +3211,7 @@ Share logs safely:
                                   a report, plus an anonymized copy to give an AI assistant.
 
 Web viewer accounts:  users (list)  |  user add <name> [-Admin]  |  user disable|enable|reset|unlock <name>
+This window:          status (show the status panel again: viewer link, schedule, last snapshot, who is signed in)
 
 More detail: help diag | help compare | help change | help anonymize | help fieldcheck | help users | help all
 Values are literal: quote text with spaces ('my printer') and separate lists with commas (-Vlan 400,401).

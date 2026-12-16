@@ -11649,6 +11649,172 @@ Test-Case "environment field check: in a full run, the ENVIRONMENT rows of both 
         (Get-FcRow $FcGood 'full' 'ENVIRONMENT').Parser -eq 'ConvertFrom-JunosChassisEnvironment'
 }
 
+Write-Host "`n--- 39. Console UI (lib\ConsoleUi.ps1): style selection, renderers, plain fallback ---" -ForegroundColor Cyan
+
+$UiStrip = { param([string]$S) [regex]::Replace([string]$S, '\x1b\[[0-9;?]*[A-Za-z]', '') }
+$UiGoodProbe = @{ SupportsVt = $true; OutputRedirected = $false; HostName = 'ConsoleHost'; Width = 120; Ascii = $false; NoColor = $false }
+$UiSavedState = $script:MapperConsoleUi
+
+Test-Case "console UI: the panels are drawn only on a VT console of 80+ columns with commands on; every other case is plain, with the reason" {
+    $Sel = { param($Over, [hashtable]$Sw) $P = $UiGoodProbe.Clone(); foreach ($K in $Over.Keys) { $P[$K] = $Over[$K] }
+        if (-not $Sw) { $Sw = @{} }
+        Select-MapperConsoleUiMode -SupportsVt $P.SupportsVt -OutputRedirected $P.OutputRedirected -HostName $P.HostName -Width $P.Width -NoColor $P.NoColor @Sw }
+    $Vt = & $Sel @{}
+    $Cases = @(
+        (& $Sel @{ SupportsVt = $false }), (& $Sel @{ OutputRedirected = $true }), (& $Sel @{ HostName = 'Windows PowerShell ISE Host' }),
+        (& $Sel @{ Width = 79 }), (& $Sel @{ NoColor = $true }), (& $Sel @{} @{ Unattended = $true }), (& $Sel @{} @{ PlainConsole = $true }),
+        (& $Sel @{} @{ ConsoleCommandsOff = $true }))
+    $Vt.Mode -eq 'vt' -and (& $Sel @{ Width = 80 }).Mode -eq 'vt' -and @($Cases | Where-Object { $_.Mode -ne 'plain' -or -not $_.Reason }).Count -eq 0 -and
+        $Cases[0].Reason -match 'virtual terminal' -and $Cases[1].Reason -match 'redirected' -and $Cases[2].Reason -match 'ISE' -and $Cases[3].Reason -match '80 columns' -and
+        $Cases[5].Reason -match 'Unattended' -and $Cases[6].Reason -eq '-PlainConsole' -and $Cases[7].Reason -match 'console commands are off'
+}
+Test-Case "console UI: -Unattended and redirected output stay plain even on a perfect console; with no Initialize (runspaces, -Unattended) the state is plain" {
+    $A = Initialize-MapperConsoleUi -Unattended -Probe $UiGoodProbe
+    $B = Initialize-MapperConsoleUi -Probe (@{ SupportsVt = $true; OutputRedirected = $true; HostName = 'ConsoleHost'; Width = 200; Ascii = $false; NoColor = $false })
+    $script:MapperConsoleUi = $null
+    $C = Get-MapperConsoleUi
+    $Ok = $A.Mode -eq 'plain' -and $B.Mode -eq 'plain' -and $C.Mode -eq 'plain' -and -not (Test-MapperUiVt)
+    $Ok
+}
+Test-Case "console UI: Start-NetworkMapper picks the style only after the -Unattended exit; Unattended.ps1 never turns the UI on; -PlainConsole exists and is documented" {
+    $Start = Get-Content -LiteralPath (Join-Path $ProjectRoot 'Start-NetworkMapper.ps1') -Raw
+    $Un = Get-Content -LiteralPath (Join-Path $LibDir 'Unattended.ps1') -Raw
+    $Readme = Get-Content -LiteralPath (Join-Path $ProjectRoot 'README.md') -Raw
+    $Init = $Start.IndexOf('Initialize-MapperConsoleUi -PlainConsole:$PlainConsole')
+    $Init -gt 0 -and $Init -gt $Start.IndexOf('exit $UnattendedRun.ExitCode') -and $Start -match '\[switch\]\$PlainConsole' -and
+        $Un -notmatch 'Initialize-MapperConsoleUi' -and $Readme -match '\| `-PlainConsole` \|'
+}
+Test-Case "console UI: the glyphs survive the common console code pages (or ASCII is used) and the ASCII set really is ASCII" {
+    $Ascii = Get-MapperUiGlyphs -Ascii
+    $AllAscii = -not ((($Ascii.Values | Where-Object { $_ -is [string] }) -join '').ToCharArray() | Where-Object { [int]$_ -gt 127 })
+    $Cp437 = $true
+    try { $Cp437 = Test-MapperUiGlyphsEncodable -Encoding ([System.Text.Encoding]::GetEncoding(437)) } catch {}
+    $AllAscii -and $Cp437 -and (Test-MapperUiGlyphsEncodable -Encoding ([System.Text.Encoding]::UTF8)) -and
+        -not (Test-MapperUiGlyphsEncodable -Encoding ([System.Text.Encoding]::ASCII)) -and -not (Test-MapperUiGlyphsEncodable -Encoding $null)
+}
+
+$UiHead = @{ ViewerUrl = 'https://mapper01.corp.example:8443/'; ViewerScope = '(HTTPS, from 10.20.0.0/16 and this computer)'; OtherUrls = @('https://mapper01:8443/')
+    CrawlSchedule = 'daily at 02:30, normal crawl from 10.20.0.1'; CrawlNext = '2026-12-17 02:30'; QuickEvery = 10; QuickNext = '14:20'; QuickLast = '14:10, all answered'
+    SnapshotText = '13:55'; SnapshotResult = 'OK, 211 device(s)'; Sessions = ('2 user(s): ' + ('a' * 140)); ChangesOn = $true; ChangeLogPath = 'C:\Tools\PS_NetworkMapper\ChangeLog\changes.jsonl'
+    LaunchText = 'Open the viewer with this link:'; LaunchUrl = ('https://localhost:8443/?psnm_launch=' + ('9c1e44b0' * 8))
+    CertificateText = 'Certificate (self-signed), SHA-256 fingerprint:'; Fingerprint = '3A:9F:12:C4:7B:E0:55:81:D2:6C:0F:A9:44:B7:1E:93:58:2D:C6:70:AF:13:8E:D5:62:B9:04:F7:3C:E1:9A:46'
+    Hint = 'Type help.' }
+Test-Case "console UI: the status panel fits every width, its box rows are exactly the box width, and long values wrap instead of overflowing" {
+    $Ok = $true
+    foreach ($W in 80, 99, 132) {
+        $Lines = @(Format-MapperUiHeader -State $UiHead -Width $W)
+        $BoxW = [Math]::Min($W, 100)
+        foreach ($L in $Lines) {
+            $P = & $UiStrip $L
+            if ($P -eq $UiHead.LaunchUrl -or $P -eq $UiHead.Fingerprint) { continue }
+            if ($P.Length -gt $W) { $Ok = $false }
+            if ($P -match '^[\u2502\u250C\u2514\u2551\u2554\u255A]' -and $P.Length -ne $BoxW) { $Ok = $false }
+        }
+    }
+    $Ok
+}
+Test-Case "console UI: the launch link and the certificate fingerprint are each alone on a line - no border, not wrapped, not cut - even in an 80-column window" {
+    $Lines = @(Format-MapperUiHeader -State $UiHead -Width 80 | ForEach-Object { & $UiStrip $_ })
+    $Url = @($Lines | Where-Object { $_ -match 'psnm_launch' })
+    $Fp = @($Lines | Where-Object { $_ -match '3A:9F' })
+    $UiHead.LaunchUrl.Length -gt 80 -and $Url.Count -eq 1 -and $Url[0] -ceq $UiHead.LaunchUrl -and $Fp.Count -eq 1 -and $Fp[0] -ceq $UiHead.Fingerprint
+}
+Test-Case "console UI: -Ascii output is pure ASCII and -NoColor output carries no escape sequence" {
+    $Ev = Format-MapperUiEventLine -Time (Get-Date) -Level 'warn' -Source 'schedule' -Text 'x' -Width 90 -NoColor
+    $All = @(Format-MapperUiHeader -State $UiHead -Width 90 -Ascii) + @(Format-MapperUiProgressLine -Progress @{ Scanned = 5; Visited = 9; Queued = 3; Active = 4 } -Width 90 -Ascii) +
+        @(Format-MapperUiChangesWarning -AuditLogPath 'x' -Width 90 -Ascii)
+    $NonAscii = @((($All | ForEach-Object { & $UiStrip $_ }) -join '').ToCharArray() | Where-Object { [int]$_ -gt 127 })
+    $Plain = @(Format-MapperUiHeader -State $UiHead -Width 90 -NoColor) + @($Ev)
+    $NonAscii.Count -eq 0 -and -not (($Plain -join '') -match "\x1b") -and (($All -join '') -match "\x1b\[")
+}
+Test-Case "console UI: event lines wrap under the text column inside the width; the progress line never reaches the last column and keeps its counts" {
+    $Ok = $true
+    foreach ($W in 80, 100, 140) {
+        $Ev = @(Format-MapperUiEventLine -Time (Get-Date '2026-12-16 14:02:11') -Level 'fail' -Source 'quick check' -Text (('word ' * 60) + ('C:\a\very\long\path' * 8)) -Width $W)
+        foreach ($L in $Ev) { if ((Get-MapperUiVisibleLength $L) -gt $W) { $Ok = $false } }
+        if ((& $UiStrip $Ev[0]) -notmatch '^14:02:11  FAIL  quick check word') { $Ok = $false }
+        if ((& $UiStrip $Ev[1]) -notmatch '^ {28}\S') { $Ok = $false }
+        $Pr = Format-MapperUiProgressLine -Progress @{ Scanned = 112; Visited = 124; Queued = 69; Active = 12; Failed = 3; Elapsed = [TimeSpan]::FromSeconds(134); StartedBy = ('b' * 40) } -Width $W
+        $PrP = & $UiStrip $Pr
+        if ((Get-MapperUiVisibleLength $Pr) -gt $W - 1 -or $PrP -notmatch '58%' -or $PrP -notmatch '112/193' -or $PrP -notmatch '3 failed') { $Ok = $false }
+    }
+    $Ok
+}
+
+$UiTopo = @(
+    @{ DeviceIP = '10.20.0.1'; Hostname = 'sw-core-1'; ScanStatus = 'Ok' }, @{ DeviceIP = '10.20.0.2'; Hostname = 'sw-acc-2'; ScanStatus = 'Ok' },
+    @{ DeviceIP = '10.20.4.17'; Hostname = ('sw-lib-2-annex-basement-east-wing-' + ('x' * 40)); ScanStatus = 'Timeout' },
+    @{ DeviceIP = '10.20.4.33'; Hostname = 'sw-gym-1'; ScanStatus = 'AuthFailed' })
+$UiSummary = Get-FleetCrawlSummary -Topology $UiTopo -OutputFile 'C:\Tools\PS_NetworkMapper\Network_Maps\NetworkMap_2026-12-16_140711.json' -DebugLogPath 'C:\dbg.log' -Aborted $false -Elapsed ([TimeSpan]::FromSeconds(234)) -CrawlInfo @{ Mode = 'warm' }
+Test-Case "console UI: the summary box is exactly the box width, cuts a long hostname but keeps its IP, and keeps every word of the console summary" {
+    $Box = @(Format-MapperUiSummaryBox -Lines $UiSummary -Counts (Get-MapperUiCrawlCounts -Topology $UiTopo) -Width 90 | ForEach-Object { & $UiStrip $_ })
+    $Widths = @($Box | Where-Object { $_.Length -ne 90 })
+    $Row = @($Box | Where-Object { $_ -match '10\.20\.4\.17' })
+    $Words = @($UiSummary | Where-Object { -not $_.DebugOnly -and $_.Text -notmatch '^=+$' -and -not $_.Device } | ForEach-Object { $_.Text -split '\s+' } | Where-Object { $_ })
+    $BoxText = ($Box -join ' ') -replace '\s+', ' '
+    # A broken path continues on the next row: compare without spaces and borders.
+    $Squeezed = ($Box | ForEach-Object { $_.Substring(2, $_.Length - 4) }) -join '' -replace '\s+', ''
+    $Missing = @($Words | Where-Object { $Squeezed.IndexOf($_) -lt 0 })
+    $Debug = @($UiSummary | Where-Object { $_.DebugOnly } | Where-Object { $BoxText.IndexOf($_.Text.Trim()) -ge 0 })
+    $Widths.Count -eq 0 -and $Row.Count -eq 1 -and $Row[0] -match '10\.20\.4\.17 sw-lib-2-annex-.*\.\.\. Timeout' -and $Row[0] -notmatch 'xxxxxxxxxxxxxxxxxxxx' -and
+        $Missing.Count -eq 0 -and $Debug.Count -eq 0 -and $BoxText -match '2 ok . 2 need attention' -and $BoxText -match 'sw-gym-1 AuthFailed'
+}
+Test-Case "console UI: plain mode prints exactly the old line; vt mode prints a timestamped badge line instead" {
+    $null = Initialize-MapperConsoleUi -PlainConsole -Probe $UiGoodProbe
+    $P = @(& { Write-MapperUiEvent -Level warn -Source 'schedule' -Text 'Skipped.' -Plain "`n[Schedule] Skipped." -PlainColor Yellow } 6>&1 | ForEach-Object { [string]$_ })
+    $None = @(& { Write-MapperUiEvent -Level info -Source 'crawl' -Text 'vt only' } 6>&1)
+    $null = Initialize-MapperConsoleUi -Probe $UiGoodProbe
+    (Get-MapperConsoleUi).FixedWidth = 100
+    $V = @(& { Write-MapperUiEvent -Level warn -Source 'schedule' -Text 'Skipped.' -Plain "`n[Schedule] Skipped." -PlainColor Yellow } 6>&1 | ForEach-Object { [string]$_ })
+    $script:MapperConsoleUi = $null
+    $P.Count -eq 1 -and $P[0] -ceq "`n[Schedule] Skipped." -and $None.Count -eq 0 -and $V.Count -eq 1 -and (& $UiStrip $V[0]) -match '^\d\d:\d\d:\d\d  WARN  schedule    Skipped\.$' -and $V[0] -match "\x1b\["
+}
+Test-Case "console UI: in the accept loop a crawl draws its progress bar, then its summary box; a quick check after it still reports (plain: the [Scan] line as before)" {
+    $Saved = $script:PendingScanNetwork
+    $Cs = New-MapperConsoleState
+    $Job = [PSCustomObject]@{ JobId = 'ui-1'; Kind = 'crawl'; Trigger = 'web'; StartIP = '10.20.0.1'; StartedBy = 'alice'; FullCrawl = $false; StartTime = (Get-Date).AddSeconds(-75)
+        ProgressTable = @{ Visited = 20; QueueDepth = 10; ActiveJobs = 4; Scanned = 16; Failed = 1 } }
+    $script:PendingScanNetwork = $Job
+    $script:ScanProgressSnapshot = $null
+    $PlainOut = (& { Update-MapperScanConsole -ConsoleState $Cs } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $null = Initialize-MapperConsoleUi -Probe $UiGoodProbe
+    (Get-MapperConsoleUi).FixedWidth = 100
+    $Job2 = [PSCustomObject]@{ JobId = 'ui-2'; Kind = 'crawl'; Trigger = 'web'; StartIP = '10.20.0.1'; StartedBy = 'alice'; FullCrawl = $false; StartTime = (Get-Date).AddSeconds(-75)
+        ProgressTable = @{ Visited = 20; QueueDepth = 10; ActiveJobs = 4; Scanned = 16; Failed = 1 } }
+    $script:PendingScanNetwork = $Job2
+    $Run = (& { Update-MapperScanConsole -ConsoleState $Cs } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $Job2.ProgressTable.Summary = $UiSummary; $Job2.ProgressTable.SummaryCounts = (Get-MapperUiCrawlCounts -Topology $UiTopo); $Job2.ProgressTable.Done = $true
+    $Done = (& { Update-MapperScanConsole -ConsoleState $Cs } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $Again = @(& { Update-MapperScanConsole -ConsoleState $Cs } 6>&1)
+    $Quick = [PSCustomObject]@{ JobId = 'ui-3'; Kind = 'quick'; Trigger = 'schedule'; StartIP = 'quick check'; StartedBy = 'schedule'; FullCrawl = $false; StartTime = (Get-Date)
+        ProgressTable = @{ Done = $true; Summary = @(@{ Text = '====='; Color = 'Cyan' }, @{ Text = 'Quick check: 4 switch(es), 1 did not answer.'; Color = 'Yellow' }) } }
+    $script:PendingScanNetwork = $Quick
+    $QuickOut = (& { Update-MapperScanConsole -ConsoleState $Cs } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $Ui = Get-MapperConsoleUi
+    $script:MapperConsoleUi = $null
+    $script:PendingScanNetwork = $Saved
+    $script:ScanProgressSnapshot = $null
+    $PlainOut -match '\[Scan\] 4 in progress, 10 waiting, 20 visited \(started by alice\)' -and
+        (& $UiStrip $Run) -match 'Crawl from 10\.20\.0\.1 started by alice\.' -and (& $UiStrip $Run) -match ' 53%  16/30  4 active . 10 queued . 1 failed . 1:1\d . by alice' -and
+        (& $UiStrip $Done) -match 'Crawl complete in 3m 54s: 4 device\(s\), 2 need attention\.' -and (& $UiStrip $Done) -match 'Crawl summary' -and $Done -match "\r\x1b\[2K" -and
+        $Again.Count -eq 0 -and (& $UiStrip $QuickOut) -match 'WARN  quick check Quick check: 4 switch\(es\), 1 did not answer\.' -and -not $Ui.ProgressVisible
+}
+Test-Case "console UI: 'status' prints the status panel without the switch password, and 'help' lists it" {
+    $SavedPw = $script:JunosPassword
+    $script:JunosPassword = 'Sup3r-Secret-UI-PW'
+    $script:MapperUiServerInfo = @{ LaunchUrl = 'http://localhost:8787/?psnm_launch=abc'; LaunchText = 'Open:'; ViewerUrl = 'http://localhost:8787/'; ViewerScope = '(this computer only)'; Commands = 'diag'; SnapshotDir = $null }
+    $Out = (& { $script:UiStatus = Invoke-MapperConsoleLine -Line ' STATUS ' } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $null = Initialize-MapperConsoleUi -Probe $UiGoodProbe
+    (Get-MapperConsoleUi).FixedWidth = 100
+    $Vt = (& { $null = Invoke-MapperConsoleLine -Line 'status' } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $script:MapperConsoleUi = $null
+    $script:JunosPassword = $SavedPw
+    $Help = Get-AgentConsoleHelp
+    $script:UiStatus.Command -eq 'status' -and $script:UiStatus.Ok -and $Out -match 'Viewer:\s+http://localhost:8787/' -and $Out -match 'psnm_launch=abc' -and
+        (& $UiStrip $Vt) -match 'PS NetworkMapper' -and $Vt -notmatch 'Sup3r-Secret-UI-PW' -and $Out -notmatch 'Sup3r-Secret-UI-PW' -and $Help -match '\bstatus \(show the status panel'
+}
+$script:MapperConsoleUi = $UiSavedState
+
 Write-Host "`n============================================" -ForegroundColor Cyan
 if ($script:Passed -eq $script:Total) {
     Write-Host "$($script:Passed)/$($script:Total) passed" -ForegroundColor Green

@@ -633,7 +633,183 @@ function Start-MapperQuickCheck {
 function Write-MapperQuickCheckDoneLine {
     param([object[]]$Lines)
     $First = @($Lines | Where-Object { $null -ne $_ -and $null -ne $_.Text -and $_.Text -notmatch '^=+$' } | Select-Object -First 1)
-    if ($First.Count -gt 0 -and $First[0].Color -ne 'Green') { Write-Host "`r[Quick check $((Get-Date).ToString('HH:mm'))] $($First[0].Text)" -ForegroundColor $First[0].Color }
+    if ($First.Count -gt 0 -and $First[0].Color -ne 'Green') {
+        Write-MapperUiEvent -Level $(if ($First[0].Color -eq 'Red') { 'fail' } else { 'warn' }) -Source 'quick check' -Text $First[0].Text `
+            -Plain "`r[Quick check $((Get-Date).ToString('HH:mm'))] $($First[0].Text)" -PlainColor $First[0].Color
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
+# The console UI (lib\ConsoleUi.ps1) on the server: the status panel and the crawl events. These run
+# only in 'vt' mode, except Write-MapperStatusPanel, which prints plain lines otherwise.
+# ------------------------------------------------------------------------------------------------
+
+# 'yyyy-MM-dd HH:mm' for another day, 'HH:mm' for today.
+function Format-MapperUiWhen {
+    param($When)
+    if ($null -eq $When) { return $null }
+    $D = $null
+    if ($When -is [datetime]) { $D = $When } else { try { $D = [datetime]::Parse([string]$When, [System.Globalization.CultureInfo]::InvariantCulture) } catch { return [string]$When } }
+    if ($D.Date -eq (Get-Date).Date) { return $D.ToString('HH:mm') }
+    return $D.ToString('yyyy-MM-dd HH:mm')
+}
+
+# What the status panel shows now. Cheap: in-memory state plus one directory listing; never reads a
+# snapshot. Never includes a password, token or ISE login (the launch link is the one already shown).
+function Get-MapperUiHeaderState {
+    $I = $script:MapperUiServerInfo
+    if (-not $I) { $I = @{} }
+    $St = @{ Right = 'viewer server'; ViewerUrl = $I.ViewerUrl; ViewerScope = $I.ViewerScope; OtherUrls = @($I.OtherUrls)
+        LaunchText = $I.LaunchText; LaunchUrl = $I.LaunchUrl; CertificateText = $I.CertificateText; Fingerprint = $I.Fingerprint
+        ChangesOn = [bool]$I.EnableChanges; ChangeLogPath = $I.ChangeLogPath
+        Hint = "Commands: $($I.Commands) - 'help' lists them, 'status' shows this panel again. Ctrl+C stops the server." }
+    try {
+        $Sch = $script:MapperScheduleState
+        if ($Sch -and $Sch.Schedule -and $Sch.Schedule.enabled) {
+            $St.CrawlSchedule = Get-MapperScheduleText $Sch.Schedule
+            if ($Sch.NextRunAt) { $St.CrawlNext = Format-MapperUiWhen $Sch.NextRunAt }
+        }
+        if ($Sch -and $Sch.Schedule -and $Sch.Schedule.quickCheck) {
+            $St.QuickEvery = $Sch.Schedule.quickEveryMinutes
+            if ($Sch.QuickNextRunAt) { $St.QuickNext = Format-MapperUiWhen $Sch.QuickNextRunAt }
+            $Q = $Sch.QuickLastRun
+            if ($Q) {
+                $At = Format-MapperUiWhen $(if ($Q.finishedAt) { $Q.finishedAt } else { $Q.startedAt })
+                switch ([string]$Q.result) {
+                    'ok' { $St.QuickLast = "$At, all answered"; $St.QuickLastLevel = 'Green' }
+                    'problems' { $St.QuickLast = "$At, $([int]$Q.failedCount) did not answer"; $St.QuickLastLevel = 'Yellow' }
+                    'running' { $St.QuickLast = 'running now'; $St.QuickLastLevel = 'Cyan' }
+                    default { $St.QuickLast = "$At, $([string]$Q.result)"; $St.QuickLastLevel = 'Red' }
+                }
+            }
+        }
+    } catch {}
+    try {
+        $Newest = $null
+        if ($I.SnapshotDir -and (Test-Path -LiteralPath $I.SnapshotDir -PathType Container)) {
+            $Newest = Get-ChildItem -LiteralPath $I.SnapshotDir -Filter 'NetworkMap_*.json' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch '\.tmp' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        }
+        $Last = $script:MapperUiLastCrawl
+        if ($Newest) {
+            $St.SnapshotText = "$(Format-MapperUiWhen $Newest.LastWriteTime)$(if ($Newest.Name -match '_quick\.json$') { ' (quick check)' })"
+            if ($Last -and $Last.File -and ([System.IO.Path]::GetFileName([string]$Last.File) -eq $Newest.Name)) {
+                if ($Last.Aborted) { $St.SnapshotResult = "stopped early, $([int]$Last.Total) device(s)"; $St.SnapshotLevel = 'Red' }
+                elseif ([int]$Last.Bad -eq 0) { $St.SnapshotResult = "OK, $([int]$Last.Total) device(s)"; $St.SnapshotLevel = 'Green' }
+                else { $St.SnapshotResult = "$([int]$Last.Bad) of $([int]$Last.Total) need attention"; $St.SnapshotLevel = 'Yellow' }
+            } else { $St.SnapshotResult = $Newest.Name; $St.SnapshotLevel = 'DarkGray' }
+        }
+    } catch {}
+    try {
+        $Users = [System.Collections.Generic.List[string]]::new()
+        $Displays = 0
+        foreach ($Sx in @($script:MapperShared.Sessions.Values)) {
+            $U = [string]$Sx.Username
+            if ($U -like 'display:*') { $Displays++ } elseif ($U -and -not $Users.Contains($U)) { $Users.Add($U) }
+        }
+        $Names = @($Users | Sort-Object | ForEach-Object { Format-MapperUiFit -Text $_ -Width 24 })
+        $Text = $(if ($Names.Count -eq 0) { 'nobody' } else { "$($Names.Count) user(s): $(($Names | Select-Object -First 6) -join ', ')$(if ($Names.Count -gt 6) { " and $($Names.Count - 6) more" })" })
+        if ($Displays -gt 0) { $Text += ", $Displays wall display(s)" }
+        $St.Sessions = $Text
+    } catch {}
+    return $St
+}
+
+# The status panel: at startup and on 'status'. Plain mode prints the same facts as plain lines.
+function Write-MapperStatusPanel {
+    $St = Get-MapperUiHeaderState
+    if (Test-MapperUiVt) {
+        $Ui = Get-MapperConsoleUi
+        Write-MapperUiAbove -Lines (Format-MapperUiHeader -State $St -Width (Get-MapperUiWidth) -Ascii:$Ui.Ascii)
+        return
+    }
+    Write-Host "Viewer:      $($St.ViewerUrl) $($St.ViewerScope)" -ForegroundColor Cyan
+    Write-Host "Crawls:      $(if ($St.CrawlSchedule) { "$($St.CrawlSchedule); next $($St.CrawlNext)" } else { 'off' })"
+    Write-Host "Quick check: $(if ($St.QuickEvery) { "every $($St.QuickEvery) min; next $($St.QuickNext)$(if ($St.QuickLast) { "; last $($St.QuickLast)" })" } else { 'off' })"
+    Write-Host "Snapshot:    $(if ($St.SnapshotText) { "$($St.SnapshotText) $($St.SnapshotResult)" } else { 'none yet' })"
+    Write-Host "Signed in:   $($St.Sessions)"
+    Write-Host "Changes:     $(if ($St.ChangesOn) { 'ON (-EnableChanges)' } else { 'off' })" -ForegroundColor $(if ($St.ChangesOn) { 'Yellow' } else { 'Gray' })
+    if ($St.LaunchUrl) { Write-Host $St.LaunchText -ForegroundColor Cyan; Write-Host "  $($St.LaunchUrl)" -ForegroundColor White }
+    if ($St.Fingerprint) { Write-Host $St.CertificateText -ForegroundColor Cyan; Write-Host "  $($St.Fingerprint)" -ForegroundColor White }
+}
+
+# One 'crawl started' event per web-started crawl (a scheduled one has its own [Schedule] event).
+function Write-MapperUiCrawlStarted {
+    param($Job)
+    if (-not $Job -or $script:MapperUiAnnouncedJob -eq $Job.JobId) { return }
+    $script:MapperUiAnnouncedJob = $Job.JobId
+    if ($Job.Kind -eq 'quick' -or $Job.Trigger -eq 'schedule' -or $Job.ProgressTable.Done) { return }
+    Write-MapperUiEvent -Level info -Source 'crawl' -Text "$(if ($Job.FullCrawl) { 'Full crawl' } else { 'Crawl' }) from $($Job.StartIP) started by $($Job.StartedBy)."
+}
+
+# The progress bar's numbers for a running server crawl.
+function Get-MapperUiJobProgress {
+    param($Job)
+    $P = $Job.ProgressTable
+    $Scanned = $(if ($null -ne $P.Scanned) { [int]$P.Scanned } else { [Math]::Max(0, [int]$P.Visited - [int]$P.ActiveJobs) })
+    return @{ Scanned = $Scanned; Visited = [int]$P.Visited; Queued = [int]$P.QueueDepth; Active = [int]$P.ActiveJobs; Failed = [int]$P.Failed
+        Elapsed = ((Get-Date) - [datetime]$Job.StartTime); StartedBy = [string]$Job.StartedBy }
+}
+
+# A finished server crawl: the event, the summary box, and the panel's 'Snapshot' result.
+function Write-MapperUiCrawlDone {
+    param($Job, [object[]]$Lines)
+    $P = $Job.ProgressTable
+    $Counts = $P.SummaryCounts
+    if (@($Lines).Count -gt 0) { Write-MapperUiCrawlSummary -Lines $Lines -Counts $Counts }
+    else { Write-MapperUiEvent -Level ok -Source 'crawl' -Text "Finished - $($P.Visited) device(s) visited. Details: Network_Maps\ScanNetwork_Debug.log" }
+    $File = $null
+    foreach ($L in @($Lines)) { if ($L -and [string]$L.Text -match '^Snapshot saved:\s+(.+)$') { $File = $Matches[1].Trim() } }
+    $Head = @($Lines | Where-Object { $_ -and $_.Text -and $_.Text -notmatch '^=+$' -and -not $_.DebugOnly } | Select-Object -First 1)
+    if ($Counts) { $script:MapperUiLastCrawl = @{ Total = [int]$Counts.Total; Bad = [int]$Counts.Bad; Aborted = ($Head.Count -gt 0 -and $Head[0].Color -eq 'Red'); File = $File } }
+}
+
+# The crawl's console lines, once per accept-loop pass: the live progress line, then the replayed
+# summary when it finishes.
+function Update-MapperScanConsole {
+    param([Parameter(Mandatory = $true)][hashtable]$ConsoleState)
+    if ($script:PendingScanNetwork) {
+        # A new job replaces a finished one in the same pass (Clear-MapperFinishedScanNetworkJob), so
+        # the slot is never seen empty: without this a quick check after a crawl would never print.
+        if ($script:PendingScanNetwork.JobId -ne $script:ScanProgressJobId) { $script:ScanProgressJobId = $script:PendingScanNetwork.JobId; $script:ScanProgressSnapshot = $null }
+        $Progress = $script:PendingScanNetwork.ProgressTable
+        $UiVt = Test-MapperUiVt
+        if ($UiVt) { Write-MapperUiCrawlStarted -Job $script:PendingScanNetwork }
+        if ($Progress.Done) {
+            # Console UI: not while the typed approval is pending - the box would push the question away.
+            if ($script:ScanProgressSnapshot -ne 'done' -and -not ($UiVt -and $ConsoleState.Approval)) {
+                # The crawl runs hostless, so its summary (FleetCrawl.ps1's
+                # Get-FleetCrawlSummary) is replayed here.
+                $DoneLines = @($Progress.Summary)
+                if ($UiVt -and $script:PendingScanNetwork.Kind -ne 'quick') {
+                    Write-MapperUiCrawlDone -Job $script:PendingScanNetwork -Lines $DoneLines
+                } elseif ($script:PendingScanNetwork.Kind -eq 'quick') {
+                    Write-MapperQuickCheckDoneLine $DoneLines
+                } elseif ($DoneLines.Count -gt 0) {
+                    Write-Host "`r[Scan] Finished.                                                  "
+                    foreach ($DoneLine in $DoneLines) { if ($null -ne $DoneLine.Text -and -not $DoneLine.DebugOnly) { Write-Host $DoneLine.Text -ForegroundColor $DoneLine.Color } }
+                } else {
+                    Write-Host "`r[Scan] Finished - $($Progress.Visited) device(s) visited. Details: Network_Maps\ScanNetwork_Debug.log            " -ForegroundColor Green
+                }
+                $script:ScanProgressSnapshot = 'done'
+            }
+        } else {
+            $Snapshot = "$($Progress.Visited)|$($Progress.QueueDepth)|$($Progress.ActiveJobs)"
+            if ($UiVt) {
+                # Redrawn only when it changed (Write-MapperUiProgress compares), and never over a typed line.
+                if ($script:PendingScanNetwork.Kind -ne 'quick' -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
+                    Write-MapperUiProgress -Progress (Get-MapperUiJobProgress -Job $script:PendingScanNetwork)
+                    $script:ScanProgressSnapshot = 'vt'
+                }
+            # Not while a console line is half typed: the \r redraw would overwrite it.
+            } elseif ($script:PendingScanNetwork.Kind -ne 'quick' -and $Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
+                Write-Host "`r[Scan] $($Progress.ActiveJobs) in progress, $($Progress.QueueDepth) waiting, $($Progress.Visited) visited (started by $($script:PendingScanNetwork.StartedBy))    " -NoNewline -ForegroundColor Cyan
+                $script:ScanProgressSnapshot = $Snapshot
+            }
+        }
+    } elseif ($script:ScanProgressSnapshot) {
+        $script:ScanProgressSnapshot = $null
+    }
 }
 
 # Collects a finished crawl job once: its outcome (what /api/scan-network/status reports) and its
@@ -837,7 +1013,8 @@ function Invoke-GetAnonymizedLogAction {
         $DownloadName = Get-MapperAnonymizedDownloadName -EntryName $EntryName
         $MapLeaf = [System.IO.Path]::GetFileName([string]$Res.MapPath)
         Write-MapperDebugLog "LOG ANONYMIZED [$SafeName] -> $DownloadName ($($Bytes.Length) bytes; pseudonym map AnonymizedLogs\$MapLeaf)"
-        Write-Host "`n[Logs] Anonymized copy of $Name sent to the viewer. Its pseudonym map (keep it, never share it): $($Res.MapPath)" -ForegroundColor DarkGray
+        Write-MapperUiEvent -Level info -Source 'logs' -Text "Anonymized copy of $Name sent to the viewer. Its pseudonym map (keep it, never share it): $($Res.MapPath)" `
+            -Plain "`n[Logs] Anonymized copy of $Name sent to the viewer. Its pseudonym map (keep it, never share it): $($Res.MapPath)" -PlainColor DarkGray
         $Response.Headers.Add('Content-Disposition', "attachment; filename=`"$DownloadName`"")
         $Response.Headers.Add('X-PSNM-Anon-Map', "AnonymizedLogs/$MapLeaf")
         Send-WebResponse -Response $Response -StatusCode 200 -Bytes $Bytes -ContentType 'text/plain; charset=utf-8'
@@ -1238,8 +1415,15 @@ function Update-MapperConsoleLine {
             # Starts on a fresh line when a scan progress line (written with -NoNewline) is showing.
             # Tracked, not read from [Console]::CursorLeft: off Windows that sends a cursor-position
             # query whose reply arrives as keyboard input (or never, and garbles later reads).
-            if ($script:ScanProgressSnapshot -and $script:ScanProgressSnapshot -ne 'done') { Write-Host '' }
-            Write-Host 'mapper> ' -NoNewline -ForegroundColor DarkCyan
+            if (Test-MapperUiVt) {
+                # The prompt takes the progress line's place; the bar comes back after Enter.
+                Clear-MapperUiProgress
+                $null = Update-MapperUiVtMode
+                Write-Host (Format-MapperUiPrompt) -NoNewline
+            } else {
+                if ($script:ScanProgressSnapshot -and $script:ScanProgressSnapshot -ne 'done') { Write-Host '' }
+                Write-Host 'mapper> ' -NoNewline -ForegroundColor DarkCyan
+            }
             $State.Prompted = $true
         }
     }
@@ -1334,6 +1518,12 @@ function Get-MapperConsoleSession {
 function Invoke-MapperConsoleLine {
     param([string]$Line)
     if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+    if ($Line.Trim() -ieq 'status') {
+        # The status panel again (viewer link, schedule, last snapshot, who is signed in).
+        try { Write-MapperStatusPanel } catch { Write-MapperDebugLog "CONSOLE STATUS ERROR $_"; Write-Host "Error: $_ (details in Mapper_Debug.log)" -ForegroundColor Red }
+        Write-MapperDebugLog 'CONSOLE COMMAND [status] ok=True'
+        return @{ Command = 'status'; Ok = $true; ApprovalRequest = $null }
+    }
     try {
         if (-not (Get-Command -Name Invoke-AgentConsoleCommand -ErrorAction SilentlyContinue)) {
             Write-Host "Console commands are unavailable: lib\AgentExport.ps1 did not load (see the warning printed at startup). The viewer still works." -ForegroundColor Red
@@ -1428,7 +1618,9 @@ function Update-MapperConsoleApprovalTick {
     }
     if (-not $A.Asked -and $Now -ge $A.AskAt) {
         if ($A.Discarded -gt 0) { Write-Host "($($A.Discarded) key(s) typed or pasted before this question were discarded.)" -ForegroundColor DarkGray }
-        Write-Host "Type $($A.Token) to apply these changes to $($A.Request.DeviceCount) device(s), or no to cancel: " -NoNewline -ForegroundColor Magenta
+        # Kept on the request so the console UI can type it back after printing an event above it.
+        $A.Question = "Type $($A.Token) to apply these changes to $($A.Request.DeviceCount) device(s), or no to cancel: "
+        Write-Host $A.Question -NoNewline -ForegroundColor Magenta
         $A.Asked = $true
     }
 }
@@ -1865,7 +2057,28 @@ function Start-MapperWebServer {
     # The launch URL carries this run's launch token (loopback only); the server swaps it for a
     # session of the account the console signed in as, or sends the browser to the sign-in page.
     $LaunchUrl = "$BaseUrl/?$($script:MapperLaunchQueryName)=$($Shared.LaunchToken)"
-    if ($Remote) {
+    # Checked before the banner: the console UI is drawn only where the keyboard can be polled.
+    $ConsoleProblem = $null
+    if (-not $NoConsoleCommands) { $ConsoleProblem = Get-MapperConsoleInputProblem }
+    if ((Test-MapperUiVt) -and ($NoConsoleCommands -or $ConsoleProblem)) { Set-MapperConsoleUiPlain -Reason 'console commands are off' }
+    $G = $Shared.LaunchGrant
+    # What the status panel shows that does not change while the server runs ('status' redraws it).
+    $script:MapperUiServerInfo = @{
+        LaunchUrl = $LaunchUrl; Remote = [bool]$Remote; Prefix = $Prefix; EnableChanges = [bool]$EnableChanges
+        ChangeLogPath = (Join-Path $script:MapperChangeLogDir 'changes.jsonl'); SnapshotDir = $SnapshotDir
+        LaunchText = $(if ($G) { "Open the viewer on this computer with this link (signs you in as $($G.Username); it changes every time the mapper starts):" } else { 'Open the viewer with this link and sign in with your mapper account (the link changes every time the mapper starts):' })
+        ViewerUrl = $(if ($Remote) { [string]$Shared.RemoteInfo.url } else { [string]$Prefix })
+        ViewerScope = $(if ($Remote) { "(HTTPS, $(if ($Cidrs.Count -gt 0) { 'from ' + (($Cidrs | ForEach-Object { $_.Text }) -join ', ') + ' and this computer' } else { 'from any address that can reach this computer' }))" } else { '(this computer only)' })
+        OtherUrls = $(if ($Remote) { @($Shared.RemoteInfo.hostNames | Select-Object -Skip 1 | ForEach-Object { "https://$($_):$Port/" }) } else { @() })
+        CertificateText = $(if ($Remote) { "Certificate ($($RemoteCertificate.Source)), SHA-256 fingerprint - check that the browser shows exactly this before trusting it:" } else { $null })
+        Fingerprint = $(if ($Remote) { [string]$RemoteCertificate.Fingerprint } else { $null })
+        Commands = "diag, context, snapshots, anonymize, users, user$(if ($EnableChanges) { ', change/plan/apply' })"
+    }
+    if (Test-MapperUiVt) {
+        Write-Host ''
+        Write-MapperStatusPanel
+        if ($Remote -and $RemoteCertificate.Warning) { Write-Warning $RemoteCertificate.Warning }
+    } elseif ($Remote) {
         Write-Host "`nViewer running at $($Shared.RemoteInfo.url) (HTTPS, $(if ($Cidrs.Count -gt 0) { 'from ' + (($Cidrs | ForEach-Object { $_.Text }) -join ', ') + ' and this computer' } else { 'from any address that can reach this computer' })). Press Ctrl+C here to stop it." -ForegroundColor Cyan
         Write-Host "Other addresses for it: $(($Shared.RemoteInfo.hostNames | Select-Object -Skip 1 | ForEach-Object { "https://$($_):$Port/" }) -join '  ')" -ForegroundColor DarkGray
         Write-Host "Certificate ($($RemoteCertificate.Source)), SHA-256 fingerprint - check that the browser shows exactly this before trusting it:" -ForegroundColor Cyan
@@ -1874,43 +2087,56 @@ function Start-MapperWebServer {
     } else {
         Write-Host "`nViewer running on $Prefix (this computer only). Press Ctrl+C here to stop it." -ForegroundColor Cyan
     }
-    $G = $Shared.LaunchGrant
-    if ($G) {
-        Write-Host "Open the viewer on this computer with this link (signs you in as $($G.Username); it changes every time the mapper starts):" -ForegroundColor Cyan
-    } else {
-        Write-Host "Open the viewer with this link and sign in with your mapper account (the link changes every time the mapper starts):" -ForegroundColor Cyan
+    if (-not (Test-MapperUiVt)) {
+        if ($G) {
+            Write-Host "Open the viewer on this computer with this link (signs you in as $($G.Username); it changes every time the mapper starts):" -ForegroundColor Cyan
+        } else {
+            Write-Host "Open the viewer with this link and sign in with your mapper account (the link changes every time the mapper starts):" -ForegroundColor Cyan
+        }
+        Write-Host "  $LaunchUrl" -ForegroundColor White
     }
-    Write-Host "  $LaunchUrl" -ForegroundColor White
     # Guarded: an unguarded throw would leave the listener bound with the accept loop never entered.
     try {
         if (-not $NoBrowser) { Start-Process $LaunchUrl }
     } catch {
         Write-MapperDebugLog "BROWSER LAUNCH FAILED [$Prefix] $_"
-        Write-Host "Could not open a browser automatically ($_). The server is running - copy the viewer link above into a browser." -ForegroundColor Yellow
+        Write-MapperUiEvent -Level warn -Source 'viewer' -Text "Could not open a browser automatically ($_). The server is running - copy the viewer link above into a browser." `
+            -Plain "Could not open a browser automatically ($_). The server is running - copy the viewer link above into a browser." -PlainColor Yellow
     }
 
     # Keyboard commands for the AI diagnostics export. Checked once: without a pollable console
     # (redirected stdin, ISE, a service) the server runs exactly as before, minus the prompt.
     $ConsoleState = New-MapperConsoleState -Disabled
     if (-not $NoConsoleCommands) {
-        $ConsoleProblem = Get-MapperConsoleInputProblem
         if ($ConsoleProblem) {
             Write-MapperDebugLog "CONSOLE COMMANDS OFF ($ConsoleProblem)"
             Write-Warning "Console diagnostics commands are disabled: $ConsoleProblem. The web viewer is unaffected."
         } else {
             $ConsoleState = New-MapperConsoleState
-            Write-Host "Commands can be typed here while the viewer runs: diag, context, snapshots, anonymize, users, user$(if ($EnableChanges) { ', change/plan/apply' }). Type 'help' for the list." -ForegroundColor Cyan
-            if ($EnableChanges) {
-                Write-Host "SWITCH CHANGES ARE ON (-EnableChanges): 'change', 'plan' and 'apply' can configure switches, each apply only after you type the code it shows. Audit log: $(Join-Path $script:MapperChangeLogDir 'changes.jsonl')" -ForegroundColor Yellow
+            if (-not (Test-MapperUiVt)) {
+                Write-Host "Commands can be typed here while the viewer runs: diag, context, snapshots, anonymize, users, user$(if ($EnableChanges) { ', change/plan/apply' }). Type 'help' for the list." -ForegroundColor Cyan
+                if ($EnableChanges) {
+                    Write-Host "SWITCH CHANGES ARE ON (-EnableChanges): 'change', 'plan' and 'apply' can configure switches, each apply only after you type the code it shows. Audit log: $(Join-Path $script:MapperChangeLogDir 'changes.jsonl')" -ForegroundColor Yellow
+                }
             }
         }
     }
     if ($EnableChanges) { Write-MapperDebugLog "SWITCH CHANGES ENABLED (console only)" }
-    if ($script:MapperScheduleState.NextRunAt) {
-        Write-Host "Scheduled crawls are on ($(Get-MapperScheduleText $script:MapperScheduleState.Schedule)); the next one starts at $($script:MapperScheduleState.NextRunAt.ToString('yyyy-MM-dd HH:mm')) while this window stays open." -ForegroundColor Cyan
-    }
-    if ($script:MapperScheduleState.QuickNextRunAt) {
-        Write-Host "Quick checks are on (every $($script:MapperScheduleState.Schedule.quickEveryMinutes) min, one SSH login per switch each time); the first one starts at $($script:MapperScheduleState.QuickNextRunAt.ToString('HH:mm'))." -ForegroundColor Cyan
+    $UiNow = Get-MapperConsoleUi
+    Write-MapperDebugLog "CONSOLE UI $($UiNow.Mode)$(if ($UiNow.Reason) { " ($($UiNow.Reason))" })$(if ($UiNow.Mode -eq 'vt' -and $UiNow.Ascii) { ' ASCII glyphs' })"
+    if (Test-MapperUiVt) {
+        # Lets an event line erase and type back a half-typed command or approval answer.
+        (Get-MapperConsoleUi).ConsoleState = $ConsoleState
+        Write-Host ''
+        Write-Host (Format-MapperUiRule -Label 'Events' -Width (Get-MapperUiWidth) -Ascii:((Get-MapperConsoleUi).Ascii))
+        Write-MapperUiEvent -Level ok -Source 'server' -Text "Viewer running at $($script:MapperUiServerInfo.ViewerUrl). Press Ctrl+C here to stop it."
+    } else {
+        if ($script:MapperScheduleState.NextRunAt) {
+            Write-Host "Scheduled crawls are on ($(Get-MapperScheduleText $script:MapperScheduleState.Schedule)); the next one starts at $($script:MapperScheduleState.NextRunAt.ToString('yyyy-MM-dd HH:mm')) while this window stays open." -ForegroundColor Cyan
+        }
+        if ($script:MapperScheduleState.QuickNextRunAt) {
+            Write-Host "Quick checks are on (every $($script:MapperScheduleState.Schedule.quickEveryMinutes) min, one SSH login per switch each time); the first one starts at $($script:MapperScheduleState.QuickNextRunAt.ToString('HH:mm'))." -ForegroundColor Cyan
+        }
     }
     # Shorter slices while the prompt is on, so typed keys echo promptly.
     $PollMs = $(if ($ConsoleState.Enabled) { 100 } else { 250 })
@@ -1926,34 +2152,7 @@ function Start-MapperWebServer {
             [void]$Shared.MainSignal.WaitOne($PollMs)
             [void](Invoke-MapperMainQueue)
             Invoke-MapperScheduleTick -Hold:($null -ne $ConsoleState.Approval)
-            if ($script:PendingScanNetwork) {
-                $Progress = $script:PendingScanNetwork.ProgressTable
-                if ($Progress.Done) {
-                    if ($script:ScanProgressSnapshot -ne 'done') {
-                        # The crawl runs hostless, so its summary (FleetCrawl.ps1's
-                        # Get-FleetCrawlSummary) is replayed here.
-                        $DoneLines = @($Progress.Summary)
-                        if ($script:PendingScanNetwork.Kind -eq 'quick') {
-                            Write-MapperQuickCheckDoneLine $DoneLines
-                        } elseif ($DoneLines.Count -gt 0) {
-                            Write-Host "`r[Scan] Finished.                                                  "
-                            foreach ($DoneLine in $DoneLines) { if ($null -ne $DoneLine.Text -and -not $DoneLine.DebugOnly) { Write-Host $DoneLine.Text -ForegroundColor $DoneLine.Color } }
-                        } else {
-                            Write-Host "`r[Scan] Finished - $($Progress.Visited) device(s) visited. Details: Network_Maps\ScanNetwork_Debug.log            " -ForegroundColor Green
-                        }
-                        $script:ScanProgressSnapshot = 'done'
-                    }
-                } else {
-                    $Snapshot = "$($Progress.Visited)|$($Progress.QueueDepth)|$($Progress.ActiveJobs)"
-                    # Not while a console line is half typed: the \r redraw would overwrite it.
-                    if ($script:PendingScanNetwork.Kind -ne 'quick' -and $Snapshot -ne $script:ScanProgressSnapshot -and -not $ConsoleState.Prompted -and -not $ConsoleState.Approval) {
-                        Write-Host "`r[Scan] $($Progress.ActiveJobs) in progress, $($Progress.QueueDepth) waiting, $($Progress.Visited) visited (started by $($script:PendingScanNetwork.StartedBy))    " -NoNewline -ForegroundColor Cyan
-                        $script:ScanProgressSnapshot = $Snapshot
-                    }
-                }
-            } elseif ($script:ScanProgressSnapshot) {
-                $script:ScanProgressSnapshot = $null
-            }
+            Update-MapperScanConsole -ConsoleState $ConsoleState
             # Synchronous: a diag run (~10 s on a large fleet) holds queued main-thread requests until
             # done (the request threads keep serving everything else).
             if ($ConsoleState.Enabled) { Invoke-MapperConsolePoll -State $ConsoleState }
@@ -1975,7 +2174,8 @@ function Start-MapperWebServer {
             }
           } catch {
             Write-MapperDebugLog "MAIN LOOP ITERATION FATAL (contained) [$($_.Exception.GetBaseException().GetType().FullName)] $_`nStackTrace: $($_.ScriptStackTrace)"
-            Write-Host "`nThe web server hit an internal error and carried on: $_ (details in Mapper_Debug.log)." -ForegroundColor Red
+            Write-MapperUiEvent -Level fail -Source 'server' -Text "The web server hit an internal error and carried on: $_ (details in Mapper_Debug.log)." `
+                -Plain "`nThe web server hit an internal error and carried on: $_ (details in Mapper_Debug.log)." -PlainColor Red
             Start-Sleep -Milliseconds 250
           }
         }

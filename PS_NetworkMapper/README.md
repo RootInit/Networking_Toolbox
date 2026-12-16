@@ -130,6 +130,7 @@ Requirements: Windows PowerShell 5.1 or PowerShell 7+, and OpenSSH's
 | `-CertificateThumbprint` | *(generated)* | With `-Remote`: a certificate already in `LocalMachine\My` or `CurrentUser\My`. Neither: a self-signed one is made (see below). |
 | `-AddAdmin <name>` | *(none)* | Create an admin account (asks for its password), then exit - for a computer where the startup prompt cannot run, or when every admin is locked out. |
 | `-NoBrowser` | off | Don't open a browser tab at startup; the URL is still printed. |
+| `-PlainConsole` | off | Print plain coloured lines in the server window instead of the [console UI](#the-server-console) (status panel, event log, progress bar, summary box). |
 | `-AgentContext` | off | After each successful crawl (CLI or web-triggered), also write `AgentContext.md` for an AI assistant (see below). |
 | `-AgentContextPath` | `.\AgentContext.md` | Where `-AgentContext` writes the file; implies `-AgentContext`. The console's `context` command writes here too. |
 | `-EnableChanges` | off | Let the server console stage and apply switch configuration changes (`change`, `plan`, `apply`) — see [Applying changes suggested by an AI assistant](#applying-changes-suggested-by-an-ai-assistant). Without it the tool never changes a switch. |
@@ -142,6 +143,32 @@ While the server runs, its console also accepts the diagnostics commands below (
 `snapshots`, `help`), `compare` ([the change report](#the-change-report)), `anonymize` ([Sharing logs safely](#sharing-logs-safely)) and `fieldcheck`
 ([Checking a real switch](#checking-a-real-switch)) — no extra parameter is needed. The switch-change commands (`change`, `plan`,
 `discard`, `apply`, `changes`) need `-EnableChanges`.
+
+### The server console
+
+The PowerShell window that runs `Start-NetworkMapper.ps1` shows state, not chatter:
+
+- **Status panel** at startup: the viewer URL (and, with `-Remote`, the other addresses), the
+  scheduled crawl and quick check with their next run, the newest snapshot and its result, who is
+  signed in, and whether switch changes are on. Type `status` to show it again with current values.
+  The launch link and, with `-Remote`, the certificate fingerprint are printed below the panel, each
+  on a line of its own with no border, so they copy cleanly. With `-EnableChanges`, a red box under
+  the panel says that switch changes are on.
+- **Event log**: one timestamped line per thing worth knowing, with a badge (`INFO`, `OK`, `WARN`,
+  `FAIL`) and its source: crawl started and finished, scheduled crawls started or skipped, quick
+  checks that found something, logs anonymized for the viewer, server errors.
+- **Crawl progress**: one line redrawn in place while a crawl runs. It shows a bar of devices
+  scanned out of devices known, the active, queued and failed counts, elapsed time and who started
+  it. When the crawl ends, the end-of-crawl summary appears in a box with an Ok / need-attention bar.
+- **`mapper>` prompt** for the console commands. An event that arrives while you type is printed
+  above your half-typed line, which is then typed back. The `-SwitchIP` crawl draws the same
+  progress line and summary box before the viewer starts.
+
+Routine detail stays in `Mapper_Debug.log`. The window falls back to plain coloured lines by itself
+when it cannot draw the panels: the console has no virtual terminal support, output is redirected,
+the host is the PowerShell ISE, the run is `-Unattended`, console commands are unavailable, `NO_COLOR`
+is set, or the window is narrower than 80 columns. Start with `-PlainConsole` to always get the plain
+lines. Where the console's code page cannot show box-drawing characters, ASCII ones are used.
 
 ### Debugging with an AI assistant
 
@@ -1598,6 +1625,8 @@ plan — is the entire reason this exists.
   unattended crawls (both git-ignored).
 - `Anonymize-Log.ps1` — anonymizes any log file for sharing; a single self-contained file, generated
   from `lib/LogAnonymizer.ps1` by `tools/Build-AnonymizeLog.ps1` (never edit it by hand).
+- `lib/ConsoleUi.ps1` — the [server console](#the-server-console)'s status panel, event lines,
+  progress bar and summary box (pure renderers, plus the plain-text fallback).
 - `lib/AgentExport.ps1` — AI-assistant context/dump export and the server console's `diag`/`context`
   commands (keys are read in `lib/WebServer.ps1`'s accept loop).
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
@@ -1661,6 +1690,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1298 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1310 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

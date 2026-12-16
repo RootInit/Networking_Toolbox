@@ -235,7 +235,7 @@ function Invoke-MapperScheduleTick {
             if ($Busy) {
                 $State.LastSkip = [ordered]@{ at = (ConvertTo-MapperIsoTime $Now); reason = "$Busy, so this scheduled crawl was skipped." }
                 Write-MapperDebugLog "SCHEDULE SKIPPED (due $($Due.ToString('yyyy-MM-dd HH:mm'))): $Busy"
-                Write-Host "`n[Schedule] Skipped the scheduled crawl: $Busy." -ForegroundColor Yellow
+                Write-MapperUiEvent -Level warn -Source 'schedule' -Text "Skipped the scheduled crawl: $Busy." -Plain "`n[Schedule] Skipped the scheduled crawl: $Busy." -PlainColor Yellow
                 return
             }
             $R = Invoke-MapperScheduleStartScan -Schedule $State.Schedule
@@ -244,13 +244,14 @@ function Invoke-MapperScheduleTick {
                 $State.LastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = $null; result = 'running'; reason = $null; mode = $null
                     durationSeconds = $null; visitedCount = $null; outputFile = $null; startIp = $State.Schedule.startIp; crawlType = $State.Schedule.crawlType }
                 Write-MapperDebugLog "SCHEDULE RUN STARTED [$($State.Schedule.startIp)] $($State.Schedule.crawlType) crawl"
-                Write-Host "`n[Schedule] Started the scheduled $($State.Schedule.crawlType) crawl from $($State.Schedule.startIp)." -ForegroundColor Cyan
+                Write-MapperUiEvent -Level info -Source 'schedule' -Text "Started the scheduled $($State.Schedule.crawlType) crawl from $($State.Schedule.startIp)." `
+                    -Plain "`n[Schedule] Started the scheduled $($State.Schedule.crawlType) crawl from $($State.Schedule.startIp)." -PlainColor Cyan
             } else {
                 $Why = [string]$R.Body.error
                 $State.LastRun = [ordered]@{ startedAt = (ConvertTo-MapperIsoTime $Now); finishedAt = (ConvertTo-MapperIsoTime $Now); result = 'not-started'; reason = $Why
                     mode = $null; durationSeconds = $null; visitedCount = $null; outputFile = $null; startIp = $State.Schedule.startIp; crawlType = $State.Schedule.crawlType }
                 Write-MapperDebugLog "SCHEDULE RUN NOT STARTED (HTTP $($R.Status)): $Why"
-                Write-Host "`n[Schedule] Could not start the scheduled crawl: $Why" -ForegroundColor Yellow
+                Write-MapperUiEvent -Level warn -Source 'schedule' -Text "Could not start the scheduled crawl: $Why" -Plain "`n[Schedule] Could not start the scheduled crawl: $Why" -PlainColor Yellow
             }
             return
         }
