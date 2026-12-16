@@ -1217,7 +1217,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (789 tests)
+node --test test/*.test.mjs                                   # the JS test suite (796 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
