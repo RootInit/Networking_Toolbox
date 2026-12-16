@@ -1,6 +1,7 @@
 // The Analysis dashboard's Change history: the change reports the crawls and the quick checks write
 // (Network_Maps\ChangeReport_<time>[_quick].json), as a timeline grouped by day, kept live by polling
-// GET /api/changes/latest-stamp every 15 s (lib\WebChanges.ps1). Also the device drawer's "Recent
+// GET /api/changes/latest-stamp every 15 s (lib\WebChanges.ps1). The reports themselves come from
+// GET /api/changes/batch?names=a,b,... up to BATCH_MAX at a time. Also the device drawer's "Recent
 // changes" section and the port flap summary, both read from the same loaded reports.
 //
 // Every string from a report (host names, ports, alarm text) reaches the page through textContent.
@@ -14,6 +15,8 @@
 
     var POLL_MS = 15000;
     var LIST_LIMIT = 200;
+    // The most names /api/changes/batch takes in one request (lib\WebChanges.ps1 MapperChangesBatchMax).
+    var BATCH_MAX = 50;
     var DRAWER_LIMIT = 8;
     var FLAP_MIN_TRANSITIONS = 2;
     var FLAP_TOP = 10;
@@ -300,7 +303,7 @@
         timeMs: timeMs, dayKey: dayKey, dayLabel: dayLabel, whenText: whenText, sortRows: sortRows, mergeRows: mergeRows,
         groupByDay: groupByDay, itemsOf: itemsOf, filterEntry: filterEntry, portEvents: portEvents, countFlaps: countFlaps,
         flapText: flapText, flapSummary: flapSummary, flapHint: flapHint, deviceRecentChanges: deviceRecentChanges, unreadState: unreadState, newestTime: newestTime,
-        POLL_MS: POLL_MS, SEEN_KEY: SEEN_KEY,
+        POLL_MS: POLL_MS, SEEN_KEY: SEEN_KEY, BATCH_MAX: BATCH_MAX,
     };
 
     if (isNode && typeof document === 'undefined') { module.exports = Pure; return; }
@@ -692,25 +695,59 @@
         return resp.json();
     }
 
-    // Reports are never rewritten, so each is fetched once.
-    async function loadOne(r) {
-        if (state.reports[r.name] || r.readable === false) return;
-        try {
-            state.reports[r.name] = await fetchJson('/api/changes/' + encodeURIComponent(r.name));
-        } catch (e) {
-            // Pruned since it was listed (quick-check reports are kept to the newest 100).
-            if (e && e.status === 404) state.rows = state.rows.filter(function (x) { return x.name !== r.name; });
+    // A validated report name is letters, digits, '_', '-' and '.', so the commas are the only separators.
+    function batchUrl(names) {
+        return '/api/changes/batch?names=' + names.map(function (n) { return encodeURIComponent(n); }).join(',');
+    }
+
+    // Takes in one batch reply. Missing reports were pruned since they were listed (quick-check reports
+    // are kept to the newest 100): their rows go. Unreadable ones (cut short) are shown as such. Returns
+    // the names the server left for another request (its reply would have passed its size cap).
+    function applyBatch(data) {
+        var reports = data && data.reports && typeof data.reports === 'object' ? data.reports : {};
+        Object.keys(reports).forEach(function (name) { state.reports[name] = reports[name]; });
+        var missing = {};
+        (Array.isArray(data && data.missing) ? data.missing : []).forEach(function (n) { missing[n] = true; });
+        var unreadable = {};
+        (Array.isArray(data && data.unreadable) ? data.unreadable : []).forEach(function (n) { unreadable[n] = true; });
+        if (Object.keys(missing).length) state.rows = state.rows.filter(function (x) { return !missing[x.name]; });
+        state.rows.forEach(function (x) { if (unreadable[x.name]) x.readable = false; });
+        return Array.isArray(data && data.remaining) ? data.remaining.filter(function (n) { return !state.reports[n]; }) : [];
+    }
+
+    // Up to BATCH_MAX names; asks again for what the server left in `remaining` until all are in.
+    async function loadBatch(names) {
+        var todo = names;
+        while (todo.length) {
+            var left = applyBatch(await fetchJson(batchUrl(todo)));
+            // The server always sends at least the first report, so this only stops a server that does not.
+            if (left.length >= todo.length) break;
+            todo = left;
+            if (isShowing()) paintLive();
         }
     }
 
-    // One at a time, as the server is single-threaded; the tab repaints every few reports so the
-    // list fills in while they arrive.
+    // Reports are never rewritten, so each is fetched once. A failed request leaves its reports to be
+    // asked for again when their entry is opened.
+    async function loadOne(r) {
+        if (state.reports[r.name] || r.readable === false) return;
+        try { await loadBatch([r.name]); } catch (e) { /* the entry keeps saying it is loading */ }
+    }
+
+    // The reports not loaded yet, BATCH_MAX per request (the server is single-threaded, so one request at
+    // a time); the tab repaints after each batch so the list fills in while they arrive.
     async function loadDetails(rows) {
         state.loading = true;
+        var seen = {};
+        var names = rows.filter(function (r) {
+            if (state.reports[r.name] || r.readable === false || seen[r.name]) return false;
+            seen[r.name] = true;
+            return true;
+        }).map(function (r) { return r.name; });
         try {
-            for (var i = 0; i < rows.length; i++) {
-                await loadOne(rows[i]);
-                if (i % 10 === 9 && isShowing()) { paintLive(); renderFlaps(state.ui.flaps); }
+            for (var i = 0; i < names.length; i += BATCH_MAX) {
+                try { await loadBatch(names.slice(i, i + BATCH_MAX)); } catch (e) { /* as loadOne */ }
+                if (isShowing()) { paintLive(); renderFlaps(state.ui.flaps); }
             }
         } finally {
             state.loading = false;
@@ -790,7 +827,7 @@
 
     window.PsnmChanges = Object.assign({}, Pure, {
         init: init, poll: poll, render: render, onShown: onShown, show: show, renderDrawerSection: renderDrawerSection,
-        updateBadges: updateBadges, markRead: markRead, state: state,
+        updateBadges: updateBadges, markRead: markRead, state: state, batchUrl: batchUrl,
     });
 
     if (!window.PSNM_CHANGES_NO_AUTOSTART && typeof document.addEventListener === 'function') {

@@ -50,6 +50,7 @@ global.fetch = (url) => {
   return Promise.resolve(new Response(JSON.stringify(r.body), { status: r.status || 200 }));
 };
 
+await import('../ready-fetch.js');
 await import('../log-viewer.js');
 const V = global.window.PsnmLogViewer;
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
@@ -385,4 +386,136 @@ test('log-viewer.js is in the page (before logs.js) and logs.js gives every log 
   const logs = fs.readFileSync(new URL('../logs.js', import.meta.url), 'utf8');
   assert.match(logs, /'View'/);
   assert.match(logs, /window\.PsnmLogViewer\.open\(log\.name/);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// The anonymized route answers 202 { preparing, message, retryAfter } while the server works on it.
+
+const RF = global.window.PsnmReadyFetch;
+const until = async (cond, ms = 2000) => { const end = Date.now() + ms; while (!cond() && Date.now() < end) await new Promise(r => setTimeout(r, 2)); };
+const prep = (msg) => ({ status: 202, body: { preparing: true, message: msg, retryAfter: 2 } });
+const anonLog = ['x 10.1.1.1 core-1', 'y 10.1.1.2'];
+const anonFn = t => t.replace(/10\.1\.1\.(\d)/g, '198.18.0.$1').replace('core-1', 'sw-0001');
+
+test('202: the viewer shows the server message in the busy banner, asks the same URL again, and only then shows lines', async () => {
+  RF.config.retryScale = 0.005;
+  try {
+    let n = 0;
+    const real = fakeLog(anonLog, { anonymize: anonFn });
+    respond = (url) => (url.startsWith('/api/logs/anonymized') && ++n <= 3) ? prep('Anonymizing Mapper_Debug.log (' + (n * 2) + ' s so far; the first time on a large log or fleet takes a while) ...') : real(url);
+    calls.length = 0;
+    const p = V.open('Mapper_Debug.log', { anonymized: true });
+    const ui = V._ui();
+    await until(() => n >= 2);
+    assert.equal(ui.banner.getAttribute('data-tone'), 'busy');
+    assert.match(ui.banner.textContent, /Anonymizing Mapper_Debug\.log \(\d s so far/);
+    assert.doesNotMatch(ui.banner.textContent, /safe to share/);
+    assert.equal(ui.copy.disabled, true, 'Copy is off until the content is ready');
+    assert.equal(ui.dl.disabled, true, 'Download is off until the content is ready');
+    assert.equal(V._state().lines.length, 0, 'a 202 body is never shown as a page');
+    await p;
+    assert.deepEqual(calls, Array(4).fill('/api/logs/anonymized?name=Mapper_Debug.log&tail=2000'));
+    assert.equal(ui.banner.getAttribute('data-tone'), 'anon');
+    assert.deepEqual(lineTexts(ui), anonLog.map(anonFn));
+    assert.equal(ui.copy.disabled, false);
+    assert.equal(ui.dl.disabled, false);
+    assert.equal(ui.retry.style.display, 'none');
+    V.close();
+  } finally { RF.config.retryScale = 1; }
+});
+
+test('202: closing the viewer, or turning Anonymize off, stops the polling', async () => {
+  RF.config.retryScale = 0.005;
+  try {
+    const real = fakeLog(anonLog, { anonymize: anonFn });
+    respond = (url) => url.startsWith('/api/logs/anonymized') ? prep('Anonymizing ...') : real(url);
+    calls.length = 0;
+    const p = V.open('Mapper_Debug.log', { anonymized: true });
+    await until(() => calls.length >= 2);
+    V.close();
+    assert.equal(await p, false);
+    const after = calls.length;
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(calls.length, after, 'no request after Close');
+
+    calls.length = 0;
+    V.open('Mapper_Debug.log', { anonymized: true });
+    await until(() => calls.length >= 2);
+    await V.setAnonymized(false);
+    const anonCalls = calls.filter(u => u.startsWith('/api/logs/anonymized')).length;
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(calls.filter(u => u.startsWith('/api/logs/anonymized')).length, anonCalls, 'no anonymized request after Anonymize is off');
+    assert.equal(calls.at(-1), '/api/logs/view?name=Mapper_Debug.log&tail=2000');
+    assert.deepEqual(lineTexts(V._ui()), anonLog);
+    V.close();
+  } finally { RF.config.retryScale = 1; }
+});
+
+test('202 past the wait cap: a clear error, Copy/Download stay off, and Retry asks again', async () => {
+  RF.config.retryScale = 0.005;
+  RF.config.maxWaitMs = 80;
+  try {
+    const real = fakeLog(anonLog, { anonymize: anonFn });
+    let ready = false;
+    respond = (url) => (!ready && url.startsWith('/api/logs/anonymized')) ? prep('Making the anonymized download of other.log (30 s so far) ...') : real(url);
+    const ok = await V.open('Mapper_Debug.log', { anonymized: true });
+    const ui = V._ui();
+    assert.equal(ok, false);
+    assert.equal(ui.status.getAttribute('data-tone'), 'error');
+    assert.match(ui.status.textContent, /Could not anonymize Mapper_Debug\.log: The server was still preparing it after .*stopped waiting\. Retry asks again\./);
+    assert.equal(ui.retry.style.display, '');
+    assert.equal(ui.copy.disabled, true);
+    assert.equal(ui.dl.disabled, true);
+    ready = true;
+    ui.retry.click();
+    await until(() => V._state().ready);
+    assert.deepEqual(lineTexts(ui), anonLog.map(anonFn));
+    assert.equal(ui.retry.style.display, 'none');
+    assert.equal(ui.copy.disabled, false);
+    V.close();
+  } finally { RF.config.retryScale = 1; RF.config.maxWaitMs = 5 * 60 * 1000; }
+});
+
+test('202 during Follow: one poll waits, the interval does not stack more, and Follow off stops it', async () => {
+  RF.config.retryScale = 0.005;
+  const realSet = global.setInterval, realClear = global.clearInterval;
+  const timers = [];
+  global.setInterval = (fn, ms) => { timers.push({ fn, ms, live: true }); return timers.length; };
+  global.clearInterval = (id) => { if (timers[id - 1]) timers[id - 1].live = false; };
+  try {
+    const real = fakeLog(anonLog, { anonymize: anonFn });
+    let preparing = false;
+    respond = (url) => (preparing && q(url, 'after') !== null) ? prep('Anonymizing Mapper_Debug.log (4 s so far) ...') : real(url);
+    await V.open('Mapper_Debug.log', { anonymized: true });
+    const ui = V._ui();
+    preparing = true;
+    calls.length = 0;
+    ui.follow.click();
+    await until(() => calls.length >= 3);
+    // Many interval ticks while the first poll still waits: none of them sends a request of its own.
+    const before = calls.length;
+    for (let i = 0; i < 5; i++) timers.at(-1).fn();
+    assert.equal(calls.length, before, 'a tick while a poll waits sends nothing');
+    await until(() => calls.length >= 6);
+    const polls = calls.filter(u => q(u, 'after') !== null);
+    assert.equal(polls.length, calls.length, 'only follow polls');
+    assert.match(ui.status.textContent, /Follow: Anonymizing Mapper_Debug\.log/);
+    assert.deepEqual(lineTexts(ui), anonLog.map(anonFn), 'the lines shown stay');
+    assert.equal(ui.copy.disabled, false, 'what is shown stays copyable');
+    ui.follow.click();
+    const after = calls.length;
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(calls.length, after, 'Follow off: the waiting poll stops');
+    // Turned on again, the next poll goes out (the stopped one does not hold it up).
+    preparing = false;
+    calls.length = 0;
+    ui.follow.click();
+    await until(() => calls.length >= 1);
+    assert.equal(calls.length, 1);
+    V.close();
+  } finally {
+    global.setInterval = realSet;
+    global.clearInterval = realClear;
+    RF.config.retryScale = 1;
+  }
 });

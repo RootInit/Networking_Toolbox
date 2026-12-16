@@ -580,24 +580,17 @@ function Invoke-FleetQuickCheck {
     $Result.Topology = $Topology
     $Result.VisitedCount = $Targets.Count
 
-    # ---- write (ACL-hardened before the content lands, then an atomic rename, like a crawl)
+    # ---- write (owner-only before the content lands, then an atomic rename, like a crawl)
     $OutputFile = Join-Path $SnapshotDir "NetworkMap_$($Stamp)_quick.json"
-    $Temp = Join-Path $SnapshotDir "NetworkMap_$($Stamp)_quick.$PID.$([guid]::NewGuid().ToString('N')).tmp.json"
     try {
         $Result.CrawlInfo.TotalSeconds = [Math]::Round($Clock.Elapsed.TotalSeconds, 1)
         $Json = @{ Topology = $Topology; ScanTimestamp = $StartedIso; CrawlInfo = $Result.CrawlInfo } | ConvertTo-Json -Depth 100 -Compress
-        [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Temp), '')
-        Protect-JunosSensitiveFileAcl -Path $Temp
-        $Json | Out-File -LiteralPath $Temp -Encoding utf8
+        Set-FileContentAtomic -DestinationPath $OutputFile -Content $Json -Encoding utf8
         $Json = $null
-        Move-FileAtomic -SourcePath $Temp -DestinationPath $OutputFile
-        Protect-JunosSensitiveFileAcl -Path $OutputFile
         $Result.OutputFile = $OutputFile
     } catch {
         $Result.Error = "the quick check snapshot could not be saved ($_)"
         Write-QcLog "QUICK WRITE FAILED: $_"
-    } finally {
-        if (Test-Path -LiteralPath $Temp) { Remove-Item -LiteralPath $Temp -Force -ErrorAction SilentlyContinue }
     }
 
     # ---- change report against the base (written only when something changed)

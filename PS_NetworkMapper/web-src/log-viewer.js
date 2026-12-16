@@ -5,6 +5,9 @@
 // It opens on the last 2000 lines; "Load earlier" pages back, Follow polls for what is appended. The
 // Anonymize button switches to the anonymized copy (the server keeps one consistent mapping per log)
 // and back. Copy and Download export exactly the lines shown (filter applied, anonymized or not).
+// The anonymized route answers 202 { preparing, message, retryAfter } while the server works on it;
+// pages are fetched through fetchWhenReady (ready-fetch.js), which asks again until the page is there,
+// with the server's message in the banner. Closing the viewer or switching Anonymize stops the wait.
 // Every log line is untrusted: it is shown with textContent only, never as HTML, after escape
 // sequences and control characters are made harmless (sanitizeLine).
 (function () {
@@ -71,7 +74,7 @@
         return {
             name: name, anonymized: !!anonymized, lines: [], firstLine: null, start: 0, end: 0, gen: null,
             partial: false, hasEarlier: false, fileSize: 0, size: 0, clipped: false, clippedFrom: null,
-            leaks: 0, seeded: true, lineClipped: false, bounds: [], trimmed: 0,
+            leaks: 0, seeded: true, lineClipped: false, bounds: [], trimmed: 0, ready: false,
         };
     }
 
@@ -103,6 +106,7 @@
         state.bounds = [{ idx: 0, offset: state.start }];
         state.trimmed = 0;
         state.lineClipped = !!page.lineClipped;
+        state.ready = true;
         copyMeta(state, page);
         return state;
     }
@@ -203,8 +207,9 @@
         return parts.join(' - ');
     }
 
-    function bannerText(state, loading) {
-        if (state.anonymized && loading) return { text: 'Making the anonymized copy - nothing is shown until it is ready.', tone: 'busy' };
+    // waiting: the server's message from its last 202 reply, while the first page is still coming.
+    function bannerText(state, loading, waiting) {
+        if (state.anonymized && loading) return { text: 'Making the anonymized copy - nothing is shown until it is ready.' + (waiting ? ' ' + waiting : ''), tone: 'busy' };
         if (!state.anonymized) return { text: REAL_BANNER, tone: 'real' };
         if (state.leaks > 0) {
             return { text: 'Anonymized copy - but its leak check flagged ' + state.leaks + ' value(s) that may be real. Review it before you share it; Copy and Download are off.', tone: 'leak' };
@@ -225,6 +230,12 @@
     var timer = null;
     var busy = false;
     var loadingTail = false;
+    var waiting = '';
+    var failed = false;
+    // Aborted when the viewer closes or the log/mode it was fetching for is replaced (Anonymize on/off).
+    var ctrl = null;
+    // Aborted when Follow is turned off, so a follow poll waiting on a 202 stops too.
+    var followCtrl = null;
     var view = { shown: [], first: -1, last: -1 };
     var opener = null;
 
@@ -267,13 +278,15 @@
         nums.setAttribute('title', 'Show or hide line numbers');
         [anon, filter, onlyLabel, wrap, nums, follow, copy, dl].forEach(function (n) { bar.appendChild(n); });
         var banner = el('div', { className: 'lv-banner', role: 'status', 'aria-live': 'polite' });
+        var retry = el('button', { type: 'button', className: 'lv-retry', title: 'Ask the server for this log again' }, 'Retry');
+        retry.style.display = 'none';
         var status = el('div', { className: 'lv-status', 'aria-live': 'polite' });
         var earlier = el('button', { type: 'button', className: 'lv-earlier' }, 'Load earlier');
         var pane = el('div', { className: 'lv-pane', tabindex: '0', 'aria-label': 'Log lines' });
         var list = el('div', { className: 'lv-lines' });
         pane.appendChild(earlier);
         pane.appendChild(list);
-        [head, bar, banner, status, pane].forEach(function (n) { root.appendChild(n); });
+        [head, bar, banner, retry, status, pane].forEach(function (n) { root.appendChild(n); });
 
         close.addEventListener('click', function () { closeViewer(); });
         anon.addEventListener('click', function () { setAnonymized(!state.anonymized); });
@@ -285,6 +298,7 @@
         copy.addEventListener('click', function () { copyShown(); });
         dl.addEventListener('click', function () { downloadShown(); });
         earlier.addEventListener('click', function () { loadEarlier(); });
+        retry.addEventListener('click', function () { if (state) loadTail(); });
         pane.addEventListener('scroll', function () { paintWindow(false); });
         root.addEventListener('keydown', function (e) {
             if (!e) return;
@@ -293,7 +307,7 @@
         });
 
         document.body.appendChild(root);
-        return { root: root, title: title, anon: anon, filter: filter, only: only, wrap: wrap, nums: nums, follow: follow, copy: copy, dl: dl, banner: banner, status: status, earlier: earlier, pane: pane, list: list };
+        return { root: root, title: title, anon: anon, filter: filter, only: only, wrap: wrap, nums: nums, follow: follow, copy: copy, dl: dl, banner: banner, retry: retry, status: status, earlier: earlier, pane: pane, list: list };
     }
 
     function lineNode(line, filter) {
@@ -367,10 +381,12 @@
         setPressed(ui.nums, opts.numbers);
         setPressed(ui.follow, opts.follow);
         if (ui.list.classList) ui.list.classList.toggle('lv-wrap', opts.wrap);
-        var b = bannerText(state, loadingTail && !state.lines.length);
+        var b = bannerText(state, loadingTail && !state.lines.length, waiting);
         ui.banner.textContent = b.text;
         ui.banner.setAttribute('data-tone', b.tone);
-        var blocked = (state.anonymized && state.leaks > 0) || (loadingTail && !state.lines.length);
+        ui.retry.style.display = failed && !loadingTail ? '' : 'none';
+        // Nothing to copy until a page is in: not while the server prepares it, not after it failed.
+        var blocked = (state.anonymized && state.leaks > 0) || !state.ready || (loadingTail && !state.lines.length);
         ui.copy.disabled = blocked;
         ui.dl.disabled = blocked;
         var shown = visibleLines(state, opts.filter, opts.onlyMatching);
@@ -391,8 +407,26 @@
         ui.status.setAttribute('data-tone', isError ? 'error' : '');
     }
 
-    async function fetchPage(url) {
-        var resp = await fetch(url, { cache: 'no-store' });
+    function isAbort(e) { return !!e && e.name === 'AbortError'; }
+
+    function newCtrl() { return typeof AbortController === 'function' ? new AbortController() : null; }
+
+    function stopFetches() {
+        if (ctrl) ctrl.abort();
+        ctrl = null;
+        stopFollowFetch();
+        waiting = '';
+    }
+
+    function stopFollowFetch() {
+        if (followCtrl) followCtrl.abort();
+        followCtrl = null;
+    }
+
+    // One page, waiting through the server's 202 replies (onWait gets its message). A 202 body is never
+    // returned as a page.
+    async function fetchPage(url, signal, onWait) {
+        var resp = await window.fetchWhenReady(url, { signal: signal, onWait: onWait });
         if (!resp.ok) {
             var msg = typeof window.readApiError === 'function' ? await window.readApiError(resp) : ('HTTP ' + resp.status);
             throw new Error(msg);
@@ -402,25 +436,38 @@
 
     async function loadTail() {
         var my = ++seq;
+        if (!ctrl) ctrl = newCtrl();
+        var signal = ctrl ? ctrl.signal : null;
+        stopFollowFetch();
         busy = true;
         loadingTail = true;
+        failed = false;
+        waiting = '';
+        render(true);
         note(state.anonymized ? 'Anonymizing ' + state.name + ' - the first time can take a while on a large log or fleet ...' : 'Reading ' + state.name + ' ...');
         try {
-            var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES }));
+            var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES }), signal, function (msg) {
+                if (my !== seq || !state) return;
+                waiting = msg;
+                render(true);
+            });
             if (my !== seq || !state) return false;
             loadingTail = false;
+            waiting = '';
             applyTail(state, page);
             render(true);
             return true;
         } catch (e) {
-            if (my === seq) {
+            if (my === seq && state && !isAbort(e)) {
                 loadingTail = false;
+                waiting = '';
+                failed = true;
                 render(false);
-                note('Could not ' + (state.anonymized ? 'anonymize ' : 'read ') + state.name + ': ' + (e && e.message ? e.message : e), true);
+                note('Could not ' + (state.anonymized ? 'anonymize ' : 'read ') + state.name + ': ' + (e && e.message ? e.message : e) + ' Retry asks again.', true);
             }
             return false;
         } finally {
-            if (my === seq) { busy = false; loadingTail = false; }
+            if (my === seq) { busy = false; loadingTail = false; waiting = ''; }
         }
     }
 
@@ -430,8 +477,11 @@
         busy = true;
         var pane = ui.pane;
         var before = pane.scrollHeight - pane.scrollTop;
+        if (!ctrl) ctrl = newCtrl();
         try {
-            var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES, before: state.start, gen: state.gen }));
+            var page = await fetchPage(pageUrl(state.name, state.anonymized, { tail: PAGE_LINES, before: state.start, gen: state.gen }), ctrl ? ctrl.signal : null, function (msg) {
+                if (my === seq) note('Loading earlier lines: ' + msg);
+            });
             if (my !== seq || !state) return;
             if (page.reset) { await loadTail(); return; }
             applyEarlier(state, page);
@@ -439,20 +489,25 @@
             pane.scrollTop = pane.scrollHeight - before;
             paintWindow(false);
         } catch (e) {
-            if (my === seq) note('Could not load earlier lines: ' + (e && e.message ? e.message : e), true);
+            if (my === seq && !isAbort(e)) note('Could not load earlier lines: ' + (e && e.message ? e.message : e), true);
         } finally {
             if (my === seq) busy = false;
         }
     }
 
     // One follow poll: what was appended since, in as many pages as it takes (up to a few per poll).
+    // While it waits on the server's 202 replies busy stays set, so the interval's next ticks skip
+    // instead of stacking more polls; turning Follow off stops the wait.
     async function pollOnce() {
-        if (!state || busy) return;
+        if (!state || busy || !state.ready) return;
         var my = ++seq;
         busy = true;
+        if (!followCtrl) followCtrl = newCtrl();
+        var signal = followCtrl ? followCtrl.signal : null;
+        var onWait = function (msg) { if (my === seq) note('Follow: ' + msg); };
         try {
             for (var i = 0; i < MAX_FOLLOW_CHAIN; i++) {
-                var page = await fetchPage(pageUrl(state.name, state.anonymized, { after: state.end, gen: state.gen }));
+                var page = await fetchPage(pageUrl(state.name, state.anonymized, { after: state.end, gen: state.gen }), signal, onWait);
                 if (my !== seq || !state) return;
                 if (page.reset) { busy = false; seq++; await loadTail(); return; }
                 var had = state.lines.length;
@@ -462,7 +517,7 @@
                 if (!page.more) break;
             }
         } catch (e) {
-            if (my === seq) note('Follow: could not check for new lines: ' + (e && e.message ? e.message : e), true);
+            if (my === seq && !isAbort(e)) note('Follow: could not check for new lines: ' + (e && e.message ? e.message : e), true);
         } finally {
             if (my === seq) busy = false;
         }
@@ -471,6 +526,7 @@
     function setFollow(on) {
         opts.follow = !!on;
         if (timer) { clearInterval(timer); timer = null; }
+        if (!opts.follow) stopFollowFetch();
         if (opts.follow && state) {
             timer = setInterval(pollOnce, FOLLOW_MS);
             pollOnce();
@@ -480,8 +536,10 @@
 
     function setAnonymized(on) {
         if (!state) return;
+        stopFetches();
         seq++;
         busy = false;
+        failed = false;
         var name = state.name;
         state = newState(name, on);
         loadingTail = true;
@@ -492,7 +550,7 @@
     function shownText() { return exportText(state, opts.filter, opts.onlyMatching); }
 
     async function copyShown() {
-        if (!state || (state.anonymized && state.leaks > 0)) return;
+        if (!state || !state.ready || (state.anonymized && state.leaks > 0)) return;
         var text = shownText();
         var count = visibleLines(state, opts.filter, opts.onlyMatching).length;
         try {
@@ -505,7 +563,7 @@
     }
 
     function downloadShown() {
-        if (!state || (state.anonymized && state.leaks > 0)) return;
+        if (!state || !state.ready || (state.anonymized && state.leaks > 0)) return;
         var blob = new Blob([shownText()], { type: 'text/plain;charset=utf-8' });
         var url = URL.createObjectURL(blob);
         var a = el('a', { href: url, download: exportName(state.name, state.anonymized) });
@@ -522,8 +580,10 @@
         if (!state) opener = (typeof document !== 'undefined' && document.activeElement) || null;
         if (timer) { clearInterval(timer); timer = null; }
         opts.follow = false;
+        stopFetches();
         seq++;
         busy = false;
+        failed = false;
         state = newState(name, options && options.anonymized);
         loadingTail = true;
         ui.root.style.display = '';
@@ -535,6 +595,8 @@
     function closeViewer() {
         if (timer) { clearInterval(timer); timer = null; }
         opts.follow = false;
+        stopFetches();
+        failed = false;
         seq++;
         busy = false;
         state = null;

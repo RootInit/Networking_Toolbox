@@ -85,8 +85,8 @@ function Save-MapperUnattendedSecret {
     $Json = $Doc | ConvertTo-Json -Depth 5
     $Dir = Split-Path -Parent $Path
     if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    # Owner-only from the temp file on (Set-FileContentAtomic).
     Set-FileContentAtomic -DestinationPath $Path -Content $Json -Encoding utf8
-    if ((Test-MapperDpapiAvailable) -and (Get-Command -Name Protect-JunosSensitiveFileAcl -ErrorAction SilentlyContinue)) { Protect-JunosSensitiveFileAcl -Path $Path }
 }
 
 # Reads the store -> @{ Values = name -> plaintext; Account; Computer; Saved }. Throws a message that

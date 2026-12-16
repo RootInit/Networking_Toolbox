@@ -2,6 +2,9 @@
 // viewer (log-viewer.js); Anonymized copy downloads it anonymized (GET /api/logs/anonymized?name=...),
 // made on the server by the same engine as the console's `anonymize` command. Shown only when the
 // page is served by the running mapper, not on a page opened from disk.
+// The server makes the copy in the background and answers 202 { preparing, message, retryAfter } until
+// it is done; the download waits through those (fetchWhenReady, ready-fetch.js) with the message in the
+// status line, and only a finished text reply is ever saved as the file.
 (function () {
     'use strict';
 
@@ -50,6 +53,17 @@
         return base.replace(/[^A-Za-z0-9._-]/g, '_') + '_anonymized' + ext.replace(/[^A-Za-z0-9.]/g, '');
     }
 
+    var ANON_LABEL = 'Anonymized copy';
+    // The download in progress, if any: the server runs one anonymize job at a time, so a second
+    // download would only wait behind (and could push out) the first.
+    var active = null;
+
+    // True for a reply that is a status or error body, not the log: never saved as the file.
+    function isJsonReply(resp) {
+        var type = resp && resp.headers && typeof resp.headers.get === 'function' ? String(resp.headers.get('Content-Type') || '') : '';
+        return /\bjson\b/i.test(type);
+    }
+
     function anonymizedUrl(name) {
         return '/api/logs/anonymized?name=' + encodeURIComponent(name);
     }
@@ -93,7 +107,7 @@
                 if (window.PsnmLogViewer) window.PsnmLogViewer.open(log.name, { kind: log.kind });
             });
             row.appendChild(view);
-            var btn = el('button', { type: 'button', className: 'logs-anon-btn' }, 'Anonymized copy');
+            var btn = el('button', { type: 'button', className: 'logs-anon-btn' }, ANON_LABEL);
             if (log.tooLarge) {
                 btn.disabled = true;
                 btn.title = 'Too large to convert here - type "anonymize ' + log.name + '" in the PowerShell window instead.';
@@ -107,14 +121,29 @@
     }
 
     async function downloadAnonymized(panel, name, btn) {
-        var original = btn.textContent;
+        if (active) {
+            setStatus(panel, 'Wait for the anonymized copy of ' + active.name + ' to finish first - the server makes one at a time.', 'red');
+            return;
+        }
+        var job = { name: name };
+        active = job;
+        var label = ANON_LABEL;
         btn.disabled = true;
         btn.textContent = 'Working...';
         setStatus(panel, 'Anonymizing ' + name + ' - large logs take a while; the viewer waits until it is done.');
         try {
-            var resp = await fetch(anonymizedUrl(name), { cache: 'no-store' });
+            var resp = await window.fetchWhenReady(anonymizedUrl(name), {
+                onWait: function (msg) { setStatus(panel, msg); },
+            });
             if (!resp.ok) {
+                // 409: the leak check found values that may be real; 500: it failed. Either way, no file.
                 setStatus(panel, await window.readApiError(resp), 'red');
+                label = 'Retry';
+                return;
+            }
+            if (isJsonReply(resp)) {
+                setStatus(panel, 'The server did not send the anonymized log (it answered with a status reply, status ' + resp.status + '); nothing was saved. Retry asks again.', 'red');
+                label = 'Retry';
                 return;
             }
             var blob = await resp.blob();
@@ -129,10 +158,12 @@
             var map = resp.headers.get('X-PSNM-Anon-Map');
             setStatus(panel, 'Saved ' + file + '.' + (map ? ' Its key (' + map + ') stays on this computer - do not share it.' : ''), 'green');
         } catch (e) {
-            setStatus(panel, 'Could not get an anonymized copy of ' + name + '. ' + window.requestFailureText(e), 'red');
+            setStatus(panel, 'Could not get an anonymized copy of ' + name + '. ' + (e && e.timedOut ? e.message + ' Retry asks again.' : window.requestFailureText(e)), 'red');
+            label = 'Retry';
         } finally {
+            if (active === job) active = null;
             btn.disabled = false;
-            btn.textContent = original;
+            btn.textContent = label;
         }
     }
 
@@ -186,6 +217,7 @@
     window.PsnmLogs = {
         init: init, refresh: refresh, render: render, formatSize: formatSize, kindLabel: kindLabel,
         formatModified: formatModified, downloadName: downloadName, anonymizedUrl: anonymizedUrl, NOTE: NOTE,
+        isJsonReply: isJsonReply, ANON_LABEL: ANON_LABEL,
     };
 
     if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {

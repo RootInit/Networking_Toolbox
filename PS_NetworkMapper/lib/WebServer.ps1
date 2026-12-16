@@ -1467,10 +1467,9 @@ function Invoke-SaveConfigAction {
     }
 
     try {
-        # Atomic: this is the operator's only copy of their device list and credentials.
+        # Atomic: this is the operator's only copy of their device list and credentials. It holds the
+        # switch login, so Set-FileContentAtomic keeps it readable by the current user only at every step.
         Set-FileContentAtomic -DestinationPath $ConfigPath -Content ($Parsed | ConvertTo-Json -Depth 10) -Encoding utf8
-        # The atomic rename gives the file a default ACL, and it holds the switch login.
-        Protect-JunosSensitiveFileAcl -Path $ConfigPath
 
         # Push saved credentials into the live copies, after the file write - a failed save must not
         # update them. Presence check: `credentials:null` leaves them alone.

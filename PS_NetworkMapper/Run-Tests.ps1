@@ -281,6 +281,63 @@ try {
         -not (Get-ChildItem -Path $TestDir -Filter "dst3.txt.*.tmp" -File -ErrorAction SilentlyContinue)
     }
 
+    # Configuration.json (the switch login), the DPAPI store and snapshots go through Set-FileContentAtomic:
+    # the temp file must be readable by the current user only BEFORE any content is written, and the
+    # file stays that way after the swap. Windows: one full-control rule for the current user, nothing
+    # inherited. Elsewhere: mode 600.
+    $OnWinFh = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+    $OwnerOnlyCheck = {
+        param([string]$P)
+        if ($OnWinFh) {
+            $Acl = Get-Acl -LiteralPath $P
+            $Rules = @($Acl.Access)
+            $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            return ($Acl.AreAccessRulesProtected -and $Rules.Count -eq 1 -and
+                $Rules[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $Me -and
+                $Rules[0].AccessControlType -eq 'Allow' -and -not $Rules[0].IsInherited)
+        }
+        return ([string](Get-Item -LiteralPath $P).UnixMode -eq '-rw-------')
+    }
+    Test-Case "Set-FileContentAtomic: the temp file is owner-only and still empty when the content is written" {
+        $script:FhSeen = @()
+        function Set-Content {
+            param([string]$LiteralPath, $Value, [string]$Encoding, [switch]$NoNewline)
+            $script:FhSeen += ,@($LiteralPath, (Test-Path -LiteralPath $LiteralPath), (Get-Item -LiteralPath $LiteralPath).Length, (& $OwnerOnlyCheck $LiteralPath))
+            Microsoft.PowerShell.Management\Set-Content @PSBoundParameters
+        }
+        $Dst8 = Join-Path $TestDir 'Configuration.json'
+        Set-FileContentAtomic -DestinationPath $Dst8 -Content '{"credentials":{"password":"x"}}'
+        $S = $script:FhSeen
+        $S.Count -eq 1 -and $S[0][0] -like "$Dst8.*.tmp" -and $S[0][1] -and $S[0][2] -eq 0 -and $S[0][3]
+    }
+    Test-Case "Set-FileContentAtomic: the file is owner-only after the swap, fresh or replacing a file with the default access" {
+        $Dst9 = Join-Path $TestDir 'fresh.json'
+        Set-FileContentAtomic -DestinationPath $Dst9 -Content 'a'
+        $Dst10 = Join-Path $TestDir 'existing.json'
+        [System.IO.File]::WriteAllText($Dst10, 'old')
+        $Before = & $OwnerOnlyCheck $Dst10
+        Set-FileContentAtomic -DestinationPath $Dst10 -Content 'new' -NoNewline
+        (& $OwnerOnlyCheck $Dst9) -and -not $Before -and (& $OwnerOnlyCheck $Dst10) -and [System.IO.File]::ReadAllText($Dst10) -eq 'new'
+    }
+    Test-Case "New-OwnerOnlyFile refuses to reuse a file that already exists" {
+        $Dst11 = Join-Path $TestDir 'taken.tmp'
+        [System.IO.File]::WriteAllText($Dst11, 'someone else')
+        $Threw = $false
+        try { New-OwnerOnlyFile -Path $Dst11 } catch { $Threw = $true }
+        $Threw -and [System.IO.File]::ReadAllText($Dst11) -eq 'someone else'
+    }
+    Test-Case "the config save, the DPAPI store and both snapshot writers go through Set-FileContentAtomic" {
+        $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
+        $Un = Get-Content -LiteralPath (Join-Path $LibDir 'Unattended.ps1') -Raw
+        $Fc = Get-Content -LiteralPath (Join-Path $LibDir 'FleetCrawl.ps1') -Raw
+        $Qc = Get-Content -LiteralPath (Join-Path $LibDir 'QuickCheck.ps1') -Raw
+        $FcWrite = [regex]::Match($Fc, '(?s)function Write-TopologyOutputLocal \{.*?\n    \}').Value
+        $Web -match 'Set-FileContentAtomic -DestinationPath \$ConfigPath' -and
+            $Un -match 'Set-FileContentAtomic -DestinationPath \$Path -Content \$Json' -and
+            $FcWrite -match 'Set-FileContentAtomic -DestinationPath \$Path -Content \$PlainJson' -and $FcWrite -notmatch 'Out-File' -and
+            $Qc -match 'Set-FileContentAtomic -DestinationPath \$OutputFile -Content \$Json' -and $Qc -notmatch 'Out-File -LiteralPath \$Temp'
+    }
+
     # The final snapshot write has nothing behind it to retry, so a sharing violation from antivirus or
     # the web server's ReadAllBytes used to lose the crawl's result. File.Replace ignores advisory locks
     # off Windows, so the collision is simulated through the -ReplaceAction seam.
@@ -9167,6 +9224,15 @@ try {
         $Bad = @(@{ OutputFile = (Join-Path $CwDir 'NetworkMap_2026-12-15_120000.json'); Topology = @(@{ DeviceIP = '10.53.0.1'; ScanStatus = 'Ok' }) } | Add-MapperCrawlChangeReport -SnapshotDir (Join-Path $CwDir 'missing\dir') -DebugLogPath $Log)
         $Piped.Count -eq 1 -and $null -ne $Piped[0].Report -and -not $Piped[0].Report.notable -and -not (Test-Path -LiteralPath (Join-Path $CwDir 'ChangeReport_2026-12-15_103000.json')) -and
             $Bad.Count -eq 1 -and $Bad[0].OutputFile -and [System.IO.File]::ReadAllText($Log) -match 'CHANGE REPORT FAILED'
+    }
+    Test-Case "crawl report: the failure line goes through Add-JunosLogText (the shared writer and its mutex), never a direct append" {
+        $script:CrLogCalls = @()
+        function Add-JunosLogText { param([string]$Path, [string[]]$Lines) $script:CrLogCalls += ,@($Path, ($Lines -join '|')) }
+        $LogX = Join-Path $CwDir 'dbg-shared.log'
+        $null = @(@{ OutputFile = (Join-Path $CwDir 'NetworkMap_2026-12-15_120000.json'); Topology = @(@{ DeviceIP = '10.53.0.1'; ScanStatus = 'Ok' }) } | Add-MapperCrawlChangeReport -SnapshotDir (Join-Path $CwDir 'missing\dir') -DebugLogPath $LogX)
+        $Fn = [regex]::Match((Get-Content -LiteralPath (Join-Path $LibDir 'ChangeReport.ps1') -Raw), '(?s)function Add-MapperCrawlChangeReport \{.*?\n\}').Value
+        $script:CrLogCalls.Count -eq 1 -and $script:CrLogCalls[0][0] -eq $LogX -and $script:CrLogCalls[0][1] -match '^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] CHANGE REPORT FAILED ' -and
+            -not (Test-Path -LiteralPath $LogX) -and $Fn -match 'Add-JunosLogText -Path \$DebugLogPath' -and $Fn -notmatch 'AppendAllText'
     }
     Test-Case "crawl report: the web crawl pipes into Add-MapperCrawlChangeReport, the outcome carries its headline, -Unattended uses the shared writer" {
         $Web = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw

@@ -722,8 +722,10 @@ function Add-MapperCrawlChangeReport {
                 $Out = Write-MapperCrawlChangeReport -Result $InputObject -SnapshotDir $SnapshotDir -OnlyNotable
                 if ($Out) { $InputObject['Report'] = $Out.Report }
             } catch {
+                # Through the shared writer (SshHelpers.ps1, loaded with the crawl): its mutex keeps this line
+                # from interleaving with the web server's and the workers' lines in the same log.
                 if ($DebugLogPath) {
-                    try { [System.IO.File]::AppendAllText($DebugLogPath, "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))] CHANGE REPORT FAILED $($_.Exception.Message)`r`n") } catch {}
+                    try { Add-JunosLogText -Path $DebugLogPath -Lines @("[$(Get-JunosLogTimestamp)] CHANGE REPORT FAILED $($_.Exception.Message)") } catch {}
                 }
             }
         }

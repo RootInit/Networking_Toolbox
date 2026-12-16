@@ -53,6 +53,7 @@ global.window = {
 };
 global.fetch = (url, init) => { calls.push(url); return Promise.resolve(nextResponse(url)); };
 
+await import('../ready-fetch.js');
 await import('../logs.js');
 const L = global.window.PsnmLogs;
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -150,4 +151,129 @@ test('modified times use the same short format as the rest of the viewer', () =>
   } finally {
     global.window.formatClockTime = realFormat;
   }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// The server makes the anonymized download in the background and answers 202 until it is done.
+
+const RF = global.window.PsnmReadyFetch;
+function captureDownloads() {
+  const saved = [];
+  const real = URL.createObjectURL;
+  URL.createObjectURL = (blob) => { saved.push(blob); return 'blob:test/' + saved.length; };
+  return { saved, restore() { URL.createObjectURL = real; } };
+}
+const preparing = (msg) => new Response(JSON.stringify({ preparing: true, message: msg, retryAfter: 2 }), { status: 202, headers: { 'Retry-After': '2', 'Content-Type': 'application/json; charset=utf-8' } });
+const listOne = (name) => new Response(JSON.stringify({ logs: [{ name, size: 10, modified: '', kind: 'mapper-debug' }] }), { status: 200 });
+const until = async (cond, ms = 2000) => { const end = Date.now() + ms; while (!cond() && Date.now() < end) await new Promise(r => setTimeout(r, 2)); };
+
+test('a download answered 202 waits with the server message, asks the same URL again, and saves only the text', async () => {
+  RF.config.retryScale = 0.005;
+  const dl = captureDownloads();
+  try {
+    let n = 0;
+    nextResponse = (url) => {
+      if (url === '/api/logs') return listOne('Mapper_Debug.log');
+      n++;
+      if (n <= 3) return preparing('Making the anonymized download of Mapper_Debug.log (' + n * 2 + ' s so far) ...');
+      return new Response('line one 198.18.0.1\n', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment; filename="Mapper_Debug_anonymized.log"' } });
+    };
+    await L.refresh(panel);
+    calls.length = 0;
+    const btn = panel.all().find(e => e.tagName === 'BUTTON' && e.textContent === 'Anonymized copy');
+    btn.click();
+    await until(() => n >= 2);
+    assert.match(panel.querySelector('#logs-status').textContent, /Making the anonymized download of Mapper_Debug\.log \(\d s so far\)/);
+    assert.equal(btn.disabled, true, 'no second click while it waits');
+    assert.equal(dl.saved.length, 0, 'nothing saved while the server prepares it');
+    await until(() => !btn.disabled);
+    assert.deepEqual(calls, Array(4).fill('/api/logs/anonymized?name=Mapper_Debug.log'));
+    assert.equal(dl.saved.length, 1);
+    assert.equal(await dl.saved[0].text(), 'line one 198.18.0.1\n');
+    assert.match(panel.querySelector('#logs-status').textContent, /Saved Mapper_Debug_anonymized\.log/);
+  } finally { dl.restore(); RF.config.retryScale = 1; }
+});
+
+test('a download that stays 202 past the wait cap stops with a clear error and a Retry button; no JSON is saved', async () => {
+  RF.config.retryScale = 0.005;
+  RF.config.maxWaitMs = 80;
+  const dl = captureDownloads();
+  try {
+    nextResponse = (url) => url === '/api/logs' ? listOne('Mapper_Debug.log') : preparing('Anonymizing another log (40 s so far) ...');
+    await L.refresh(panel);
+    const btn = panel.all().find(e => e.tagName === 'BUTTON' && e.textContent === 'Anonymized copy');
+    btn.click();
+    await until(() => !btn.disabled);
+    assert.equal(dl.saved.length, 0);
+    assert.match(panel.querySelector('#logs-status').textContent, /still preparing it after .*stopped waiting\. Retry asks again\./);
+    assert.equal(btn.textContent, 'Retry');
+    // Retry: this time the server has it.
+    nextResponse = () => new Response('ok\n', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    btn.click();
+    await until(() => !btn.disabled && dl.saved.length === 1);
+    assert.equal(await dl.saved[0].text(), 'ok\n');
+    assert.equal(btn.textContent, 'Anonymized copy');
+  } finally { dl.restore(); RF.config.retryScale = 1; RF.config.maxWaitMs = 5 * 60 * 1000; }
+});
+
+test('a 409 (leaks) or 500 after the wait, or a JSON 200, is shown as an error and never saved as the file', async () => {
+  RF.config.retryScale = 0.005;
+  const dl = captureDownloads();
+  try {
+    for (const final of [
+      () => new Response(JSON.stringify({ error: 'No anonymized copy of Mapper_Debug.log was made: 2 possible leak(s)' }), { status: 409, headers: { 'Content-Type': 'application/json' } }),
+      () => new Response(JSON.stringify({ error: 'Could not anonymize Mapper_Debug.log: boom' }), { status: 500, headers: { 'Content-Type': 'application/json' } }),
+      () => new Response(JSON.stringify({ preparing: true }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } }),
+    ]) {
+      let n = 0;
+      nextResponse = (url) => url === '/api/logs' ? listOne('Mapper_Debug.log') : (++n === 1 ? preparing('Making it ...') : final());
+      await L.refresh(panel);
+      const btn = panel.all().find(e => e.tagName === 'BUTTON' && e.textContent === 'Anonymized copy');
+      btn.click();
+      await until(() => n >= 2 && !btn.disabled);
+      assert.equal(dl.saved.length, 0);
+      assert.equal(panel.querySelector('#logs-status').style.color, 'var(--danger-text)');
+      assert.match(panel.querySelector('#logs-status').textContent, /possible leak|boom|nothing was saved/);
+    }
+  } finally { dl.restore(); RF.config.retryScale = 1; }
+});
+
+test('one download at a time: a second one while the first waits is refused with a note, not started', async () => {
+  RF.config.retryScale = 0.005;
+  const dl = captureDownloads();
+  try {
+    let ready = false;
+    nextResponse = (url) => {
+      if (url === '/api/logs') return new Response(JSON.stringify({ logs: [{ name: 'a.log', size: 1, modified: '', kind: 'mapper-debug' }, { name: 'b.log', size: 1, modified: '', kind: 'mapper-debug' }] }), { status: 200 });
+      return ready ? new Response('a\n', { status: 200, headers: { 'Content-Type': 'text/plain' } }) : preparing('Making the anonymized download of a.log ...');
+    };
+    await L.refresh(panel);
+    calls.length = 0;
+    const [a, b] = panel.all().filter(e => e.tagName === 'BUTTON' && e.textContent === 'Anonymized copy');
+    a.click();
+    await settle();
+    b.click();
+    assert.match(panel.querySelector('#logs-status').textContent, /Wait for the anonymized copy of a\.log/);
+    ready = true;
+    await until(() => !a.disabled);
+    assert.ok(calls.every(u => u === '/api/logs/anonymized?name=a.log'), calls.join(','));
+    assert.equal(dl.saved.length, 1);
+  } finally { dl.restore(); RF.config.retryScale = 1; }
+});
+
+test('ready-fetch.js is in the page before log-viewer.js and logs.js', () => {
+  const index = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const at = index.indexOf('<script src="ready-fetch.js"></script>');
+  assert.ok(at > 0);
+  assert.ok(at < index.indexOf('<script src="log-viewer.js"></script>'));
+  assert.ok(at < index.indexOf('<script src="logs.js"></script>'));
+});
+
+test('retryDelayMs reads retryAfter, else Retry-After, else 2 s, within bounds', () => {
+  const r = (h) => ({ headers: new Headers(h || {}) });
+  assert.equal(RF.retryDelayMs(r(), { retryAfter: 3 }), 3000);
+  assert.equal(RF.retryDelayMs(r({ 'Retry-After': '5' }), null), 5000);
+  assert.equal(RF.retryDelayMs(r(), null), 2000);
+  assert.equal(RF.retryDelayMs(r(), { retryAfter: 0 }), 250);
+  assert.equal(RF.retryDelayMs(r(), { retryAfter: 9999 }), 30000);
 });

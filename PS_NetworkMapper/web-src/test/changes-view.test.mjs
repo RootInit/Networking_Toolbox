@@ -49,7 +49,8 @@ const store = {};
 global.document = {
   readyState: 'complete', hidden: false,
   createElement: makeElement, createTextNode: textNode, addEventListener: () => {},
-  getElementById: (id) => elements[id] || null,
+  // Elements built by changes.js (chg-live, ...) are found in the content tree, as in a page.
+  getElementById: (id) => elements[id] || content.find(e => e.id === id)[0] || null,
 };
 const goCalls = [];
 global.window = {
@@ -76,6 +77,10 @@ const reports = {
 };
 let listed = ['ChangeReport_A_quick.json', 'ChangeReport_B_quick.json'];
 const calls = [];
+// The fake /api/changes/batch, like lib/WebChanges.ps1: names that are gone are "missing", a body of
+// null is "unreadable", and past fake.maxPerReply reports the rest are "remaining" (the size cap).
+const fake = { maxPerReply: Infinity, unreadable: new Set(), missing: new Set() };
+const batchNames = (url) => (new URL('http://x' + url).searchParams.get('names') || '').split(',').filter(Boolean);
 global.fetch = (url) => {
   calls.push(url);
   const json = (o, status = 200) => Promise.resolve(new Response(JSON.stringify(o), { status }));
@@ -88,8 +93,22 @@ global.fetch = (url) => {
     const rows = listed.map(n => reports[n].row).filter(r => !since || Date.parse(r.time) > Date.parse(since));
     return json({ reports: rows, total: rows.length, latest: null });
   }
-  const name = decodeURIComponent(url.slice('/api/changes/'.length));
-  return reports[name] ? json(reports[name].body) : json({ error: 'gone' }, 404);
+  if (url.startsWith('/api/changes/batch?')) {
+    const names = [...new Set(batchNames(url))];
+    if (!names.length || names.length > 50) return json({ error: 'bad names' }, 400);
+    const out = { reports: {}, missing: [], unreadable: [], remaining: [] };
+    let sent = 0;
+    for (const n of names) {
+      if (out.remaining.length) { out.remaining.push(n); continue; }
+      if (!reports[n] || fake.missing.has(n)) { out.missing.push(n); continue; }
+      if (reports[n].body === null || fake.unreadable.has(n)) { out.unreadable.push(n); continue; }
+      if (sent >= fake.maxPerReply) { out.remaining.push(n); continue; }
+      out.reports[n] = reports[n].body;
+      sent++;
+    }
+    return json(out);
+  }
+  return json({ error: 'no such route: ' + url }, 404);
 };
 
 await import('../changes.js');
@@ -100,7 +119,7 @@ function badge(btn) { return btn.children.find(c => String(c.className).includes
 test('start-up: lists the reports, loads each one, shows the tab; a first visit has nothing unread', async () => {
   await C.init();
   assert.equal(calls[0], '/api/changes?limit=200');
-  assert.ok(calls.includes('/api/changes/ChangeReport_A_quick.json'));
+  assert.deepEqual(calls.slice(1), ['/api/changes/batch?names=ChangeReport_B_quick.json,ChangeReport_A_quick.json']);
   assert.equal(tabBtn.style.display, '');
   assert.equal(C.state.rows.length, 2);
   assert.equal(badge(tabBtn).style.display, 'none');
@@ -125,7 +144,8 @@ test('a new report found by the poll: fetched with since, counted unread on both
   await C.poll();
   assert.equal(calls[0], '/api/changes/latest-stamp');
   assert.equal(calls[1], '/api/changes?limit=200&since=' + encodeURIComponent(reports['ChangeReport_B_quick.json'].row.time));
-  assert.equal(calls[2], '/api/changes/ChangeReport_C.json');
+  // Only the new report is asked for; the two already loaded are not fetched again.
+  assert.deepEqual(calls.slice(2), ['/api/changes/batch?names=ChangeReport_C.json']);
   for (const btn of [tabBtn, centerBtn]) {
     assert.equal(badge(btn).textContent, '1');
     assert.equal(badge(btn).style.display, '');
@@ -219,11 +239,78 @@ test('host names with markup stay text: no element is built from report content'
 test('a report pruned before it was fetched is dropped from the list', async () => {
   reports['ChangeReport_D_quick.json'] = { row: { name: 'ChangeReport_D_quick.json', time: today(0, 40), mode: 'quick', counts: { error: 0, warning: 1, info: 0 }, headline: 'x' }, body: null };
   listed.push('ChangeReport_D_quick.json');
-  const saved = reports['ChangeReport_D_quick.json'];
-  const realFetch = global.fetch;
-  global.fetch = (url) => url.endsWith('ChangeReport_D_quick.json') ? Promise.resolve(new Response('{"error":"gone"}', { status: 404 })) : realFetch(url);
+  fake.missing.add('ChangeReport_D_quick.json');
   await C.poll();
-  global.fetch = realFetch;
-  assert.ok(saved);
+  fake.missing.delete('ChangeReport_D_quick.json');
   assert.equal(C.state.rows.some(r => r.name === 'ChangeReport_D_quick.json'), false);
+});
+
+test('a report cut short is shown as unreadable, like a listed unreadable one, and not asked for again', async () => {
+  reports['ChangeReport_E_quick.json'] = { row: { name: 'ChangeReport_E_quick.json', time: today(0, 45), mode: 'quick', counts: { error: 0, warning: 0, info: 1 }, headline: 'cut short' }, body: null };
+  listed.push('ChangeReport_E_quick.json');
+  calls.length = 0;
+  await C.poll();
+  const row = C.state.rows.find(r => r.name === 'ChangeReport_E_quick.json');
+  assert.ok(row);
+  assert.equal(row.readable, false);
+  assert.equal(calls.filter(u => u.startsWith('/api/changes/batch')).length, 1);
+  C.render();
+  const head = content.find(e => e.className === 'chg-head').find(h => /cut short/.test(h.textContent));
+  head.fire('click');
+  assert.match(content.textContent, /This report could not be read\./);
+  // Not loading: nothing pending, and opening it asked for nothing.
+  assert.equal(calls.filter(u => u.startsWith('/api/changes/batch')).length, 1);
+});
+
+test('many reports load 50 per request, ask again for "remaining", and keep the "Loading change reports" line', async () => {
+  // 120 reports listed from scratch; the fake server sends at most 20 per reply (its size cap).
+  const names = [];
+  for (let i = 0; i < 120; i++) {
+    const name = 'ChangeReport_M' + String(i).padStart(3, '0') + '_quick.json';
+    names.push(name);
+    reports[name] = { row: { name, time: new Date(2026, 11, 14, 0, 0, i).toISOString(), mode: 'quick', counts: { error: 0, warning: 0, info: 0 }, headline: 'bulk ' + i }, body: { mode: 'quick', problems: [] } };
+  }
+  fake.missing.add(names[7]);
+  fake.unreadable.add(names[8]);
+  listed = names.slice();
+  fake.maxPerReply = 20;
+  for (const k of Object.keys(C.state.reports)) delete C.state.reports[k];
+  for (const k of Object.keys(C.state.open)) delete C.state.open[k];
+  calls.length = 0;
+  const progress = [];
+  const realFetch = global.fetch;
+  global.fetch = (url) => {
+    if (url.startsWith('/api/changes/batch?names=ChangeReport_M')) {
+      const live = content.find(e => e.id === 'chg-live')[0];
+      progress.push((live.textContent.match(/Loading change reports: \d+ of \d+\.\.\./) || [''])[0]);
+    }
+    return realFetch(url);
+  };
+  C.show();
+  await C.init();
+  global.fetch = realFetch;
+  fake.maxPerReply = Infinity;
+  fake.missing.clear();
+  fake.unreadable.clear();
+  const batches = calls.filter(u => u.startsWith('/api/changes/batch')).map(batchNames).filter(b => b[0].startsWith('ChangeReport_M'));
+  for (const b of batches) assert.ok(b.length <= 50, 'at most 50 names per request');
+  // Every name asked for once except the ones carried over in "remaining"; 118 loaded in 6+ requests.
+  const asked = batches.flat();
+  assert.equal(new Set(asked).size, 120);
+  assert.ok(batches.length >= 6 && batches.length <= 9, 'batches: ' + batches.length);
+  assert.equal(batches[0].length, 50);
+  assert.deepEqual(batches[1], batches[0].slice(20));
+  assert.equal(Object.keys(C.state.reports).filter(n => n.startsWith('ChangeReport_M')).length, 118);
+  assert.equal(C.state.rows.some(r => r.name === names[7]), false);
+  assert.equal(C.state.rows.find(r => r.name === names[8]).readable, false);
+  // The line counts up as replies come in, the "remaining" follow-ups included.
+  const counts = progress.map(p => Number((/: (\d+) of/.exec(p) || [])[1]));
+  assert.equal(counts.length, batches.length);
+  assert.equal(counts[0], 0);
+  for (let i = 1; i < counts.length; i++) assert.ok(counts[i] > counts[i - 1], progress.join(' | '));
+  assert.equal(C.state.loading, false);
+});
+
+test('batchUrl joins validated names with plain commas', () => {
+  assert.equal(C.batchUrl(['ChangeReport_A.json', 'ChangeReport_B_quick.json']), '/api/changes/batch?names=ChangeReport_A.json,ChangeReport_B_quick.json');
 });

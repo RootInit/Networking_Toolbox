@@ -287,7 +287,7 @@ function Invoke-FleetCrawl {
     }
     if ($DebugLogPath) { Add-JunosLogText -Path $DebugLogPath -Overwrite -Lines @("=== Fleet Crawl Debug Log - $(Get-JunosLogTimestamp) ===") }
 
-    # Single write path for init/periodic/final writes, so the ACL hardening is wired in once.
+    # Single write path for init/periodic/final writes.
     function Write-TopologyOutputLocal {
         param($Topology, [string]$Path, [string]$ScanTimestampIso)
         # -Compress, not the default pretty-printer. Measured on Windows PowerShell 5.1 with a
@@ -297,19 +297,10 @@ function Invoke-FleetCrawl {
         # a snapshot by lines - the web server sends the file verbatim as bytes - and Configuration
         # is a JSON string with escaped newlines either way, so indentation never aided review.
         $PlainJson = @{ Topology = $Topology; ScanTimestamp = $ScanTimestampIso; CrawlInfo = $CrawlInfo } | ConvertTo-Json -Depth 100 -Compress
-        # A snapshot holds every device's unredacted config, so touch the file empty and harden its
-        # ACL BEFORE the content lands.
-        [System.IO.File]::WriteAllText((Resolve-PathForDotNetIo -Path $Path), "")
-        Protect-JunosSensitiveFileAcl -Path $Path
-        $PlainJson | Out-File -LiteralPath $Path -Encoding utf8
-    }
-
-    # Move-FileAtomic creates a fresh file with the default ACL on EVERY call, so the hardening runs
-    # each time.
-    function Move-TopologyOutputAtomicLocal {
-        param([string]$SourcePath, [string]$DestinationPath)
-        Move-FileAtomic -SourcePath $SourcePath -DestinationPath $DestinationPath
-        Protect-JunosSensitiveFileAcl -Path $DestinationPath
+        # A snapshot holds every device's unredacted config: Set-FileContentAtomic writes it to a temp
+        # file that is readable by the current user only before a byte lands, then swaps it into place
+        # (a crash mid-write never leaves a truncated snapshot) keeping it that way.
+        Set-FileContentAtomic -DestinationPath $Path -Content $PlainJson -Encoding utf8
     }
 
     # Without a synthetic node a device that never produced one vanishes: its IP is in $Visited and
@@ -361,7 +352,6 @@ function Invoke-FleetCrawl {
     $ScanTimestampIso = $ScanDateTime.ToString("o")
     $OutputExtension = ".json"
     $OutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp$OutputExtension"
-    $TempOutputFile = Join-Path $SnapshotDir "NetworkMap_$ScanTimestamp.$PID.$([guid]::NewGuid().ToString('N')).tmp$OutputExtension"
 
     # The previous snapshot, read before this crawl writes its own (empty) snapshot - which would
     # otherwise be the newest file. It supplies the PoE hints, the warm-start seed list and each
@@ -569,8 +559,7 @@ function Invoke-FleetCrawl {
         Write-Host "Press Ctrl+C to stop early - devices already scanned stay in the snapshot.`n" -ForegroundColor DarkGray
 
         # Inside the try so a failure here still reaches the catch and the finally reaps the .tmp.
-        Write-TopologyOutputLocal -Topology @() -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
-        Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
+        Write-TopologyOutputLocal -Topology @() -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
 
         while ($Queue.Count -gt 0 -or $Jobs.Count -gt 0) {
 
@@ -829,8 +818,7 @@ function Invoke-FleetCrawl {
                 try {
                     $WriteStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
                     Update-ClientIpCorrelationLocal -Topology $TopologyList
-                    Write-TopologyOutputLocal -Topology $TopologyList -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
-                    Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
+                    Write-TopologyOutputLocal -Topology $TopologyList -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
                     $WriteStopwatch.Stop()
                     # This runs on the orchestrator thread while abandon timers keep running, and its
                     # cost grows with the fleet (re-correlating clients, re-serializing configs). Back the
@@ -867,8 +855,7 @@ function Invoke-FleetCrawl {
         try {
             if ($PendingWrites -gt 0) {
                 Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
-                Write-TopologyOutputLocal -Topology $TopologyList -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
-                Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
+                Write-TopologyOutputLocal -Topology $TopologyList -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
             }
         } catch {
             Write-DebugLogLocal "FINAL WRITE FAILED: $_"
@@ -915,8 +902,7 @@ function Invoke-FleetCrawl {
         try {
             if ($TopologyList.Count -gt 0) {
                 Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
-                Write-TopologyOutputLocal -Topology $TopologyList -Path $TempOutputFile -ScanTimestampIso $ScanTimestampIso
-                Move-TopologyOutputAtomicLocal -SourcePath $TempOutputFile -DestinationPath $OutputFile
+                Write-TopologyOutputLocal -Topology $TopologyList -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
                 Write-Host "[!] The $($TopologyList.Count) device(s) scanned before the error were saved to $OutputFile." -ForegroundColor Yellow
             }
         } catch {
@@ -957,7 +943,6 @@ function Invoke-FleetCrawl {
         } catch {
             Write-DebugLogLocal "ORCHESTRATOR: runspace pool close failed: $_"
         }
-        if (Test-Path -LiteralPath $TempOutputFile) { Remove-Item -LiteralPath $TempOutputFile -Force }
     }
 }
 
