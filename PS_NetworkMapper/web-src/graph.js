@@ -371,7 +371,9 @@ function edgeRowFor(id) {
     if (!e) return null;
     var TS = window.TopologyStyle;
     // The one link style both views use; the edge's screen width follows the marker scale.
-    var st = TS.linkStyle(e.base, {
+    // History replay (replay.js): the link as it was at the replay time, or null to draw it as it is.
+    var base = (window.MapReplayView && window.MapReplayView.active && window.MapReplayView.lineBase({ pairs: [TS.pairKey(e.from, e.to)], base: e.base, info: e.info })) || e.base;
+    var st = TS.linkStyle(base, {
         surface: 'diagram', scale: edgeScaleStep,
         k: window.DeviceMarker.markerScale('diagram', edgeScaleStep).k,
         widthBySpeed: layerOn('ov.width'),
@@ -400,6 +402,7 @@ function restyleEdges() {
     });
     if (updates.length) edgesDataset.update(updates);
 }
+window.diagramRestyleEdges = restyleEdges;
 
 function nameOfIp(ip) {
     var meta = allNodeMeta.get(String(ip));

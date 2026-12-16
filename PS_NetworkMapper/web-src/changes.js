@@ -757,9 +757,15 @@
         }
     }
 
+    // Others that read the loaded reports (replay.js's history replay) hear when they change.
+    var listeners = [];
+    function onUpdate(fn) { if (typeof fn === 'function') listeners.push(fn); }
+    function notify() { listeners.forEach(function (fn) { try { fn(state); } catch (e) { /* a listener must not stop the tab */ } }); }
+
     function afterChange() {
         if (isShowing()) { render(); markRead(); } else updateBadges();
         refreshDrawer();
+        notify();
     }
 
     async function loadAll() {
@@ -830,7 +836,7 @@
 
     window.PsnmChanges = Object.assign({}, Pure, {
         init: init, poll: poll, render: render, onShown: onShown, show: show, renderDrawerSection: renderDrawerSection,
-        updateBadges: updateBadges, markRead: markRead, state: state, batchUrl: batchUrl,
+        updateBadges: updateBadges, markRead: markRead, state: state, batchUrl: batchUrl, onUpdate: onUpdate,
     });
 
     if (!window.PSNM_CHANGES_NO_AUTOSTART && typeof document.addEventListener === 'function') {

@@ -570,7 +570,9 @@ var mapMaxDegree = 1;
 function mapLineStyle(l) {
     var onPath = !!mapPathPairs && l.pairs.some(function (p) { return mapPathPairs.has(p); });
     var focus = mapFocusRackKeys ? (mapFocusRackKeys.has(l.ka) || mapFocusRackKeys.has(l.kb)) : null;
-    var st = window.TopologyStyle.linkStyle(l.base, { surface: 'map', k: mapMarkerSc.k, path: onPath, vlan: l.vlan, focus: focus });
+    // History replay (replay.js): the line as it was at the replay time, or null to draw it as it is.
+    var base = (window.MapReplayView && window.MapReplayView.active && window.MapReplayView.lineBase(l)) || l.base;
+    var st = window.TopologyStyle.linkStyle(base, { surface: 'map', k: mapMarkerSc.k, path: onPath, vlan: l.vlan, focus: focus });
     return { color: st.color, weight: st.width, opacity: st.opacity, dashArray: st.dashes ? st.dashes.join(' ') : null };
 }
 var mapPathPairs = null;   // Set of TopologyStyle.pairKey(ipA, ipB) for each hop of the traced path
@@ -583,6 +585,19 @@ function restyleMapEdges() {
         l.line.setStyle(st);
     });
 }
+
+// ---- History replay hooks (replay.js): restyle the existing lines, find where a device is drawn ----
+window.mapReplayApi = {
+    map: function () { return leafletMap; },
+    restyle: restyleMapEdges,
+    // The marker a device is drawn in now: its rack, or the group bubble holding the rack.
+    latLngOfIp: function (ip) {
+        var id = displayIdOfIp(ip);
+        var m = id ? (mapRackByKey.get(id) || mapClusterMarkers.get(id)) : null;
+        return m && leafletMap && leafletMap.hasLayer(m) ? m.getLatLng() : null;
+    },
+    forEachBubble: function (fn) { mapClusterMarkers.forEach(function (bm) { fn(bm, bm._bubble ? bm._bubble.ips : []); }); },
+};
 
 // A toggle re-files the existing polylines and badges and re-places the labels: no marker is
 // rebuilt, so an "Edit position" arming and the user's pan/zoom survive it.
@@ -1035,6 +1050,7 @@ function applyClusters() {
     scheduleMapLabels();
     mapClusterStats = { ms: performance.now() - t0, groupMs: res.ms, runs: mapClusterStats.runs + 1, zoom: z,
         bubbles: keep.size, fanned: res.fanned.size };
+    if (window.MapReplayView) window.MapReplayView.afterMapDraw();
 }
 
 function makeBubbleMarker(id, rackKeys, at, sig) {

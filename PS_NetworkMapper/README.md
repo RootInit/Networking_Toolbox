@@ -1010,6 +1010,46 @@ changed, as unattended crawls and quick checks do; the tab is hidden on a viewer
 The routes are read-only, behind the session token and the same-origin check like every other route,
 and `/api/changes/<name>` accepts only a `ChangeReport_<date>_<time>[_quick].json` name.
 
+### History replay (Map → Replay)
+
+*Replay* (bottom left of the Map) plays the network back over the change reports, so you can see how
+an outage started and spread. A timeline bar opens at the bottom:
+
+- a range of the last **6 h**, **24 h**, **7 d** or a custom one;
+- play/pause, **step** to the previous or next event (also `←` / `→` on the bar, `Space` to play), and
+  a speed from 1x (one replay minute per second) to 60x (one hour per second);
+- a scrubber you can drag, with a tick per event coloured by severity and a density sparkline above it;
+  stretches the reports cannot speak for are hatched;
+- the replay time in large type, and a **REPLAY · 14:05 yesterday** badge in place of **LIVE**.
+
+At the replay time the map shows the links that were down in red (dashed when degraded or blocking), a
+glow on racks that had an active error (amber for a warning, greyed when the state is unknown), and a
+ripple on the rack of each event as playback passes it: red when something broke, green when it came
+back. A caption feed in the corner lists the events (*14:05 ge-0/0/12 on sw-b2-3 went down*); clicking
+one pauses and opens that switch in the device panel. The Diagram, if you switch to it, colours its
+links the same way. Reports that arrive while you replay are added to the timeline without moving the
+replay time. *Back to live* (or `Esc`) puts the map back exactly as it was.
+
+How the past is worked out: each report says what changed since the snapshot before it, and every
+snapshot you have is a full picture at its own time. The viewer turns these into observations per port,
+alarm, VC member and device, and gives an entity a state at a time only when the observations on both
+sides agree; where they disagree (a change no report recorded) the state is **unknown** and drawn as
+such. Older snapshots from the snapshot list are used as anchors. Limits:
+
+- A report records only the *onset* of an err-disabled port, an alarm, a missing VC member, STP blocking
+  and a failed quick check; their recovery is seen only at the next snapshot, so until then the state is
+  unknown.
+- A switch that did not answer makes its ports, alarms and members unknown for that time.
+- Only the newest 100 quick-check reports are kept and the viewer loads at most 200 reports; before the
+  oldest one (or an unreadable one) the timeline is hatched and nothing is assumed.
+- Only links that are in the current topology can be drawn; a link that has since gone is listed in the
+  feed but not on the map. Links inside one rack are not drawn, so their switches show it by their glow.
+- The device panel always shows the live state; Diagram devices get no glow or ripple, only link colours.
+- With *reduced motion* set in the operating system, there are no ripples or pulsing glows.
+
+Scrubbing works from a sorted event index built once per load (about 0.1 s for 200 reports and 5,000
+events); moving the scrubber restyles the existing lines and racks rather than redrawing them.
+
 ### Alarms and reboots over time
 
 A heatmap of every device that recorded an alarm or a reboot across the crawls you have. Quiet devices
@@ -1386,7 +1426,10 @@ plan — is the entire reason this exists.
 - `lib/JunosChange.ps1`, `lib/JunosCliSession.ps1` — the console's opt-in `change`/`plan`/`apply`
   commands (`-EnableChanges`) and the prompt-driven SSH session they use.
 - `lib/WebChanges.ps1` — the Change history routes (`/api/changes`, `/api/changes/latest-stamp`,
-  `/api/changes/<name>`); the viewer side is `web-src/changes.js`.
+  `/api/changes/<name>`); the viewer side is `web-src/changes.js`. The Map's history replay reuses
+  those reports: `web-src/replay-index.js` (the event index and the state at a time),
+  `web-src/replay-timeline.js` (the scrubber and playback) and `web-src/replay.js` / `replay.css` (the
+  bar, feed, badge and map styling).
 - `lib/QuickCheck.ps1` — the [quick check](#quick-checks-between-crawls): merges a light status
   refresh into the newest snapshot (`Invoke-FleetQuickCheck`), and its retention.
 - `lib/PoeHints.ps1` — per-device PoE hints read from the previous snapshot, so `show poe interface`
@@ -1420,7 +1463,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (858 tests)
+node --test test/*.test.mjs                                   # the JS test suite (879 tests)
 ```
 
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that

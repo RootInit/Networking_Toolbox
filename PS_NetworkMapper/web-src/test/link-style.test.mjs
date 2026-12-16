@@ -58,8 +58,11 @@ test('width grows with speed on both surfaces, and the traced path and VLAN stan
 test('both views draw their links through linkStyle, and the map shows LAG badges', () => {
   const graph = fs.readFileSync(new URL('../graph.js', import.meta.url), 'utf8');
   const map = fs.readFileSync(new URL('../map.js', import.meta.url), 'utf8');
-  assert.match(graph, /TS\.linkStyle\(e\.base, \{\s*surface: 'diagram'/);
-  assert.match(map, /TopologyStyle\.linkStyle\(l\.base, \{ surface: 'map'/);
+  // The resting style is the live one unless the history replay (replay.js) draws the line as it was.
+  assert.match(graph, /TS\.linkStyle\(base, \{\s*surface: 'diagram'/);
+  assert.match(graph, /var base = \(window\.MapReplayView[^\n]*\) \|\| e\.base;/);
+  assert.match(map, /TopologyStyle\.linkStyle\(base, \{ surface: 'map'/);
+  assert.match(map, /var base = \(window\.MapReplayView[^\n]*\) \|\| l\.base;/);
   assert.doesNotMatch(map, /MAP_EDGE_COLORS|mapEdgeStyle/, 'the map has no colours of its own');
   assert.match(map, /TS\.edgeBadge\(/);
   assert.match(map, /map-lag-badge/);
