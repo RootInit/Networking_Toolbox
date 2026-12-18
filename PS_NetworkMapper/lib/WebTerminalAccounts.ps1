@@ -141,17 +141,22 @@ function Invoke-MapperTerminalWorkerRoute {
     $State = $script:MapperTerminalState
     $Lock = $null
     if ($State -and $State.ContainsKey('StartLock')) { $Lock = $State.StartLock }
-    $Before = @()
-    if ($State) { $Before = @($State.Sessions.Keys) }
     $Taken = $false
+    $New = @()
     if ($Lock -and $Path -eq $script:MapperTerminalWsPath) { [System.Threading.Monitor]::Enter($Lock); $Taken = $true }
     try {
+        # Both looks at the session table happen under the lock, which is the only place a session
+        # starts: a session that appears in between is this request's own, never a concurrent one's.
+        $Before = @()
+        if ($State) { $Before = @($State.Sessions.Keys) }
         [void](Invoke-MapperTerminalRoute -Context $Context -Port $S.Port -SnapshotDir $S.SnapshotDir -AllowedScopes @($S.AllowedScopes) -ApiToken $null -DebugLogPath $S.DebugLogPath)
+        if ($Path -eq $script:MapperTerminalWsPath -and $script:MapperTerminalState) {
+            $New = @($script:MapperTerminalState.Sessions.Keys | Where-Object { $Before -notcontains $_ })
+        }
     } finally {
         if ($Taken) { [System.Threading.Monitor]::Exit($Lock) }
     }
     if ($Path -eq $script:MapperTerminalWsPath -and $script:MapperTerminalState) {
-        $New = @($script:MapperTerminalState.Sessions.Keys | Where-Object { $Before -notcontains $_ })
         if ($New.Count -gt 0) {
             $script:MapperResponseHandedOff = $true
             $Ip = ''

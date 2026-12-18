@@ -8243,6 +8243,18 @@ Test-Case "the previous-snapshot reader returns devices in order, their commit r
             (Get-JunosPoeHintField $With.CrawlInfo 'Mode') -eq 'warm'
     } finally { Remove-Item -LiteralPath $D -Recurse -Force -ErrorAction SilentlyContinue }
 }
+Test-Case "the previous-snapshot reader skips a newer unfinished crawl (no CrawlInfo.TotalSeconds) for the newest finished one" {
+    $D = Join-Path ([System.IO.Path]::GetTempPath()) ("prevfin_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $D -Force | Out-Null
+    try {
+        $Done = @{ CrawlInfo = @{ Mode = 'full'; TotalSeconds = 42.5 }; Topology = @(@{ DeviceIP = '10.6.0.1'; StackMembers = @() }; @{ DeviceIP = '10.6.0.2'; StackMembers = @() }) } | ConvertTo-Json -Depth 6 -Compress
+        $Cut = @{ CrawlInfo = @{ Mode = 'warm'; TotalSeconds = $null }; Topology = @(@{ DeviceIP = '10.6.0.1'; StackMembers = @() }) } | ConvertTo-Json -Depth 6 -Compress
+        [System.IO.File]::WriteAllText((Join-Path $D 'NetworkMap_2026-12-14_000000.json'), $Done)
+        [System.IO.File]::WriteAllText((Join-Path $D 'NetworkMap_2026-12-15_000000.json'), $Cut)
+        $T = Get-JunosPoeHintTable -SnapshotDir $D
+        -not $T.Error -and $T.File -eq 'NetworkMap_2026-12-14_000000.json' -and $T.DeviceOrder.Count -eq 2
+    } finally { Remove-Item -LiteralPath $D -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 Write-Host "`n--- 30. Scheduled crawls: in-process schedule, Windows task routes (fakes) ---" -ForegroundColor Cyan
 

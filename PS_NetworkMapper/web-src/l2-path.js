@@ -18,6 +18,9 @@
 //
 // No DOM, no window: this file also runs under Node in the test suite.
 
+// One function scope, so this file's top-level helpers (asList, stripUnit, ...) stay private
+// instead of becoming browser globals that same-named helpers in other scripts overwrite.
+(function () {
 var L2 = (typeof module !== 'undefined' && module.exports)
     ? require('./l2-graph.js')
     : (typeof window !== 'undefined' ? window.L2Graph : null);
@@ -783,3 +786,4 @@ if (typeof module !== 'undefined' && module.exports) {
 } else if (typeof window !== 'undefined') {
     window.L2Path = L2Path;
 }
+})();

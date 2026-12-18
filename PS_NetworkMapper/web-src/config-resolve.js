@@ -1,6 +1,9 @@
 // Matches a scanned device to its Configuration.json location entry. Keyed by chassis serial first
 // (survives IP/hostname changes and reimaging), then hostname, then DeviceIP.
 
+// One function scope, so this file's top-level helpers (asList, stripUnit, ...) stay private
+// instead of becoming browser globals that same-named helpers in other scripts overwrite.
+(function () {
 // Local copy of utils.js's window.asArray - this file also runs under Node, where window is absent.
 function asArray(val) {
   if (Array.isArray(val)) return val.filter(function (item) { return item !== null && item !== undefined; });
@@ -48,3 +51,4 @@ if (typeof module !== 'undefined' && module.exports) {
 } else if (typeof window !== 'undefined') {
     window.ConfigResolve = { extractDeviceKeys: extractDeviceKeys, resolveDeviceLocation: resolveDeviceLocation, bestKeyForSave: bestKeyForSave };
 }
+})();

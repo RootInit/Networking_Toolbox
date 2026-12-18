@@ -13,6 +13,9 @@
 //
 // No DOM, no window: this file also runs under Node in the test suite.
 
+// One function scope, so this file's top-level helpers (asList, stripUnit, ...) stay private
+// instead of becoming browser globals that same-named helpers in other scripts overwrite.
+(function () {
 // utils.js's window.normalizePort is browser-only, as topology-graph.js's local asArray is.
 function stripUnit(port) {
     return String(port === null || port === undefined ? '' : port).replace(/\.\d+$/, '');
@@ -460,3 +463,4 @@ if (typeof module !== 'undefined' && module.exports) {
 } else if (typeof window !== 'undefined') {
     window.L2Graph = L2Graph;
 }
+})();

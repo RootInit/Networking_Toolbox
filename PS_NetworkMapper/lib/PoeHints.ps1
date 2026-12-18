@@ -24,18 +24,25 @@ function ConvertFrom-JunosPoeHintJson {
     return $Serializer.DeserializeObject($Text)
 }
 
-# The newest finished snapshot in -SnapshotDir (never a crawl's in-progress .tmp file), or $null. A
-# quick check's NetworkMap_<stamp>_quick.json counts: it carries the configuration, commit record,
-# LastFullAt and everything else a warm crawl reuses unchanged from the crawl it was built on
-# (lib\QuickCheck.ps1), with fresher port state.
-function Get-JunosPoeHintSnapshotFile {
+# The snapshot files in -SnapshotDir, newest first, never a crawl's in-progress .tmp file. Whether each
+# is finished is decided by Get-JunosPoeHintTable, which has to parse it. A quick check's
+# NetworkMap_<stamp>_quick.json counts: it carries the configuration, commit record, LastFullAt and
+# everything else a warm crawl reuses unchanged from the crawl it was built on (lib\QuickCheck.ps1),
+# with fresher port state.
+function Get-JunosPoeHintSnapshotFiles {
     param([string]$SnapshotDir)
-    if ([string]::IsNullOrWhiteSpace($SnapshotDir) -or -not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return $null }
+    if ([string]::IsNullOrWhiteSpace($SnapshotDir) -or -not (Test-Path -LiteralPath $SnapshotDir -PathType Container)) { return @() }
     $Files = @(Get-ChildItem -LiteralPath $SnapshotDir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^NetworkMap_\d{4}-\d{2}-\d{2}_\d{6}(_quick)?\.json$' })
-    if ($Files.Count -eq 0) { return $null }
     # The timestamp in the name orders them; LastWriteTime breaks ties.
-    return @($Files | Sort-Object -Property @{ Expression = { $_.Name.Substring(11, 17) }; Descending = $true }, @{ Expression = 'LastWriteTimeUtc'; Descending = $true })[0]
+    return @($Files | Sort-Object -Property @{ Expression = { $_.Name.Substring(11, 17) }; Descending = $true }, @{ Expression = 'LastWriteTimeUtc'; Descending = $true })
+}
+
+# Reads and parses one snapshot file.
+function Read-JunosPoeHintSnapshot {
+    param([string]$Path)
+    $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
+    return (ConvertFrom-JunosPoeHintJson -Text $Text)
 }
 
 # The hint table from one snapshot file:
@@ -57,15 +64,28 @@ function Get-JunosPoeHintTable {
 
     $Table = @{ Records = @{}; Lldp = @{}; Devices = @{}; DeviceOrder = [System.Collections.Generic.List[string]]::new(); CrawlInfo = $null; File = $null; Error = $null }
     try {
-        if (-not $Path) {
-            $File = Get-JunosPoeHintSnapshotFile -SnapshotDir $SnapshotDir
-            if (-not $File) { $Table.Error = 'no previous snapshot'; return $Table }
-            $Path = $File.FullName
+        $Parsed = $null
+        if ($Path) {
+            $Parsed = Read-JunosPoeHintSnapshot -Path $Path
+        } else {
+            # The newest FINISHED snapshot (CrawlInfo.TotalSeconds is written only by a crawl's final
+            # write, as lib\QuickCheck.ps1 also checks): a crawl still running, or one stopped by Ctrl+C
+            # or a task time limit, would seed a warm crawl with only part of the fleet. A few files are
+            # tried; when none is finished (e.g. snapshots older than TotalSeconds) the newest is used.
+            $Files = @(Get-JunosPoeHintSnapshotFiles -SnapshotDir $SnapshotDir)
+            if ($Files.Count -eq 0) { $Table.Error = 'no previous snapshot'; return $Table }
+            foreach ($F in @($Files | Select-Object -First 4)) {
+                try { $Candidate = Read-JunosPoeHintSnapshot -Path $F.FullName } catch { continue }
+                $Info = Get-JunosPoeHintField $Candidate 'CrawlInfo'
+                if ($null -ne $Info -and $null -ne (Get-JunosPoeHintField $Info 'TotalSeconds')) { $Parsed = $Candidate; $Path = $F.FullName; break }
+                $Candidate = $null
+            }
+            if (-not $Path) {
+                $Path = $Files[0].FullName
+                $Parsed = Read-JunosPoeHintSnapshot -Path $Path
+            }
         }
         $Table.File = Split-Path -Leaf $Path
-        $Text = [System.IO.File]::ReadAllText((Resolve-PathForDotNetIo -Path $Path), [System.Text.Encoding]::UTF8)
-        $Parsed = ConvertFrom-JunosPoeHintJson -Text $Text
-        $Text = $null
         $Table.CrawlInfo = Get-JunosPoeHintField $Parsed 'CrawlInfo'
         $Topology = Get-JunosPoeHintField $Parsed 'Topology'
         foreach ($Node in @($Topology)) {

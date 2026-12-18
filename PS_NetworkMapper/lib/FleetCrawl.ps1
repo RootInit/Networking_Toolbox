@@ -551,6 +551,10 @@ function Invoke-FleetCrawl {
         return $Leaked
     }
 
+    # Set once the snapshot holds everything this crawl found (the normal final write or the error
+    # salvage); otherwise the finally below saves what it can (Ctrl+C stops the pipeline, which no
+    # catch sees, and the periodic write may be up to two minutes behind).
+    $FinalWritten = $false
     try {
         # The console gets two lines; the details (concurrency, why this mode) go to the debug log.
         $SeedText = if ($CrawlInfo.SeededFromPrevious -gt 0) { ", $($CrawlInfo.SeededFromPrevious) known device(s) queued" } else { '' }
@@ -882,7 +886,9 @@ function Invoke-FleetCrawl {
                 Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
                 Write-TopologyOutputLocal -Topology $TopologyList -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
             }
+            $FinalWritten = $true
         } catch {
+            $FinalWritten = $true # failed for a reason a retry in the finally would hit again
             Write-DebugLogLocal "FINAL WRITE FAILED: $_"
             Write-MapperUiEvent -Level fail -Source 'crawl' -Text "The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." `
                 -Plain "`n[!] The final snapshot could not be saved to $OutputFile ($_). The file may hold only part of this crawl - check free disk space and that the Network_Maps folder is writable, then scan again." -PlainColor Red
@@ -935,6 +941,7 @@ function Invoke-FleetCrawl {
         Write-DebugLogLocal "ORCHESTRATOR FATAL: unhandled error in crawl loop: $_"
         Write-MapperUiEvent -Level fail -Source 'crawl' -Text "The crawl stopped on an internal error: $_ (details in the debug log)" `
             -Plain "`n[!] The crawl stopped on an internal error: $_ (details in the debug log)" -PlainColor Red
+        $FinalWritten = $true
         try {
             if ($TopologyList.Count -gt 0) {
                 Update-ClientIpCorrelationLocal -Topology $TopologyList -Report
@@ -960,6 +967,21 @@ function Invoke-FleetCrawl {
             Stop-JunosOrphanProcessesLocal -TargetIP $LiveJob.IP -SinceTime $LiveJob.StartTime.AddSeconds(-2) -DebugLogPath $DebugLogPath
         }
         $Jobs.Clear()
+
+        # Interrupted (Ctrl+C): keep what was scanned since the last periodic write. CrawlInfo.TotalSeconds
+        # stays unset, so the file still reads as an unfinished crawl (QuickCheck, warm start).
+        if (-not $FinalWritten) {
+            try {
+                if ($TopologyList.Count -gt 0) {
+                    Write-DebugLogLocal "ORCHESTRATOR: crawl interrupted - saving the $($TopologyList.Count) device(s) scanned so far."
+                    Update-ClientIpCorrelationLocal -Topology $TopologyList
+                    Write-TopologyOutputLocal -Topology $TopologyList -Path $OutputFile -ScanTimestampIso $ScanTimestampIso
+                }
+            } catch {
+                Write-DebugLogLocal "ORCHESTRATOR: interrupted-crawl save failed: $_"
+            }
+            try { $ProgressTable.ActiveJobs = 0; $ProgressTable.Done = $true } catch {}
+        }
 
         # The normal-exit path drains this, but a re-throw from the catch above skips that.
         $AbandonedPipelines += Complete-PendingDisposalsLocal -OnlyCompleted:$false

@@ -1,6 +1,9 @@
 // Pure device-classification/edge extraction shared by graph.js (diagram) and map.js
 // (geo view), so both views classify devices identically. No DOM, no vis-network, no Leaflet.
 
+// One function scope, so this file's top-level helpers (asList, stripUnit, ...) stay private
+// instead of becoming browser globals that same-named helpers in other scripts overwrite.
+(function () {
 // Local copy of utils.js's window.asArray - this file also runs under Node, where window is absent.
 function asArray(val) {
   if (Array.isArray(val)) return val.filter(function (item) { return item !== null && item !== undefined; });
@@ -130,3 +133,4 @@ if (typeof module !== 'undefined' && module.exports) {
 } else if (typeof window !== 'undefined') {
     window.TopologyGraph = { computeDeviceClassification: computeDeviceClassification, computeNeighborEdges: computeNeighborEdges, computeVlanCache: computeVlanCache, buildSwitchMapNodeMeta: buildSwitchMapNodeMeta, shortLabel: shortLabel };
 }
+})();
