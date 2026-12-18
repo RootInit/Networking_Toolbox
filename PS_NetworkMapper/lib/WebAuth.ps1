@@ -1649,7 +1649,7 @@ function Test-MapperDisplayRequestAllowed {
     if ($Method -ne 'GET' -and $Method -ne 'HEAD') { return $false }
     $IsApi = ($Path -eq '/api' -or $Path.StartsWith('/api/', [StringComparison]::OrdinalIgnoreCase))
     if (-not $IsApi) { return $true }
-    $Allowed = @('/api/session', '/api/snapshots', '/api/snapshot', '/api/config', '/api/schedule', '/api/scan-network/status', '/api/changes', '/api/changes/latest-stamp', '/api/changes/batch')
+    $Allowed = @('/api/session', '/api/snapshots', '/api/snapshot', '/api/config', '/api/schedule', '/api/scan-network/status', '/api/changes', '/api/changes/latest-stamp', '/api/changes/batch', '/api/basemap', '/api/basemap/status')
     if ($Allowed -ccontains $Path) { return $true }
     # One change report by name (lib\WebChanges.ps1 validates the name).
     return ($Path -cmatch '^/api/changes/ChangeReport_[A-Za-z0-9._-]+\.json\z')

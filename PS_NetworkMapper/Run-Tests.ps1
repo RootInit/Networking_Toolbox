@@ -840,6 +840,238 @@ try {
     Remove-Item -LiteralPath $SnapTestDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ---- Offline basemap (lib\Basemap.ps1, Update-Basemap.ps1) ----------------------------------------
+# A PMTiles v3 archive written here from first principles: tiles z/x/y carry "z/x/y" (a few share one
+# body, as ocean tiles do), so an extract can be checked tile by tile. -LeafSize puts the entries in
+# leaf directories behind a root of pointers, as large archives (the Protomaps planet) do.
+function New-TestPmtiles {
+    param([string]$Path, [int]$MaxZoom = 12, [int]$LeafSize = 0, [double[]]$Box = @(-123.0, 36.5, -121.0, 38.5))
+    $Tiles = @{}
+    for ($Z = 0; $Z -le $MaxZoom; $Z++) {
+        $Nw = Get-PmtTileXY -Z $Z -Lon $Box[0] -Lat $Box[3]; $Se = Get-PmtTileXY -Z $Z -Lon $Box[2] -Lat $Box[1]
+        for ($X = $Nw[0]; $X -le $Se[0]; $X++) { for ($Y = $Nw[1]; $Y -le $Se[1]; $Y++) {
+            $Body = "$Z/$X/$Y"; if ((($X + $Y) % 4) -eq 0) { $Body = 'SEA' }
+            $Tiles[(ConvertTo-PmtTileId -Z $Z -X $X -Y $Y)] = $Body
+        } }
+    }
+    $Data = [System.IO.MemoryStream]::new(); $Seen = @{}; $Entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($Id in ($Tiles.Keys | Sort-Object)) {
+        $B = [System.Text.Encoding]::ASCII.GetBytes($Tiles[$Id])
+        if (-not $Seen.ContainsKey($Tiles[$Id])) { $Seen[$Tiles[$Id]] = $Data.Length; $Data.Write($B, 0, $B.Length) }
+        $Entries.Add([long[]]@($Id, $Seen[$Tiles[$Id]], $B.Length, 1))
+    }
+    $Leaves = New-Object byte[] 0
+    if ($LeafSize -gt 0) {
+        $Ls = [System.IO.MemoryStream]::new(); $Ptr = [System.Collections.Generic.List[object]]::new()
+        for ($s = 0; $s -lt $Entries.Count; $s += $LeafSize) {
+            $Part = $Entries.GetRange($s, [Math]::Min($LeafSize, $Entries.Count - $s)).ToArray()
+            $Lb = ConvertTo-PmtCompressed -Bytes (ConvertTo-PmtDirectoryBytes -Entries $Part) -Compression 2
+            $Ptr.Add([long[]]@($Part[0][0], $Ls.Length, $Lb.Length, 0)); $Ls.Write($Lb, 0, $Lb.Length)
+        }
+        $Leaves = $Ls.ToArray(); $Root = ConvertTo-PmtCompressed -Bytes (ConvertTo-PmtDirectoryBytes -Entries $Ptr.ToArray()) -Compression 2
+    } else {
+        $Root = ConvertTo-PmtCompressed -Bytes (ConvertTo-PmtDirectoryBytes -Entries $Entries.ToArray()) -Compression 2
+    }
+    $Meta = ConvertTo-PmtCompressed -Bytes ([System.Text.Encoding]::UTF8.GetBytes('{"name":"test","attribution":"OSM"}')) -Compression 2
+    $DataBytes = $Data.ToArray()
+    $H = [ordered]@{ RootOffset = 127; RootLength = $Root.Length; MetadataOffset = 127 + $Root.Length; MetadataLength = $Meta.Length
+        LeafOffset = 127 + $Root.Length + $Meta.Length; LeafLength = $Leaves.Length; DataOffset = 127 + $Root.Length + $Meta.Length + $Leaves.Length; DataLength = $DataBytes.Length
+        AddressedTiles = $Entries.Count; TileEntries = $Entries.Count; TileContents = $Seen.Count; Clustered = $true; InternalCompression = 2; TileCompression = 2; TileType = 1
+        MinZoom = 0; MaxZoom = $MaxZoom; MinLon = -180; MinLat = -85; MaxLon = 180; MaxLat = 85; CenterZoom = 0; CenterLon = 0; CenterLat = 0 }
+    $Fs = [System.IO.File]::Create($Path)
+    try { foreach ($P in @((ConvertTo-PmtHeaderBytes -H $H), $Root, $Meta, $Leaves, $DataBytes)) { $Fs.Write($P, 0, $P.Length) } } finally { $Fs.Dispose() }
+    return $Tiles
+}
+# Every tile of a PMTiles file, by id, read with nothing but the header and directory decoders.
+function Read-TestPmtilesTiles {
+    param([string]$Path)
+    $All = [System.IO.File]::ReadAllBytes($Path)
+    $H = ConvertFrom-PmtHeader -Bytes $All
+    $Slice = { param([long]$O, [long]$L) $B = New-Object byte[] $L; [Array]::Copy($All, $O, $B, 0, $L); ,$B }
+    $Out = @{}
+    $Walk = {
+        param($Entries)
+        foreach ($E in $Entries) {
+            if ($E[3] -eq 0) { & $Walk (ConvertFrom-PmtDirectory -Bytes (ConvertFrom-PmtCompressed -Bytes (& $Slice ($H.LeafOffset + $E[1]) $E[2]) -Compression $H.InternalCompression)); continue }
+            $Body = [System.Text.Encoding]::ASCII.GetString((& $Slice ($H.DataOffset + $E[1]) $E[2]))
+            for ($k = 0; $k -lt $E[3]; $k++) { $Out[[long]($E[0] + $k)] = $Body }
+        }
+    }
+    & $Walk (ConvertFrom-PmtDirectory -Bytes (ConvertFrom-PmtCompressed -Bytes (& $Slice $H.RootOffset $H.RootLength) -Compression $H.InternalCompression))
+    return @{ Header = $H; Tiles = $Out; Meta = [System.Text.Encoding]::UTF8.GetString((ConvertFrom-PmtCompressed -Bytes (& $Slice $H.MetadataOffset $H.MetadataLength) -Compression $H.InternalCompression)) }
+}
+
+Test-Case "basemap: Hilbert tile ids match the PMTiles reference implementation (0/0/0, 1/1/0, 2/1/3, 15/5241/12663)" {
+    (ConvertTo-PmtTileId -Z 0 -X 0 -Y 0) -eq 0 -and (ConvertTo-PmtTileId -Z 1 -X 0 -Y 0) -eq 1 -and (ConvertTo-PmtTileId -Z 1 -X 1 -Y 0) -eq 4 -and
+        (ConvertTo-PmtTileId -Z 2 -X 1 -Y 3) -eq 11 -and (ConvertTo-PmtTileId -Z 15 -X 5241 -Y 12663) -eq 571004459
+}
+Test-Case "basemap: a directory survives encode/decode, including the 'offset follows the previous tile' shorthand and runs" {
+    $E = @([long[]]@(5, 0, 10, 1), [long[]]@(6, 10, 7, 3), [long[]]@(40, 3, 3, 1), [long[]]@(1000000, 17, 2, 0))
+    $D = ConvertFrom-PmtDirectory -Bytes (ConvertTo-PmtDirectoryBytes -Entries $E)
+    $D.Count -eq 4 -and (@(0..3 | Where-Object { ($D[$_] -join ',') -ne ($E[$_] -join ',') })).Count -eq 0
+}
+
+$BmDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pnm_basemap_" + [guid]::NewGuid().Guid.Substring(0, 8))
+New-Item -ItemType Directory -Path $BmDir -Force | Out-Null
+try {
+    $BmBox = @(-122.30, 37.30, -121.90, 37.55)
+    $BmExpect = {
+        param($Tiles, [int]$Z0, [int]$Z1)
+        $Want = @{}
+        for ($Z = $Z0; $Z -le $Z1; $Z++) {
+            $Nw = Get-PmtTileXY -Z $Z -Lon $BmBox[0] -Lat $BmBox[3]; $Se = Get-PmtTileXY -Z $Z -Lon $BmBox[2] -Lat $BmBox[1]
+            for ($X = $Nw[0]; $X -le $Se[0]; $X++) { for ($Y = $Nw[1]; $Y -le $Se[1]; $Y++) { $Id = ConvertTo-PmtTileId -Z $Z -X $X -Y $Y; if ($Tiles.ContainsKey($Id)) { $Want[$Id] = $Tiles[$Id] } } }
+        }
+        $Want
+    }
+    $BmSame = { param($A, $B) $A.Count -eq $B.Count -and (@($A.Keys | Where-Object { $B[$_] -cne $A[$_] })).Count -eq 0 }
+
+    $SrcTiles = New-TestPmtiles -Path (Join-Path $BmDir 'src.pmtiles')
+    $BmRes = Export-PmtilesRegion -Source (Join-Path $BmDir 'src.pmtiles') -Destination (Join-Path $BmDir 'out\campus.pmtiles') -West $BmBox[0] -South $BmBox[1] -East $BmBox[2] -North $BmBox[3] -MinZoom 2 -MaxZoom 11
+    $BmOut = Read-TestPmtilesTiles -Path (Join-Path $BmDir 'out\campus.pmtiles')
+    Test-Case "basemap extract: exactly the source's tiles inside the box at the asked zooms, byte for byte, and the source's metadata" {
+        $Want = & $BmExpect $SrcTiles 2 11
+        $Want.Count -gt 15 -and (& $BmSame $Want $BmOut.Tiles) -and $BmOut.Meta -eq '{"name":"test","attribution":"OSM"}' -and $BmRes.Tiles -eq $Want.Count
+    }
+    Test-Case "basemap extract: the header describes the extract (zooms, box, counts) and the layout is header, root, metadata, leaves, data" {
+        $H = $BmOut.Header
+        $H.MinZoom -eq 2 -and $H.MaxZoom -eq 11 -and [Math]::Abs($H.MinLon - $BmBox[0]) -lt 1e-6 -and [Math]::Abs($H.MaxLat - $BmBox[3]) -lt 1e-6 -and
+            $H.RootOffset -eq 127 -and $H.MetadataOffset -eq 127 + $H.RootLength -and $H.LeafOffset -eq $H.MetadataOffset + $H.MetadataLength -and
+            $H.DataOffset -eq $H.LeafOffset + $H.LeafLength -and $H.DataOffset + $H.DataLength -eq (Get-Item -LiteralPath (Join-Path $BmDir 'out\campus.pmtiles')).Length -and
+            $H.AddressedTiles -eq $BmOut.Tiles.Count -and $H.TileContents -lt $H.AddressedTiles -and $H.Clustered -and $H.TileType -eq 1 -and $H.TileCompression -eq 2
+    }
+    Test-Case "basemap extract: shared tile bodies are stored once (a run or a shared offset), and no temp file is left behind" {
+        $BmRes.Contents -lt $BmRes.Tiles -and @(Get-ChildItem -LiteralPath (Join-Path $BmDir 'out') -Filter '*.tmp').Count -eq 0
+    }
+
+    # A source whose directory lives in leaves; an extract big enough to need leaves of its own.
+    $LeafTiles = New-TestPmtiles -Path (Join-Path $BmDir 'leafsrc.pmtiles') -MaxZoom 12 -LeafSize 100
+    $BmBox = @(-122.9, 36.6, -121.1, 38.4)
+    $LeafRes = Export-PmtilesRegion -Source (Join-Path $BmDir 'leafsrc.pmtiles') -Destination (Join-Path $BmDir 'leaf.pmtiles') -West $BmBox[0] -South $BmBox[1] -East $BmBox[2] -North $BmBox[3] -MinZoom 0 -MaxZoom 12 -MaxRootBytes 300
+    $LeafOut = Read-TestPmtilesTiles -Path (Join-Path $BmDir 'leaf.pmtiles')
+    Test-Case "basemap extract: reads a source's leaf directories, and writes leaves when the root would not fit the first fetch" {
+        $Want = & $BmExpect $LeafTiles 0 12
+        $Want.Count -gt 500 -and (& $BmSame $Want $LeafOut.Tiles) -and $LeafOut.Header.LeafLength -gt 0 -and (127 + $LeafOut.Header.RootLength) -le 300
+    }
+    $BmBox = @(-122.30, 37.30, -121.90, 37.55)
+
+    # A file that is not the asked area or not PMTiles fails before anything is written.
+    Set-Content -LiteralPath (Join-Path $BmDir 'campus.pmtiles') -Value 'previous' -NoNewline
+    $Errs = @()
+    try { $null = Export-PmtilesRegion -Source (Join-Path $BmDir 'src.pmtiles') -Destination (Join-Path $BmDir 'campus.pmtiles') -West 10 -South 10 -East 11 -North 11 -MinZoom 9 -MaxZoom 12 } catch { $Errs += "$($_.Exception.Message)" }
+    try { $null = Export-PmtilesRegion -Source (Join-Path $BmDir 'campus.pmtiles') -Destination (Join-Path $BmDir 'x.pmtiles') -West 1 -South 1 -East 2 -North 2 } catch { $Errs += "$($_.Exception.Message)" }
+    try { $null = Export-PmtilesRegion -Source (Join-Path $BmDir 'src.pmtiles') -Destination (Join-Path $BmDir 'campus.pmtiles') -West $BmBox[0] -South $BmBox[1] -East $BmBox[2] -North $BmBox[3] -MaxZoom 12 -MaxBytes 10 } catch { $Errs += "$($_.Exception.Message)" }
+    try { $null = Export-PmtilesRegion -Source (Join-Path $BmDir 'src.pmtiles') -Destination (Join-Path $BmDir 'campus.pmtiles') -West 5 -South 1 -East 2 -North 2 } catch { $Errs += "$($_.Exception.Message)" }
+    Test-Case "basemap extract: no tiles in the box, not a PMTiles file, over -MaxBytes, an empty box: each refused, the previous file untouched" {
+        $Errs.Count -eq 4 -and $Errs[0] -match 'no tiles inside the box' -and $Errs[1] -match 'Not a PMTiles archive' -and $Errs[2] -match 'more than the' -and $Errs[3] -match 'box is empty' -and
+            (Get-Content -LiteralPath (Join-Path $BmDir 'campus.pmtiles') -Raw) -eq 'previous'
+    }
+
+    Test-Case "basemap bounds: the box around the placed devices plus the margin; entries without a numeric lat/lng are skipped" {
+        $Cfg = Join-Path $BmDir 'Configuration.json'
+        Set-Content -LiteralPath $Cfg -Value '{"devices":[{"hostname":"a","lat":37.40,"lng":-122.10},{"hostname":"b","lat":37.42,"lng":-122},{"hostname":"c","lat":"x","lng":1},{"hostname":"d"}]}'
+        $B = Get-MapperBasemapBounds -ConfigPath $Cfg -MarginKm 2
+        $Dl = 2 / 111.32
+        $B.Count -eq 4 -and [Math]::Abs($B[1] - (37.40 - $Dl)) -lt 1e-9 -and [Math]::Abs($B[3] - (37.42 + $Dl)) -lt 1e-9 -and $B[0] -lt -122.10 -and $B[0] -gt -122.13 -and $B[2] -gt -122.0 -and $B[2] -lt -121.97
+    }
+    Test-Case "basemap bounds: no placed device is an error that says what to do" -ExpectThrowMatch 'place devices on the Map' {
+        Set-Content -LiteralPath (Join-Path $BmDir 'Empty.json') -Value '{"devices":[{"hostname":"a"}]}'
+        $null = Get-MapperBasemapBounds -ConfigPath (Join-Path $BmDir 'Empty.json')
+    }
+
+    # The newest daily build: today's first, then each day before it.
+    $Probed = [System.Collections.Generic.List[string]]::new()
+    $Found = Find-PmtProtomapsBuild -DaysBack 5 -BaseUrl 'https://example.invalid/' -Probe { param($U) $Probed.Add($U); $Probed.Count -eq 3 }.GetNewClosure()
+    Test-Case "basemap source: tries today's Protomaps build first, then the days before, and takes the first that answers" {
+        $Probed.Count -eq 3 -and $Found -eq $Probed[2] -and $Probed[0] -eq ('https://example.invalid/' + [DateTime]::UtcNow.ToString('yyyyMMdd') + '.pmtiles') -and
+            $Probed[2] -eq ('https://example.invalid/' + [DateTime]::UtcNow.Date.AddDays(-2).ToString('yyyyMMdd') + '.pmtiles')
+    }
+
+    # /api/basemap: byte ranges as a PMTiles reader asks for them.
+    $Served = Join-Path $BmDir 'served.pmtiles'
+    $ServedBytes = [byte[]](0..255 + 0..255 + 0..255 + 0..231)   # 1000 bytes
+    [System.IO.File]::WriteAllBytes($Served, $ServedBytes)
+    $BmGet = {
+        param([string]$Range, [string]$Method = 'GET', [hashtable]$More = @{}, [string]$Path = $Served)
+        $H = [System.Net.WebHeaderCollection]::new()
+        if ($Range) { $H['Range'] = $Range }
+        foreach ($K in $More.Keys) { $H[$K] = $More[$K] }
+        $R = New-MockResponse
+        Invoke-GetBasemapAction -Request ([PSCustomObject]@{ HttpMethod = $Method; Headers = $H }) -Response $R -Path $Path
+        $R
+    }
+    $Slice = { param($R) ,$R.OutputStream.ToArray() }
+    $Whole = & $BmGet $null
+    $Mid = & $BmGet 'bytes=10-19'
+    $Open = & $BmGet 'bytes=990-'
+    $Suffix = & $BmGet 'bytes=-5'
+    $Past = & $BmGet 'bytes=995-5000'
+    Test-Case "/api/basemap: the whole file (200) without Range, with Accept-Ranges, an ETag and nosniff" {
+        $Whole.StatusCode -eq 200 -and $Whole.ContentLength64 -eq 1000 -and ([Convert]::ToBase64String((& $Slice $Whole)) -eq [Convert]::ToBase64String($ServedBytes)) -and
+            $Whole.Headers['Accept-Ranges'] -eq 'bytes' -and $Whole.Headers['ETag'] -match '^".+"$' -and $Whole.Headers['X-Content-Type-Options'] -eq 'nosniff'
+    }
+    Test-Case "/api/basemap: one range is 206 with Content-Range (start-end, open end, last N bytes, an end past the file clamped)" {
+        $Mid.StatusCode -eq 206 -and $Mid.Headers['Content-Range'] -eq 'bytes 10-19/1000' -and ((& $Slice $Mid) -join ',') -eq ((10..19) -join ',') -and
+            $Open.Headers['Content-Range'] -eq 'bytes 990-999/1000' -and $Open.ContentLength64 -eq 10 -and
+            $Suffix.Headers['Content-Range'] -eq 'bytes 995-999/1000' -and ((& $Slice $Suffix) -join ',') -eq ((227..231) -join ',') -and
+            $Past.Headers['Content-Range'] -eq 'bytes 995-999/1000' -and $Past.ContentLength64 -eq 5
+    }
+    $Beyond = & $BmGet 'bytes=1000-'
+    $Backward = & $BmGet 'bytes=20-10'
+    $Multi = & $BmGet 'bytes=0-1,5-6'
+    $Head = & $BmGet 'bytes=0-126' 'HEAD'
+    Test-Case "/api/basemap: a range past the end is 416 with 'bytes */size'; several ranges get the whole file; HEAD has the length and no body" {
+        $Beyond.StatusCode -eq 416 -and $Beyond.Headers['Content-Range'] -eq 'bytes */1000' -and $Backward.StatusCode -eq 416 -and
+            $Multi.StatusCode -eq 200 -and $Multi.ContentLength64 -eq 1000 -and
+            $Head.StatusCode -eq 206 -and $Head.ContentLength64 -eq 127 -and (& $Slice $Head).Length -eq 0
+    }
+    $Tag = $Whole.Headers['ETag']
+    $Fresh = & $BmGet $null 'GET' @{ 'If-None-Match' = $Tag }
+    $Stale = & $BmGet 'bytes=0-9' 'GET' @{ 'If-Range' = '"old"' }
+    $Still = & $BmGet 'bytes=0-9' 'GET' @{ 'If-Range' = $Tag }
+    Test-Case "/api/basemap: If-None-Match gives 304; an If-Range for a replaced file gets the whole new file, a current one the range" {
+        $Fresh.StatusCode -eq 304 -and $Stale.StatusCode -eq 200 -and $Stale.ContentLength64 -eq 1000 -and $Still.StatusCode -eq 206 -and $Still.ContentLength64 -eq 10
+    }
+    $None = & $BmGet 'bytes=0-9' 'GET' @{} (Join-Path $BmDir 'missing.pmtiles')
+    Test-Case "/api/basemap: no basemap yet is a 404 with reason 'no-basemap' (the viewer falls back to the online map)" {
+        $None.StatusCode -eq 404 -and ((Get-MockResponseText -Response $None) | ConvertFrom-Json).reason -eq 'no-basemap'
+    }
+
+    Set-Content -LiteralPath (Join-Path $BmDir 'out\campus.json') -Value '{"source":"C:\\Maps\\private\\region.pmtiles"}'
+    $Info = Get-MapperBasemapInfo -Path (Join-Path $BmDir 'out\campus.pmtiles')
+    $NoInfo = Get-MapperBasemapInfo -Path (Join-Path $BmDir 'missing.pmtiles')
+    $StatusResp = New-MockResponse
+    Invoke-GetBasemapStatusAction -Response $StatusResp -Path (Join-Path $BmDir 'out\campus.pmtiles')
+    Test-Case "/api/basemap/status: available, size, zooms, bounds and tile type; a local source by file name only; missing is available=false" {
+        $J = (Get-MockResponseText -Response $StatusResp) | ConvertFrom-Json
+        $Info.available -and $J.available -eq $true -and $J.minZoom -eq 2 -and $J.maxZoom -eq 11 -and $J.tileType -eq 'mvt' -and @($J.bounds).Count -eq 4 -and
+            $J.bytes -eq (Get-Item -LiteralPath (Join-Path $BmDir 'out\campus.pmtiles')).Length -and $J.source -eq 'region.pmtiles' -and $NoInfo.available -eq $false
+    }
+    Test-Case "/api/basemap and /api/basemap/status are behind the session check, routed on the request threads, and allowed for wall displays (read-only)" {
+        $Route = Get-TestFunctionText -Source $script:TestWebSources -Name 'Invoke-MapperSessionRoute'
+        $Route -match "Path -eq '/api/basemap'\) \{ Invoke-GetBasemapAction" -and $Route -match "Path -eq '/api/basemap/status'\) \{ Invoke-GetBasemapStatusAction" -and
+            (Test-MapperDisplayRequestAllowed -Path '/api/basemap' -Method 'GET') -and (Test-MapperDisplayRequestAllowed -Path '/api/basemap/status' -Method 'GET') -and
+            -not (Test-MapperDisplayRequestAllowed -Path '/api/basemap' -Method 'POST') -and (Invoke-TestGateNoSession -Path '/api/basemap') -eq 401
+    }
+
+    # The command an operator runs, in its own process.
+    $BmEngine = (Get-Process -Id $PID).Path
+    $BmScript = Join-Path $ProjectRoot 'Update-Basemap.ps1'
+    $BmCliOut = & $BmEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $BmScript -Source (Join-Path $BmDir 'src.pmtiles') -ConfigPath (Join-Path $BmDir 'Configuration.json') -OutputPath (Join-Path $BmDir 'cli\campus.pmtiles') -MaxZoom 9 -MarginKm 5 2>&1 | Out-String
+    $BmCliExit = $LASTEXITCODE
+    $BmCliBad = & $BmEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $BmScript -Source (Join-Path $BmDir 'src.pmtiles') -West 1 -OutputPath (Join-Path $BmDir 'cli\x.pmtiles') 2>&1 | Out-String
+    $BmCliBadExit = $LASTEXITCODE
+    Test-Case "Update-Basemap.ps1: writes Basemap\campus.pmtiles and its source note from the placed devices; a partial box is refused (exit 1)" {
+        $Side = Get-Content -LiteralPath (Join-Path $BmDir 'cli\campus.json') -Raw | ConvertFrom-Json
+        $Ok = $BmCliExit -eq 0 -and $BmCliOut -match 'Wrote ' -and (Read-TestPmtilesTiles -Path (Join-Path $BmDir 'cli\campus.pmtiles')).Tiles.Count -ge 5 -and
+            $Side.maxZoom -eq 9 -and $Side.attribution -match 'OpenStreetMap' -and $BmCliBadExit -eq 1 -and $BmCliBad -match 'all four of -West'
+        if (-not $Ok) { Write-Host "       exit $BmCliExit / $BmCliBadExit`n$BmCliOut`n$BmCliBad" -ForegroundColor Yellow }
+        $Ok
+    }
+} finally {
+    Remove-Item -LiteralPath $BmDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Asserted at the source: a retained job carrying the topology re-serializes the fleet per poll.
 $WebServerSrc = Get-Content -LiteralPath (Join-Path $LibDir 'WebServer.ps1') -Raw
 Test-Case "/api/scan-network/status does not carry the topology in its completed-job outcome" {

@@ -17,6 +17,8 @@
 . (Join-Path $PSScriptRoot "WebAuth.ps1")
 # -Remote: HTTPS, certificates, -AllowedClients.
 . (Join-Path $PSScriptRoot "WebRemote.ps1")
+# The offline basemap: /api/basemap (HTTP Range) and /api/basemap/status.
+. (Join-Path $PSScriptRoot "Basemap.ps1")
 
 $script:ContentTypes = @{
     ".html" = "text/html; charset=utf-8"
@@ -804,7 +806,7 @@ function New-MapperSharedState {
         MainQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new(); MainSignal = [System.Threading.AutoResetEvent]::new($false)
         MaxMainQueue = 256; MainWaitSeconds = 120
         Stopping = $false
-        ConfigPath = $null; SnapshotDir = $null; VisualizerRoot = $null; SingleFileVisualizerPath = $null; DebugLogPath = $null
+        ConfigPath = $null; SnapshotDir = $null; BasemapPath = $null; VisualizerRoot = $null; SingleFileVisualizerPath = $null; DebugLogPath = $null
         ConfigState = [hashtable]::Synchronized(@{ Version = $null; ChangedBy = $null; ChangedAt = $null; ChangedFrom = $null })
         RejectionLogged = [hashtable]::Synchronized(@{})
         ClientError = @{ Count = 0; WindowStart = (Get-Date) }
@@ -1054,6 +1056,8 @@ function Invoke-MapperSessionRoute {
         Invoke-GetSnapshotAction -Response $Response -SnapshotDir $S.SnapshotDir -Name (Get-QueryParam -Query $Request.Url.Query -Name 'name') -Request $Request
         return
     }
+    if (($Method -eq 'GET' -or $Method -eq 'HEAD') -and $Path -eq '/api/basemap') { Invoke-GetBasemapAction -Request $Request -Response $Response -Path $S.BasemapPath; return }
+    if ($Method -eq 'GET' -and $Path -eq '/api/basemap/status') { Invoke-GetBasemapStatusAction -Response $Response -Path $S.BasemapPath; return }
     if ($Method -eq 'POST' -and $Path -eq '/api/client-error') {
         $Bytes = Read-MapperRequestBodyBytes -Request $Request
         Invoke-ClientErrorAction -Response $Response -Body ([System.Text.Encoding]::UTF8.GetString($Bytes))

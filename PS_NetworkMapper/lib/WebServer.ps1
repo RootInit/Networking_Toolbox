@@ -1920,6 +1920,9 @@ function Start-MapperWebServer {
     $Shared.DebugLogPath = $DebugLogPath
     $Shared.ConfigPath = $ConfigPath
     $Shared.SnapshotDir = $SnapshotDir
+    # Update-Basemap.ps1 writes it next to Configuration.json.
+    $Shared.BasemapPath = $null
+    if ($ConfigPath) { $Shared.BasemapPath = Join-Path (Join-Path (Split-Path -Parent $ConfigPath) 'Basemap') 'campus.pmtiles' }
     $Shared.VisualizerRoot = $VisualizerRoot
     $Shared.SingleFileVisualizerPath = $SingleFileVisualizerPath
     $Shared.JunosUsername = $JunosUsername

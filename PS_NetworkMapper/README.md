@@ -1095,6 +1095,31 @@ work through.
 
 ![Geographic view with LLDP links drawn between pinned devices](docs/screenshots/geographic-map.png)
 
+#### An offline basemap
+
+The streets and buildings under the Map come from the internet. To keep them when the internet is down,
+run this once after install, while the internet is still reachable, and again when you want fresher map
+data or have placed devices further afield:
+
+```powershell
+.\Update-Basemap.ps1                     # the area around every placed device, plus 2 km
+.\Update-Basemap.ps1 -MarginKm 5 -WhatIf # show the area and the source; download nothing
+.\Update-Basemap.ps1 -West -122.20 -South 37.38 -East -122.05 -North 37.45
+.\Update-Basemap.ps1 -Source D:\Maps\region.pmtiles   # a computer that never reaches the internet
+```
+
+It downloads only the tiles inside that area, at zoom 0-15 (individual buildings), from the newest
+daily OpenStreetMap build that [Protomaps](https://docs.protomaps.com/basemaps/downloads) publishes as
+one [PMTiles](https://github.com/protomaps/PMTiles) archive. It reads that archive with HTTP range
+requests, so a campus costs a few megabytes, not the whole planet. The result is
+`Basemap\campus.pmtiles`, with `campus.json` noting where it came from. It is git-ignored, and it
+replaces the previous file only once complete, so a failed run changes nothing. `-MaxMegabytes`
+(default 1024) refuses an area too large to be what you meant. Map data (c) OpenStreetMap
+contributors, under the ODbL.
+
+The mapper serves the file to the viewer at `/api/basemap` with HTTP Range support, and its state at
+`/api/basemap/status`. Wall displays may read both.
+
 #### Hiding devices from the map
 
 Lab gear, spares on a shelf or a test stack can be hidden from the **Map** only. A hidden device is still
@@ -1623,6 +1648,9 @@ plan — is the entire reason this exists.
   secrets store) and the change report (also the console's `compare`).
 - `UnattendedSecrets.json`, `UnattendedLogs/` — the DPAPI-protected secrets and the per-run summaries of
   unattended crawls (both git-ignored).
+- `Update-Basemap.ps1`, `lib/Basemap.ps1` — the [offline basemap](#an-offline-basemap): a PMTiles v3
+  reader, region extractor and writer, and the `/api/basemap` (HTTP Range) and
+  `/api/basemap/status` routes.
 - `Anonymize-Log.ps1` — anonymizes any log file for sharing; a single self-contained file, generated
   from `lib/LogAnonymizer.ps1` by `tools/Build-AnonymizeLog.ps1` (never edit it by hand).
 - `lib/ConsoleUi.ps1` — the [server console](#the-server-console)'s status panel, event lines,
@@ -1690,6 +1718,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1310 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1328 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

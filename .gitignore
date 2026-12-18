@@ -79,3 +79,5 @@ PS_NetworkMapper/**/Accounts.json.*
 PS_NetworkMapper/Certificates/
 *.pfx
 *.pfx.pass
+# The offline basemap (Update-Basemap.ps1): downloaded map data, rebuilt on demand.
+PS_NetworkMapper/Basemap/
