@@ -1246,6 +1246,7 @@ window.buildDiagramNav = function() {
         var el = ev.target.closest('[data-action]');
         if (!el || !network) return;
         ev.preventDefault();
+        stop();
         var action = el.dataset.action;
         window.diagramNavAction(action);
         if (action === 'fit' || action === 'rotcw' || action === 'rotccw') return;
@@ -1253,6 +1254,7 @@ window.buildDiagramNav = function() {
         holdTimer = setInterval(function () { window.diagramNavAction(action); }, 140);
     });
     document.addEventListener('mouseup', stop);
+    window.addEventListener('blur', stop);
     host.addEventListener('mouseleave', stop);
 };
 

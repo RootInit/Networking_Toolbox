@@ -826,7 +826,7 @@ function Export-Rows {
     if ($dlg.ShowDialog($form) -eq 'OK') {
         $view | Select-Object Mac, Count, FirstSeen, LastSeen, Code, Reason, Policy, Client, AuthType, Identity, EventId |
             ForEach-Object { ConvertTo-SafeCsvRow $_ } |
-            Export-Csv -Path $dlg.FileName -NoTypeInformation -Encoding UTF8
+            Export-Csv -LiteralPath $dlg.FileName -NoTypeInformation -Encoding UTF8
         $lblStatus.Text = "Exported $($view.Count) row(s) to $($dlg.FileName)"
     }
 }

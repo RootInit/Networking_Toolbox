@@ -182,6 +182,8 @@ test('URL: ?wall=1 enters wall mode; ?cycle= is clamped to 10 s .. 1 h; 0 or jun
   assert.equal(W.parseWallParams('?wall=0').wall, false);
   assert.equal(W.parseWallParams('?wall').wall, true);
   assert.equal(W.parseWallParams('?wall=1&cycle=3').cycle, 10);
+  // A malformed %-escape in an unrelated pair must not throw and stop wall mode.
+  assert.deepEqual(W.parseWallParams('?note=50%&wall=1'), { wall: true, cycle: null });
   assert.equal(W.parseWallParams('?wall=1&cycle=99999').cycle, 3600);
   assert.equal(W.parseWallParams('?wall=1&cycle=abc').cycle, 0);
   assert.equal(W.parseWallParams('').wall, false);

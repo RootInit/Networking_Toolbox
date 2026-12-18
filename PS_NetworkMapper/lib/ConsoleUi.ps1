@@ -581,11 +581,6 @@ function Format-MapperUiRule {
 
 # ---- writers (draw only in 'vt' mode) ---------------------------------------------------------------
 
-function Write-MapperUiLines {
-    param([string[]]$Lines)
-    foreach ($L in $Lines) { Write-Host $L }
-}
-
 # The prompt the line editor shows, as text to write.
 function Format-MapperUiPrompt {
     param([switch]$NoColor)

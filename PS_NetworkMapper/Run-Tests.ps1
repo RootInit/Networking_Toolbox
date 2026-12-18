@@ -5071,6 +5071,10 @@ Test-Case "IPv6: global -> 2001:db8:<n>::<m> (same /64 same n), link-local -> fe
 Test-Case "IPv6: PowerShell [Type]::Member and hh:mm:ss times are not addresses" {
     $LaV6 -match '\[Math\]::Round\(1\) at 10:22:33$'
 }
+Test-Case "IPv6: an IPv4-mapped/translated address (::ffff:a.b.c.d, 64:ff9b::a.b.c.d) has its IPv4 part anonymized, not cut at the first dot" {
+    $Out = Invoke-La 'peer ::ffff:10.20.30.40 nat 64:ff9b::10.21.30.41 end'
+    $Out -notmatch '10\.2[01]\.30\.' -and $Out -notmatch '\.2[01]\.30\.4' -and $Out -match 'peer ::ffff:198\.1[89]\.\d+\.40 nat 64:ff9b::198\.1[89]\.\d+\.41 end$'
+}
 
 # --- shapes found by the bug hunt (M5/M6/M7/L7)
 $LaBhMap = New-LogPseudonymMap

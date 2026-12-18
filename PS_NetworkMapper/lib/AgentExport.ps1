@@ -310,12 +310,6 @@ function ConvertTo-AgentJson {
 # Snapshot / configuration loading
 # ------------------------------------------------------------------------------------------------
 
-function ConvertFrom-AgentSecureString {
-    param([System.Security.SecureString]$SecureString)
-    if ($null -eq $SecureString) { return $null }
-    return [System.Net.NetworkCredential]::new('', $SecureString).Password
-}
-
 # Newest first. The timestamp in the file name orders them; LastWriteTime breaks ties / odd names.
 function Get-AgentSnapshotFiles {
     param([Parameter(Mandatory = $true)][string]$SnapshotDir)

@@ -1090,6 +1090,13 @@ function Set-MapperOwnPassword {
     param([Parameter(Mandatory = $true)]$Session, [string]$Current, [string]$New)
     $A = Get-MapperAccount -Username $Session.Username
     if (-not $A) { return @{ Ok = $false; Status = 404; Error = 'Your account no longer exists.' } }
+    # A wrong current password counts as a failed sign-in (below), so the same lockout applies here:
+    # otherwise a borrowed session could guess the account's password through this route unthrottled.
+    foreach ($Lock in @((Get-MapperLoginLockState -Ip $Session.ClientIp), (Get-MapperLoginLockState -Username $A.username))) {
+        if ($Lock.Seconds -gt 0) {
+            return @{ Ok = $false; Status = 429; Error = "Too many wrong passwords. Try again in $($Lock.Seconds) s."; RetryAfter = $Lock.Seconds }
+        }
+    }
     if (-not (Test-MapperPasswordHash -Password $Current -Record $A.password)) {
         $Ip = $Session.ClientIp
         $null = Register-MapperLoginFailure -Username $A.username -Ip $Ip
@@ -1179,12 +1186,6 @@ function Write-MapperAudit {
     $New = -not (Test-Path -LiteralPath $Path)
     Add-JunosLogText -Path $Path -Lines @($Line) -MaxBytes 50MB -TruncateNotice "=== Audit.log reached 50 MB and was started again at $(Get-MapperIsoNow) ==="
     if ($New) { Protect-MapperSecretFile -Path $Path }
-}
-
-# For lib\WebTerminal.ps1 and other routes: an audit line attributed to a web session.
-function Write-MapperAuditEvent {
-    param([Parameter(Mandatory = $true)]$Session, [Parameter(Mandatory = $true)][string]$Event, [string]$Target, $Detail)
-    Write-MapperAudit -Event $Event -User $Session.Username -Ip $Session.ClientIp -Target $Target -Detail $Detail
 }
 
 # The user and address of the request being handled (set by the dispatcher), for audit lines.
@@ -1439,6 +1440,7 @@ function Invoke-MapperAccountRoute {
             $R = Set-MapperOwnPassword -Session $S -Current ([string](Get-MapperJsonField $P 'current')) -New ([string](Get-MapperJsonField $P 'new'))
             if (-not $R.Ok) {
                 Write-MapperAudit -Event 'account.password.change-refused' -User $S.Username -Ip $Ip -Detail @{ reason = $R.Error }
+                if ($R.RetryAfter) { $Response.Headers['Retry-After'] = [string]$R.RetryAfter }
                 Send-WebJson -Response $Response -StatusCode $R.Status -Object @{ error = $R.Error }
                 return $true
             }

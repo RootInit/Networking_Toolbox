@@ -1674,7 +1674,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (995 tests)
+node --test test/*.test.mjs                                   # the JS test suite (996 tests)
 ```
 
 `--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`
@@ -1690,6 +1690,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1308 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1309 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

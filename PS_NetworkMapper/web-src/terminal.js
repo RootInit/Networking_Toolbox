@@ -1064,7 +1064,7 @@
     });
     var popoutKey = null, popoutIp = null, popoutResolve = null;
     function startPopout() {
-        var q = location.hash.slice(1).split('&').reduce(function (o, kv) { var i = kv.indexOf('='); if (i > 0) o[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); return o; }, {});
+        var q = location.hash.slice(1).split('&').reduce(function (o, kv) { var i = kv.indexOf('='); if (i > 0) { try { o[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); } catch (e) { /* malformed escape: skip */ } } return o; }, {});
         popoutIp = q['psnm-terminal'];
         popoutKey = q.k || null;
         if (!popoutIp) return;

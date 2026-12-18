@@ -578,7 +578,7 @@ $script:LogAnonMacExactRx = [regex]::new('^(?:[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}
 
 # Candidates only; Get-LogAnonIPv6Token validates (8 groups or '::', at least two non-empty groups),
 # so times (10:22:33), MACs and PowerShell's [Type]::Member are never taken for addresses.
-$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:])', 'CultureInvariant, Compiled')
+$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:]|\.[0-9])', 'CultureInvariant, Compiled')
 
 # Juniper chassis/FPC serials: two letters + 4 digits + 6 alphanumerics (PE3714100218, WS3718350048),
 # and JN + 10 hex (MX chassis). Anything else is caught by context ("Serial", JSON Serial fields) or

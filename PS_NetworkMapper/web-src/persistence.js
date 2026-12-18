@@ -209,13 +209,23 @@ window.saveSettingsPanel = async function() {
 
     var userEl = document.getElementById('setting-junosUsername');
     var passEl = document.getElementById('setting-junosPassword');
-    window.setLoadedCredentials({
+    // Kept to roll back on a refused save: otherwise the refused values stay live in this tab, Cancel
+    // refills the form with them, and the next hide-device or location save writes them to disk.
+    var prevCreds = window.getLoadedCredentials ? window.getLoadedCredentials() : null;
+    var prevSettings = window.getLoadedSettings ? window.getLoadedSettings() : null;
+    var newCreds = {
         username: userEl ? userEl.value : '',
         password: passEl ? passEl.value : '',
-    });
+    };
+    window.setLoadedCredentials(newCreds);
     window.setLoadedSettings(settings);
 
     var ok = await window.saveConfiguration();
+    if (!ok) {
+        // Only if nothing else replaced them during the save (e.g. a config reload after a conflict).
+        if (window.getLoadedSettings && window.getLoadedSettings() === settings) window.setLoadedSettings(prevSettings);
+        if (window.getLoadedCredentials && window.getLoadedCredentials() === newCreds) window.setLoadedCredentials(prevCreds);
+    }
     if (ok) {
         // Refresh threshold/layout-dependent UI in place; `network` is null pre-snapshot.
         if (loadedSnapshots[activeSnapshotIndex]) window.renderCrawlAge(loadedSnapshots[activeSnapshotIndex].scanTimestamp, loadedSnapshots[activeSnapshotIndex].crawlInfo);

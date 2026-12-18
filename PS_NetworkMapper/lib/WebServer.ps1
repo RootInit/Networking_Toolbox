@@ -572,13 +572,6 @@ function Clear-MapperFinishedScanNetworkJob {
     }
 }
 
-# "A network scan from 10.1.1.5" / "A quick check", for 409s and skip messages.
-function Get-MapperScanJobText {
-    param($Job)
-    if ($Job.Kind -eq 'quick') { return 'A quick check' }
-    return "A network scan from $($Job.StartIP)"
-}
-
 # Starts a quick check (lib\QuickCheck.ps1) in a background runspace, in the same slot as a crawl, so
 # a crawl and a quick check never overlap and the viewer follows it through /api/scan-network/status
 # exactly like a crawl. Returns @{ Status; Body } - 202 started, 400 refused (no login, no scopes),

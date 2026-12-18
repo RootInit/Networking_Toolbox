@@ -194,7 +194,10 @@ output = output.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (fullMatch, a
     return `<script${attrs}>${escaped}</script>`;
 });
 
-output = output.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (fullMatch, attrs, body) => {
+// Script elements are matched first and passed through, so a `<style>` inside a JS string
+// (e.g. drawer.js's print-report template literal) is left alone rather than CSS-minified in place.
+output = output.replace(/<script\b[^>]*>[\s\S]*?<\/script>|<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (fullMatch, attrs, body) => {
+    if (body === undefined) return fullMatch; // a script element
     if (!body.trim()) return fullMatch;
     const { code } = esbuild.transformSync(body, { loader: 'css', minify: true });
     minifiedStyles++;

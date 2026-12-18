@@ -290,8 +290,11 @@
         var out = { wall: false, cycle: null };
         String(search || '').replace(/^\?/, '').split('&').forEach(function (pair) {
             var kv = pair.split('=');
-            var key = decodeURIComponent(kv[0] || '').toLowerCase();
-            var val = decodeURIComponent((kv[1] || '').replace(/\+/g, ' ')).toLowerCase();
+            var key, val;
+            try {
+                key = decodeURIComponent(kv[0] || '').toLowerCase();
+                val = decodeURIComponent((kv[1] || '').replace(/\+/g, ' ')).toLowerCase();
+            } catch (e) { return; } // a malformed %-escape elsewhere in the URL must not stop wall mode
             if (key === 'wall') out.wall = ['1', 'true', 'on', 'yes', ''].indexOf(val) !== -1;
             if (key === 'cycle') out.cycle = clampCycleSeconds(val);
         });
@@ -742,7 +745,10 @@
             return;
         }
         try {
-            state.wakeLock = await navigator.wakeLock.request('screen');
+            var lock = await navigator.wakeLock.request('screen');
+            // leave() may have run while the request was pending: do not keep the screen awake outside wall mode.
+            if (!state.on) { try { lock.release(); } catch (e) { /* gone */ } return; }
+            state.wakeLock = lock;
             state.wakeNote = 'The screen is kept awake.';
             state.wakeLock.addEventListener('release', function () { state.wakeLock = null; });
         } catch (e) {
@@ -810,6 +816,7 @@
         onActivity();
         var stored = storageGet(CYCLE_KEY);
         setTimeout(function () {
+            if (!state.on) return; // left within the delay
             resizeMap();
             fitAll();
             setCycle(o.cycle !== null && o.cycle !== undefined ? o.cycle : (stored ? Number(stored) : 0), false);

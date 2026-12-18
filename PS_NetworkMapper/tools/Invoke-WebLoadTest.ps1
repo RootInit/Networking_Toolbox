@@ -133,7 +133,7 @@ $Remote = ($Https -eq '1')
 if ($Remote) { $Cert = Get-MapperServerCertificate -MapperRoot $Root -CertificatePath (Join-Path $Root 'Certificates\NetworkMapper_https.pfx') }
 $Proj = Split-Path -Parent $Lib
 Start-MapperWebServer -VisualizerRoot (Join-Path $Proj 'web-src') -SingleFileVisualizerPath (Join-Path $Lib 'Network_Visualizer.html') `
-    -ConnectScriptPath (Join-Path $Proj 'Connect-Switch.ps1') -WorkerPath (Join-Path $Lib 'Get-JunosNodeData.ps1') -ConfigPath (Join-Path $Root 'Configuration.json') `
+    -ConnectScriptPath (Join-Path $Lib 'Connect-Switch.ps1') -WorkerPath (Join-Path $Lib 'Get-JunosNodeData.ps1') -ConfigPath (Join-Path $Root 'Configuration.json') `
     -MaxConcurrent 4 -AllowedScopes @('192.0.2.') -SnapshotDir (Join-Path $Root 'Network_Maps') -Port $Port -DebugLogPath (Join-Path $Root 'Mapper_Debug.log') `
     -AccountsPath (Join-Path $Root 'Accounts.json') -AuditLogPath (Join-Path $Root 'Audit.log') -NoBrowser -NoConsoleCommands -RequestThreads $Threads `
     -Remote:$Remote -RemoteCertificate $Cert -HostName 'localhost'

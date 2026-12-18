@@ -68,7 +68,7 @@ $script:LogAnonMacAnyRx = [regex]::new('(?<![0-9A-Za-z])(?:0[xX])?(?:[0-9A-Fa-f]
 $script:LogAnonMacExactRx = [regex]::new('^(?:[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}|[0-9A-Fa-f]{4}([.-])[0-9A-Fa-f]{4}\2[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6})\z', 'CultureInvariant')
 # Candidates only; Get-LogAnonIPv6Token validates (8 groups or '::', at least two non-empty groups),
 # so times (10:22:33), MACs and PowerShell's [Type]::Member are never taken for addresses.
-$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:])', 'CultureInvariant, Compiled')
+$script:LogAnonIPv6Rx = [regex]::new('(?<![0-9A-Za-z:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4}::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:]|\.[0-9])', 'CultureInvariant, Compiled')
 # Juniper chassis/FPC serials: two letters + 4 digits + 6 alphanumerics (PE3714100218, WS3718350048),
 # and JN + 10 hex (MX chassis). Anything else is caught by context ("Serial", JSON Serial fields) or
 # by seeding from the snapshot.
@@ -2002,7 +2002,7 @@ function Invoke-LogAnonymizerExport {
             # Never inside the folder that is about to be shared.
             $Full = [System.IO.Path]::GetFullPath($OutFile).TrimEnd('\', '/')
             $MapFull = [System.IO.Path]::GetFullPath($MapDir).TrimEnd('\', '/')
-            if ($MapFull -eq $Full -or $MapFull.StartsWith($Full + [System.IO.Path]::DirectorySeparatorChar)) { $MapDir = Split-Path -Parent $Full }
+            if ([string]::Equals($MapFull, $Full, [System.StringComparison]::OrdinalIgnoreCase) -or $MapFull.StartsWith($Full + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { $MapDir = Split-Path -Parent $Full }
         }
         $MapFile = Join-Path $MapDir "map_$Stamp.json"
     } else {

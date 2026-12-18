@@ -155,12 +155,6 @@ if ($SaveUnattendedSecret -or $Unattended) {
     exit $UnattendedRun.ExitCode
 }
 
-# Works on 5.1 and pwsh 7+, unlike manually marshaling the BSTR.
-function ConvertFrom-SecurePassword {
-    param([Parameter(Mandatory=$true)][securestring]$SecureString)
-    return [System.Net.NetworkCredential]::new('', $SecureString).Password
-}
-
 $JunosUsername = $null
 $JunosPassword = $null
 # The crawl fence, configured in the viewer's Settings tab rather than on the command line so no

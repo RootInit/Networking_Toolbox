@@ -699,3 +699,17 @@ test('the page loads compliance.js before rules.js and marks its own blocks', ()
         assert.ok(html.includes(`id="${id}"`), id);
     }
 });
+
+test('a refused Settings save rolls the in-memory settings and credentials back', async () => {
+    const stored = { cpuWarnPct: 70 };
+    const env = settingsEnv({ loadedSettings: stored });
+    let live = stored, creds = { username: 'old', password: 'old-pw' };
+    env.window.getLoadedSettings = () => live;
+    env.window.setLoadedSettings = s => { live = s; };
+    env.window.getLoadedCredentials = () => creds;
+    env.window.setLoadedCredentials = c => { creds = c; };
+    env.window.saveConfiguration = async () => false;
+    await env.window.saveSettingsPanel();
+    assert.equal(live, stored, 'the refused settings are not left live');
+    assert.deepEqual(creds, { username: 'old', password: 'old-pw' });
+});

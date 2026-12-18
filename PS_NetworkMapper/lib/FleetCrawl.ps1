@@ -609,7 +609,9 @@ function Invoke-FleetCrawl {
                     if ($EarlySink) { $PS.AddParameter("EarlyNeighborSink", $EarlySink) | Out-Null }
                     if ($ReuseConfig -and $PoeHintTable.Devices.ContainsKey($NextIP)) {
                         $Prev = $PoeHintTable.Devices[$NextIP]
-                        if ($null -ne $Prev.Commit -and -not [string]::IsNullOrWhiteSpace($Prev.Configuration) -and $Prev.Configuration -ne 'Unknown') {
+                        # Only a complete scan's configuration: a Partial one may have been cut off mid-stream,
+                        # and reusing it would carry the truncated text forward until the next full crawl.
+                        if ($Prev.ScanStatus -eq 'Ok' -and $null -ne $Prev.Commit -and -not [string]::IsNullOrWhiteSpace($Prev.Configuration) -and $Prev.Configuration -ne 'Unknown') {
                             $PS.AddParameter("PreviousConfig", @{ Commit = $Prev.Commit; Configuration = $Prev.Configuration }) | Out-Null
                         }
                     }
