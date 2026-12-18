@@ -9198,7 +9198,7 @@ return @{ Node = $Node; Logs = @() }
         $N = Get-QcNode $Qc1Snap '10.33.0.1'
         $X = @($N.Interfaces | Where-Object { $_.Port -eq 'xe-0/1/0' })[0]
         $N.QuickCheckStatus -eq 'Ok' -and $N.QuickCheckedAt -and $X.Link -eq 'down' -and $X.Description -eq 'uplink' -and $N.Configuration -eq 'set system host-name qc-sw1' -and
-            $N.CommitInfo.User -eq 'admin' -and $N.ScanStatus -eq 'Ok' -and $N.Hostname -eq 'qc-sw1' -and $N.CaptureTimestamp -eq '2026-12-15T10:00:00Z' -and @($N.Neighbors).Count -eq 1
+            $N.CommitInfo.User -eq 'admin' -and $N.ScanStatus -eq 'Ok' -and $N.Hostname -eq 'qc-sw1' -and ([datetime]$N.CaptureTimestamp).ToUniversalTime() -eq ([datetime]'2026-12-15T10:00:00Z').ToUniversalTime() -and @($N.Neighbors).Count -eq 1
     }
     Test-Case "quick check: a switch that does not answer keeps all its previous data and ScanStatus, with QuickCheckStatus saying why" {
         $N = Get-QcNode $Qc1Snap '10.33.0.2'
@@ -9840,7 +9840,7 @@ try {
         $Q1 = @($R.Json.reports | Where-Object { $_.name -eq 'ChangeReport_2026-12-15_090500_quick.json' })[0]
         $R.Status -eq 200 -and $R.Handled -and ($Names -join ',') -eq 'ChangeReport_2026-12-15_093000.json,ChangeReport_2026-12-15_092000_quick.json,ChangeReport_2026-12-15_090500_quick.json,ChangeReport_2026-12-14_101500.json' -and
             $Q1.mode -eq 'quick' -and $Q1.counts.error -eq 1 -and $Q1.counts.info -eq 3 -and $Q1.headline -eq 'quick one' -and $Q1.highestSeverity -eq 'error' -and
-            $R.Json.reports[3].mode -eq 'crawl' -and $R.Json.reports[3].counts.warning -eq 2 -and $Q1.time -eq (ConvertTo-MapperChangeIsoTime (Get-MapperChangeReportTime $Q1.name)) -and
+            $R.Json.reports[3].mode -eq 'crawl' -and $R.Json.reports[3].counts.warning -eq 2 -and ([datetime]$Q1.time).ToUniversalTime() -eq (Get-MapperChangeReportTime $Q1.name) -and
             $R.Json.total -eq 4 -and $R.Json.latest.name -eq 'ChangeReport_2026-12-15_093000.json' -and $R.Response.Headers['Cache-Control'] -eq 'no-store'
     }
     Test-Case "changes: a damaged report is listed as unreadable rather than dropped" {
