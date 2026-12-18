@@ -93,12 +93,27 @@ function pollRunningScan() {
     if (loadBtn) loadBtn.disabled = true;
     if (loadFolderBtn) loadFolderBtn.disabled = true;
 
+    // A dropped connection or a gateway hiccup is retried a few times before giving up on the scan:
+    // the crawl keeps running on the server either way, and one blip used to strand the page.
+    var MAX_POLL_RETRIES = 5;
+    var pollFailures = 0;
+    function retryOrFinish(msg) {
+        pollFailures++;
+        if (pollFailures > MAX_POLL_RETRIES) { finish(msg, "red"); return; }
+        window.setStatus("Lost contact with the local server - retrying (" + pollFailures + " of " + MAX_POLL_RETRIES + ")...", "orange");
+        scanNetworkPollTimer = setTimeout(runPoll, Math.min(2000 * Math.pow(2, pollFailures - 1), 16000));
+    }
+
     var poll = async function() {
         var statusResp;
         try {
             statusResp = await fetch('/api/scan-network/status');
         } catch (e) {
-            finish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.", "red");
+            retryOrFinish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.");
+            return;
+        }
+        if (statusResp.status === 502 || statusResp.status === 503 || statusResp.status === 504) {
+            retryOrFinish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.");
             return;
         }
 
@@ -110,9 +125,10 @@ function pollRunningScan() {
         try {
             status = await statusResp.json();
         } catch (e) {
-            finish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.", "red");
+            retryOrFinish("Lost contact with the local server. The scan may still be running there - check the Start-NetworkMapper.ps1 window, then reload this page to pick the scan up again.");
             return;
         }
+        pollFailures = 0;
 
         if (!statusResp.ok) {
             finish("The scan stopped: " + window.apiErrorText(statusResp, status) + ". Nothing already loaded was changed.", "red");

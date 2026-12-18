@@ -231,6 +231,11 @@ test('V2: Junos boot stamps parse in non-US zones, and an ambiguous or unknown z
     assert.equal(p('2026-09-08 14:22:07 XYZ'), null);
     assert.equal(p('2026-09-08 14:22:07'), null);
     assert.equal(p('Unknown'), null);
+    // Other zone-less formats are null too, not read as the browser's local time by Date.parse.
+    assert.equal(p('Thu Mar 12 15:32:07 2026'), null);
+    assert.equal(p('2026/03/12 15:32:07'), null);
+    assert.equal(p('Thu, 12 Mar 2026 15:32:07 GMT'), Date.parse('2026-03-12T15:32:07Z'));
+    assert.equal(p('Thu, 12 Mar 2026 15:32:07 +0100'), Date.parse('2026-03-12T14:32:07Z'));
 });
 
 function loadBootAge() {

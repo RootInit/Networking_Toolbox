@@ -1674,7 +1674,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (996 tests)
+node --test test/*.test.mjs                                   # the JS test suite (997 tests)
 ```
 
 `--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`

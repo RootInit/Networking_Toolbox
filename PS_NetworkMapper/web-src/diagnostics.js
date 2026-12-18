@@ -276,9 +276,14 @@ function lastUsedFor(snapshot) {
     // The floor is part of the answer, so a saved setting has to invalidate what was computed under the
     // old one - otherwise the screen shows the new floor beside states decided by the previous.
     var floorKey = options.floorMeanFrameBytes + '|' + options.floorPps;
-    if (cached && cached.size === lastUsedWindow(snapshot).length && cached.floorKey === floorKey) return cached.index;
-
+    // Keyed on WHICH snapshots are in the window, not how many: replacing or swapping one loaded
+    // snapshot for another keeps the count and would otherwise reuse a stale answer.
     var windowed = lastUsedWindow(snapshot);
+    var members = windowed.map(function (s) { return s.Topology; });
+    var sameWindow = cached && cached.members.length === members.length
+        && cached.members.every(function (t, i) { return t === members[i]; });
+    if (sameWindow && cached.floorKey === floorKey) return cached.index;
+
     var index = new Map();
     window.PortLastUsed.buildHistories(windowed).forEach(function (history) {
         index.set(history.deviceKey + '|' + history.port, window.PortLastUsed.computeLastUsed(history, options));
@@ -290,7 +295,7 @@ function lastUsedFor(snapshot) {
         if (key) byIp.set(String(device.DeviceIP), key);
     });
     var built = { index: index, byIp: byIp };
-    lastUsedCache.set(snapshot, { size: windowed.length, floorKey: floorKey, index: built });
+    lastUsedCache.set(snapshot, { members: members, floorKey: floorKey, index: built });
     return built;
 }
 

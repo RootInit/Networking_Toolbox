@@ -64,9 +64,10 @@ if (-not $DryRun -and -not (Test-MapperElevated)) {
     exit 2
 }
 if (-not $User) { $User = Get-MapperCurrentUserName }
-foreach ($C in @($AllowedClients)) {
-    if ($C -and -not (ConvertTo-MapperCidr $C)) { Write-Host "-AllowedClients: '$C' is not an IP address or CIDR range (e.g. 10.20.0.0/16)." -ForegroundColor Red; exit 2 }
-}
+# The mapper's own parser, so a comma-joined list (what `-File ... -AllowedClients a,b` passes from cmd)
+# is read the same way here. It throws on a bad entry rather than returning nothing.
+try { $null = ConvertTo-MapperCidrList -Text $AllowedClients }
+catch { Write-Host "-AllowedClients: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
 
 $Thumb = $null
 $PfxPath = $null

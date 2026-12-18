@@ -567,6 +567,33 @@ test('invalidateDiagnosticsCache also drops the last-used and hostname caches', 
     assert.equal(api.hostnameIndex(snapshot).get(String(fresh.DeviceIP)), 'renamed-by-rescan');
 });
 
+// The last-used answer depends on WHICH crawls are loaded, not how many: replacing one loaded crawl
+// with another (same count) must rebuild it rather than reuse the answer for the old set.
+test('the last-used cache is rebuilt when a loaded crawl is replaced by another', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const path = await import('node:path');
+    const PortLastUsed = (await import('../port-last-used.js')).default;
+    const out = makeTempDir('pnm_diag_');
+    execFileSync(process.execPath, [new URL('../tools/generate-fixture.mjs', import.meta.url).pathname,
+        '--out', out, '--devices', '8', '--snapshots', '2', '--seed', '5'], { stdio: 'ignore' });
+    const loaded = fs.readdirSync(out).filter(f => /^NetworkMap_.*\.fixture\.json$/.test(f)).sort()
+        .map(f => JSON.parse(fs.readFileSync(path.join(out, f), 'utf8')))
+        .map(d => ({ sourceFile: 'x', scanTimestamp: d.ScanTimestamp, topology: d.Topology }));
+    let builds = 0;
+    const counted = Object.assign({}, PortLastUsed, { buildHistories: (w) => { builds++; return PortLastUsed.buildHistories(w); } });
+    const win = { PortLastUsed: counted, Rules, loadSettings: () => ({}),
+        asArray: (x) => (x === null || x === undefined) ? [] : Array.isArray(x) ? x : [x] };
+    new Function('window', 'document', 'loadedSnapshots', 'activeSnapshotIndex', src)(win, { getElementById: () => null }, loaded, loaded.length - 1);
+    const newest = loaded[loaded.length - 1];
+    const ip = newest.topology[0].DeviceIP;
+    win.portLastUsed(ip, 'ge-0/0/0');
+    win.portLastUsed(ip, 'ge-0/0/0');
+    assert.equal(builds, 1, 'a second read of the same window is cached');
+    loaded[0] = { ...loaded[0], topology: JSON.parse(JSON.stringify(loaded[0].topology)) };
+    win.portLastUsed(ip, 'ge-0/0/0');
+    assert.equal(builds, 2, 'a replaced crawl of the same count is a different window');
+});
+
 // A page left open through scheduled crawls drops the oldest crawl from the loaded list. Each cached
 // evaluation used to hold the crawl before it strongly, so the whole chain of dropped crawls (each a full
 // parsed fleet) stayed reachable from the newest one and was never collected.

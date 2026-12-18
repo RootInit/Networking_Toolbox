@@ -325,6 +325,8 @@ function Set-MapperTerminalKnownHost {
     try {
         try { $Mutex = New-Object System.Threading.Mutex($false, (Get-JunosLogMutexName -Path $Path)) } catch { $Mutex = $null }
         if ($Mutex) { try { $Held = $Mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $Held = $true } }
+        # Another session is rewriting the file: writing anyway could drop its key (or ours).
+        if ($Mutex -and -not $Held) { throw "The terminal's known-hosts file is busy; the host key for $IP was not stored. Try again." }
         $Lines = New-Object System.Collections.Generic.List[string]
         $Existed = Test-Path -LiteralPath $Path -PathType Leaf
         if ($Existed) {
@@ -338,7 +340,14 @@ function Set-MapperTerminalKnownHost {
             $Lines.Add('# Written on first connection (trust on first use); a changed key is only replaced after the user accepts it in the viewer.')
         }
         $Lines.Add("$IP $Algorithm $Key")
-        [System.IO.File]::WriteAllText($Path, (($Lines -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
+        $Text = ($Lines -join "`n") + "`n"
+        if (Get-Command -Name Set-FileContentAtomic -CommandType Function -ErrorAction SilentlyContinue) {
+            # Temp file + rename, owner-only: a session reading it unlocked (Get-MapperTerminalKnownHost)
+            # never sees a truncated file, which would read as "no key stored" and trust a changed key.
+            Set-FileContentAtomic -DestinationPath $Path -Content $Text -Encoding ascii -NoNewline
+        } else {
+            [System.IO.File]::WriteAllText($Path, $Text, [System.Text.Encoding]::ASCII)
+        }
         if (-not $Existed) { Protect-MapperTerminalFile -Path $Path }
     } finally {
         if ($Held) { try { $Mutex.ReleaseMutex() } catch {} }
@@ -348,6 +357,9 @@ function Set-MapperTerminalKnownHost {
 
 function Protect-MapperTerminalFile {
     param([string]$Path)
+    # The shared helper also does chmod 600 off Windows; without it the known hosts and the terminal
+    # audit were left world-readable there.
+    if (Get-Command -Name Protect-MapperSecretFile -CommandType Function -ErrorAction SilentlyContinue) { Protect-MapperSecretFile -Path $Path; return }
     if ($PSVersionTable.PSVersion.Major -ge 6) {
         $Win = $false
         try { $Win = [bool](Get-Variable -Name IsWindows -ValueOnly -ErrorAction Stop) } catch {}

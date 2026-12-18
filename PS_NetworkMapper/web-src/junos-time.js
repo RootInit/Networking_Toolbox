@@ -17,6 +17,9 @@
         NZST: 720, NZDT: 780,
     };
 
+    // A zone Date.parse itself understands: Z, UTC/UT/GMT, the US abbreviations, or a numeric offset.
+    var EXPLICIT_ZONE = /\dZ\s*$|[+-]\d{2}:?\d{2}\s*$|\b(?:UTC|UT|GMT|[ECMP][SD]T)\b/i;
+
     var STAMP = /^\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?\s*([A-Za-z]{1,5}|[+-]\d{2}:?\d{2})?\s*$/;
 
     // Epoch ms, or null when the stamp is unreadable or names a zone this table does not know.
@@ -25,6 +28,9 @@
         var s = String(text).replace(/\s*\(.*\)\s*$/, '');   // "(2w0d 01:03 ago)" if it is still attached
         var m = STAMP.exec(s);
         if (!m) {
+            // Date.parse reads a stamp with no zone as the BROWSER's local time; the main format above
+            // returns null for that ("the switch's local time, unknown"), so every other format must too.
+            if (!EXPLICIT_ZONE.test(s)) return null;
             var ms = Date.parse(s);
             return isFinite(ms) ? ms : null;
         }

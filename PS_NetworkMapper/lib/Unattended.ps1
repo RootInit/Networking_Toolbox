@@ -263,6 +263,15 @@ function Invoke-MapperUnattendedRun {
         if (-not $User -or -not $Pass) { throw [System.ArgumentException]::new('No Juniper switch login is available: run .\Start-NetworkMapper.ps1 -SaveUnattendedSecret.') }
         $Scopes = Get-MapperAllowedScopesFromConfig -Parsed $Parsed
         if ($Scopes.Count -eq 0) { throw [System.ArgumentException]::new("No Allowed Scopes are set in $ConfigPath, so the crawl has no boundary. Add them in the viewer's Settings tab.") }
+        # A host-name seed (accepted by Register-MapperSchedule.ps1 and Settings > Scheduled crawls) is
+        # resolved here: the crawl, the scope fence and ssh all work on IPv4 addresses only.
+        if (-not $QuickCheck -and $SwitchIP -notmatch '^\d{1,3}(?:\.\d{1,3}){3}\z') {
+            $Resolved = $null
+            try { $Resolved = @([System.Net.Dns]::GetHostAddresses($SwitchIP) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })[0] } catch {}
+            if (-not $Resolved) { throw [System.ArgumentException]::new("-SwitchIP '$SwitchIP' did not resolve to an IPv4 address.") }
+            & $Note "Seed $SwitchIP resolves to $Resolved."
+            $SwitchIP = $Resolved.ToString()
+        }
         if (-not $QuickCheck -and -not (Test-IpInAllowedScopes -IP $SwitchIP -AllowedScopes $Scopes)) { throw [System.ArgumentException]::new("-SwitchIP $SwitchIP is outside the Allowed Scopes ($($Scopes -join ', ')).") }
         if (-not (Test-Path -LiteralPath $WorkerPath -PathType Leaf)) { throw [System.ArgumentException]::new("$WorkerPath is missing. Copy the complete lib folder next to Start-NetworkMapper.ps1.") }
         if (-not (Test-Path -LiteralPath $SnapshotDir)) { New-Item -ItemType Directory -Path $SnapshotDir -Force | Out-Null }
