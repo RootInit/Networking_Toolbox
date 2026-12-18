@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
-// map.js is Leaflet-bound, so the colour decision, the rack icon and the selection updater are lifted
-// out and run against a stub L/marker with the real map-racks.js: which colour a device's LEDs get,
+// map.js is bound to the map engine (geo-map.js), so the colour decision, the rack icon and the selection updater are lifted
+// out and run against a stub GeoMap/marker with the real map-racks.js: which colour a device's LEDs get,
 // and that only the racks involved repaint.
 const src = fs.readFileSync(new URL('../map.js', import.meta.url), 'utf8');
 const require = createRequire(import.meta.url);
@@ -56,7 +56,7 @@ function load() {
     clusters.set(id, m);
     return m;
   };
-  const api = new Function('L', 'mapMarkersByIp', 'mapClusterMarkers', 'window', 'calls', body)(L, markers, clusters, { MapRacks, MapCluster }, calls);
+  const api = new Function('GeoMap', 'mapMarkersByIp', 'mapClusterMarkers', 'window', 'calls', body)(L, markers, clusters, { MapRacks, MapCluster }, calls);
   return { ...api, markers, mkMarker, mkRack, mkBubble, calls };
 }
 
@@ -230,8 +230,8 @@ test('a focused port does not draw the UA focus ring over the panel art', () => 
    during a zoom at most once a frame. */
 
 test('map labels are placed by the shared declutter, on zoom, pan and after a re-render', () => {
-  assert.match(src, /leafletMap\.on\('zoom', scheduleMapLabels\)/);
-  assert.match(src, /leafletMap\.on\('moveend resize', scheduleMapLabels\)/);
+  assert.match(src, /geoMap\.on\('zoom', scheduleMapLabels\)/);
+  assert.match(src, /geoMap\.on\('moveend resize', scheduleMapLabels\)/);
   assert.match(src, /LD\.declutter\(items, \{ measure: mapMeasureText/);
   const sched = src.match(/function scheduleMapLabels\(\)[\s\S]*?\n\}/)[0];
   assert.match(sched, /mapLabelState\.frame !== null\) return;/, 'one pass a frame');
@@ -248,13 +248,14 @@ test('map label text is written as text, never markup', () => {
 
 const num = (re) => Number(src.match(re)[1]);
 
-test('the map zooms past the last real OSM tile', () => {
-  // Leaflet upscales beyond maxNativeZoom; without it every tile past 19 would 404.
+test('the map zooms past the last real tile of either basemap', () => {
+  // The online OSM source stops at 19 and the offline extract at 15: past them MapLibre enlarges the
+  // last tiles rather than leaving the closets without a map.
   const maxZoom = num(/var MAX_MAP_ZOOM = (\d+);/);
-  const native = num(/maxNativeZoom: (\d+),/);
-  assert.equal(native, 19, "OSM's last served zoom level");
-  assert.ok(maxZoom > native, `maxZoom ${maxZoom} must exceed maxNativeZoom ${native}`);
-  assert.match(src, /maxZoom: MAX_MAP_ZOOM,/);
+  const geoSrc = fs.readFileSync(new URL('../geo-map.js', import.meta.url), 'utf8');
+  assert.match(geoSrc, /tileSize: 256, maxzoom: 19,/, "OSM's last served zoom level");
+  assert.ok(maxZoom > 19);
+  assert.match(src, /maxZoom: MAX_MAP_ZOOM \}\);/);
 });
 
 test('revealing a device zooms in to full marker detail, within the map\'s zoom range', () => {
@@ -263,5 +264,5 @@ test('revealing a device zooms in to full marker detail, within the map\'s zoom 
   assert.ok(revealZoom <= maxZoom);
   assert.equal(DeviceMarker.markerScale('map', revealZoom).lod, 'full');
   const fn = src.match(/window\.revealDeviceOnMap = function[\s\S]*?\n\};/)[0];
-  assert.match(fn, /Math\.max\(leafletMap\.getZoom\(\), REVEAL_MIN_ZOOM\)/);
+  assert.match(fn, /Math\.max\(geoMap\.getZoom\(\), REVEAL_MIN_ZOOM\)/);
 });

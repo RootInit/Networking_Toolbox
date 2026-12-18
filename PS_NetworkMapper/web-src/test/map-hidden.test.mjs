@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 // map-hidden.js: devices hidden from the physical map (settings.hiddenDevices). The pure part - rule
 // matching, the one filter helper, the change/undo algebra and the 409 merge-retry - is loaded through
 // require; the browser part (ghosts, chip, multi-select, toast with Undo, the Settings list) is run
-// against a small fake DOM and a fake Leaflet.
+// against a small fake DOM and a fake GeoMap (geo-map.js).
 const require = createRequire(import.meta.url);
 const H = require('../map-hidden.js');
 const src = fs.readFileSync(new URL('../map-hidden.js', import.meta.url), 'utf8');
@@ -316,7 +316,7 @@ test('viewer text is set with textContent: no innerHTML in map-hidden.js, and th
     assert.match(src, /window\.MapRacks\.rackHtml\(rack,/);
 });
 
-// ---- the browser part, on a fake DOM and a fake Leaflet ----
+// ---- the browser part, on a fake DOM and a fake GeoMap ----
 
 function makeDom() {
     const all = new Set();
@@ -396,7 +396,7 @@ async function loadBrowser({ hidden = [], placed = [], posts = [], respond } = {
         formatDateTime: ms => new Date(ms).toISOString(),
     };
     const ctx = {
-        window, document: dom.document, L: lf.L,
+        window, document: dom.document, GeoMap: lf.L,
         globalTopologyData: FLEET, deviceByIp: new Map(FLEET.map(d => [d.DeviceIP, d])), mapConfigEntries: [],
         currentSelectedNodeData: null,
         fetch: async (url, init) => {

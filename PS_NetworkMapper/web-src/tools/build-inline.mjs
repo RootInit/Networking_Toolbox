@@ -4,7 +4,7 @@
 // plus lib/, never web-src/. Run `npm install` once, then `node tools/build-inline.mjs`.
 //
 // The output is checked in and nothing regenerates it: re-run and commit after touching index.html,
-// *.js or leaflet.css.
+// *.js or a stylesheet.
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -28,11 +28,11 @@ const MIME_BY_EXT = {
     '.woff': 'font/woff', '.woff2': 'font/woff2',
 };
 
-// Embeds a CSS file's url(...) references as base64 data URIs: leaflet.css's 3 background-image
+// Embeds a CSS file's url(...) references as base64 data URIs: a stylesheet's background-image
 // url()s would otherwise point at files that don't exist beside the single output file.
 function inlineCssUrls(cssContent, cssDir) {
     return cssContent.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, quote, ref) => {
-        // Skips data URIs, absolute URLs and bare fragments (leaflet.css's IE-only url(#default#VML)).
+        // Skips data URIs, absolute URLs and bare fragments.
         if (/^(data:|https?:|#)/i.test(ref)) return full;
         const filePath = resolve(cssDir, ref);
         if (!existsSync(filePath)) return full; // can't resolve - leave the reference as-is
@@ -99,6 +99,24 @@ function inlineLocalFile(src, wrap) {
 const LAZY_TYPE = 'text/x-psnm-lazy';
 let bundledCount = 0;
 html = html.replace(SCRIPT_TAG_RE, (fullMatch, attrs) => {
+    // data-raw: a file already built for the browser (MapLibre's worker module), embedded verbatim under
+    // the inert type; the page turns it into a Blob URL.
+    const raw = getAttr(attrs, 'data-raw');
+    if (raw !== null) {
+        if ((getAttr(attrs, 'type') || '').trim().toLowerCase() !== LAZY_TYPE) {
+            console.error(`ERROR: <script data-raw="${raw}"> must have type="${LAZY_TYPE}".`);
+            process.exit(1);
+        }
+        const text = readFileSync(resolve(dirname(htmlPath), raw), 'utf8')
+            .replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '\n')
+            .replace(/<\/script/gi, '<\\/script');
+        if (/<!--|<script/i.test(text)) {
+            console.error(`ERROR: ${raw} contains "<!--" or "<script", which would change how the HTML parser ends its <script> element.`);
+            process.exit(1);
+        }
+        bundledCount++;
+        return `<script ${removeAttr(attrs, 'data-raw')}>${text}</script>`;
+    }
     const entry = getAttr(attrs, 'data-bundle');
     if (entry === null) return fullMatch;
     if ((getAttr(attrs, 'type') || '').trim().toLowerCase() !== LAZY_TYPE) {

@@ -1,5 +1,5 @@
 // Link utilization for the Map, from interface byte counters - an AVERAGE between two crawls, never a
-// live reading. Pure: no DOM, no Leaflet, so node:test runs all of it.
+// live reading. Pure: no DOM, no map engine, so node:test runs all of it.
 //
 // What a snapshot holds (lib/JunosParsers.ps1, ConvertFrom-JunosInterfaceExtensive, merged per port in
 // ConvertFrom-JunosNodeData): each physical port's cumulative InputBytes / OutputBytes from

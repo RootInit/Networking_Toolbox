@@ -109,7 +109,7 @@ window.startSidePanelResize = function(e) {
         var dx = moveEvent.clientX - startX;
         panel.style.width = clampSidePanelWidth(startWidth + dx) + 'px';
 
-        if (activeCenterView === 'map' && window.leafletMap) window.leafletMap.invalidateSize();
+        if (activeCenterView === 'map' && window.geoMap) window.geoMap.invalidateSize();
     }
 
     function onUp() {
@@ -119,7 +119,7 @@ window.startSidePanelResize = function(e) {
         document.body.classList.remove('resizing-side-panel');
         handle.classList.remove('dragging');
         if (typeof window.resizeDiagram === 'function') window.resizeDiagram();
-        if (activeCenterView === 'map' && window.leafletMap) window.leafletMap.invalidateSize();
+        if (activeCenterView === 'map' && window.geoMap) window.geoMap.invalidateSize();
         try { localStorage.setItem('sidePanelWidth', String(panel.getBoundingClientRect().width)); } catch (err) {}
     }
 
@@ -137,7 +137,7 @@ window.sidePanelHandleKeydown = function(e) {
     var step = e.key === 'ArrowRight' ? 20 : -20;
     var newWidth = clampSidePanelWidth(panel.getBoundingClientRect().width + step);
     panel.style.width = newWidth + 'px';
-    if (activeCenterView === 'map' && window.leafletMap) window.leafletMap.invalidateSize();
+    if (activeCenterView === 'map' && window.geoMap) window.geoMap.invalidateSize();
     if (typeof window.resizeDiagram === 'function') window.resizeDiagram();
     try { localStorage.setItem('sidePanelWidth', String(newWidth)); } catch (err) {}
 };
@@ -210,7 +210,7 @@ window.toolDividerKeydown = function(e) {
 // sidebar tab (search, settings, a link from elsewhere) brings the panel back first.
 function afterSidePanelToggle() {
     if (typeof window.resizeDiagram === 'function') window.resizeDiagram();
-    if (activeCenterView === 'map' && window.leafletMap) window.leafletMap.invalidateSize();
+    if (activeCenterView === 'map' && window.geoMap) window.geoMap.invalidateSize();
 }
 window.isSidePanelCollapsed = function() {
     return document.body.classList.contains('side-collapsed');
@@ -245,7 +245,7 @@ document.addEventListener('keydown', function(e) {
     if (collapsed) window.setSidePanelCollapsed(true);
 })();
 
-// Leaflet doesn't self-observe resizes, so every size change must call invalidateSize(). Debounced.
+// Every size change calls the map's invalidateSize() (geo-map.js re-measures the GL canvas). Debounced.
 var windowResizeDebounce = null;
 window.addEventListener('resize', function() {
     // Re-clamped undebounced, so a width saved on a wider viewport can't overflow a shrunk one.
@@ -256,7 +256,7 @@ window.addEventListener('resize', function() {
 
     clearTimeout(windowResizeDebounce);
     windowResizeDebounce = setTimeout(function() {
-        if (activeCenterView === 'map' && window.leafletMap) window.leafletMap.invalidateSize();
+        if (activeCenterView === 'map' && window.geoMap) window.geoMap.invalidateSize();
     }, 150);
 });
 

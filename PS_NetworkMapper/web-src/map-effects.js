@@ -1,5 +1,5 @@
-// The Map's live-status effects, on one canvas overlay (a still and a moving layer) in its own Leaflet
-// pane between the links and the markers: health halos (pulsing for fresh errors, a shimmer when a check updates a rack, a green glow
+// The Map's live-status effects, on one canvas overlay (a still and a moving layer) in its own map
+// pane (geo-map.js createPane) over the GL links and under the DOM markers: health halos (pulsing for fresh errors, a shimmer when a check updates a rack, a green glow
 // for what recovered), flowing dashes on links coloured by utilization (an average between crawls -
 // link-util.js), and the heatmap layers (wired clients, PoE, free ports). The reading is
 // map-fx-model.js's; this file only draws it.
@@ -317,7 +317,6 @@
         var pane = S.map.getPane('psnmFx') || S.map.createPane('psnmFx');
         pane.style.zIndex = 450;   // over the link canvas (overlayPane 400), under the markers (600)
         pane.style.pointerEvents = 'none';
-        pane.classList.add('leaflet-psnmfx-pane');
         // Two stacked canvases: the still picture (redrawn only when something changes) and, over it,
         // the moving parts (cleared and redrawn each frame), so a frame never copies the still layer.
         var mk = function () {
@@ -344,7 +343,7 @@
         S.origin = S.map.containerPointToLayerPoint([-px, -py]).round();
         var W = Math.round(S.w * S.dpr), H = Math.round(S.h * S.dpr);
         [S.canvas, S.base].forEach(function (c) {
-            window.L.DomUtil.setPosition(c, S.origin);
+            window.GeoMap.DomUtil.setPosition(c, S.origin);
             if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
             c.style.width = S.w + 'px'; c.style.height = S.h + 'px';
         });
@@ -1014,7 +1013,7 @@
         map.on('mousemove', function (ev) {
             var target = ev.originalEvent && ev.originalEvent.target;
             var icon = target && target.closest ? target.closest('.dm-icon') : null;
-            S.hoverPt = { point: ev.containerPoint, overMarker: !!(target && target.closest && target.closest('.dm-icon, .leaflet-control, .layers-panel')) };
+            S.hoverPt = { point: ev.containerPoint, overMarker: !!(target && target.closest && target.closest('.dm-icon, .maplibregl-ctrl, .gm-basemap-note, .layers-panel')) };
             cardHover(icon, ev.containerPoint);
             if (S.hoverFrame === null) S.hoverFrame = requestAnimationFrame(hover);
         });

@@ -1,5 +1,5 @@
 // The Map's live-status reading, pure: which glow a rack or a group bubble gets, when it pulses, when
-// it shows "recovered", what the heatmap layers count, and when anything may move. No DOM, no Leaflet
+// it shows "recovered", what the heatmap layers count, and when anything may move. No DOM, no map engine
 // - map-effects.js draws it, node:test checks it.
 //
 // Nothing here is a new rule. A halo is the device's health as the markers already show it

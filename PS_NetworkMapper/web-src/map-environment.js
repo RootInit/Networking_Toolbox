@@ -1,7 +1,7 @@
 // The Map's environment overlay (Layers > "Temperature & fan/PSU alerts", off by default): each rack
 // or closet ringed in the colour of its hottest sensor, measured against Settings > Health thresholds,
 // with a red mark where a fan or power supply has failed. environment.js does the reading; this file
-// turns racks into overlay entries (pure, tested under node) and draws them with Leaflet (map.js calls
+// turns racks into overlay entries (pure, tested under node) and draws them with geo-map.js (map.js calls
 // draw from its applyMapEnvironment hook). Every piece of text goes in with textContent.
 (function () {
     'use strict';
@@ -69,7 +69,7 @@
         return box;
     }
 
-    // layer: an L.layerGroup to fill (cleared first). Halos sit in the overlay pane, under the rack
+    // L: window.GeoMap (geo-map.js). layer: a GeoMap.layerGroup to fill (cleared first). Halos sit in the overlay pane, under the rack
     // markers; the labels are non-interactive markers so they never steal a click from the rack.
     function draw(L, layer, entries, doc) {
         if (!L || !layer) return;
@@ -78,21 +78,21 @@
         var colors = (E && E.LEVEL_COLOR) || {};
         (entries || []).forEach(function (e) {
             var color = colors[e.level] || colors.unknown || '#6b7787';
-            layer.addLayer(L.circleMarker([e.lat, e.lng], {
+            layer.addLayer(GeoMap.circleMarker([e.lat, e.lng], {
                 radius: e.level === 'critical' ? 30 : 26, color: color, weight: e.level === 'ok' ? 2 : 3,
                 opacity: 0.9, fillColor: color, fillOpacity: e.level === 'ok' ? 0.10 : 0.22, interactive: false,
                 className: 'map-env-halo map-env-' + e.level,
             }));
             // The reading only where it matters: a healthy rack's halo is colour enough on a busy map.
             if (e.label && (e.level === 'warning' || e.level === 'critical')) {
-                layer.addLayer(L.marker([e.lat, e.lng], {
-                    icon: L.divIcon({ className: 'map-env-icon', html: tempElement(doc, e), iconSize: null, iconAnchor: [14, -26] }),
+                layer.addLayer(GeoMap.marker([e.lat, e.lng], {
+                    icon: GeoMap.divIcon({ className: 'map-env-icon', html: tempElement(doc, e), iconSize: null, iconAnchor: [14, -26] }),
                     interactive: false, keyboard: false, zIndexOffset: 500,
                 }));
             }
             if (e.alerts > 0) {
-                layer.addLayer(L.marker([e.lat, e.lng], {
-                    icon: L.divIcon({ className: 'map-env-icon', html: alertElement(doc, e), iconSize: null, iconAnchor: [-14, 40] }),
+                layer.addLayer(GeoMap.marker([e.lat, e.lng], {
+                    icon: GeoMap.divIcon({ className: 'map-env-icon', html: alertElement(doc, e), iconSize: null, iconAnchor: [-14, 40] }),
                     interactive: false, keyboard: false, zIndexOffset: 1000,
                 }));
             }

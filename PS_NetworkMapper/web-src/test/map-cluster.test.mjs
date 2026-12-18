@@ -347,8 +347,8 @@ const mapSrc = fs.readFileSync(new URL('../map.js', import.meta.url), 'utf8');
 const indexSrc = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 
 test('the map regroups on zoomend, a re-render and grouping toggles - never on a pan', () => {
-  assert.match(mapSrc, /leafletMap\.on\('zoomend', function \(\) \{[^}]*applyClusters\(\);/);
-  for (const m of mapSrc.matchAll(/leafletMap\.on\('([^']+)'[^\n]*/g)) {
+  assert.match(mapSrc, /geoMap\.on\('zoomend', function \(\) \{[^}]*applyClusters\(\);/);
+  for (const m of mapSrc.matchAll(/geoMap\.on\('([^']+)'[^\n]*/g)) {
     if (/\b(move|moveend|movestart|drag|zoom)\b/.test(m[1].replace('zoomend', ''))) assert.doesNotMatch(m[0], /applyClusters/, m[0]);
   }
   const render = mapSrc.match(/window\.renderMapMarkers = function[\s\S]*?\n\};/)[0];
@@ -361,7 +361,7 @@ test('the map regroups on zoomend, a re-render and grouping toggles - never on a
 
 test('search reveal, the drawer and Edit position bring a rack out of its bubble first', () => {
   const reveal = mapSrc.match(/window\.revealDeviceOnMap = function[\s\S]*?\n\};/)[0];
-  assert.match(reveal, /ungroupZoom\(rack\.key, Math\.max\(leafletMap\.getZoom\(\), REVEAL_MIN_ZOOM\)\)/);
+  assert.match(reveal, /ungroupZoom\(rack\.key, Math\.max\(geoMap\.getZoom\(\), REVEAL_MIN_ZOOM\)\)/);
   const sel = mapSrc.match(/window\.updateMapSelection = function[\s\S]*?\n\};/)[0];
   assert.match(sel, /revealIfGrouped\(next\);/);
   const arm = mapSrc.match(/function armMarkerForDrag\(ip\)[\s\S]*?\n\}/)[0];
@@ -373,7 +373,7 @@ test('a bubble opens on click and on Enter, and its tooltip is the escaped membe
   assert.match(mapSrc, /bm\.on\('click', function \(\) \{ activateBubble\(bm\); \}\);/);
   assert.match(mapSrc, /ev\.key !== 'Enter'[\s\S]*?activateBubble\(bm\)/);
   assert.match(mapSrc, /bindTooltip\(function \(\) \{ return window\.MapCluster\.tooltipHtml\(/);
-  assert.match(mapSrc, /getBoundsZoom\(bounds, false, L\.point\(/, 'zooms to fit its members');
+  assert.match(mapSrc, /getBoundsZoom\(bounds, false, GeoMap\.point\(/, 'zooms to fit its members');
 });
 
 test('the Map Layers panel has the grouping toggle, and the script loads before map.js', () => {

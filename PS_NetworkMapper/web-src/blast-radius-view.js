@@ -5,7 +5,7 @@
 //
 // Hooks it relies on, each one line in its host file: graph.js calls attachDiagram(network) when the
 // network is made, diagramNodeAlpha(id) for node dimming and diagramEdgeFocus(from, to) for edges;
-// map.js calls attachMap(map) once the Leaflet map exists; app.js fires 'psnm:snapshot-activated'.
+// map.js calls attachMap(map) once the map (geo-map.js) exists; app.js fires 'psnm:snapshot-activated'.
 // Everything else (marker classes, the overlay pane, context menus) is applied from here.
 //
 // Every device-supplied string reaches the page through textContent.
@@ -84,12 +84,11 @@
             '.br-menu button{display:block;width:100%;margin:0;text-align:left;padding:6px 9px;background:transparent;color:#dfe5ee;border:0;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer}',
             '.br-menu button:hover,.br-menu button:focus{background:#2B7CE9;color:#fff;outline:none}',
             // the map
-            '.leaflet-container.br-active .leaflet-overlay-pane{opacity:.18;transition:opacity .2s}',
-            '.leaflet-container.br-active .leaflet-marker-pane .leaflet-marker-icon:not(.br-hit){opacity:.22;filter:saturate(.3);transition:opacity .2s}',
-            '.leaflet-marker-icon.br-hit .dm{filter:drop-shadow(0 0 6px rgba(240,163,94,.95)) drop-shadow(0 0 2px rgba(240,163,94,1))}',
-            '.leaflet-marker-icon.br-red .dm{filter:drop-shadow(0 0 7px rgba(255,90,60,1)) drop-shadow(0 0 2px rgba(255,90,60,1))}',
-            '.leaflet-marker-icon.br-blue .dm{filter:drop-shadow(0 0 5px rgba(78,163,255,.9))}',
-            '@media (prefers-reduced-motion: no-preference){.leaflet-marker-icon.br-red .dm{animation:brPulse 1.6s ease-in-out infinite}}',
+            '.gm-map.br-active .gm-marker:not(.br-hit){opacity:.22;filter:saturate(.3);transition:opacity .2s}',
+            '.gm-marker.br-hit .dm{filter:drop-shadow(0 0 6px rgba(240,163,94,.95)) drop-shadow(0 0 2px rgba(240,163,94,1))}',
+            '.gm-marker.br-red .dm{filter:drop-shadow(0 0 7px rgba(255,90,60,1)) drop-shadow(0 0 2px rgba(255,90,60,1))}',
+            '.gm-marker.br-blue .dm{filter:drop-shadow(0 0 5px rgba(78,163,255,.9))}',
+            '@media (prefers-reduced-motion: no-preference){.gm-marker.br-red .dm{animation:brPulse 1.6s ease-in-out infinite}}',
             '@keyframes brPulse{50%{filter:drop-shadow(0 0 12px rgba(255,90,60,1)) drop-shadow(0 0 3px rgba(255,90,60,1))}}',
             '.br-x{pointer-events:none}',
             '.br-badge{position:absolute;top:-9px;right:-8px;z-index:3;padding:1px 5px;border-radius:8px;font:700 9.5px/1.3 "Segoe UI",Tahoma,sans-serif;letter-spacing:.02em;white-space:nowrap;',
@@ -349,10 +348,10 @@
         var card = document.getElementById('br-card');
         var cardW = card ? card.getBoundingClientRect().width + 40 : 40;
         var animate = !reducedMotion();
-        if (activeView() === 'map' && state.map && typeof L !== 'undefined') {
+        if (activeView() === 'map' && state.map && typeof GeoMap !== 'undefined') {
             var pts = ips.map(rackLatLng).filter(Boolean);
             if (!pts.length) return;
-            try { state.map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [cardW, 60], paddingBottomRight: [60, 60], maxZoom: 18, animate: animate }); } catch (e) { /* not drawn */ }
+            try { state.map.fitBounds(GeoMap.latLngBounds(pts), { paddingTopLeft: [cardW, 60], paddingBottomRight: [60, 60], maxZoom: 18, animate: animate }); } catch (e) { /* not drawn */ }
         } else if (activeView() === 'diagram' && state.network) {
             var ids = ips.filter(function (ip) { return nodesDataset && nodesDataset.get(ip); });
             if (!ids.length) return;
@@ -608,7 +607,7 @@
         try {
             var m = mapMarkersByIp.get(String(ip));
             if (!m) return null;
-            if (m._rackState && m._rackState.rack) return L.latLng(m._rackState.rack.lat, m._rackState.rack.lng);
+            if (m._rackState && m._rackState.rack) return GeoMap.latLng(m._rackState.rack.lat, m._rackState.rack.lng);
             return m.getLatLng();
         } catch (e) { return null; }
     }
@@ -627,6 +626,8 @@
         if (!state.map) return;
         var container = state.map.getContainer();
         container.classList.toggle('br-active', !!state.sets);
+        // The links, legs and halos fade behind the failure (GL layers: a paint change, not CSS).
+        if (state.map.setOverlayDim) state.map.setOverlayDim(state.sets ? 0.18 : 1);
         var redundancy = null;
         if (redundancyLayerOn()) {
             var model = getModel();
@@ -677,36 +678,36 @@
         var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + size + '" height="' + size + '" viewBox="0 0 24 24" aria-hidden="true">'
             + '<path d="M5 5L19 19M19 5L5 19" stroke="#0a0c10" stroke-width="6" stroke-linecap="round"/>'
             + '<path d="M5 5L19 19M19 5L5 19" stroke="#ff4b3a" stroke-width="3.4" stroke-linecap="round"/></svg>';
-        return L.divIcon({ className: 'br-x', html: svg, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+        return GeoMap.divIcon({ className: 'br-x', html: svg, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
     }
     function drawMapOverlay() {
-        if (!state.map || typeof L === 'undefined') return;
+        if (!state.map || typeof GeoMap === 'undefined') return;
         if (state.mapOverlay) { state.mapOverlay.clearLayers(); }
-        else state.mapOverlay = L.layerGroup([], { pane: 'psnmBlast' }).addTo(state.map);
+        else state.mapOverlay = GeoMap.layerGroup([], { pane: 'psnmBlast' }).addTo(state.map);
         if (!state.sets) return;
         var h = state.active.highlight;
         var line = function (pair, style) {
             var a = rackLatLng(pair[0]), b = rackLatLng(pair[1]);
             if (!a || !b || a.equals(b)) return null;
-            state.mapOverlay.addLayer(L.polyline([a, b], Object.assign({ pane: 'psnmBlast', interactive: false }, style)));
-            return L.latLng((a.lat + b.lat) / 2, (a.lng + b.lng) / 2);
+            state.mapOverlay.addLayer(GeoMap.polyline([a, b], Object.assign({ pane: 'psnmBlast', interactive: false }, style)));
+            return GeoMap.latLng((a.lat + b.lat) / 2, (a.lng + b.lng) / 2);
         };
         h.takeoverPairs.forEach(function (p) { line(p, { color: '#f0a35e', weight: 4, opacity: 0.95, dashArray: '8 6' }); });
         h.failedPairs.forEach(function (p) {
             var mid = line(p, { color: '#ff4b3a', weight: 5, opacity: 1 });
             var at = mid || rackLatLng(p[0]);
-            if (at) state.mapOverlay.addLayer(L.marker(at, { pane: 'psnmBlast', icon: xIcon(26), interactive: false, keyboard: false }));
+            if (at) state.mapOverlay.addLayer(GeoMap.marker(at, { pane: 'psnmBlast', icon: xIcon(26), interactive: false, keyboard: false }));
         });
         if (state.active.failure.kind !== 'link' && state.active.failure.kind !== 'lag-member') {
             h.failedIps.forEach(function (ip) {
                 var at = rackLatLng(ip);
-                if (at) state.mapOverlay.addLayer(L.marker(at, { pane: 'psnmBlast', icon: xIcon(state.sets.failedWhole ? 34 : 24), interactive: false, keyboard: false }));
+                if (at) state.mapOverlay.addLayer(GeoMap.marker(at, { pane: 'psnmBlast', icon: xIcon(state.sets.failedWhole ? 34 : 24), interactive: false, keyboard: false }));
             });
         }
     }
 
     function markerFromElement(target) {
-        var icon = target && target.closest ? target.closest('.leaflet-marker-icon') : null;
+        var icon = target && target.closest ? target.closest('.gm-marker') : null;
         if (!icon) return null;
         var found = null;
         shownMarkers().forEach(function (m) { if (!found && m.getElement && m.getElement() === icon) found = m; });
@@ -725,7 +726,7 @@
         var markerPane = map.getPane('markerPane');
         if (markerPane && typeof MutationObserver === 'function') {
             state.mapObserver = new MutationObserver(function (records) {
-                // Only Leaflet's own changes: a badge or class this file set is not a reason to redo it.
+                // Only the map's own changes: a badge or class this file set is not a reason to redo it.
                 var foreign = records.some(function (r) {
                     if (r.type !== 'childList') return false;
                     var nodes = Array.prototype.slice.call(r.addedNodes).concat(Array.prototype.slice.call(r.removedNodes));

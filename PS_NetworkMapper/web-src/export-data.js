@@ -1,7 +1,7 @@
 // Pure helpers behind the Export menus (export.js): escaping for XML/SVG and CSV, the export file
 // names, the title-strip wording, the links CSV, the GeoJSON of placed devices and links, and the
 // colour matrix that reproduces the Map's dark tile filter on a canvas. No DOM, no vis-network, no
-// Leaflet: node:test runs all of it. export-svg.js and export-drawio.js build on the XML escaping here.
+// map engine: node:test runs all of it. export-svg.js and export-drawio.js build on the XML escaping here.
 
 (function () {
     // ---- escaping ----
@@ -115,7 +115,7 @@
     }
     // devices: [{ ip, lat, lng, hostname, model, health, memberCount, building, room, kind }].
     // links: [{ from, to, kind, state, speedMbps, aPorts, bPorts, members }] between device ips.
-    // Positions are [longitude, latitude] - GeoJSON's order, not Leaflet's. A link whose two ends sit
+    // Positions are [longitude, latitude] - GeoJSON's order, not [lat, lng]. A link whose two ends sit
     // on the same spot (one closet) has no length and is left out; so is one with an unplaced end.
     function geoJson(devices, links, meta) {
         var at = new Map();

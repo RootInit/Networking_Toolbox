@@ -7,6 +7,8 @@
 #   - Get-MapperBasemapBounds turns the device locations in Configuration.json into that box.
 #   - Invoke-GetBasemapAction / Invoke-GetBasemapStatusAction serve the file to the viewer with HTTP
 #     Range support (lib\WebCore.ps1 routes /api/basemap and /api/basemap/status here).
+#   - Save-MapperBasemapAssets / Invoke-GetBasemapAssetAction: the fonts and icons the basemap's labels
+#     need, copied at install and served from /api/basemap/glyphs and /api/basemap/sprite.
 #
 # The format (https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md): a 127-byte header, a
 # root directory, JSON metadata, leaf directories, then the tile data. A directory lists entries
@@ -577,8 +579,139 @@ function Invoke-GetBasemapAction {
     }
 }
 
+# ---- labels and icons: glyphs and the sprite ------------------------------------------------------
+# The vector tiles hold the street and place names, but MapLibre draws text from glyph files (signed
+# distance fields, one file per font per block of 256 code points) and icons from a sprite sheet. The
+# Protomaps basemap style asks for these fonts and this sprite. Save-MapperBasemapAssets copies them
+# into Basemap\assets\ at install; Invoke-GetBasemapAssetAction serves them. Without them the viewer
+# draws the basemap with no labels or icons.
+$script:BasemapAssetsSource = 'https://raw.githubusercontent.com/protomaps/basemaps-assets/main'
+$script:BasemapFonts = @('Noto Sans Regular', 'Noto Sans Medium', 'Noto Sans Italic')
+# Basic Latin and Latin-1, Latin Extended-A/B, IPA and Greek, Cyrillic, Latin Extended Additional, and
+# general punctuation: what English place names use. Names in other scripts are left unlabelled.
+$script:BasemapGlyphStarts = @(0, 256, 512, 768, 1024, 7680, 8192)
+$script:BasemapSpriteName = 'dark'
+$script:BasemapSpriteFiles = @('dark.json', 'dark.png', 'dark@2x.json', 'dark@2x.png')
+
+function Get-MapperBasemapAssetsDir {
+    param([Parameter(Mandatory = $true)][string]$BasemapPath)
+    return (Join-Path (Split-Path -Parent $BasemapPath) 'assets')
+}
+
+# Copies the glyphs and the sprite from -Source (the basemaps-assets repository on GitHub, or a folder
+# laid out the same way: fonts\<font>\<start>-<end>.pbf and sprites\v4\dark*.{json,png}) into
+# -Directory. Each file is written whole or not at all, and a file that cannot be fetched leaves the
+# copy already there in place. Returns @{ Files; Bytes; Failed = @(relative paths) }.
+function Save-MapperBasemapAssets {
+    param([Parameter(Mandatory = $true)][string]$Directory, [string]$Source = $script:BasemapAssetsSource,
+          [int]$TimeoutSeconds = 30, [scriptblock]$Fetch)
+    if (-not $Fetch) {
+        if ($Source -match '^https?://') {
+            try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12 } catch {}
+            $Base = $Source.TrimEnd('/')
+            $Fetch = {
+                param([string]$Rel)
+                $Url = $Base + '/' + (($Rel -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+                $Req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($Url)
+                $Req.Timeout = $TimeoutSeconds * 1000; $Req.ReadWriteTimeout = $TimeoutSeconds * 1000
+                $Req.UserAgent = 'PS_NetworkMapper-basemap'
+                $Resp = $null
+                try {
+                    $Resp = $Req.GetResponse()
+                    $Ms = New-Object System.IO.MemoryStream
+                    $Resp.GetResponseStream().CopyTo($Ms)
+                    return ,$Ms.ToArray()
+                } finally { if ($Resp) { $Resp.Dispose() } }
+            }.GetNewClosure()
+        } else {
+            $Root = [System.IO.Path]::GetFullPath($Source)
+            if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw "Basemap assets folder not found: $Source" }
+            $Fetch = { param([string]$Rel) return ,[System.IO.File]::ReadAllBytes((Join-Path $Root ($Rel -replace '/', [System.IO.Path]::DirectorySeparatorChar))) }.GetNewClosure()
+        }
+    }
+    $Wanted = New-Object System.Collections.Generic.List[string]
+    foreach ($F in $script:BasemapFonts) { foreach ($G in $script:BasemapGlyphStarts) { $Wanted.Add("fonts/$F/$G-$($G + 255).pbf") } }
+    foreach ($F in $script:BasemapSpriteFiles) { $Wanted.Add("sprites/v4/$F") }
+    $Failed = New-Object System.Collections.Generic.List[string]
+    [int]$Files = 0; [long]$Bytes = 0
+    foreach ($Rel in $Wanted) {
+        try { $Data = & $Fetch $Rel } catch { $Failed.Add($Rel); continue }
+        if ($null -eq $Data -or $Data.Length -eq 0) { $Failed.Add($Rel); continue }
+        $Dest = Join-Path $Directory ($Rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+        $Dir = Split-Path -Parent $Dest
+        if (-not (Test-Path -LiteralPath $Dir)) { $null = New-Item -ItemType Directory -Path $Dir -Force }
+        $Tmp = $Dest + '.part'
+        [System.IO.File]::WriteAllBytes($Tmp, [byte[]]$Data)
+        if (Test-Path -LiteralPath $Dest) { [System.IO.File]::Delete($Dest) }
+        [System.IO.File]::Move($Tmp, $Dest)
+        $Files++; $Bytes += $Data.Length
+    }
+    return @{ Files = $Files; Bytes = $Bytes; Failed = $Failed.ToArray() }
+}
+
+# Which of the assets are on disk: @{ glyphs; sprite }. glyphs needs the Basic Latin block of every
+# font; sprite needs both resolutions.
+function Get-MapperBasemapAssetState {
+    param([string]$BasemapPath)
+    $State = @{ glyphs = $false; sprite = $false }
+    if ([string]::IsNullOrEmpty($BasemapPath)) { return $State }
+    $Dir = Get-MapperBasemapAssetsDir -BasemapPath $BasemapPath
+    $Fonts = Join-Path $Dir 'fonts'
+    $State.glyphs = @($script:BasemapFonts | Where-Object { -not (Test-Path -LiteralPath (Join-Path (Join-Path $Fonts $_) '0-255.pbf') -PathType Leaf) }).Count -eq 0
+    $Sprites = Join-Path (Join-Path $Dir 'sprites') 'v4'
+    $State.sprite = @($script:BasemapSpriteFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Sprites $_) -PathType Leaf) }).Count -eq 0
+    return $State
+}
+
+# GET /api/basemap/glyphs/<font>/<start>-<end>.pbf and /api/basemap/sprite[@2x].{json,png}. -UrlPath
+# is the request's (still percent-encoded) path; returns $false when it is not one of these, so the
+# caller can go on. Only the known fonts and whole 256-code-point blocks are served, from the folder
+# the server chose. A block that was not downloaded answers 200 with no glyphs, which MapLibre takes
+# as "nothing to draw" rather than retrying.
+function Invoke-GetBasemapAssetAction {
+    param($Request, $Response, [string]$UrlPath, [string]$BasemapPath)
+    $File = $null; $Type = $null; $EmptyOk = $false
+    if ($UrlPath -cmatch '^/api/basemap/glyphs/([A-Za-z%0-9 ,]{1,120})/([0-9]{1,5})-([0-9]{1,5})\.pbf\z') {
+        $Font = [Uri]::UnescapeDataString($Matches[1])
+        [int]$Start = $Matches[2]; [int]$End = $Matches[3]
+        # A fontstack can list fallbacks ("A,B"); the first known one is served.
+        $Pick = @($Font -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $script:BasemapFonts -ccontains $_ }) | Select-Object -First 1
+        if (-not $Pick -or ($Start % 256) -ne 0 -or $End -ne ($Start + 255) -or $End -gt 65535) {
+            Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = 'No such glyph range.'; reason = 'not-found' }
+            return $true
+        }
+        $File = Join-Path (Join-Path (Join-Path (Get-MapperBasemapAssetsDir -BasemapPath $BasemapPath) 'fonts') $Pick) "$Start-$End.pbf"
+        $Type = 'application/x-protobuf'; $EmptyOk = $true
+    } elseif ($UrlPath -cmatch '^/api/basemap/sprite(@2x)?\.(json|png)\z') {
+        $File = Join-Path (Join-Path (Join-Path (Get-MapperBasemapAssetsDir -BasemapPath $BasemapPath) 'sprites') 'v4') ($script:BasemapSpriteName + $Matches[1] + '.' + $Matches[2])
+        if ($Matches[2] -eq 'json') { $Type = 'application/json' } else { $Type = 'image/png' }
+    } else {
+        return $false
+    }
+    $Bytes = $null
+    if ([string]::IsNullOrEmpty($BasemapPath)) { $File = $null }
+    if ($File -and (Test-Path -LiteralPath $File -PathType Leaf)) { $Bytes = [System.IO.File]::ReadAllBytes($File) }
+    elseif ($EmptyOk) { $Bytes = New-Object byte[] 0 }
+    else {
+        Send-WebJson -Response $Response -StatusCode 404 -Object @{ error = 'The basemap icons have not been downloaded. Run .\Update-Basemap.ps1 while the internet is reachable.'; reason = 'no-sprite' }
+        return $true
+    }
+    Add-MapperSecurityHeaders -Response $Response
+    # Fixed for a given install; a re-run of Update-Basemap changes them rarely, so an hour is plenty.
+    $Response.Headers['Cache-Control'] = 'private, max-age=3600'
+    $Response.StatusCode = 200
+    $Response.ContentType = $Type
+    $Response.ContentLength64 = $Bytes.Length
+    $script:WebResponseStarted = $true
+    $Out = $Response.OutputStream
+    try {
+        if ($Bytes.Length -gt 0 -and [string]$Request.HttpMethod -ne 'HEAD') { $Out.Write($Bytes, 0, $Bytes.Length) }
+    } finally { try { $Out.Close() } catch {} }
+    return $true
+}
+
 # What the viewer needs to decide whether to use the offline basemap: @{ available; bytes; modified;
-# minZoom; maxZoom; bounds = [w, s, e, n]; tileType; source }.
+# minZoom; maxZoom; bounds = [w, s, e, n]; tileType; source; glyphs; sprite }.
 function Get-MapperBasemapInfo {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ available = $false } }
@@ -594,12 +727,14 @@ function Get-MapperBasemapInfo {
     if (Test-Path -LiteralPath $Side -PathType Leaf) { try { $Source = [string](([System.IO.File]::ReadAllText($Side) | ConvertFrom-Json).source) } catch {} }
     # A local source is named by its file name only: the status is readable by wall displays too.
     if ($Source -and $Source -notmatch '^https?://') { $Source = @($Source -split '[\\/]')[-1] }
+    $Assets = Get-MapperBasemapAssetState -BasemapPath $Path
     $Types = @{ 1 = 'mvt'; 2 = 'png'; 3 = 'jpg'; 4 = 'webp'; 5 = 'avif' }
     $Type = 'unknown'
     if ($Types.ContainsKey($H.TileType)) { $Type = $Types[$H.TileType] }
     return @{
         available = $true; bytes = $Info.Length; modified = $Info.LastWriteTimeUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
         minZoom = $H.MinZoom; maxZoom = $H.MaxZoom; bounds = @($H.MinLon, $H.MinLat, $H.MaxLon, $H.MaxLat); tileType = $Type; source = $Source
+        glyphs = $Assets.glyphs; sprite = $Assets.sprite
     }
 }
 

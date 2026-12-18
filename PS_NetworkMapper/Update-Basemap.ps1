@@ -15,6 +15,10 @@
     contributors, ODbL). -Source takes any other PMTiles v3 archive instead: a URL, or a file you
     copied in (for a computer that never reaches the internet).
 
+    It also copies the fonts and icons the basemap's labels are drawn with into Basemap\assets (about
+    2 MB, from https://github.com/protomaps/basemaps-assets, or -AssetsSource). If that part fails the
+    basemap still works, without street names or icons; run again with -AssetsOnly to fetch just them.
+
     The new file replaces the old one only once it is complete: a failed or interrupted run leaves the
     previous basemap in place. A running mapper picks the new file up on the viewer's next load.
 
@@ -26,6 +30,8 @@
     .\Update-Basemap.ps1 -West -122.20 -South 37.38 -East -122.05 -North 37.45
 .EXAMPLE
     .\Update-Basemap.ps1 -Source D:\Maps\region.pmtiles
+.EXAMPLE
+    .\Update-Basemap.ps1 -AssetsOnly -AssetsSource D:\Maps\basemaps-assets
 .EXAMPLE
     .\Update-Basemap.ps1 -WhatIf
 #>
@@ -45,7 +51,12 @@ param(
     [ValidateRange(1, 60)][int]$DaysBack = 10,
     # Where to write it (default: Basemap\campus.pmtiles next to this script).
     [string]$OutputPath,
-    [string]$ConfigPath
+    [string]$ConfigPath,
+    # Where the label fonts and icons come from: the basemaps-assets repository (default), another URL
+    # laid out the same way, or a copy of it in a folder (fonts\..., sprites\v4\...).
+    [string]$AssetsSource,
+    # Fetch only the fonts and icons, keeping the basemap file as it is.
+    [switch]$AssetsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +66,32 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir 'Configuration.json' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $ScriptDir 'Basemap') 'campus.pmtiles' }
 
+# The fonts and icons beside the basemap file. Never fatal: the basemap works without them.
+function Save-BasemapAssetsStep {
+    $Dir = Get-MapperBasemapAssetsDir -BasemapPath $OutputPath
+    $From = $AssetsSource
+    if (-not $From) { $From = $script:BasemapAssetsSource }
+    Write-Host "Label fonts and icons: $From"
+    if (-not $PSCmdlet.ShouldProcess($Dir, 'Download the label fonts and icons')) { return $true }
+    try { $R = Save-MapperBasemapAssets -Directory $Dir -Source $From } catch {
+        Write-Host "  Could not fetch them: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host '  The basemap is drawn without street names or icons until .\Update-Basemap.ps1 -AssetsOnly succeeds.' -ForegroundColor Yellow
+        return $false
+    }
+    if ($R.Failed.Count) {
+        Write-Host ("  {0} of {1} file(s) could not be fetched, for example {2}." -f $R.Failed.Count, ($R.Failed.Count + $R.Files), $R.Failed[0]) -ForegroundColor Yellow
+        Write-Host '  Labels or icons may be missing until .\Update-Basemap.ps1 -AssetsOnly succeeds.' -ForegroundColor Yellow
+        return $false
+    }
+    Write-Host ("  Wrote {0} file(s), {1}, to {2}." -f $R.Files, (Format-PmtSize $R.Bytes), $Dir) -ForegroundColor Green
+    return $true
+}
+
 try {
+    if ($AssetsOnly) {
+        if (Save-BasemapAssetsStep) { exit 0 }
+        exit 1
+    }
     if ($MinZoom -gt $MaxZoom) { throw "-MinZoom ($MinZoom) is greater than -MaxZoom ($MaxZoom)." }
     $Given = @('West', 'South', 'East', 'North' | Where-Object { $PSBoundParameters.ContainsKey($_) })
     if ($Given.Count -eq 4) {
@@ -106,6 +142,7 @@ try {
     }
     Write-Host ("Wrote {0}: {1} tiles, {2} ({3} downloaded in {4} request(s), {5:N0} s)." -f $Result.Path, $Result.Tiles,
         (Format-PmtSize $Result.Bytes), (Format-PmtSize $Result.Downloaded), $Result.Requests, $Watch.Elapsed.TotalSeconds) -ForegroundColor Green
+    $null = Save-BasemapAssetsStep
     exit 0
 } catch {
     Write-Host "Update-Basemap: $($_.Exception.Message)" -ForegroundColor Red

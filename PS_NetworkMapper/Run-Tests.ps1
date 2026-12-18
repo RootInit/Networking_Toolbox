@@ -1054,11 +1054,81 @@ try {
             -not (Test-MapperDisplayRequestAllowed -Path '/api/basemap' -Method 'POST') -and (Invoke-TestGateNoSession -Path '/api/basemap') -eq 401
     }
 
+    # The label fonts and icons: copied from a folder laid out like basemaps-assets, then served.
+    $AsSrc = Join-Path $BmDir 'assets-src'
+    foreach ($F in @('Noto Sans Regular', 'Noto Sans Medium', 'Noto Sans Italic')) {
+        foreach ($G in @(0, 256, 512, 768, 1024, 7680, 8192)) {
+            $D = Join-Path (Join-Path $AsSrc 'fonts') $F
+            $null = New-Item -ItemType Directory -Path $D -Force
+            [System.IO.File]::WriteAllBytes((Join-Path $D "$G-$($G + 255).pbf"), [byte[]](1, 2, 3, ($G % 251)))
+        }
+    }
+    $SpDir = Join-Path (Join-Path $AsSrc 'sprites') 'v4'
+    $null = New-Item -ItemType Directory -Path $SpDir -Force
+    foreach ($F in @('dark.json', 'dark@2x.json')) { Set-Content -LiteralPath (Join-Path $SpDir $F) -Value '{"x":{"width":1}}' }
+    foreach ($F in @('dark.png', 'dark@2x.png')) { [System.IO.File]::WriteAllBytes((Join-Path $SpDir $F), [byte[]](137, 80, 78, 71)) }
+    $AsBase = Join-Path $BmDir 'as\campus.pmtiles'
+    $AsDir = Get-MapperBasemapAssetsDir -BasemapPath $AsBase
+    $AsBefore = Get-MapperBasemapAssetState -BasemapPath $AsBase
+    $AsSaved = Save-MapperBasemapAssets -Directory $AsDir -Source $AsSrc
+    $AsAfter = Get-MapperBasemapAssetState -BasemapPath $AsBase
+    # A second run with one file gone from the source: reported, and the copy already there kept.
+    Remove-Item -LiteralPath (Join-Path (Join-Path (Join-Path $AsSrc 'fonts') 'Noto Sans Medium') '256-511.pbf')
+    $AsAgain = Save-MapperBasemapAssets -Directory $AsDir -Source $AsSrc
+    Test-Case "basemap assets: the fonts and sprite are copied (whole files, no .part left); a file the source lacks is reported and the old copy kept" {
+        $AsBefore.glyphs -eq $false -and $AsBefore.sprite -eq $false -and $AsSaved.Files -eq 25 -and $AsSaved.Failed.Count -eq 0 -and
+            $AsAfter.glyphs -and $AsAfter.sprite -and @($AsAgain.Failed) -ceq @('fonts/Noto Sans Medium/256-511.pbf') -and
+            (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $AsDir 'fonts') 'Noto Sans Medium') '256-511.pbf')) -and
+            @(Get-ChildItem -LiteralPath $AsDir -Recurse -Filter '*.part').Count -eq 0
+    }
+    $AsGet = {
+        param([string]$UrlPath, [string]$Base = $AsBase)
+        $R = New-MockResponse
+        $Handled = Invoke-GetBasemapAssetAction -Request ([PSCustomObject]@{ HttpMethod = 'GET'; Headers = [System.Net.WebHeaderCollection]::new() }) -Response $R -UrlPath $UrlPath -BasemapPath $Base
+        @{ Handled = $Handled; R = $R }
+    }
+    $GlyphHit = & $AsGet '/api/basemap/glyphs/Noto%20Sans%20Regular/256-511.pbf'
+    $GlyphStack = & $AsGet '/api/basemap/glyphs/Unknown%20Font,Noto%20Sans%20Italic/0-255.pbf'
+    $GlyphGap = & $AsGet '/api/basemap/glyphs/Noto%20Sans%20Regular/12288-12543.pbf'
+    $GlyphOdd = & $AsGet '/api/basemap/glyphs/Noto%20Sans%20Regular/1-256.pbf'
+    $GlyphFont = & $AsGet '/api/basemap/glyphs/Arial/0-255.pbf'
+    $GlyphDots = & $AsGet '/api/basemap/glyphs/..%2F..%2Fsecret/0-255.pbf'
+    $Sprite2x = & $AsGet '/api/basemap/sprite@2x.png'
+    $SpriteJs = & $AsGet '/api/basemap/sprite.json'
+    $SpriteNone = & $AsGet '/api/basemap/sprite.json' (Join-Path $BmDir 'none\campus.pmtiles')
+    $NotMine = & $AsGet '/api/basemap/tiles.json'
+    Test-Case "/api/basemap/glyphs: a known font's 256-point block; the first known font of a stack; a block not downloaded is 200 and empty" {
+        $GlyphHit.Handled -and $GlyphHit.R.StatusCode -eq 200 -and $GlyphHit.R.ContentType -eq 'application/x-protobuf' -and
+            (@($GlyphHit.R.OutputStream.ToArray()) -join ',') -eq '1,2,3,5' -and
+            $GlyphStack.R.StatusCode -eq 200 -and $GlyphStack.R.OutputStream.ToArray().Length -eq 4 -and
+            $GlyphGap.R.StatusCode -eq 200 -and $GlyphGap.R.OutputStream.ToArray().Length -eq 0
+    }
+    Test-Case "/api/basemap/glyphs: a range that is not one 256-point block, an unknown font, or dots in the font are refused or not routed" {
+        $GlyphOdd.R.StatusCode -eq 404 -and $GlyphFont.R.StatusCode -eq 404 -and $GlyphDots.Handled -eq $false -and $NotMine.Handled -eq $false
+    }
+    Test-Case "/api/basemap/sprite: the JSON and @2x PNG with their types; no sprite downloaded is a 404 that says to run Update-Basemap" {
+        $Sprite2x.R.StatusCode -eq 200 -and $Sprite2x.R.ContentType -eq 'image/png' -and $SpriteJs.R.ContentType -eq 'application/json' -and
+            $SpriteNone.R.StatusCode -eq 404 -and (Get-MockResponseText -Response $SpriteNone.R) -match 'Update-Basemap'
+    }
+    Copy-Item -LiteralPath (Join-Path $BmDir 'out\campus.pmtiles') -Destination $AsBase
+    $AsInfo = Get-MapperBasemapInfo -Path $AsBase
+    Test-Case "/api/basemap/status says whether the label fonts and icons are there; glyphs and sprite are routed and allowed for wall displays" {
+        $Route = Get-TestFunctionText -Source $script:TestWebSources -Name 'Invoke-MapperSessionRoute'
+        $AsInfo.glyphs -eq $true -and $AsInfo.sprite -eq $true -and $Info.glyphs -eq $false -and
+            $Route -match 'Invoke-GetBasemapAssetAction -Request \$Request -Response \$Response -UrlPath \$Path' -and
+            (Test-MapperDisplayRequestAllowed -Path '/api/basemap/glyphs/Noto%20Sans%20Regular/0-255.pbf' -Method 'GET') -and
+            (Test-MapperDisplayRequestAllowed -Path '/api/basemap/sprite@2x.json' -Method 'GET') -and
+            -not (Test-MapperDisplayRequestAllowed -Path '/api/basemap/glyphs/x/0-255.pbf/extra' -Method 'GET') -and
+            -not (Test-MapperDisplayRequestAllowed -Path '/api/basemap/sprite.svg' -Method 'GET')
+    }
+
     # The command an operator runs, in its own process.
     $BmEngine = (Get-Process -Id $PID).Path
     $BmScript = Join-Path $ProjectRoot 'Update-Basemap.ps1'
-    $BmCliOut = & $BmEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $BmScript -Source (Join-Path $BmDir 'src.pmtiles') -ConfigPath (Join-Path $BmDir 'Configuration.json') -OutputPath (Join-Path $BmDir 'cli\campus.pmtiles') -MaxZoom 9 -MarginKm 5 2>&1 | Out-String
+    $BmCliOut = & $BmEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $BmScript -Source (Join-Path $BmDir 'src.pmtiles') -ConfigPath (Join-Path $BmDir 'Configuration.json') -OutputPath (Join-Path $BmDir 'cli\campus.pmtiles') -MaxZoom 9 -MarginKm 5 -AssetsSource $AsSrc 2>&1 | Out-String
     $BmCliExit = $LASTEXITCODE
+    $BmCliAssets = & $BmEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $BmScript -AssetsOnly -AssetsSource (Join-Path $BmDir 'no-such-folder') -OutputPath (Join-Path $BmDir 'cli\campus.pmtiles') 2>&1 | Out-String
+    $BmCliAssetsExit = $LASTEXITCODE
     $BmCliBad = & $BmEngine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $BmScript -Source (Join-Path $BmDir 'src.pmtiles') -West 1 -OutputPath (Join-Path $BmDir 'cli\x.pmtiles') 2>&1 | Out-String
     $BmCliBadExit = $LASTEXITCODE
     Test-Case "Update-Basemap.ps1: writes Basemap\campus.pmtiles and its source note from the placed devices; a partial box is refused (exit 1)" {
@@ -1066,6 +1136,12 @@ try {
         $Ok = $BmCliExit -eq 0 -and $BmCliOut -match 'Wrote ' -and (Read-TestPmtilesTiles -Path (Join-Path $BmDir 'cli\campus.pmtiles')).Tiles.Count -ge 5 -and
             $Side.maxZoom -eq 9 -and $Side.attribution -match 'OpenStreetMap' -and $BmCliBadExit -eq 1 -and $BmCliBad -match 'all four of -West'
         if (-not $Ok) { Write-Host "       exit $BmCliExit / $BmCliBadExit`n$BmCliOut`n$BmCliBad" -ForegroundColor Yellow }
+        $Ok
+    }
+    Test-Case "Update-Basemap.ps1: also copies the label fonts and icons (one missing is a warning, not a failure); -AssetsOnly from a missing folder exits 1" {
+        $St = Get-MapperBasemapAssetState -BasemapPath (Join-Path $BmDir 'cli\campus.pmtiles')
+        $Ok = $St.glyphs -and $St.sprite -and $BmCliOut -match 'could not be fetched' -and $BmCliAssetsExit -eq 1 -and $BmCliAssets -match 'Could not fetch them'
+        if (-not $Ok) { Write-Host "       exit $BmCliAssetsExit`n$BmCliOut`n$BmCliAssets" -ForegroundColor Yellow }
         $Ok
     }
 } finally {

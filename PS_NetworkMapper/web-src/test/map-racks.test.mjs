@@ -178,23 +178,27 @@ test('index.html loads map-racks.js before map.js', () => {
   assert.ok(racks < indexSrc.indexOf('<script src="map.js"></script>'));
 });
 
-test('the dark basemap filters the tile pane only, over the same OSM host', () => {
-  assert.match(indexSrc, /#mapview \.leaflet-tile-pane \{ filter: invert\(1\)/);
-  // A filter on a pane holding the racks or the edges would recolour the status LEDs.
-  assert.doesNotMatch(indexSrc, /leaflet-(marker|overlay|popup|map)-pane[^{]*\{[^}]*filter/);
-  assert.doesNotMatch(indexSrc, /\.leaflet-control-attribution[^{]*\{[^}]*display:\s*none/, 'OSM attribution stays visible');
-  const hosts = [...mapSrc.matchAll(/https:\/\/([^/'"]+)\//g)].map(m => m[1]);
-  assert.deepEqual([...new Set(hosts)], ['{s}.tile.openstreetmap.org']);
+test('the basemap is dark by its own style: no CSS filter on the map, OSM attribution kept', () => {
+  const geoSrc = fs.readFileSync(new URL('../geo-map.js', import.meta.url), 'utf8');
+  // A filter on the canvas or the markers would recolour the status LEDs and the links.
+  assert.doesNotMatch(indexSrc, /#mapview(\.gm-map)?( \.(maplibregl-canvas|maplibregl-canvas-container|gm-marker|gm-pane)[^{]*)?\s*\{[^}]*filter/);
+  assert.doesNotMatch(indexSrc, /\.maplibregl-ctrl-attrib[^{]*\{[^}]*display:\s*none/, 'OSM attribution stays visible');
+  // The online fallback is inverted by raster paint, and is the only outside tile host.
+  assert.match(geoSrc, /'raster-brightness-min': 0\.9, 'raster-brightness-max': 0\.08/);
+  const hosts = [...(geoSrc + mapSrc).matchAll(/https:\/\/([^/'"]+)\/\{z\}/g)].map(m => m[1]);
+  assert.deepEqual([...new Set(hosts)], ['tile.openstreetmap.org']);
+  // The chain: the offline extract first, then online, then the chart.
+  assert.match(mapSrc, /geoMap\.basemapChain\(function \(\) \{\s*return fetch\('\/api\/basemap\/status'\)/);
 });
 
-test('edges are drawn on the canvas renderer, one line per pair of drawn markers', () => {
-  assert.match(mapSrc, /L\.map\('mapview', \{[^}]*preferCanvas: true/);
+test('edges are drawn as GL lines, one line per pair of drawn markers', () => {
+  assert.match(mapSrc, /GeoMap\.map\('mapview', \{/);
   const render = mapSrc.match(/window\.renderMapMarkers = function[\s\S]*?\n\};/)[0];
   assert.match(render, /if \(ka === kb\) return;/, 'a link inside one rack has no length');
   // Bundled per pair of drawn ends (racks or group bubbles), and never hit-tested.
   const rebuild = mapSrc.match(/function rebuildMapEdges\(\)[\s\S]*?\n\}/)[0];
   assert.match(rebuild, /MapCluster\.aggregateLinks\(mapRawLinks,/);
-  assert.match(rebuild, /L\.polyline\(\[from, to\], Object\.assign\(\{ interactive: false \}/);
+  assert.match(rebuild, /GeoMap\.polyline\(\[from, to\], Object\.assign\(\{ interactive: false \}/);
 });
 
 test('every IP in a rack maps to the rack marker, so selection and reveal find it', () => {

@@ -1,6 +1,6 @@
-// Geographic map view, Leaflet-native: init, marker/edge rendering, Unplaced Devices, location editor.
+// Geographic map view (geo-map.js over MapLibre GL): init, marker/edge rendering, Unplaced Devices, location editor.
 
-var leafletMap = null;
+var geoMap = null;
 var mapMarkersByIp = new Map();
 var mapConfigEntries = [];      // Configuration.json's devices[], or [] if none loaded yet
 var loadedCredentials = null;   // Configuration.json's credentials ({username, password}), or null
@@ -18,7 +18,7 @@ var silentLoadInFlight = false; // true while the in-flight load is the silent s
 // Only the first marker appearance auto-frames; otherwise every rescan resets the user's pan/zoom.
 var hasFitBoundsOnce = false;
 
-// Centre column views: 'diagram' (vis-network), 'map' (Leaflet), 'analysis' (dashboard.js).
+// Centre column views: 'diagram' (vis-network), 'map' (geo-map.js), 'analysis' (dashboard.js).
 window.switchCenterView = function(view) {
     activeCenterView = view;
     // A sibling of #mapview, not a child, so the display-toggling below misses it.
@@ -51,12 +51,12 @@ window.switchCenterView = function(view) {
         return;
     }
 
-    if (leafletMap !== null) {
-        // Leaflet reads 0x0 from a hidden container. invalidateSize() re-measures without moving it.
-        leafletMap.invalidateSize();
+    if (geoMap !== null) {
+        // A hidden container measures 0x0. invalidateSize() re-measures without moving the view.
+        geoMap.invalidateSize();
     }
 
-    if (leafletMap === null) {
+    if (geoMap === null) {
         window.initMapView().catch(function (err) {
             window.showMapStatus('Failed to load map: ' + err.message);
         });
@@ -75,22 +75,22 @@ window.switchCenterView = function(view) {
 };
 
 window.initMapView = async function() {
-    // preferCanvas: the edge polylines go to one <canvas> rather than hundreds of SVG paths. The racks
-    // stay DOM markers: measured smooth with a 350-device campus, so there is no WebGL layer.
-    leafletMap = L.map('mapview', { zoomControl: true, preferCanvas: true }).setView([0, 0], 2);
-    if (window.BlastRadiusView) window.BlastRadiusView.attachMap(leafletMap);   // blast-radius-view.js
+    // MapLibre GL (geo-map.js): the basemap and the links are WebGL layers, the racks DOM markers.
+    await window.GeoMap.load();
+    if (geoMap) return;   // a second click while the library loaded
+    geoMap = GeoMap.map('mapview', { zoomControl: true, center: [0, 0], zoom: 2, maxZoom: MAX_MAP_ZOOM });
+    if (window.BlastRadiusView) window.BlastRadiusView.attachMap(geoMap);   // blast-radius-view.js
     // The marker scale and the grouping of nearby racks follow the zoom (never a pan); the labels are
     // re-placed after any move and, throttled to one pass a frame, while a zoom is in progress.
-    leafletMap.on('zoomend', function () { applyMarkerScale(); applyClusters(); restyleMapEdges(); scheduleMapLabels(); });
-    leafletMap.on('zoom', scheduleMapLabels);
-    leafletMap.on('moveend resize', scheduleMapLabels);
-    // Keyless standard OSM tiles; no {r} retina placeholder, since OSM doesn't serve @2x.
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        // OSM has no tiles past z19, so Leaflet upscales rather than 404ing - closets need the room.
-        maxNativeZoom: 19,
-        maxZoom: MAX_MAP_ZOOM,
-        attribution: '&copy; OpenStreetMap contributors'
-    }).addTo(leafletMap);
+    geoMap.on('zoomend', function () { applyMarkerScale(); applyClusters(); restyleMapEdges(); scheduleMapLabels(); });
+    geoMap.on('zoom', scheduleMapLabels);
+    geoMap.on('moveend resize', scheduleMapLabels);
+    // The basemap: the offline extract the mapper serves (Update-Basemap.ps1), else the online OSM
+    // tiles, else the dark chart with a "basemap offline" note. Past the basemap's last zoom the tiles
+    // are enlarged rather than missing - closets need the room.
+    geoMap.basemapChain(function () {
+        return fetch('/api/basemap/status').then(function (r) { return r.ok ? r.json() : null; });
+    });
 
     // ensureConfigLoaded returns early if Settings already loaded it, so still render explicitly.
     await window.ensureConfigLoaded();
@@ -355,7 +355,7 @@ function rackIcon(state) {
         health: mapLayerOn('map.health'),
     });
     var allDim = state.rack.devices.length > 0 && state.rack.devices.every(function (d) { return state.dimmedIps.has(d.ip); });
-    return L.divIcon({ className: 'dm-icon', html: '<div class="dm-wrap">' + html + '<div class="dm-label' + (allDim ? ' vlan-dimmed' : '') + '" hidden></div></div>', iconSize: null });
+    return GeoMap.divIcon({ className: 'dm-icon', html: '<div class="dm-wrap">' + html + '<div class="dm-label' + (allDim ? ' vlan-dimmed' : '') + '" hidden></div></div>', iconSize: null });
 }
 
 // A group bubble (map-cluster.js): the same cabinet language, two more offset behind it and a count.
@@ -369,7 +369,7 @@ function bubbleIcon(state) {
     });
     // Dimmed only when every member is.
     var allDim = state.ips.length > 0 && state.ips.every(function (ip) { return mapDimmedIps.has(ip); });
-    return L.divIcon({ className: 'dm-icon', html: '<div class="dm-wrap">' + html + '<div class="dm-label' + (allDim ? ' vlan-dimmed' : '') + '" hidden></div></div>', iconSize: null });
+    return GeoMap.divIcon({ className: 'dm-icon', html: '<div class="dm-wrap">' + html + '<div class="dm-label' + (allDim ? ' vlan-dimmed' : '') + '" hidden></div></div>', iconSize: null });
 }
 
 // Two levels past OSM's last real tile - 4x the z19 separation between closets in one building.
@@ -383,10 +383,10 @@ var REVEAL_MIN_ZOOM = 18;
 // full detail or the compact form.
 var mapMarkerSc = { k: 1, lod: 'full' };
 function applyMarkerScale() {
-    if (!leafletMap) return;
+    if (!geoMap) return;
     var detail = mapLayersPanel ? mapLayersPanel.state.rackDetail : 'auto';
-    mapMarkerSc = window.DeviceMarker.markerScale('map', leafletMap.getZoom(), { detail: detail });
-    var el = leafletMap.getContainer();
+    mapMarkerSc = window.DeviceMarker.markerScale('map', geoMap.getZoom(), { detail: detail });
+    var el = geoMap.getContainer();
     var rule = window.DeviceMarker.scaleCss(mapMarkerSc.k);
     var st = document.getElementById('dm-scale');
     if (!st) { st = document.createElement('style'); st.id = 'dm-scale'; document.head.appendChild(st); }
@@ -420,21 +420,21 @@ function mapMeasureText(text, font) {
 function mapLabelMode() { return mapLayersPanel && mapLayersPanel.labelMode ? mapLayersPanel.labelMode() : 'auto'; }
 // At most once per animation frame, however many events ask.
 function scheduleMapLabels() {
-    if (!leafletMap || mapLabelState.frame !== null) return;
+    if (!geoMap || mapLabelState.frame !== null) return;
     mapLabelState.frame = requestAnimationFrame(function () { mapLabelState.frame = null; applyMapLabels(); });
 }
 var hoveredRackKey = null;
 var mapRoleCache = new Map();
 function applyMapLabels() {
-    if (!leafletMap) return null;
+    if (!geoMap) return null;
     var t0 = performance.now();
     var DM = window.DeviceMarker, LD = window.LabelDeclutter;
-    var size = leafletMap.getSize();
+    var size = geoMap.getSize();
     var items = [], byKey = new Map();
     var selected = mapSelectedIps();
     // Only what is drawn: lone racks and group bubbles. A bubble ranks by the worst health inside it.
     mapShownMarkers().forEach(function (marker) {
-        var p = leafletMap.latLngToContainerPoint(marker.getLatLng());
+        var p = geoMap.latLngToContainerPoint(marker.getLatLng());
         var isHover, isSel, item;
         if (marker._bubble) {
             var b = marker._bubble;
@@ -466,17 +466,17 @@ function applyMapLabels() {
         });
     });
     // Nothing is labelled under the floating panels and controls, nor over a link's LAG badge.
-    var container = leafletMap.getContainer();
+    var container = geoMap.getContainer();
     var panel = document.getElementById('mapUnplacedPanel');
     var obstacles = LD.overlayRects(container, [
         panel && panel.style.display !== 'none' ? panel : null,
         document.querySelector('#layers-map.open .layers-body'), document.querySelector('#layers-map:not(.open) .layers-pill'),
-        document.getElementById('mapSaveConfigBtn'), container.querySelector('.leaflet-control-zoom'),
-        container.querySelector('.leaflet-control-attribution'), document.getElementById('export-map'),
+        document.getElementById('mapSaveConfigBtn'), container.querySelector('.maplibregl-ctrl-top-left .maplibregl-ctrl-group'),
+        container.querySelector('.maplibregl-ctrl-attrib'), container.querySelector('.gm-basemap-note:not([hidden])'), document.getElementById('export-map'),
     ]);
     if (mapBadgeLayer && mapLayerOn('map.badges')) {
         mapBadgeLayer.eachLayer(function (b) {
-            var bp = leafletMap.latLngToContainerPoint(b.getLatLng());
+            var bp = geoMap.latLngToContainerPoint(b.getLatLng());
             obstacles.push({ x: bp.x - 12, y: bp.y - 7, w: 24, h: 14 });
         });
     }
@@ -525,7 +525,7 @@ function paintMapLabel(marker, p) {
 var MAP_FOCUS_DIM = 0.24;
 var mapFocusKey = '';
 function applyMapFocus() {
-    if (!leafletMap) return;
+    if (!geoMap) return;
     var on = !mapLayersPanel || mapLayersPanel.on('map.focus');
     var source = [];
     if (on && hoveredRackKey) {
@@ -536,7 +536,7 @@ function applyMapFocus() {
     var key = source.join(',');
     if (key === mapFocusKey) return;
     mapFocusKey = key;
-    var container = leafletMap.getContainer();
+    var container = geoMap.getContainer();
     var focusRacks = null;
     // In drawn ids: a rack inside a bubble is focused (or not) as its bubble.
     if (source.length) {
@@ -597,7 +597,7 @@ function restyleMapEdges() {
 // are kept here for the ghosts that "Show hidden" draws.
 var mapHiddenPlaced = [];
 window.mapHiddenApi = {
-    map: function () { return leafletMap; },
+    map: function () { return geoMap; },
     rackOfIp: function (ip) { return mapMarkersByIp.get(String(ip)) || null; },
     forEachRack: function (fn) { mapRackMarkers.forEach(fn); },
     hiddenPlaced: function () { return mapHiddenPlaced; },
@@ -605,13 +605,13 @@ window.mapHiddenApi = {
 
 // ---- History replay hooks (replay.js): restyle the existing lines, find where a device is drawn ----
 window.mapReplayApi = {
-    map: function () { return leafletMap; },
+    map: function () { return geoMap; },
     restyle: restyleMapEdges,
     // The marker a device is drawn in now: its rack, or the group bubble holding the rack.
     latLngOfIp: function (ip) {
         var id = displayIdOfIp(ip);
         var m = id ? (mapRackByKey.get(id) || mapClusterMarkers.get(id)) : null;
-        return m && leafletMap && leafletMap.hasLayer(m) ? m.getLatLng() : null;
+        return m && geoMap && geoMap.hasLayer(m) ? m.getLatLng() : null;
     },
     forEachBubble: function (fn) { mapClusterMarkers.forEach(function (bm) { fn(bm, bm._bubble ? bm._bubble.ips : []); }); },
 };
@@ -660,8 +660,8 @@ function mapEnvShownRacks() {
     return out;
 }
 function applyMapEnvironment() {
-    if (!leafletMap || !window.PsnmMapEnvironment || typeof L === 'undefined') return;
-    if (!mapEnvLayer) mapEnvLayer = L.layerGroup([]).addTo(leafletMap);
+    if (!geoMap || !window.PsnmMapEnvironment || typeof GeoMap === 'undefined') return;
+    if (!mapEnvLayer) mapEnvLayer = GeoMap.layerGroup([]).addTo(geoMap);
     mapEnvLayer.clearLayers();
     var settings = typeof window.loadSettings === 'function' ? window.loadSettings() : null;
     // A power supply counts as removed only against the same switch in the crawl before this one.
@@ -675,7 +675,7 @@ function applyMapEnvironment() {
         function (device) { return prevByIp ? (prevByIp.get(String(device.DeviceIP)) || null) : null; });
     mapEnvAlertCount = window.PsnmMapEnvironment.alertCount(entries);
     if (!(mapLayersPanel && mapLayersPanel.on('map.environment'))) return;
-    window.PsnmMapEnvironment.draw(L, mapEnvLayer, entries, document);
+    window.PsnmMapEnvironment.draw(window.GeoMap, mapEnvLayer, entries, document);
 }
 
 // Puts the drawn lines and their badges in their layers. Problems draw on top of plain links, the
@@ -704,7 +704,7 @@ function fileMapEdges() {
 
 // Repaints the markers after the findings behind their health marks change (graph.js calls it).
 window.refreshMapMarkers = function () {
-    if (!leafletMap || currentlyArmedMarker) return;
+    if (!geoMap || currentlyArmedMarker) return;
     window.renderMapMarkers();
 };
 
@@ -718,7 +718,7 @@ window.highlightPathOnMap = function (deviceIps) {
         mapPathPairs = new Set();
         for (var i = 1; i < mapPathIps.length; i++) mapPathPairs.add(window.TopologyStyle.pairKey(mapPathIps[i - 1], mapPathIps[i]));
     }
-    if (!leafletMap) return;
+    if (!geoMap) return;
     repaintRacksOf(before.concat(mapPathIps));
     restyleMapEdges();
     applyMapFocus();
@@ -731,8 +731,8 @@ function maybeFitBoundsToMarkers() {
     if (hasFitBoundsOnce || mapMarkersByIp.size === 0) return;
     var container = document.getElementById('mapview');
     if (!container || container.style.display !== 'block') return; // hidden - retry later
-    leafletMap.invalidateSize();
-    leafletMap.fitBounds(L.featureGroup(Array.from(mapMarkersByIp.values())).getBounds(), { padding: [40, 40] });
+    geoMap.invalidateSize();
+    geoMap.fitBounds(GeoMap.featureGroup(Array.from(mapMarkersByIp.values())).getBounds(), { padding: [40, 40] });
     hasFitBoundsOnce = true;
 }
 
@@ -765,26 +765,26 @@ function mapEdgeTrunksVlan(subtreeVlanSets, fromId, toId, vlanTag) {
 // opts.detachIp: give that one device a rack of its own for this render, even if it shares a closet,
 // so "Edit position" drags it alone. Any later render without it puts the device back in its closet.
 window.renderMapMarkers = function(opts) {
-    if (leafletMap === null) return;
+    if (geoMap === null) return;
     var detachIp = (opts && opts.detachIp) ? String(opts.detachIp) : null;
     ensureMarkerStyles();
     applyMarkerScale();
 
-    new Set(mapMarkersByIp.values()).forEach(function (marker) { leafletMap.removeLayer(marker); });
+    new Set(mapMarkersByIp.values()).forEach(function (marker) { geoMap.removeLayer(marker); });
     mapMarkersByIp.clear();
-    mapClusterMarkers.forEach(function (bm) { leafletMap.removeLayer(bm); });
+    mapClusterMarkers.forEach(function (bm) { geoMap.removeLayer(bm); });
     mapClusterMarkers.clear();
     mapRackMarkers = []; mapRackByKey = new Map(); mapDisplayOf = new Map(); mapShown = [];
-    if (window.mapEdgeLayer) { leafletMap.removeLayer(window.mapEdgeLayer); window.mapEdgeLayer = null; }
-    if (mapBadgeLayer) { leafletMap.removeLayer(mapBadgeLayer); mapBadgeLayer = null; }
-    if (mapLegLayer) { leafletMap.removeLayer(mapLegLayer); mapLegLayer = null; }
+    if (window.mapEdgeLayer) { geoMap.removeLayer(window.mapEdgeLayer); window.mapEdgeLayer = null; }
+    if (mapBadgeLayer) { geoMap.removeLayer(mapBadgeLayer); mapBadgeLayer = null; }
+    if (mapLegLayer) { geoMap.removeLayer(mapLegLayer); mapLegLayer = null; }
     if (mapEnvLayer) mapEnvLayer.clearLayers();
     mapEnvDeviceByIp = new Map();
     mapFocusKey = ''; mapFocusRackKeys = null;
-    leafletMap.getContainer().classList.remove('map-focus');
+    geoMap.getContainer().classList.remove('map-focus');
     // Every marker is rebuilt below, so a prior arming points at an object no longer on the map.
     if (currentlyArmedMarker && currentlyArmedMarker._disarmOnMapClick) {
-        leafletMap.off('click', currentlyArmedMarker._disarmOnMapClick);
+        geoMap.off('click', currentlyArmedMarker._disarmOnMapClick);
     }
     currentlyArmedMarker = null;
 
@@ -811,7 +811,7 @@ window.renderMapMarkers = function(opts) {
         var pendingEdit = pendingConfigEdits.get(pendingKeyInfo.keyType + ':' + pendingKeyInfo.key);
         if (pendingEdit) entry = pendingEdit.entry;
         if (!entry) return;
-        // A hand-crafted POST can write a non-numeric lat/lng, and L.marker throws on that.
+        // A hand-crafted POST can write a non-numeric lat/lng, and GeoMap.marker throws on that.
         if (!Number.isFinite(entry.lat) || !Number.isFinite(entry.lng)) {
             console.warn('Skipping map location entry with invalid lat/lng for device ' + ip, entry);
             return;
@@ -844,14 +844,14 @@ window.renderMapMarkers = function(opts) {
     racks.forEach(function (rack) {
         var state = { rack: rack, dimmedIps: dimmedIps };
         // Not added here: applyClusters puts each rack on the map, or inside a group bubble.
-        var marker = L.marker([rack.lat, rack.lng], {
+        var marker = GeoMap.marker([rack.lat, rack.lng], {
             icon: rackIcon(state),
             zIndexOffset: rackHoldsSelection(state) ? SELECTED_RACK_Z : 0,
         });
         // Kept so updateMapSelection can regenerate this rack's icon without a full rebuild.
         marker._rackState = state;
         // Its position in world pixels at zoom 0 (x 2^z at zoom z), for the grouping.
-        state.p0 = leafletMap.project([rack.lat, rack.lng], 0);
+        state.p0 = geoMap.project([rack.lat, rack.lng], 0);
         marker._detached = rack.key === 'solo:' + detachIp;
         mapRackMarkers.push(marker);
         mapRackByKey.set(rack.key, marker);
@@ -871,7 +871,7 @@ window.renderMapMarkers = function(opts) {
             if (wasArmed) {
                 currentlyArmedMarker = null;
                 if (marker._disarmOnMapClick) {
-                    leafletMap.off('click', marker._disarmOnMapClick);
+                    geoMap.off('click', marker._disarmOnMapClick);
                     marker._disarmOnMapClick = null;
                 }
             }
@@ -882,7 +882,7 @@ window.renderMapMarkers = function(opts) {
             // A device dragged out of its closet and then left where it was goes back into the rack.
             if (wasArmed && marker._detached) window.renderMapMarkers();
             window.openRightDrawer(ip);
-            leafletMap.openPopup(buildMarkerPopup(ip), anchor, { offset: [0, -halfHeight + 7] });
+            geoMap.openPopup(buildMarkerPopup(ip), anchor, { offset: [0, -halfHeight + 7] });
         });
         // Bound once at creation: it never fires until dragging is enabled. Only the armed device's
         // entry is staged; a rack shared with other devices was detached for the drag (see
@@ -893,7 +893,7 @@ window.renderMapMarkers = function(opts) {
             marker._armedIp = null;
             if (currentlyArmedMarker === marker) currentlyArmedMarker = null;
             if (marker._disarmOnMapClick) {
-                leafletMap.off('click', marker._disarmOnMapClick);
+                geoMap.off('click', marker._disarmOnMapClick);
                 marker._disarmOnMapClick = null;
             }
             if (!ip) return;
@@ -970,9 +970,9 @@ window.renderMapMarkers = function(opts) {
     });
     mapEdgeLines = [];
     // Leader lines under the links, links under the badges.
-    mapLegLayer = L.layerGroup([]).addTo(leafletMap);
-    window.mapEdgeLayer = L.layerGroup([]).addTo(leafletMap);
-    mapBadgeLayer = L.layerGroup([]).addTo(leafletMap);
+    mapLegLayer = GeoMap.layerGroup([]).addTo(geoMap);
+    window.mapEdgeLayer = GeoMap.layerGroup([]).addTo(geoMap);
+    mapBadgeLayer = GeoMap.layerGroup([]).addTo(geoMap);
     // The environment overlay reads each placed device's own record (map-environment.js).
     mapEnvDeviceByIp = deviceByIpLocal;
 
@@ -1066,9 +1066,9 @@ function ungroupZoom(rackKey, from) {
 // Regroups for the current zoom and redraws what changed: lone racks on, grouped racks off, bubbles
 // reused when their members are the same, then the leader lines and the link bundles.
 function applyClusters() {
-    if (!leafletMap) return;
+    if (!geoMap) return;
     var t0 = performance.now();
-    var z = leafletMap.getZoom();
+    var z = geoMap.getZoom();
     var res = computeMapGroups(z);
     var displayOf = new Map(), keep = new Set(), shown = [];
     res.groups.forEach(function (g) {
@@ -1080,18 +1080,18 @@ function applyClusters() {
             var fan = res.fanned.get(key);
             // A marker being dragged keeps the position the drag gave it.
             if (marker !== currentlyArmedMarker) {
-                var ll = fan ? leafletMap.unproject([fan.x, fan.y], z) : L.latLng(rack.lat, rack.lng);
+                var ll = fan ? geoMap.unproject([fan.x, fan.y], z) : GeoMap.latLng(rack.lat, rack.lng);
                 if (!marker.getLatLng().equals(ll)) marker.setLatLng(ll);
             }
             marker._fanned = !!fan;
-            if (!leafletMap.hasLayer(marker)) { marker.addTo(leafletMap); marker._labelSig = null; }
+            if (!geoMap.hasLayer(marker)) { marker.addTo(geoMap); marker._labelSig = null; }
             shown.push(marker);
             return;
         }
         var sig = g.members.join(',');
         var bm = mapClusterMarkers.get(g.id);
-        var at = leafletMap.unproject([g.x, g.y], z);
-        if (bm && bm._sig !== sig) { leafletMap.removeLayer(bm); mapClusterMarkers.delete(g.id); bm = null; }
+        var at = geoMap.unproject([g.x, g.y], z);
+        if (bm && bm._sig !== sig) { geoMap.removeLayer(bm); mapClusterMarkers.delete(g.id); bm = null; }
         if (!bm) bm = makeBubbleMarker(g.id, g.members, at, sig);
         else if (!bm.getLatLng().equals(at)) bm.setLatLng(at);
         keep.add(g.id);
@@ -1100,10 +1100,10 @@ function applyClusters() {
     });
     mapRackMarkers.forEach(function (marker) {
         var key = marker._rackState.rack.key;
-        if (displayOf.get(key) !== key && leafletMap.hasLayer(marker)) leafletMap.removeLayer(marker);
+        if (displayOf.get(key) !== key && geoMap.hasLayer(marker)) geoMap.removeLayer(marker);
     });
     mapClusterMarkers.forEach(function (bm, id) {
-        if (!keep.has(id)) { leafletMap.removeLayer(bm); mapClusterMarkers.delete(id); }
+        if (!keep.has(id)) { geoMap.removeLayer(bm); mapClusterMarkers.delete(id); }
     });
     if (hoveredRackKey && !keep.has(hoveredRackKey) && !mapRackByKey.has(hoveredRackKey)) hoveredRackKey = null;
     mapDisplayOf = displayOf;
@@ -1129,11 +1129,11 @@ function makeBubbleMarker(id, rackKeys, at, sig) {
     racks.forEach(function (r) { r.devices.forEach(function (d) { entries.push(d); }); });
     var state = { id: id, racks: racks, ips: entries.map(function (e) { return e.ip; }),
         model: window.MapCluster.bubbleModel(entries, { fleetPrefix: mapFleetPrefix }) };
-    var bm = L.marker(at, { icon: bubbleIcon(state), keyboard: true, zIndexOffset: bubbleHoldsSelection(state) ? SELECTED_RACK_Z : 0 }).addTo(leafletMap);
+    var bm = GeoMap.marker(at, { icon: bubbleIcon(state), keyboard: true, zIndexOffset: bubbleHoldsSelection(state) ? SELECTED_RACK_Z : 0 }).addTo(geoMap);
     bm._bubble = state;
     bm._sig = sig;
     mapClusterMarkers.set(id, bm);
-    // The member list, built (escaped) when it opens; Leaflet also opens it on keyboard focus.
+    // The member list, built (escaped) when it opens; geo-map.js also opens it on keyboard focus.
     bm.bindTooltip(function () { return window.MapCluster.tooltipHtml(state.model, { health: mapLayerOn('map.health') }); },
         { className: 'map-cluster-tip', direction: 'top', offset: [0, -Math.round(window.MapCluster.BUBBLE.h * mapMarkerSc.k / 2)], opacity: 1 });
     bm.on('click', function () { activateBubble(bm); });
@@ -1143,7 +1143,7 @@ function makeBubbleMarker(id, rackKeys, at, sig) {
     if (el) {
         el.setAttribute('role', 'button');
         el.setAttribute('aria-label', window.MapCluster.ariaLabel(state.model, { health: mapLayerOn('map.health') }));
-        // Leaflet's Enter only opens a bound popup; here Enter (or Space) does what a click does.
+        // Enter (or Space) does what a click does.
         el.addEventListener('keydown', function (ev) {
             if (ev.key !== 'Enter' && ev.key !== ' ') return;
             ev.preventDefault();
@@ -1157,12 +1157,12 @@ function makeBubbleMarker(id, rackKeys, at, sig) {
 // last zoom there are no bubbles - overlapping racks are already fanned out.
 function activateBubble(bm) {
     var racks = bm._bubble.racks;
-    var bounds = L.latLngBounds(racks.map(function (r) { return [r.lat, r.lng]; }));
+    var bounds = GeoMap.latLngBounds(racks.map(function (r) { return [r.lat, r.lng]; }));
     bm.closeTooltip();
-    var cur = leafletMap.getZoom();
-    var fit = leafletMap.getBoundsZoom(bounds, false, L.point(160, 160));
+    var cur = geoMap.getZoom();
+    var fit = geoMap.getBoundsZoom(bounds, false, GeoMap.point(160, 160));
     var z = Math.min(MAX_MAP_ZOOM, Math.max(fit, cur + 1));
-    leafletMap.setView(bounds.getCenter(), z, { animate: true });
+    geoMap.setView(bounds.getCenter(), z, { animate: true });
 }
 
 // A thin dashed line from each fanned rack back to where it really is, and a dot on that spot.
@@ -1173,9 +1173,9 @@ function drawMapLegs(fanned, z) {
         var marker = mapRackByKey.get(key);
         if (!marker) return;
         var rack = marker._rackState.rack;
-        var home = L.latLng(rack.lat, rack.lng);
-        mapLegLayer.addLayer(L.polyline([home, marker.getLatLng()], { color: '#9fb0c6', weight: 1.2, opacity: 0.75, dashArray: '3 3', interactive: false, className: 'map-leg' }));
-        mapLegLayer.addLayer(L.circleMarker(home, { radius: 2.5, color: '#11151b', weight: 1, fillColor: '#c9d2de', fillOpacity: 1, interactive: false }));
+        var home = GeoMap.latLng(rack.lat, rack.lng);
+        mapLegLayer.addLayer(GeoMap.polyline([home, marker.getLatLng()], { color: '#9fb0c6', weight: 1.2, opacity: 0.75, dashArray: '3 3', interactive: false, className: 'map-leg' }));
+        mapLegLayer.addLayer(GeoMap.circleMarker(home, { radius: 2.5, color: '#11151b', weight: 1, fillColor: '#c9d2de', fillOpacity: 1, interactive: false }));
     });
 }
 
@@ -1192,12 +1192,12 @@ function rebuildMapEdges() {
         var from = a.getLatLng(), to = b.getLatLng();
         var rec = { kind: l.base.kind, base: l.base, info: l.info, ka: l.ka, kb: l.kb, vlan: l.vlan, pairs: l.pairs, count: l.count, sig: null, badge: null };
         // interactive:false - the canvas renderer would otherwise hit-test every line on mouse move.
-        rec.line = L.polyline([from, to], Object.assign({ interactive: false }, mapLineStyle(rec)));
+        rec.line = GeoMap.polyline([from, to], Object.assign({ interactive: false }, mapLineStyle(rec)));
         // The LAG badge the Diagram puts mid-edge; on a bundle of several links, how many.
         var text = l.count > 1 ? l.count + ' links' : TS.edgeBadge(l.info);
         if (text) {
-            rec.badge = L.marker([(from.lat + to.lat) / 2, (from.lng + to.lng) / 2], {
-                icon: L.divIcon({ className: 'map-lag-badge', html: '<span>' + window.esc(text) + '</span>', iconSize: null }),
+            rec.badge = GeoMap.marker([(from.lat + to.lat) / 2, (from.lng + to.lng) / 2], {
+                icon: GeoMap.divIcon({ className: 'map-lag-badge', html: '<span>' + window.esc(text) + '</span>', iconSize: null }),
                 interactive: false, keyboard: false,
             });
         }
@@ -1208,11 +1208,11 @@ function rebuildMapEdges() {
 // Selected from search, the drawer or the path tool while its rack is inside a bubble: zoom in on it
 // until it stands alone. A rack already on the map is left where it is.
 function revealIfGrouped(ip) {
-    if (!leafletMap || !ip || typeof activeCenterView === 'undefined' || activeCenterView !== 'map') return;
+    if (!geoMap || !ip || typeof activeCenterView === 'undefined' || activeCenterView !== 'map') return;
     var marker = mapMarkersByIp.get(String(ip));
-    if (!marker || leafletMap.hasLayer(marker)) return;
+    if (!marker || geoMap.hasLayer(marker)) return;
     var rack = marker._rackState.rack;
-    leafletMap.setView([rack.lat, rack.lng], ungroupZoom(rack.key, leafletMap.getZoom()), { animate: true });
+    geoMap.setView([rack.lat, rack.lng], ungroupZoom(rack.key, geoMap.getZoom()), { animate: true });
 }
 // The unit (or device block) under the pointer names the device; the cabinet frame falls back to
 // the rack's first device. data-ip is a dataset read, never parsed back into HTML.
@@ -1240,7 +1240,7 @@ function buildMarkerPopup(ip) {
     editLink.style.cssText = 'color:var(--map-link); cursor:pointer;';
     editLink.addEventListener('click', function (evt) {
         evt.preventDefault();
-        leafletMap.closePopup(); // otherwise it blocks the editor's click-to-place-pin
+        geoMap.closePopup(); // otherwise it blocks the editor's click-to-place-pin
         window.openLocationEditor(ip);
     });
     popupEl.appendChild(editLink);
@@ -1251,7 +1251,7 @@ function buildMarkerPopup(ip) {
     repositionLink.style.cssText = 'color:var(--map-link); cursor:pointer; margin-left:10px;';
     repositionLink.addEventListener('click', function (evt) {
         evt.preventDefault();
-        leafletMap.closePopup();
+        geoMap.closePopup();
         armMarkerForDrag(ip);
     });
     popupEl.appendChild(repositionLink);
@@ -1262,14 +1262,14 @@ function buildMarkerPopup(ip) {
 function armMarkerForDrag(ip) {
     var marker = mapMarkersByIp.get(String(ip));
     if (!marker) return;
-    // A popup click never bubbles to leafletMap, so the armed marker's disarm would not fire.
+    // A popup click never bubbles to geoMap, so the armed marker's disarm would not fire.
     if (currentlyArmedMarker && currentlyArmedMarker !== marker && currentlyArmedMarker.dragging.enabled()) {
         currentlyArmedMarker.dragging.disable();
     }
     // Inside a group bubble: zoom in until its rack stands alone (or fans out), so it can be dragged.
-    if (!leafletMap.hasLayer(marker)) {
+    if (!geoMap.hasLayer(marker)) {
         var rack = marker._rackState.rack;
-        leafletMap.setView([rack.lat, rack.lng], ungroupZoom(rack.key, leafletMap.getZoom()), { animate: false });
+        geoMap.setView([rack.lat, rack.lng], ungroupZoom(rack.key, geoMap.getZoom()), { animate: false });
         applyClusters();
     }
     // Sharing a closet: re-rendered with this device in a rack of its own, so the drag moves it alone.
@@ -1292,7 +1292,7 @@ function armMarkerForDrag(ip) {
         marker._disarmOnMapClick = null;
         if (marker._detached) window.renderMapMarkers();
     };
-    leafletMap.once('click', marker._disarmOnMapClick);
+    geoMap.once('click', marker._disarmOnMapClick);
 }
 
 // Returns whether the device had a marker, so the caller can report "no location set" instead.
@@ -1302,12 +1302,12 @@ window.revealDeviceOnMap = function(ip) {
     // Far enough in that the marker shows its full detail, and that its rack is out of any group
     // bubble (or fanned out at the last zoom); the selection's label is always placed.
     var rack = marker._rackState.rack;
-    var z = ungroupZoom(rack.key, Math.max(leafletMap.getZoom(), REVEAL_MIN_ZOOM));
-    leafletMap.setView([rack.lat, rack.lng], z, { animate: true });
+    var z = ungroupZoom(rack.key, Math.max(geoMap.getZoom(), REVEAL_MIN_ZOOM));
+    geoMap.setView([rack.lat, rack.lng], z, { animate: true });
     return true;
 };
 
-// Leaflet markers don't bubble clicks, so B's arming code must disarm A to keep at most one.
+// Marker clicks don't reach the map (geo-map.js), so B's arming code must disarm A to keep at most one.
 var currentlyArmedMarker = null;
 
 var editorTargetIp = null;
@@ -1346,19 +1346,19 @@ window.openLocationEditor = function(ip) {
     document.getElementById('location-editor-modal').style.display = 'flex';
 
     // Reopening for a different device without closing first would stack up extra once-listeners.
-    leafletMap.off('click', onEditorMapClick);
-    leafletMap.once('click', onEditorMapClick);
-    // Leaflet markers swallow clicks and a rack covers a lot of map: while placing, the racks let
+    geoMap.off('click', onEditorMapClick);
+    geoMap.once('click', onEditorMapClick);
+    // Markers swallow clicks and a rack covers a lot of map: while placing, the racks let
     // clicks through to the map (CSS keys on this class).
-    leafletMap.getContainer().classList.add('map-placing');
+    geoMap.getContainer().classList.add('map-placing');
 };
 
 window.closeLocationEditor = function() {
     document.getElementById('location-editor-modal').style.display = 'none';
-    // leafletMap is null until Map view has been opened, and app.js calls this on every load.
-    if (leafletMap) {
-        leafletMap.off('click', onEditorMapClick);
-        leafletMap.getContainer().classList.remove('map-placing');
+    // geoMap is null until Map view has been opened, and app.js calls this on every load.
+    if (geoMap) {
+        geoMap.off('click', onEditorMapClick);
+        geoMap.getContainer().classList.remove('map-placing');
     }
     editorTargetIp = null;
 };
@@ -1549,27 +1549,21 @@ window.exportUnplacedDevicesCsv = function() {
 // ---- Export (export.js) ----
 var mapPlacedForExport = [];   // set by renderMapMarkers
 
-// The map as drawn right now, in container pixels: the tiles Leaflet shows, every filed link line and
+// The map as drawn right now, in container pixels: the basemap as drawn, every filed link line and
 // fan-out leg, the LAG badges, the racks and group bubbles (with their models, dimming and the
 // selection) and the placed labels. export.js paints this onto a canvas.
 window.mapExportScene = function () {
-    if (!leafletMap) return null;
-    var container = leafletMap.getContainer();
-    var size = leafletMap.getSize();
-    var crect = container.getBoundingClientRect();
+    if (!geoMap) return null;
+    var container = geoMap.getContainer();
+    var size = geoMap.getSize();
+    // The basemap alone, as the GL canvas draws it (export.js paints the links and racks itself).
     var tiles = [];
-    container.querySelectorAll('.leaflet-tile-pane img.leaflet-tile').forEach(function (img) {
-        if (!img.complete || !img.naturalWidth || img.style.visibility === 'hidden') return;
-        var r = img.getBoundingClientRect();
-        if (r.right < crect.left || r.bottom < crect.top || r.left > crect.right || r.top > crect.bottom) return;
-        var op = parseFloat(getComputedStyle(img.parentNode).opacity);
-        tiles.push({ src: img.src, x: r.left - crect.left, y: r.top - crect.top, w: r.width, h: r.height, opacity: isFinite(op) ? op : 1 });
-    });
-    var pane = container.querySelector('.leaflet-tile-pane');
+    var snap = geoMap.basemapSnapshot();
+    if (snap) tiles.push({ src: snap, x: 0, y: 0, w: size.x, h: size.y, opacity: 1 });
     var lineOf = function (line) {
         var o = line.options || {};
         return {
-            points: line.getLatLngs().map(function (ll) { var p = leafletMap.latLngToContainerPoint(ll); return [p.x, p.y]; }),
+            points: line.getLatLngs().map(function (ll) { var p = geoMap.latLngToContainerPoint(ll); return [p.x, p.y]; }),
             color: o.color, weight: o.weight, opacity: o.opacity === undefined ? 1 : o.opacity,
             dash: o.dashArray ? String(o.dashArray).split(/[ ,]+/).map(Number).filter(isFinite) : null,
         };
@@ -1577,18 +1571,18 @@ window.mapExportScene = function () {
     var lines = [], legs = [], dots = [], badges = [];
     if (window.mapEdgeLayer) window.mapEdgeLayer.eachLayer(function (l) { if (l.getLatLngs) lines.push(lineOf(l)); });
     if (mapLegLayer) mapLegLayer.eachLayer(function (l) {
-        if (l.getRadius) { var p = leafletMap.latLngToContainerPoint(l.getLatLng()); dots.push({ x: p.x, y: p.y, r: l.getRadius(), fill: l.options.fillColor, stroke: l.options.color }); }
+        if (l.getRadius) { var p = geoMap.latLngToContainerPoint(l.getLatLng()); dots.push({ x: p.x, y: p.y, r: l.getRadius(), fill: l.options.fillColor, stroke: l.options.color }); }
         else if (l.getLatLngs) legs.push(lineOf(l));
     });
     if (mapBadgeLayer && mapLayerOn('map.badges')) mapBadgeLayer.eachLayer(function (b) {
-        var p = leafletMap.latLngToContainerPoint(b.getLatLng());
+        var p = geoMap.latLngToContainerPoint(b.getLatLng());
         var el = b.getElement && b.getElement();
         badges.push({ x: p.x, y: p.y, text: el ? el.textContent : '' });
     });
     var focusOn = container.classList.contains('map-focus');
     var selected = mapSelectedIps();
     var markers = mapShownMarkers().map(function (marker) {
-        var p = leafletMap.latLngToContainerPoint(marker.getLatLng());
+        var p = geoMap.latLngToContainerPoint(marker.getLatLng());
         var el = marker.getElement && marker.getElement();
         var dim = focusOn && !(el && el.classList.contains('dm-focus'));
         if (marker._bubble) {
@@ -1606,7 +1600,7 @@ window.mapExportScene = function () {
         if (mk) labels.push({ x: mk.x, y: mk.y, placed: pl, dim: mk.dim });
     });
     return {
-        width: size.x, height: size.y, tiles: tiles, tileFilter: pane ? getComputedStyle(pane).filter : 'none',
+        width: size.x, height: size.y, tiles: tiles, tileFilter: 'none', basemap: geoMap.basemap(),
         background: getComputedStyle(container).backgroundColor,
         lines: lines, legs: legs, legDots: dots, badges: badges, markers: markers, labels: labels,
         k: mapMarkerSc.k, lod: mapMarkerSc.lod, health: mapLayerOn('map.health'), selectedIps: selected, dimmedIps: mapDimmedIps,
@@ -1656,5 +1650,5 @@ function mapFxHost() {
     };
 }
 function mapFx(event, ids) {
-    if (window.MapFx && leafletMap) window.MapFx.notify(event, leafletMap, mapFxHost, ids);
+    if (window.MapFx && geoMap) window.MapFx.notify(event, geoMap, mapFxHost, ids);
 }

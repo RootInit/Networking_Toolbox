@@ -1,6 +1,6 @@
 // Proximity clustering for the Map: racks whose markers would overlap on screen at the current zoom
 // are drawn as one numbered bubble that splits apart as you zoom in; at the last zoom level, racks that
-// still overlap fan out round their centre with leader lines instead. No Leaflet and no DOM, so
+// still overlap fan out round their centre with leader lines instead. No map engine and no DOM, so
 // node:test runs all of it; map.js hands over screen boxes and applies the result.
 //
 // Algorithm (cluster), per zoom level, in world pixels at that zoom:

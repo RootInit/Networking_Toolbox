@@ -1651,6 +1651,8 @@ function Test-MapperDisplayRequestAllowed {
     if (-not $IsApi) { return $true }
     $Allowed = @('/api/session', '/api/snapshots', '/api/snapshot', '/api/config', '/api/schedule', '/api/scan-network/status', '/api/changes', '/api/changes/latest-stamp', '/api/changes/batch', '/api/basemap', '/api/basemap/status')
     if ($Allowed -ccontains $Path) { return $true }
+    # The basemap's label fonts and icons (lib\Basemap.ps1 validates the font and range).
+    if ($Path -cmatch '^/api/basemap/(glyphs/[A-Za-z%0-9 ,]{1,120}/[0-9]{1,5}-[0-9]{1,5}\.pbf|sprite(@2x)?\.(json|png))\z') { return $true }
     # One change report by name (lib\WebChanges.ps1 validates the name).
     return ($Path -cmatch '^/api/changes/ChangeReport_[A-Za-z0-9._-]+\.json\z')
 }

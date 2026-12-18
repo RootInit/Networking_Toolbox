@@ -179,13 +179,13 @@
         ripple: function (e) {
             if (typeof activeCenterView !== 'undefined' && activeCenterView !== 'map') return;
             var api = window.mapReplayApi;
-            if (!api || !e.ip || typeof L === 'undefined') return;
+            if (!api || !e.ip || typeof GeoMap === 'undefined') return;
             var ll = api.latLngOfIp(e.ip);
             var map = api.map();
             if (!ll || !map) return;
-            if (!rippleLayer) rippleLayer = L.layerGroup([]).addTo(map);
+            if (!rippleLayer) rippleLayer = GeoMap.layerGroup([]).addTo(map);
             var cls = e.kind === 'up' ? 'rp-up' : e.kind === 'down' ? 'rp-down' : e.kind === 'warn' ? 'rp-warn' : 'rp-info';
-            var mk = L.marker(ll, { icon: L.divIcon({ className: 'replay-ripple ' + cls, html: '<span></span><span></span>', iconSize: [0, 0] }), interactive: false, keyboard: false, zIndexOffset: -500 });
+            var mk = GeoMap.marker(ll, { icon: GeoMap.divIcon({ className: 'replay-ripple ' + cls, html: '<span></span><span></span>', iconSize: [0, 0] }), interactive: false, keyboard: false, zIndexOffset: -500 });
             rippleLayer.addLayer(mk);
             setTimeout(function () { if (rippleLayer) rippleLayer.removeLayer(mk); }, RIPPLE_MS);
         },

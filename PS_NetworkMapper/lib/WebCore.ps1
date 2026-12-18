@@ -17,7 +17,8 @@
 . (Join-Path $PSScriptRoot "WebAuth.ps1")
 # -Remote: HTTPS, certificates, -AllowedClients.
 . (Join-Path $PSScriptRoot "WebRemote.ps1")
-# The offline basemap: /api/basemap (HTTP Range) and /api/basemap/status.
+# The offline basemap: /api/basemap (HTTP Range), /api/basemap/status, and its labels' fonts and icons
+# (/api/basemap/glyphs/..., /api/basemap/sprite...).
 . (Join-Path $PSScriptRoot "Basemap.ps1")
 
 $script:ContentTypes = @{
@@ -1058,6 +1059,7 @@ function Invoke-MapperSessionRoute {
     }
     if (($Method -eq 'GET' -or $Method -eq 'HEAD') -and $Path -eq '/api/basemap') { Invoke-GetBasemapAction -Request $Request -Response $Response -Path $S.BasemapPath; return }
     if ($Method -eq 'GET' -and $Path -eq '/api/basemap/status') { Invoke-GetBasemapStatusAction -Response $Response -Path $S.BasemapPath; return }
+    if (($Method -eq 'GET' -or $Method -eq 'HEAD') -and $Path.StartsWith('/api/basemap/', [StringComparison]::Ordinal) -and (Invoke-GetBasemapAssetAction -Request $Request -Response $Response -UrlPath $Path -BasemapPath $S.BasemapPath)) { return }
     if ($Method -eq 'POST' -and $Path -eq '/api/client-error') {
         $Bytes = Read-MapperRequestBodyBytes -Request $Request
         Invoke-ClientErrorAction -Response $Response -Body ([System.Text.Encoding]::UTF8.GetString($Bytes))

@@ -1,6 +1,6 @@
 // Layer switching for the Diagram and the Map: which layers exist, what each preset turns on, how a
 // node or link is classified into them, which items a given state hides, the per-layer counts, and the
-// localStorage round trip. Pure - no DOM, no vis-network, no Leaflet - so node:test runs all of it.
+// localStorage round trip. Pure - no DOM, no vis-network, no map engine - so node:test runs all of it.
 // layers-panel.js wires the panels' checkboxes to these; graph.js and map.js apply the result.
 
 (function () {

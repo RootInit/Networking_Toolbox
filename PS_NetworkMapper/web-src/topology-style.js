@@ -2,7 +2,7 @@
 // THE link style (linkStyle - one mapping from a link's kind and state to colour, width, dash and
 // opacity, used by the diagram's edges and the map's polylines alike), and escaped tooltip markup.
 // Device kind and health are device-marker.js's, re-exported here for existing callers; the marker
-// itself is drawn by device-marker.js. No vis-network, no Leaflet, no DOM: node:test runs it all.
+// itself is drawn by device-marker.js. No vis-network, no map engine, no DOM: node:test runs it all.
 
 (function () {
     var ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };

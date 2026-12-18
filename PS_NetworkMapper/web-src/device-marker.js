@@ -1,4 +1,4 @@
-// The one device marker both views draw: the Diagram (vis-network, canvas) and the Map (Leaflet, DOM).
+// The one device marker both views draw: the Diagram (vis-network, canvas) and the Map (geo-map.js, DOM).
 //
 // A marker is a small cabinet. Each device in it is a block of 1U units, one per virtual-chassis
 // member (a standalone switch is one unit), each unit with its member number, a port strip, an M/B
@@ -231,7 +231,7 @@
     //   block   - the Diagram's overview: the cabinet filled with its health colour
     // surface 'diagram': s is vis-network's scale (world -> screen). The marker never grows wider
     // than the layout's leaf spacing allows, so neighbours never overlap their icons.
-    // surface 'map': s is the Leaflet zoom. opts.detail: 'auto' | 'full' | 'compact'.
+    // surface 'map': s is the map's zoom (Leaflet's 256 px scale, as geo-map.js keeps it). opts.detail: 'auto' | 'full' | 'compact'.
     var SCALE = {
         diagram: { gain: 1.6, min: 0.62, max: 1.35, worldCap: 215, blockBelowPx: 34, blockMinPx: 18 },
         map: { refZoom: 18, min: 0.38, max: 1.25 },
@@ -471,7 +471,7 @@
     function box(r) { return 'left:' + px(r.x) + ';top:' + px(r.y) + ';width:' + px(r.w) + ';height:' + px(r.h); }
 
     // view: { selectedIps: Set, dimmedIps: Set, revealed: bool, health: bool (default true) }.
-    // Everything device-supplied goes through esc(): Leaflet assigns a divIcon's html with innerHTML.
+    // Everything device-supplied goes through esc(): geo-map.js assigns a divIcon's html with innerHTML.
     // Positions come from layout(); the look comes from css(), built from the same constants.
     function markerHtml(model, lay, view) {
         var v = view || {};

@@ -8,11 +8,10 @@
 //            SVG - export-svg.js, built from the positions and the marker model, vector throughout.
 //            draw.io - export-drawio.js, an editable mxfile.
 //            Links CSV - every link in the snapshot (export-data.js linksCsvRows).
-//   Map      PNG (current view) - painted here from map.js mapExportScene: the OSM tiles re-fetched
-//              with CORS (OSM sends Access-Control-Allow-Origin) through the same dark filter, then
-//              links, racks, bubbles and labels drawn by the same painters as the Diagram. If a tile
-//              cannot be fetched that way (a proxy strips the header, offline), it exports without
-//              tiles and says so on the image rather than failing or tainting the canvas.
+//   Map      PNG (current view) - painted here from map.js mapExportScene: the basemap as the GPU
+//              drew it (geo-map.js basemapSnapshot; none in chart mode), then links, racks, bubbles
+//              and labels drawn by the same painters as the Diagram. If the snapshot cannot be
+//              used, it exports without the basemap and says so on the image.
 //            GeoJSON - placed devices as Points and links as LineStrings (export-data.js geoJson).
 
 (function () {
@@ -352,8 +351,9 @@
             drawStrip(ctx, scene.width, t.left, t.right);
             ctx.translate(0, STRIP);
             paintMap(ctx, scene, tileCanvas);
-            if (tileCanvas) drawNote(ctx, scene.width, scene.height, ['© OpenStreetMap contributors'], 'right');
-            else if (scene.tiles.length) drawNote(ctx, scene.width, scene.height, ['Map tiles left out: the tile server did not allow them to be copied', 'into an image (offline, or a proxy removed its CORS header).'], 'left');
+            var mode = scene.basemap && scene.basemap.mode;
+            if (tileCanvas) drawNote(ctx, scene.width, scene.height, [mode === 'local' ? '© Protomaps © OpenStreetMap contributors' : '© OpenStreetMap contributors'], 'right');
+            else if (scene.tiles.length) drawNote(ctx, scene.width, scene.height, ['Basemap left out: it could not be copied into an image.'], 'left');
             return canvasToBlob(out).then(function (blob) {
                 return { name: download(ED().fileName(stamp(), 'map.png'), blob), tiles: tilesOk };
             });

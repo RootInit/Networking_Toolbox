@@ -1,5 +1,5 @@
 // Pure device-classification/edge extraction shared by graph.js (diagram) and map.js
-// (geo view), so both views classify devices identically. No DOM, no vis-network, no Leaflet.
+// (geo view), so both views classify devices identically. No DOM, no vis-network, no map engine.
 
 // One function scope, so this file's top-level helpers (asList, stripUnit, ...) stay private
 // instead of becoming browser globals that same-named helpers in other scripts overwrite.

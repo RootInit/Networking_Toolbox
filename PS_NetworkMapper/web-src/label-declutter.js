@@ -2,7 +2,7 @@
 // hostname, the IP as a second line) unless that would clutter the view, in which case the less
 // important labels lose their IP line, then shorten, then hide - in that order, least important first.
 //
-// Pure and surface-agnostic: graph.js (vis-network) and map.js (Leaflet) hand over screen-space icon
+// Pure and surface-agnostic: graph.js (vis-network) and map.js (geo-map.js) hand over screen-space icon
 // boxes and label variants; this returns where each label goes. node:test runs it directly.
 //
 // Algorithm, per evaluation:

@@ -614,7 +614,7 @@
 
     // ---- the map: chip, ghosts, multi-select ----
     function mapApi() { return window.mapHiddenApi || null; }
-    function leaflet() { var a = mapApi(); return a ? a.map() : null; }
+    function geoMapOf() { var a = mapApi(); return a ? a.map() : null; }
 
     function paintChip() {
         ensureStyles();
@@ -648,7 +648,7 @@
             var why = 'Hidden from map' + (e ? ' (' + describeEntry(e) + (e.by ? ', by ' + e.by : '') + ')' : '');
             box.appendChild(el('div', 'mh-pop-note', why + (e && e.note ? ' - ' + e.note : '')));
             var row = el('div', 'mh-pop-row');
-            row.appendChild(button('Unhide', 'mh-unhide', function () { var m = leaflet(); if (m) m.closePopup(); api.unhide([d.ip]); }));
+            row.appendChild(button('Unhide', 'mh-unhide', function () { var m = geoMapOf(); if (m) m.closePopup(); api.unhide([d.ip]); }));
             row.appendChild(button('Details', 'mh-details', function () { if (typeof window.openRightDrawer === 'function') window.openRightDrawer(d.ip); }));
             box.appendChild(row);
         });
@@ -658,18 +658,18 @@
     // Hidden devices that have a location, drawn dim with a dashed outline while Show hidden is on.
     // They are their own layer: never grouped, labelled, linked or counted with the drawn racks.
     function drawGhosts() {
-        var map = leaflet(), a = mapApi();
+        var map = geoMapOf(), a = mapApi();
         if (state.ghostLayer && map) { map.removeLayer(state.ghostLayer); }
         state.ghostLayer = null;
-        if (!map || !a || !state.showHidden || typeof L === 'undefined') return;
+        if (!map || !a || !state.showHidden || typeof GeoMap === 'undefined') return;
         var placed = a.hiddenPlaced();
         if (!placed.length) return;
         var racks = window.MapRacks.groupRacks(placed);
-        state.ghostLayer = L.layerGroup([]).addTo(map);
+        state.ghostLayer = GeoMap.layerGroup([]).addTo(map);
         racks.forEach(function (rack) {
             var html = window.MapRacks.rackHtml(rack, { selectedIps: new Set(), dimmedIps: new Set(), health: false });
-            var mk = L.marker([rack.lat, rack.lng], {
-                icon: L.divIcon({ className: 'dm-icon mh-ghost-icon', html: '<div class="dm-wrap">' + html + '</div>', iconSize: null }),
+            var mk = GeoMap.marker([rack.lat, rack.lng], {
+                icon: GeoMap.divIcon({ className: 'dm-icon mh-ghost-icon', html: '<div class="dm-wrap">' + html + '</div>', iconSize: null }),
                 zIndexOffset: -300, keyboard: true,
                 title: 'Hidden from map: ' + rack.devices.map(function (d) { return deviceName(d.ip); }).join(', '),
             });
@@ -752,7 +752,7 @@
     api.decoratePopup = function (popupEl, ip) {
         if (!popupEl || isHidden(ip)) return;
         var b = button('Hide from map', 'mh-hide-link', function () {
-            var m = leaflet();
+            var m = geoMapOf();
             if (m) m.closePopup();
             api.hide([ip]);
         }, 'Hide ' + deviceName(ip) + ' from the map (a stack is hidden whole). It is still crawled and shown everywhere else.');

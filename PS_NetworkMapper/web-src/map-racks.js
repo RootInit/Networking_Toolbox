@@ -1,4 +1,4 @@
-// Which placed devices share one marker on the Map. No Leaflet and no DOM, so node:test runs it.
+// Which placed devices share one marker on the Map. No map engine and no DOM, so node:test runs it.
 //
 // A virtual chassis is one device with several StackMembers, drawn as one unit per member. Separate
 // devices pinned at exactly the same coordinates (one closet) share a cabinet too, each device's units

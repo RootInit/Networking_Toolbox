@@ -1097,15 +1097,25 @@ work through.
 
 #### An offline basemap
 
-The streets and buildings under the Map come from the internet. To keep them when the internet is down,
-run this once after install, while the internet is still reachable, and again when you want fresher map
-data or have placed devices further afield:
+The Map is drawn by [MapLibre GL](https://maplibre.org/) on the GPU, over one of three basemaps, the
+first that works:
+
+1. **The offline extract** the mapper serves (below): dark vector streets, buildings and names, with
+   no internet needed.
+2. **OpenStreetMap's online tiles**, darkened, when no extract has been made yet.
+3. **A plain dark chart** with a latitude/longitude grid and an amber **BASEMAP OFFLINE** badge, when
+   neither can be reached. Devices, links and every overlay work the same on it. Hover the badge for
+   why and what to run.
+
+To have the first, run this once after install, while the internet is still reachable, and again when
+you want fresher map data or have placed devices further afield:
 
 ```powershell
 .\Update-Basemap.ps1                     # the area around every placed device, plus 2 km
 .\Update-Basemap.ps1 -MarginKm 5 -WhatIf # show the area and the source; download nothing
 .\Update-Basemap.ps1 -West -122.20 -South 37.38 -East -122.05 -North 37.45
 .\Update-Basemap.ps1 -Source D:\Maps\region.pmtiles   # a computer that never reaches the internet
+.\Update-Basemap.ps1 -AssetsOnly                # just the label fonts and icons (see below)
 ```
 
 It downloads only the tiles inside that area, at zoom 0-15 (individual buildings), from the newest
@@ -1117,8 +1127,14 @@ replaces the previous file only once complete, so a failed run changes nothing. 
 (default 1024) refuses an area too large to be what you meant. Map data (c) OpenStreetMap
 contributors, under the ODbL.
 
-The mapper serves the file to the viewer at `/api/basemap` with HTTP Range support, and its state at
-`/api/basemap/status`. Wall displays may read both.
+It also copies the fonts and icons the street and place names are drawn with (about 2 MB, from
+[protomaps/basemaps-assets](https://github.com/protomaps/basemaps-assets)) into `Basemap\assets\`. If
+that part fails, the basemap is still drawn, without names or icons, and `-AssetsOnly` fetches just
+them later. `-AssetsSource` takes another URL or a folder copy of that repository instead.
+
+The mapper serves the file to the viewer at `/api/basemap` with HTTP Range support, its state at
+`/api/basemap/status`, and the fonts and icons at `/api/basemap/glyphs/...` and
+`/api/basemap/sprite...`. Wall displays may read all of them.
 
 #### Hiding devices from the map
 
@@ -1127,7 +1143,7 @@ crawled, quick-checked, diagnosed, searchable and shown in the tables, and in th
 entry says *Also hide in Diagram* (off by default).
 
 - **Hide from map** in the device side panel, in a rack's popup, in the Map's right-click menu and on a Search result. **Shift-click**
-  racks to pick several, then **Hide selected** (shift-drag stays Leaflet's zoom box, so there is no box
+  racks to pick several, then **Hide selected** (shift-drag stays the map's zoom box, so there is no box
   select). A stack is always hidden whole, never one member.
 - Every hide or unhide shows a toast with **Undo**, saves at once for everyone (the normal save, guarded
   against a stale page: on a conflict the viewer reloads the list, re-applies the change and tries once
@@ -1264,7 +1280,7 @@ themselves, not the display.
 Both views have an **Export** button in the bottom-right corner. Files are made in the browser (nothing is uploaded) and named `NetworkMap_<capture time>_<what>.<ext>`.
 
 - **Diagram:** PNG of the current view or the whole diagram (2x, with a title strip); SVG of the whole diagram; an editable draw.io file (open at app.diagrams.net or the draw.io desktop app; Visio users can export VSDX from there); CSV of every link.
-- **Map:** PNG of the current view including the OpenStreetMap tiles (saved without tiles, and saying so, if the tiles can't be copied); GeoJSON of placed devices and links for QGIS, ArcGIS and other GIS tools.
+- **Map:** PNG of the current view including the basemap as drawn (saved without it, and saying so, if it can't be copied); GeoJSON of placed devices and links for QGIS, ArcGIS and other GIS tools.
 
 ### Hiding the side panel
 
@@ -1467,7 +1483,7 @@ flowchart LR
         CFG[("Configuration.json")]
     end
     SW["Junos switches"]
-    OSM["tile.openstreetmap.org<br/>(Map tab only)"]
+    OSM["tile.openstreetmap.org<br/>(Map tab, only without<br/>an offline basemap)"]
 
     BR <-->|"JSON over HTTP<br/>Origin-checked"| WS
     WS --> RP
@@ -1481,8 +1497,8 @@ flowchart LR
 ```
 
 The web server binds `localhost` and refuses cross-origin requests. The one outbound connection that
-isn't SSH to a switch you named is the Map tab's tile fetch from `tile.openstreetmap.org` — see
-[Limits](#limits-stated-plainly).
+isn't SSH to a switch you named is the Map tab's tile fetch from `tile.openstreetmap.org`, and only
+until an [offline basemap](#an-offline-basemap) is made — see [Limits](#limits-stated-plainly).
 
 ---
 
@@ -1584,10 +1600,11 @@ without a config-management system.
 
 ### Limits, stated plainly
 
-- **The Map tab fetches tiles from `tile.openstreetmap.org`.** It is the only outbound connection that
-  isn't SSH to a switch you named, and the tile requests disclose roughly where your fleet is to a
-  third party. Everything else — Leaflet, vis-network, the OUI database — is vendored locally. Stay off
-  the Map tab, or point `web-src/map.js`'s `L.tileLayer` at an internal tile server and rebuild.
+- **Without an offline basemap, the Map tab fetches tiles from `tile.openstreetmap.org`.** It is the
+  only outbound connection that isn't SSH to a switch you named, and the tile requests disclose roughly
+  where your fleet is to a third party. Everything else — MapLibre, vis-network, the OUI database — is
+  bundled into the page. Run `.\Update-Basemap.ps1` once (it then stops), or stay off the Map tab.
+  `Update-Basemap.ps1` itself reads from `build.protomaps.com` and `raw.githubusercontent.com`.
 - **The mapper's Windows account is trusted.** Anything running as that account can read
   `Configuration.json`, the snapshots and `Accounts.json`, and the server process holds the shared
   crawl login (and, while someone is signed in, their ISE key) in memory. Run it under an account only
@@ -1649,8 +1666,8 @@ plan — is the entire reason this exists.
 - `UnattendedSecrets.json`, `UnattendedLogs/` — the DPAPI-protected secrets and the per-run summaries of
   unattended crawls (both git-ignored).
 - `Update-Basemap.ps1`, `lib/Basemap.ps1` — the [offline basemap](#an-offline-basemap): a PMTiles v3
-  reader, region extractor and writer, and the `/api/basemap` (HTTP Range) and
-  `/api/basemap/status` routes.
+  reader, region extractor and writer, the label fonts and icons, and the `/api/basemap` (HTTP Range),
+  `/api/basemap/status`, `/api/basemap/glyphs` and `/api/basemap/sprite` routes.
 - `Anonymize-Log.ps1` — anonymizes any log file for sharing; a single self-contained file, generated
   from `lib/LogAnonymizer.ps1` by `tools/Build-AnonymizeLog.ps1` (never edit it by hand).
 - `lib/ConsoleUi.ps1` — the [server console](#the-server-console)'s status panel, event lines,
@@ -1682,6 +1699,11 @@ plan — is the entire reason this exists.
   its per-log anonymized cache.
 - `lib/` — crawl engine, SSH/Junos helpers, web server, and the built single-file
   visualizer (`Network_Visualizer.html`). This is everything a release needs; `web-src/` is not shipped.
+- `web-src/geo-map.js`, `web-src/map-vendor.mjs` — the Map's engine: a small Leaflet-shaped API
+  (`GeoMap.map`, `marker`, `polyline`, `layerGroup`...) over MapLibre GL, which the rest of the map code
+  uses, and the [basemap fallback chain](#an-offline-basemap). MapLibre, its worker, the PMTiles reader
+  and the Protomaps style are bundled into the page by `build-inline.mjs`, unevaluated until the Map is
+  first opened.
 - `web-src/map-hidden.js` — [hiding devices from the map](#hiding-devices-from-the-map): rules, the
   `MapHidden` helper, the chip, ghosts, toast, and the Settings list.
 - `web-src/map-effects.js`, `web-src/map-fx-model.js`, `web-src/link-util.js` — the map's
@@ -1702,7 +1724,7 @@ Snapshots are gitignored — they hold real topology and real configs. To get a 
 ```bash
 cd web-src
 node tools/generate-fixture.mjs --devices 350 --snapshots 3   # writes ../Network_Maps/
-node --test test/*.test.mjs                                   # the JS test suite (997 tests)
+node --test test/*.test.mjs                                   # the JS test suite (1004 tests)
 ```
 
 `--out <dir>` writes the fixture somewhere else. For the map's live status, `--interval-minutes 31`
@@ -1718,6 +1740,6 @@ node tools/generate-fixture.mjs --out /tmp/live --snapshots 2 --interval-minutes
 Then `.\Start-NetworkMapper.ps1` to view it. Every screenshot in this README is that
 fixture — the hostnames, serials and locations in them are synthetic.
 
-`.\Run-Tests.ps1` covers the PowerShell side (1328 tests).
+`.\Run-Tests.ps1` covers the PowerShell side (1335 tests).
 `node tools/generate-fixture.mjs --env-faults 5 --out <dir>` adds failed fans, a removed power supply
 and hot sensors to the newest snapshot.

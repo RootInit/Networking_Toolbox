@@ -340,7 +340,7 @@
             // The layout: the map between the tile strip and the ticker; everything else of the viewer hidden.
             'body.psnm-wall{--u:min(1vh,0.5625vw);--wall-top:calc(var(--u)*17);--wall-bottom:calc(var(--u)*6.2);background:#07090c}',
             'body.psnm-wall #side-panel,body.psnm-wall #side-panel-handle,body.psnm-wall #center-view-toggle,body.psnm-wall #layers-map,body.psnm-wall #export-map,',
-            'body.psnm-wall #mapUnplacedPanel,body.psnm-wall #mapSaveConfigBtn,body.psnm-wall .leaflet-control-container,body.psnm-wall #br-card,body.psnm-wall #first-run,',
+            'body.psnm-wall #mapUnplacedPanel,body.psnm-wall #mapSaveConfigBtn,body.psnm-wall .maplibregl-control-container,body.psnm-wall .gm-basemap-note,body.psnm-wall #br-card,body.psnm-wall #first-run,',
             'body.psnm-wall .map-overlay-panel,body.psnm-wall #loadingBar{display:none!important}',
             'body.psnm-wall #center-panel{position:fixed;inset:0;z-index:1}',
             'body.psnm-wall #mapview{display:block!important;top:var(--wall-top)!important;bottom:var(--wall-bottom)!important;left:0!important;right:0!important}',
@@ -705,13 +705,11 @@
         box.querySelector('span').textContent = (pos.index + 1) + ' of ' + state.stops.length + ' - next in ' + pos.remaining + ' s';
     }
     function fitBounds(b) {
-        var map = typeof leafletMap !== 'undefined' ? leafletMap : null;
-        if (!map || !b || typeof L === 'undefined') return;
+        var map = typeof geoMap !== 'undefined' ? geoMap : null;
+        if (!map || !b || typeof GeoMap === 'undefined') return;
         var pad = Math.round(Math.min(window.innerWidth, window.innerHeight) * 0.06);
-        var bounds = L.latLngBounds([b.south, b.west], [b.north, b.east]);
+        var bounds = GeoMap.latLngBounds([b.south, b.west], [b.north, b.east]);
         var opts = { padding: [pad, pad], animate: !reducedMotion(), duration: 1.2, maxZoom: 19 };
-        // Fractional zoom while on the wall, so the campus fills the screen rather than the next whole level down.
-        if (state.savedZoomSnap === undefined) { state.savedZoomSnap = map.options.zoomSnap; map.options.zoomSnap = 0.25; }
         try { if (reducedMotion()) map.fitBounds(bounds, opts); else map.flyToBounds(bounds, opts); } catch (e) { /* not drawn yet */ }
     }
     function fitAll() {
@@ -789,7 +787,7 @@
         setTimeout(function () { if (state.on && state.cycleIndex <= 0) { resizeMap(); fitAll(); } }, 700);
     }
     function resizeMap() {
-        try { if (typeof leafletMap !== 'undefined' && leafletMap) leafletMap.invalidateSize(); } catch (e) { /* no map yet */ }
+        try { if (typeof geoMap !== 'undefined' && geoMap) geoMap.invalidateSize(); } catch (e) { /* no map yet */ }
     }
 
     // ---- entering and leaving ----
@@ -864,9 +862,6 @@
                 window.history.replaceState(null, '', url.pathname + (url.search ? url.search : '') + url.hash);
             }
         } catch (e) { /* file:// or old browser */ }
-        var lmap = typeof leafletMap !== 'undefined' ? leafletMap : null;
-        if (lmap && state.savedZoomSnap !== undefined) { lmap.options.zoomSnap = state.savedZoomSnap; }
-        state.savedZoomSnap = undefined;
         state.fittedMarkers = false;
         setTimeout(resizeMap, 60);
         var btn = document.getElementById('wallModeBtn');
