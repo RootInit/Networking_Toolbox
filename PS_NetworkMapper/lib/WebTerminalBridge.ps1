@@ -223,7 +223,7 @@ namespace PsnmTerminal
     // One terminal session's WebSocket side. A sender thread owns every SendAsync (WebSockets allow
     // one send at a time); the PTY reader thread queues output and blocks above HighWaterBytes, so a
     // browser that stops reading stops the SSH reads too and the switch's own flow control holds the
-    // rest. Control frames go to the front of the queue. Nothing here logs or keeps terminal content.
+    // rest. Control frames go out in order, ahead of waiting output. Nothing here logs or keeps terminal content.
     public sealed class Bridge : IDisposable
     {
         sealed class Frame
@@ -235,6 +235,7 @@ namespace PsnmTerminal
         readonly WebSocket _ws;
         readonly object _lock = new object();
         readonly LinkedList<Frame> _queue = new LinkedList<Frame>();
+        readonly Queue<Frame> _control = new Queue<Frame>();
         readonly long _highWater;
         readonly Thread _sender;
         readonly byte[] _recvBuf = new byte[16384];
@@ -297,7 +298,7 @@ namespace PsnmTerminal
                 Frame f = new Frame();
                 f.Data = data;
                 f.Type = WebSocketMessageType.Text;
-                _queue.AddFirst(f);
+                _control.Enqueue(f);
                 Monitor.PulseAll(_lock);
             }
         }
@@ -329,10 +330,11 @@ namespace PsnmTerminal
                 WebSocketMessageType type;
                 lock (_lock)
                 {
-                    while (_queue.Count == 0 && !_senderExit) Monitor.Wait(_lock);
-                    if (_queue.Count == 0) return;
-                    Frame first = _queue.First.Value;
-                    _queue.RemoveFirst();
+                    while (_control.Count == 0 && _queue.Count == 0 && !_senderExit) Monitor.Wait(_lock);
+                    if (_control.Count == 0 && _queue.Count == 0) return;
+                    Frame first;
+                    if (_control.Count > 0) first = _control.Dequeue();
+                    else { first = _queue.First.Value; _queue.RemoveFirst(); }
                     type = first.Type;
                     if (type == WebSocketMessageType.Binary)
                     {
@@ -384,6 +386,7 @@ namespace PsnmTerminal
             lock (_lock)
             {
                 _senderExit = true;
+                _control.Clear();
                 _queue.Clear();
                 _queuedBytes = 0;
                 if (_endReason == null) _endReason = reason;

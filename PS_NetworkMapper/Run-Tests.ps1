@@ -10947,6 +10947,19 @@ try {
             [void]$PS.AddScript('param($B, $S, $I, $M, $W) $B.Run($S, $S, $I, $M, $W)').AddArgument($Pair.Bridge).AddArgument($Shell).AddArgument($Idle).AddArgument($Max).AddArgument($Warn)
             return @{ PS = $PS; Handle = $PS.BeginInvoke() }
         }
+        Test-Case "terminal pump: control frames waiting together go out in the order they were queued, ahead of waiting output" {
+            $P = New-TmBridgePair
+            # More than the socket buffers hold: the sender is stuck on it until the client reads.
+            [void]$P.Bridge.SendBinary((New-Object byte[] 33554432))
+            $Until = [DateTime]::UtcNow.AddSeconds(5)
+            while ($P.Bridge.QueuedBytes -gt 0 -and [DateTime]::UtcNow -lt $Until) { Start-Sleep -Milliseconds 20 }
+            [void]$P.Bridge.SendBinary([System.Text.Encoding]::ASCII.GetBytes('tail'))
+            foreach ($T in 'one', 'two', 'three') { $P.Bridge.SendControl($T) }
+            $First = Receive-TmMessage -Client $P.Client -TimeoutMs 20000
+            $Rest = @(foreach ($I in 1..4) { (Receive-TmMessage -Client $P.Client).Text })
+            $P.Bridge.Close('done', 500); $P.Bridge.Dispose()
+            $First.Count -eq 33554432 -and ($Rest -join ',') -eq 'one,two,three,tail'
+        }
         Test-Case "terminal idle timeout: a warning before the end, then idle-timeout; typing resets the clock" {
             $P = New-TmBridgePair
             $Shell = New-Object PsnmTest.FakeShell('jdoe', 80, 24)
